@@ -7,6 +7,7 @@ import { fmtDate } from "@/lib/utils";
 import { saveView, deleteView } from "../growth-actions";
 import { Pagination, pageParams } from "@/components/pagination";
 import { bulkLeadAction, mergeDuplicateLeads } from "../phase-actions";
+import { inlineLeadStatus } from "../phase3-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 const STATUSES = ["new", "contacted", "qualified", "unqualified", "converted"];
@@ -149,7 +150,17 @@ export default async function LeadsPage({
                     </td>
                     <td className="px-4 py-3 text-slate-600">{l.company ?? "—"}</td>
                     <td className="px-4 py-3"><Badge tone="slate">{l.source}</Badge></td>
-                    <td className="px-4 py-3"><Badge tone={l.status === "converted" ? "green" : l.status === "qualified" ? "indigo" : l.status === "unqualified" ? "red" : "amber"}>{l.status}</Badge></td>
+                    <td className="px-4 py-3">
+                      <form action={inlineLeadStatus} className="flex items-center gap-1.5">
+                        <input type="hidden" name="lead_id" value={l.id} />
+                        <select name="status" defaultValue={l.status} aria-label="Lead status" className="rounded-full border border-slate-300 bg-white px-2 py-1 text-xs font-medium capitalize">
+                          {["new", "contacted", "qualified", "unqualified", "converted"].map((st) => (
+                            <option key={st} value={st}>{st}</option>
+                          ))}
+                        </select>
+                        <button className="text-xs font-semibold text-indigo-700" title="Save status">✓</button>
+                      </form>
+                    </td>
                     <td className="px-4 py-3">
                       <span className={`font-bold ${l.score >= 70 ? "text-red-600" : l.score >= 40 ? "text-amber-600" : "text-slate-500"}`}>
                         {l.score}

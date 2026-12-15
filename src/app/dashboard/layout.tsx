@@ -9,6 +9,7 @@ import { SignOutButton } from "@/components/signout-button";
 import { OrgSwitcher } from "@/components/org-switcher";
 import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
 import { ErrorReporter } from "@/components/error-reporter";
+import { CommandPalette } from "@/components/command-palette";
 import { cookies } from "next/headers";
 
 const HINDI_LABELS: Record<string, string> = {
@@ -101,6 +102,8 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/tasks", label: "Tasks", icon: "tasks" },
       { href: "/dashboard/calendar", label: "Calendar", icon: "activities" },
       { href: "/dashboard/approvals", label: "Approvals", icon: "tasks" },
+      { href: "/dashboard/templates", label: "Templates", icon: "edit" },
+      { href: "/dashboard/setup", label: "Go-live setup", icon: "check" },
       { href: "/dashboard/quotes", label: "Quotes", icon: "quotes" },
       { href: "/dashboard/forms", label: "Forms", icon: "edit" },
       { href: "/dashboard/import", label: "Import / Export", icon: "upload" },
@@ -193,6 +196,7 @@ export default async function DashboardLayout({
   return (
     <div className="flex min-h-full">
       <KeyboardShortcuts />
+      <CommandPalette />
       <ErrorReporter />
       <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
         <div className="flex h-16 items-center border-b border-slate-200 px-5">

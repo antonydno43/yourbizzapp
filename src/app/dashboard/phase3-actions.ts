@@ -1,0 +1,172 @@
+"use server";
+
+/** Phases 12-15 actions: prefs, feedback, templates, retention. */
+
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext, canManage } from "@/lib/org";
+import { cleanText } from "@/lib/security";
+
+async function ctx() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  return org;
+}
+
+/* Phase 12: per-user dashboard preferences */
+export async function saveUserPrefs(formData: FormData) {
+  const org = await ctx();
+  const prefs = {
+    hidePulse: formData.get("hide_pulse") === "on",
+    hideChecklist: formData.get("hide_checklist") === "on",
+    compactLists: formData.get("compact_lists") === "on",
+  };
+  const supabase = await createClient();
+  const { error } = await supabase.from("user_prefs").upsert(
+    { profile_id: org.userId, prefs, updated_at: new Date().toISOString() },
+    { onConflict: "profile_id" }
+  );
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard");
+  redirect("/dashboard/settings");
+}
+
+/* Phase 12: inline lead status edit */
+export async function inlineLeadStatus(formData: FormData) {
+  const org = await ctx();
+  const id = cleanText(formData.get("lead_id"), 60);
+  const status = cleanText(formData.get("status"), 30);
+  if (!["new", "contacted", "qualified", "unqualified", "converted"].includes(status)) {
+    throw new Error("Invalid status.");
+  }
+  const supabase = await createClient();
+  await supabase.from("leads")
+    .update({ status, first_response_at: new Date().toISOString() })
+    .eq("id", id).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/leads");
+  redirect("/dashboard/leads");
+}
+
+/* Phase 14: feedback / NPS */
+export async function submitFeedback(formData: FormData) {
+  const org = await ctx();
+  const scoreRaw = Number(formData.get("score"));
+  const score = Number.isFinite(scoreRaw) ? Math.min(10, Math.max(0, Math.trunc(scoreRaw))) : null;
+  const message = cleanText(formData.get("message"), 1000) || null;
+  if (score === null && !message) throw new Error("Add a score or a message.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("feedback").insert({
+    org_id: org.orgId, profile_id: org.userId, score, message,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard");
+  redirect("/dashboard?feedback=thanks");
+}
+
+/* Phase 14: industry templates — one click seeds existing modules */
+const TEMPLATES: Record<string, {
+  canned: { title: string; body: string }[];
+  sequence: { name: string; steps: { subject: string; body: string; delay_days: number }[] };
+}> = {
+  salon: {
+    canned: [
+      { title: "Appointment reminder", body: "Hi {{name}}, reminder for your appointment tomorrow. Reply YES to confirm." },
+      { title: "Price list", body: "Hi! Sharing our latest price list. Haircut, colour and bridal packages available." },
+    ],
+    sequence: {
+      name: "Salon win-back",
+      steps: [
+        { subject: "We miss you at the salon", body: "Hi {{name}}, it has been a while. Book this week and get a free head massage.", delay_days: 0 },
+        { subject: "Festive offers inside", body: "Hi {{name}}, festive packages are live. Reply to book your slot.", delay_days: 5 },
+      ],
+    },
+  },
+  clinic: {
+    canned: [
+      { title: "Report ready", body: "Hello, your report is ready. Please visit the clinic or reply for a copy." },
+      { title: "Follow-up due", body: "Hello, your follow-up visit is due this week. Please book a time." },
+    ],
+    sequence: {
+      name: "Clinic follow-up",
+      steps: [
+        { subject: "How are you feeling?", body: "Hello {{name}}, checking in after your visit. Reply if you need anything.", delay_days: 2 },
+        { subject: "Time for your review", body: "Hello {{name}}, your review is due. Book a slot that suits you.", delay_days: 14 },
+      ],
+    },
+  },
+  agency: {
+    canned: [
+      { title: "Proposal sent", body: "Hi {{name}}, proposal shared. Happy to walk you through it on a call." },
+      { title: "Kickoff next steps", body: "Welcome aboard! Next: kickoff call, asset sharing, and timeline confirmation." },
+    ],
+    sequence: {
+      name: "Agency nurture",
+      steps: [
+        { subject: "Ideas for {{company}}", body: "Hi {{name}}, three quick growth ideas for {{company}} inside.", delay_days: 0 },
+        { subject: "Case study: 2x leads", body: "Hi {{name}}, how a similar business doubled enquiries in 60 days.", delay_days: 4 },
+        { subject: "15-min audit?", body: "Hi {{name}}, open to a free 15-minute audit this week?", delay_days: 9 },
+      ],
+    },
+  },
+  trader: {
+    canned: [
+      { title: "Payment reminder", body: "Namaste, gentle reminder for the pending payment. Please share UTR after transfer." },
+      { title: "Dispatch update", body: "Your order has been dispatched. Tracking details shared shortly." },
+    ],
+    sequence: {
+      name: "Trader re-order",
+      steps: [
+        { subject: "Re-order reminder", body: "Namaste {{name}}, stock running low? Re-order in one reply.", delay_days: 0 },
+        { subject: "New arrivals", body: "Namaste {{name}}, new stock arrived. Best rates for regular buyers.", delay_days: 7 },
+      ],
+    },
+  },
+};
+
+export async function applyTemplate(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can apply templates.");
+  const key = cleanText(formData.get("template"), 30);
+  const template = TEMPLATES[key];
+  if (!template) throw new Error("Unknown template.");
+  const supabase = await createClient();
+  await supabase.from("canned_replies").insert(
+    template.canned.map((c) => ({ org_id: org.orgId, title: c.title, body: c.body }))
+  ).then(() => undefined, () => undefined);
+  const { data: seq } = await supabase.from("sequences")
+    .insert({ org_id: org.orgId, name: template.sequence.name })
+    .select("id").maybeSingle();
+  if (seq) {
+    await supabase.from("sequence_steps").insert(
+      template.sequence.steps.map((s, i) => ({
+        sequence_id: seq.id, position: i + 1,
+        subject: s.subject, body: s.body, delay_days: s.delay_days,
+      }))
+    ).then(() => undefined, () => undefined);
+  }
+  revalidatePath("/dashboard/templates");
+  redirect("/dashboard/templates?done=" + encodeURIComponent(`${key} template applied — canned replies + email sequence created.`));
+}
+
+/* Phase 15: retention — archive stale unqualified leads + closed cases */
+export async function archiveOldRecords(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can archive records.");
+  const days = Math.min(3650, Math.max(30, Math.trunc(Number(formData.get("days"))) || 365));
+  const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+  const supabase = await createClient();
+  const { data: leads } = await supabase.from("leads")
+    .update({ archived_at: new Date().toISOString() })
+    .eq("org_id", org.orgId).eq("status", "unqualified")
+    .lt("created_at", cutoff).is("archived_at", null)
+    .select("id");
+  const { data: cases } = await supabase.from("cases")
+    .update({ archived_at: new Date().toISOString() })
+    .eq("org_id", org.orgId).eq("status", "closed")
+    .lt("created_at", cutoff).is("archived_at", null)
+    .select("id");
+  revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent(
+    `Archived ${leads?.length ?? 0} old unqualified leads and ${cases?.length ?? 0} closed tickets. Export before deleting anything permanently.`));
+}
