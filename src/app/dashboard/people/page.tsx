@@ -184,6 +184,32 @@ export default async function PeoplePage() {
         </div>
         {staff.length === 0 && <p className="mt-3 text-sm text-slate-500">Add employees first, then mark attendance here.</p>}
       </Card>
+
+      {staff.length > 0 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Leave balance ({new Date().getFullYear()})</h2>
+          <ul className="mt-3 divide-y divide-slate-100">
+            {staff.map((e) => {
+              const quota = (e as { leave_quota_days?: number }).leave_quota_days ?? 18;
+              const used = leaveList
+                .filter((l) => l.status === "approved"
+                  && (l as unknown as { employee_id?: string }).employee_id === e.id
+                  && l.start_date.startsWith(String(new Date().getFullYear())))
+                .reduce((sum, l) => sum + Math.max(1,
+                  Math.round((new Date(l.end_date).getTime() - new Date(l.start_date).getTime()) / 86400000) + 1), 0);
+              const left = Math.max(0, quota - used);
+              return (
+                <li key={e.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm">
+                  <span className="font-medium text-slate-800">{e.full_name}</span>
+                  <span className="text-slate-500">
+                    {used} used · <b className={left <= 2 ? "text-amber-600" : "text-emerald-600"}>{left} days left</b> of {quota}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </Card>
+      )}
     </div>
   );
 }

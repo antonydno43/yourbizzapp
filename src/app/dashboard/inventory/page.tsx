@@ -6,8 +6,10 @@ import { inr } from "@/lib/utils";
 import { adjustStock, createInventoryItem } from "../suite-actions";
 import { createPurchaseOrder, receivePurchaseOrder } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { createLowStockPO } from "../batch-actions";
 
-export default async function InventoryPage() {
+export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -28,6 +30,12 @@ export default async function InventoryPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Inventory" sub="Products and stock levels, shared with Quotes and Books." />
+      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>}
+      <form action={createLowStockPO}>
+        <SubmitButton pendingText="Creating…" className="rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700">
+          Create purchase order for low-stock items
+        </SubmitButton>
+      </form>
 
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <Stat label="Items" value={String(list.length)} icon="products" tone="indigo" sub="In your catalogue" />

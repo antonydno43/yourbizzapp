@@ -2,10 +2,13 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
+import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/components/ui";
+import { createQuoteAcceptLink } from "../batch-actions";
+import { SubmitButton } from "@/components/submit-button";
 import { fmtDate } from "@/lib/utils";
 
-export default async function QuotesPage() {
+export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -18,7 +21,15 @@ export default async function QuotesPage() {
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
-      <PageHeader title="Quotes" sub="Proposals with line items and totals." action={<Btn href="/dashboard/quotes/new">+ New quote</Btn>} />
+      <PageHeader title="Quotes" sub="Proposals with line items and totals. Send an acceptance link — accepted quotes become invoices automatically." action={<Btn href="/dashboard/quotes/new">+ New quote</Btn>} />
+      {params.accept_token && (
+        <div className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <b>Quote acceptance link — shown only once:</b>
+          <code className="mt-1 block break-all rounded-lg bg-white px-3 py-2 font-mono text-xs">
+            {(process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "")}/quote/{params.accept_token}
+          </code>
+        </div>
+      )}
       {(quotes ?? []).length === 0 ? (
         <Card><EmptyState icon="quotes" title="No quotes yet" sub="Build a quote from products and link it to a deal." action={<Btn href="/dashboard/quotes/new">+ New quote</Btn>} /></Card>
       ) : (
@@ -47,6 +58,31 @@ export default async function QuotesPage() {
               </Link>
             );
           })}
+        </Card>
+      )}
+
+      {(quotes ?? []).length > 0 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Send acceptance link</h2>
+          <form action={createQuoteAcceptLink} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Quote">
+              <select name="quote_id" className={inputCls}>
+                {(quotes ?? []).map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {(q.accounts as unknown as { name: string } | null)?.name ?? (q.deals as unknown as { title: string } | null)?.title ?? "Quote"} · {q.status}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Customer name"><input name="customer_name" className={inputCls} /></Field>
+            <Field label="Customer email"><input name="customer_email" type="email" className={inputCls} /></Field>
+            <Field label="Total incl. GST (₹)"><input name="total_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Creating…" className="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+                Create acceptance link
+              </SubmitButton>
+            </div>
+          </form>
         </Card>
       )}
     </div>

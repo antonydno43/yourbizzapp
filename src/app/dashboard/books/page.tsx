@@ -5,6 +5,7 @@ import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/co
 import { inr, fmtDate } from "@/lib/utils";
 import { createInvoice, createExpense, markInvoicePaid } from "../suite-actions";
 import { createInvoicePaymentLink, emailInvoice } from "../growth-actions";
+import { emailInvoiceWithPaymentLink } from "../batch-actions";
 import { createRecurringInvoice, toggleRecurringInvoice, createCreditNote } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import Link from "next/link";
@@ -134,6 +135,11 @@ export default async function BooksPage({
                             </button>
                           </form>
                         )}
+                        <form action={emailInvoiceWithPaymentLink.bind(null, i.id)}>
+                          <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
+                            Email + pay link
+                          </button>
+                        </form>
                         <form action={emailInvoice.bind(null, i.id, "invoice")}>
                           <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                             Email invoice

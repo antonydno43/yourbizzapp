@@ -5,6 +5,7 @@ import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/componen
 import { inr, fmtDate } from "@/lib/utils";
 import { createProject, createProjectTask, updateProjectStatus } from "../suite-actions";
 import { addMilestone, toggleMilestone, logTime } from "../phase-actions";
+import { updateProjectRate } from "../batch-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
@@ -77,6 +78,36 @@ export default async function ProjectsPage() {
                 <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100">
                   <div className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400" style={{ width: `${pct}%` }} />
                 </div>
+                {(() => {
+                  const hours = hoursByProject.get(p.id) ?? 0;
+                  const rate = (p as { hourly_rate_paise?: number }).hourly_rate_paise ?? 0;
+                  const cost = Math.round(hours * rate);
+                  const usedPct = p.budget_paise > 0 && rate > 0
+                    ? Math.round((cost / p.budget_paise) * 100) : null;
+                  return (
+                    <div className="mt-3 rounded-xl bg-slate-50 p-3 text-xs text-slate-600">
+                      <p>
+                        <b>{hours.toFixed(1)}h</b> logged
+                        {rate > 0 ? <> · cost so far <b>{inr(cost)}</b></> : " · set an hourly rate to track cost"}
+                        {usedPct !== null && (
+                          <> · <b className={usedPct >= 100 ? "text-red-600" : usedPct >= 80 ? "text-amber-600" : "text-emerald-600"}>
+                            {usedPct}% of budget{usedPct >= 80 ? " — warning" : ""}
+                          </b></>
+                        )}
+                      </p>
+                      <form action={updateProjectRate} className="mt-2 flex items-center gap-2">
+                        <input type="hidden" name="project_id" value={p.id} />
+                        <input name="rate_rupees" type="number" min={0} step="1"
+                          defaultValue={rate > 0 ? rate / 100 : ""}
+                          placeholder="Rate ₹/hour" aria-label="Hourly rate in rupees"
+                          className="w-32 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500" />
+                        <button className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-700">
+                          Save rate
+                        </button>
+                      </form>
+                    </div>
+                  );
+                })()}
 
                 {mine.length > 0 && (
                   <ul className="mt-4 space-y-1.5 text-sm">

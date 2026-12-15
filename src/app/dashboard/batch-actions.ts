@@ -7,7 +7,9 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
-import { cleanText, isValidEmail } from "@/lib/security";
+import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
+import { isEmailConfigured, sendEmail, emailShell } from "@/lib/email";
+import { inr } from "@/lib/utils";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -157,4 +159,83 @@ export async function updateCustomDomain(formData: FormData) {
     domain
       ? `Custom domain saved. Add a CNAME for ${domain} pointing to cname.vercel-dns.com, then add the domain in Vercel project settings.`
       : "Custom domain cleared."));
+}
+
+/* B10: project hourly rate for budget-vs-actual */
+export async function updateProjectRate(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can set project rates.");
+  const projectId = cleanText(formData.get("project_id"), 60);
+  const rateRupees = Number(formData.get("rate_rupees"));
+  const supabase = await createClient();
+  const { error } = await supabase.from("projects").update({
+    hourly_rate_paise: Number.isFinite(rateRupees) && rateRupees > 0
+      ? Math.round(rateRupees * 100) : 0,
+  }).eq("id", projectId).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/projects");
+  redirect("/dashboard/projects");
+}
+
+/* B7: one click — create payment link (if Razorpay set) + email invoice */
+export async function emailInvoiceWithPaymentLink(invoiceId: string) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: invoice } = await supabase.from("invoices")
+    .select("*").eq("id", invoiceId).eq("org_id", org.orgId).maybeSingle();
+  if (!invoice) throw new Error("Invoice not found.");
+  if (!invoice.customer_email || !isValidEmail(invoice.customer_email)) {
+    redirect("/dashboard/books?error=" + encodeURIComponent("This invoice has no valid customer email."));
+  }
+  if (!isEmailConfigured()) {
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      "Add RESEND_API_KEY and RESEND_FROM_EMAIL in Vercel to email invoices."));
+  }
+  const due = invoice.total_paise - (invoice.amount_paid_paise ?? 0);
+  let paymentUrl: string | null = invoice.payment_link_url ?? null;
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!paymentUrl && due > 0 && keyId && keySecret) {
+    try {
+      const res = await fetch("https://api.razorpay.com/v1/payment_links", {
+        method: "POST",
+        headers: {
+          Authorization: "Basic " + Buffer.from(`${keyId}:${keySecret}`).toString("base64"),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          amount: due, currency: "INR",
+          description: `Invoice ${invoice.number} from ${org.orgName}`,
+          customer: { name: invoice.customer_name, email: invoice.customer_email },
+          notify: { sms: false, email: false }, reminder_enable: true,
+          notes: { org_id: org.orgId, invoice_id: invoice.id, invoice_number: invoice.number },
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { id?: string; short_url?: string };
+      if (res.ok && json.short_url) {
+        paymentUrl = json.short_url;
+        await supabase.from("invoices").update({
+          payment_link_id: json.id ?? null, payment_link_url: json.short_url,
+        }).eq("id", invoice.id).eq("org_id", org.orgId);
+      }
+    } catch { /* email still goes without the link */ }
+  }
+  const subject = `Invoice ${invoice.number} from ${org.orgName} — ${inr(invoice.total_paise)}`;
+  const body = `
+    <p>Hello ${escapeHtml(invoice.customer_name)},</p>
+    <p>Here is invoice <b>${escapeHtml(invoice.number)}</b> from <b>${escapeHtml(org.orgName)}</b>:
+    total <b>${inr(invoice.total_paise)}</b> (incl. ${invoice.tax_percent}% GST)${invoice.due_date ? `, due by ${escapeHtml(invoice.due_date)}` : ""}.</p>
+    ${paymentUrl ? `<p><a href="${escapeHtml(paymentUrl)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>` : ""}
+    <p>Thank you for your business.</p>`;
+  const res = await sendEmail({ to: invoice.customer_email, subject, html: emailShell(subject, body) });
+  await supabase.from("email_logs").insert({
+    org_id: org.orgId, to_email: invoice.customer_email, subject,
+    status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
+    related_type: "invoice", related_id: invoice.id,
+  }).then(() => undefined, () => undefined);
+  revalidatePath("/dashboard/books");
+  redirect(res.ok
+    ? "/dashboard/books?done=" + encodeURIComponent(
+        `Invoice ${invoice.number} emailed${paymentUrl ? " with payment link" : ""} to ${invoice.customer_email}.`)
+    : "/dashboard/books?error=" + encodeURIComponent(`Email failed: ${res.error}`));
 }
