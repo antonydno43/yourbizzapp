@@ -11,6 +11,7 @@ import { createApiKey, revokeApiKey, createOutboundWebhook, deleteOutboundWebhoo
 import { updateBranding, createPortalLink, createAssignmentRule, deleteAssignmentRule } from "../phase2-actions";
 import { saveUserPrefs, archiveOldRecords } from "../phase3-actions";
 import { MfaCard } from "@/components/mfa-card";
+import { updateCustomDomain } from "../batch-actions";
 
 export default async function SettingsPage({
   searchParams,
@@ -31,6 +32,15 @@ export default async function SettingsPage({
       supabase.from("organizations").select("brand_color, logo_url, custom_brand_name, currency").eq("id", org.orgId).maybeSingle(),
     supabase.from("assignment_rules").select("id, source, assignee_id, active").eq("org_id", org.orgId).order("created_at"),
     supabase.from("organization_members").select("profile_id, profiles(full_name, email)").eq("org_id", org.orgId),
+  ]);
+
+  const [{ data: loginEvents }, { data: domainRow }] = await Promise.all([
+    supabase.from("login_events").select("email, created_at")
+      .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(20)
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("organizations").select("custom_domain")
+      .eq("id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
   ]);
 
   return (
@@ -430,6 +440,54 @@ export default async function SettingsPage({
               Filter audit
             </button>
           </form>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Login history</h2>
+          <p className="mt-1 text-xs text-slate-500">Recent sign-ins to this workspace.</p>
+          {(loginEvents ?? []).length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No logins recorded yet — they appear here as your team signs in.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-slate-100 text-sm">
+              {(loginEvents ?? []).map((e, i) => (
+                <li key={i} className="flex items-center justify-between py-2">
+                  <span className="truncate text-slate-700">{e.email ?? "Team member"}</span>
+                  <span className="shrink-0 text-xs text-slate-400">{fmtDateTime(e.created_at)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Custom domain</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Use your own domain (e.g. app.yourcompany.com). After saving, add a CNAME
+            pointing to cname.vercel-dns.com and add the domain in Vercel project settings.
+          </p>
+          <form action={updateCustomDomain} className="mt-4 flex gap-2">
+            <input name="custom_domain" defaultValue={domainRow?.custom_domain ?? ""}
+              placeholder="app.yourcompany.com" aria-label="Custom domain" className={inputCls} />
+            <SubmitButton pendingText="Saving…" className="shrink-0 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Save
+            </SubmitButton>
+          </form>
+          <h3 className="mt-6 font-semibold text-slate-900">API usage</h3>
+          <p className="mt-1 text-xs text-slate-500">
+            {(apiKeys ?? []).filter((k) => !k.revoked_at).length} active key(s) ·
+            limit 120 requests/minute per key (X-RateLimit headers on every 429).
+          </p>
+          <ul className="mt-2 divide-y divide-slate-100 text-sm">
+            {(apiKeys ?? []).map((k) => (
+              <li key={k.id} className="flex items-center justify-between py-2">
+                <span className="truncate text-slate-700">{k.name} <code className="text-xs text-slate-400">{k.prefix}…</code></span>
+                <span className="shrink-0 text-xs text-slate-400">
+                  {k.revoked_at ? "revoked" : k.last_used_at ? `last used ${fmtDateTime(k.last_used_at)}` : "never used"}
+                </span>
+              </li>
+            ))}
+          </ul>
         </Card>
       </div>
     </div>

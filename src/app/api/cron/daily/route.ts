@@ -27,7 +27,7 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -302,6 +302,48 @@ export async function GET(request: Request) {
       .update({ plan: "free", status: "cancelled" })
       .eq("org_id", sub.org_id);
     summary.downgraded++;
+  }
+
+  /* 5) Weekly owner report (Mondays UTC): last 7 days in one email */
+  if (now.getUTCDay() === 1 && isEmailConfigured()) {
+    const weekAgo = new Date(now.getTime() - 7 * 86400000).toISOString();
+    const { data: orgs } = await svc.from("organizations")
+      .select("id, name").limit(200);
+    for (const orgRow of orgs ?? []) {
+      try {
+        const [{ count: newLeads }, { count: newDeals }, { data: paid }] =
+          await Promise.all([
+            svc.from("leads").select("id", { count: "exact", head: true })
+              .eq("org_id", orgRow.id).gte("created_at", weekAgo),
+            svc.from("deals").select("id", { count: "exact", head: true })
+              .eq("org_id", orgRow.id).gte("created_at", weekAgo),
+            svc.from("invoices").select("total_paise")
+              .eq("org_id", orgRow.id).eq("status", "paid")
+              .gte("paid_at", weekAgo).limit(500),
+          ]);
+        const collected = (paid ?? []).reduce((sum, i) => sum + i.total_paise, 0);
+        const { data: owners } = await svc.from("organization_members")
+          .select("profile_id").eq("org_id", orgRow.id).eq("role", "owner").limit(5);
+        for (const owner of owners ?? []) {
+          const { data: profile } = await svc.from("profiles")
+            .select("email").eq("id", owner.profile_id).maybeSingle();
+          if (!profile?.email) continue;
+          const subject = `${orgRow.name} weekly report — ${newLeads ?? 0} leads, ${inr(collected)} collected`;
+          const body = `
+            <p>Your week at <b>${escapeHtml(orgRow.name)}</b>:</p>
+            <ul>
+              <li>New leads: <b>${newLeads ?? 0}</b></li>
+              <li>New deals: <b>${newDeals ?? 0}</b></li>
+              <li>Collected (paid invoices): <b>${inr(collected)}</b></li>
+            </ul>
+            <p>Open Analytics in YourBizz for the full picture.</p>`;
+          const res = await sendEmail({
+            to: profile.email, subject, html: emailShell(subject, body),
+          });
+          if (res.ok) summary.weeklyReports++;
+        }
+      } catch { /* one workspace never blocks the rest */ }
+    }
   }
 
   return NextResponse.json({ ok: true, ...summary });

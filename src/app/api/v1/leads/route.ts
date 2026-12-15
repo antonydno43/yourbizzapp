@@ -33,7 +33,7 @@ async function authenticate(request: Request) {
 
 export async function GET(request: Request) {
   if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
   }
   const auth = await authenticate(request);
   if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
@@ -49,7 +49,7 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
   }
   const auth = await authenticate(request);
   if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });

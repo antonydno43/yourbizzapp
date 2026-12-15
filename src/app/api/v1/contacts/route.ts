@@ -5,7 +5,7 @@ import { rateLimitRequest } from "@/lib/rate-limit";
 /** Public API v1 — contacts (read). Auth: Bearer API key from Settings. */
 export async function GET(request: Request) {
   if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
   }
   const auth = await authenticateApiKey(request);
   if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
@@ -23,7 +23,7 @@ import { cleanText, isValidEmail } from "@/lib/security";
 
 export async function POST(request: Request) {
   if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
   }
   const auth = await authenticateApiKey(request);
   if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });

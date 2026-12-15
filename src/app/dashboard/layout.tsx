@@ -10,6 +10,7 @@ import { OrgSwitcher } from "@/components/org-switcher";
 import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
 import { ErrorReporter } from "@/components/error-reporter";
 import { CommandPalette } from "@/components/command-palette";
+import { LoginPing } from "@/components/login-ping";
 import { cookies } from "next/headers";
 
 const HINDI_LABELS: Record<string, string> = {
@@ -195,8 +196,13 @@ export default async function DashboardLayout({
 
   return (
     <div className="flex min-h-full">
+      <a href="#main-content"
+        className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-indigo-600 focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white">
+        Skip to content
+      </a>
       <KeyboardShortcuts />
       <CommandPalette />
+      <LoginPing />
       <ErrorReporter />
       <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
         <div className="flex h-16 items-center border-b border-slate-200 px-5">
@@ -308,7 +314,7 @@ export default async function DashboardLayout({
             to keep every app unlocked.
           </div>
         )}
-        <main className="min-w-0 flex-1 bg-slate-50 p-4 sm:p-6 lg:p-8">{children}</main>
+        <main id="main-content" className="min-w-0 flex-1 bg-slate-50 p-4 sm:p-6 lg:p-8">{children}</main>
       </div>
     </div>
   );
