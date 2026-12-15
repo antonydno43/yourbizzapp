@@ -54,6 +54,70 @@ export default async function BooksPage({
         <Stat label="Expenses" value={inr(expenseTotal)} icon="trend" tone="rose" sub={`${exp.length} recorded`} />
       </section>
 
+      {(() => {
+        const now = new Date();
+        const periods: [string, Date][] = [
+          ["This month", new Date(now.getFullYear(), now.getMonth(), 1)],
+          ["This quarter", new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1)],
+          ["This year", new Date(now.getFullYear(), 0, 1)],
+        ];
+        const buckets: [string, number, number][] = [
+          ["0–30 days", 0, 30], ["31–60 days", 31, 60],
+          ["61–90 days", 61, 90], ["90+ days", 91, 100000],
+        ];
+        return (
+          <div className="grid gap-6 lg:grid-cols-2">
+            <Card className="p-5">
+              <h2 className="font-semibold text-slate-900">Profit &amp; loss</h2>
+              <ul className="mt-3 divide-y divide-slate-100 text-sm">
+                {periods.map(([label, from]) => {
+                  const revenue = inv
+                    .filter((i) => i.status === "paid" && i.paid_at && new Date(i.paid_at) >= from)
+                    .reduce((sum, i) => sum + i.total_paise, 0);
+                  const costs = exp
+                    .filter((e) => new Date(e.spent_on) >= from)
+                    .reduce((sum, e) => sum + e.amount_paise, 0);
+                  const profit = revenue - costs;
+                  return (
+                    <li key={label} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                      <span className="font-medium text-slate-700">{label}</span>
+                      <span className="text-slate-500">
+                        {inr(revenue)} in · {inr(costs)} out ·{" "}
+                        <b className={profit >= 0 ? "text-emerald-600" : "text-red-600"}>
+                          {profit >= 0 ? "+" : "−"}{inr(Math.abs(profit))}
+                        </b>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </Card>
+            <Card className="p-5">
+              <h2 className="font-semibold text-slate-900">Receivables ageing</h2>
+              <ul className="mt-3 divide-y divide-slate-100 text-sm">
+                {buckets.map(([label, min, max]) => {
+                  const amount = inv
+                    .filter((i) => ["sent", "overdue"].includes(i.status))
+                    .filter((i) => {
+                      const ref = i.due_date ?? i.created_at;
+                      const days = Math.floor((Date.now() - new Date(ref).getTime()) / 86400000);
+                      return days >= min && days <= max;
+                    })
+                    .reduce((sum, i) => sum + (i.total_paise - i.amount_paid_paise), 0);
+                  return (
+                    <li key={label} className="flex items-center justify-between py-2.5">
+                      <span className="font-medium text-slate-700">{label} overdue</span>
+                      <b className={amount > 0 && min >= 61 ? "text-red-600" : "text-slate-900"}>{inr(amount)}</b>
+                    </li>
+                  );
+                })}
+              </ul>
+              <p className="mt-2 text-xs text-slate-400">Use the reminder button on each invoice below to chase payment.</p>
+            </Card>
+          </div>
+        );
+      })()}
+
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">New invoice</h2>
@@ -62,8 +126,14 @@ export default async function BooksPage({
             <Field label="Customer email"><input name="customer_email" type="email" placeholder="billing@acme.com" className={inputCls} /></Field>
             <Field label="Description"><input name="description" placeholder="Consulting — December" className={inputCls} /></Field>
             <Field label="Amount before GST (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required placeholder="25000" className={inputCls} /></Field>
-            <Field label="GST %"><input name="tax_percent" type="number" min={0} max={100} defaultValue={18} className={inputCls} /></Field>
+            <Field label="GST %">
+              <select name="tax_percent" className={inputCls} defaultValue="18">
+                {[0, 5, 12, 18, 28].map((r) => <option key={r} value={r}>{r}%</option>)}
+              </select>
+            </Field>
             <Field label="Due date"><input name="due_date" type="date" className={inputCls} /></Field>
+            <Field label="Customer GSTIN (optional)"><input name="customer_gstin" maxLength={15} placeholder="33ABCDE1234F1Z5" className={inputCls} /></Field>
+            <Field label="Customer state"><input name="customer_state" placeholder="Tamil Nadu" className={inputCls} /></Field>
             <div className="sm:col-span-2">
               <button className="w-full rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 sm:w-auto">
                 Create invoice
@@ -85,6 +155,14 @@ export default async function BooksPage({
             </Field>
             <Field label="Amount (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required placeholder="15000" className={inputCls} /></Field>
             <Field label="Date"><input name="spent_on" type="date" defaultValue={today} className={inputCls} /></Field>
+            <Field label="Paid via">
+              <select name="payment_mode" className={inputCls} defaultValue="upi">
+                <option value="upi">UPI</option>
+                <option value="bank">Bank transfer</option>
+                <option value="cash">Cash</option>
+                <option value="card">Card</option>
+              </select>
+            </Field>
             <div className="sm:col-span-2">
               <button className="w-full rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 sm:w-auto">
                 Add expense

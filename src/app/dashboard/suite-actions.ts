@@ -59,6 +59,11 @@ export async function createInvoice(formData: FormData) {
   const subtotal = rupeesToPaise(formData.get("amount_rupees"));
   const taxPercent = intIn(formData.get("tax_percent"), 0, 100, 18);
   const dueDate = cleanText(formData.get("due_date"), 10) || null;
+  const customerGstin = cleanText(formData.get("customer_gstin"), 15).toUpperCase() || null;
+  const customerState = cleanText(formData.get("customer_state"), 60) || null;
+  if (customerGstin && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$/.test(customerGstin)) {
+    throw new Error("Customer GSTIN format is not valid (15 characters).");
+  }
   if (!customerName) throw new Error("Customer name is required.");
   if (customerEmail && !isValidEmail(customerEmail)) throw new Error("Customer email is not valid.");
   if (subtotal <= 0) throw new Error("Invoice amount must be more than ₹0.");
@@ -85,6 +90,8 @@ export async function createInvoice(formData: FormData) {
       tax_paise: tax,
       total_paise: subtotal + tax,
       due_date: dueDate,
+      customer_gstin: customerGstin,
+      customer_state: customerState,
     })
     .select("id")
     .single();
@@ -95,7 +102,11 @@ export async function createInvoice(formData: FormData) {
     description,
     qty: 1,
     unit_price_paise: subtotal,
-  });
+    gst_rate: taxPercent,
+  }).then(() => undefined, () =>
+    supabase.from("invoice_items").insert({
+      invoice_id: invoice.id, description, qty: 1, unit_price_paise: subtotal,
+    }).then(() => undefined, () => undefined));
   await auditSafe(org.orgId, org.userId, "invoice.created", "invoice", invoice.id);
   revalidatePath("/dashboard/books");
   redirect("/dashboard/books");
@@ -132,6 +143,7 @@ export async function createExpense(formData: FormData) {
   const category = cleanText(formData.get("category"), 30) || "other";
   const amount = rupeesToPaise(formData.get("amount_rupees"));
   const spentOn = cleanText(formData.get("spent_on"), 10) || undefined;
+  const paymentMode = cleanText(formData.get("payment_mode"), 10);
   if (!description) throw new Error("Expense description is required.");
   if (amount <= 0) throw new Error("Expense amount must be more than ₹0.");
   const allowed = ["rent", "salary", "marketing", "software", "travel", "utilities", "inventory", "tax", "other"];
@@ -142,7 +154,9 @@ export async function createExpense(formData: FormData) {
     category: allowed.includes(category) ? category : "other",
     description,
     amount_paise: amount,
-    ...(spentOn ? { spent_on: spentOn } : {}),
+    ...(spentOn ? { spent_on: spentOn, paid_at: spentOn } : {}),
+    ...(["upi", "bank", "cash", "card"].includes(paymentMode)
+      ? { payment_mode: paymentMode } : {}),
   });
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/books");
