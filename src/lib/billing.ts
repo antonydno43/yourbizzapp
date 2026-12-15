@@ -26,6 +26,7 @@ export async function activatePlan(input: {
   paymentId: string;
   orderId: string | null;
   amountPaise: number;
+  currentPeriodEnd?: string | null;
 }): Promise<boolean> {
   const expectedAmount = planById(input.plan).pricePaise;
   if (input.amountPaise < expectedAmount) {
@@ -48,7 +49,7 @@ export async function activatePlan(input: {
     throw new Error(paymentError.message);
   }
 
-  const periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const periodEnd = input.currentPeriodEnd ?? new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   await svc.from("subscriptions").upsert(
     {
       org_id: input.orgId,

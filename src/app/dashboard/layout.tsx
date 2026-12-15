@@ -33,6 +33,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/tasks", label: "Tasks", icon: "tasks" },
       { href: "/dashboard/quotes", label: "Quotes", icon: "quotes" },
       { href: "/dashboard/forms", label: "Forms", icon: "edit" },
+      { href: "/dashboard/import", label: "Import / Export", icon: "upload" },
     ],
   },
   {
@@ -49,6 +50,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/cases", label: "Desk", icon: "cases" },
       { href: "/dashboard/whatsapp", label: "WhatsApp", icon: "whatsapp" },
       { href: "/dashboard/campaigns", label: "Campaigns", icon: "campaigns" },
+      { href: "/dashboard/sequences", label: "Email sequences", icon: "email" },
     ],
   },
   {

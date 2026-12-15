@@ -1,0 +1,200 @@
+import { NextResponse } from "next/server";
+import { createServiceClient } from "@/lib/supabase/server";
+import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { escapeHtml } from "@/lib/security";
+import { unsubscribeUrl } from "@/lib/unsubscribe";
+import { inr } from "@/lib/utils";
+
+/**
+ * Daily engine (Vercel Cron, see vercel.json):
+ *  1. sends due email-sequence steps (suppression-checked, with a
+ *     signed unsubscribe link in every mail),
+ *  2. emails invoice reminders for invoices due within 3 days or
+ *     overdue (at most one reminder per invoice per week),
+ *  3. notifies workspace owners/admins about SLA-breached Desk
+ *     tickets,
+ *  4. downgrades workspaces whose paid period has ended to Free.
+ * Protected by CRON_SECRET when set (Vercel sends it as a Bearer
+ * token automatically). Bounded work per run; safe to run twice.
+ */
+export async function GET(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  if (secret) {
+    const auth = request.headers.get("authorization") ?? "";
+    if (auth !== `Bearer ${secret}`) {
+      return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+    }
+  }
+  const svc = await createServiceClient();
+  const now = new Date();
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0 };
+
+  /* 1) Email sequences */
+  if (isEmailConfigured()) {
+    const { data: due } = await svc
+      .from("sequence_enrollments")
+      .select("*, sequences(name, status, org_id)")
+      .eq("status", "active")
+      .lte("next_send_at", now.toISOString())
+      .limit(200);
+    for (const enrollment of due ?? []) {
+      const sequence = enrollment.sequences as unknown as
+        { name: string; status: string; org_id: string } | null;
+      if (!sequence || sequence.status !== "active") continue;
+
+      const { data: suppressed } = await svc
+        .from("email_suppressions")
+        .select("id")
+        .eq("org_id", enrollment.org_id)
+        .eq("email", enrollment.email)
+        .maybeSingle();
+      if (suppressed) {
+        await svc.from("sequence_enrollments")
+          .update({ status: "unsubscribed" }).eq("id", enrollment.id);
+        continue;
+      }
+
+      const { data: steps } = await svc
+        .from("sequence_steps")
+        .select("*")
+        .eq("sequence_id", enrollment.sequence_id)
+        .order("position");
+      const step = (steps ?? [])[enrollment.current_step];
+      if (!step) {
+        await svc.from("sequence_enrollments")
+          .update({ status: "completed" }).eq("id", enrollment.id);
+        continue;
+      }
+
+      const { data: orgRow } = await svc
+        .from("organizations").select("name").eq("id", enrollment.org_id).maybeSingle();
+      const fill = (text: string) =>
+        text
+          .replaceAll("{{name}}", enrollment.name ?? "there")
+          .replaceAll("{{company}}", orgRow?.name ?? "our team");
+      const subject = fill(step.subject);
+      const bodyHtml =
+        escapeHtml(fill(step.body)).replace(/\n/g, "<br/>") +
+        `<p style="margin-top:24px;font-size:12px;color:#94a3b8">` +
+        `<a href="${escapeHtml(unsubscribeUrl(enrollment.org_id, enrollment.email))}">Unsubscribe</a></p>`;
+      const res = await sendEmail({
+        to: enrollment.email,
+        subject,
+        html: emailShell(subject, bodyHtml),
+      });
+      await svc.from("email_logs").insert({
+        org_id: enrollment.org_id, to_email: enrollment.email, subject,
+        status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
+        related_type: "sequence", related_id: enrollment.sequence_id,
+      });
+      if (res.ok) summary.sequenceEmails++;
+
+      const next = (steps ?? [])[enrollment.current_step + 1];
+      await svc.from("sequence_enrollments").update(
+        next
+          ? {
+              current_step: enrollment.current_step + 1,
+              next_send_at: new Date(
+                now.getTime() + next.delay_days * 86400000
+              ).toISOString(),
+            }
+          : { current_step: enrollment.current_step + 1, status: "completed" }
+      ).eq("id", enrollment.id);
+    }
+
+    /* 2) Invoice reminders */
+    const in3Days = new Date(now.getTime() + 3 * 86400000).toISOString().slice(0, 10);
+    const weekAgo = new Date(now.getTime() - 7 * 86400000).toISOString();
+    const { data: invoices } = await svc
+      .from("invoices")
+      .select("*")
+      .in("status", ["sent", "overdue"])
+      .not("customer_email", "is", null)
+      .not("due_date", "is", null)
+      .lte("due_date", in3Days)
+      .limit(100);
+    for (const invoice of invoices ?? []) {
+      if (invoice.reminder_sent_at && invoice.reminder_sent_at > weekAgo) continue;
+      const { data: orgRow } = await svc
+        .from("organizations").select("name").eq("id", invoice.org_id).maybeSingle();
+      const due = invoice.total_paise - (invoice.amount_paid_paise ?? 0);
+      if (due <= 0) continue;
+      const subject = `Reminder: invoice ${invoice.number} from ${orgRow?.name ?? "YourBizz"} — ${inr(due)} due`;
+      const body =
+        `<p>Hello ${escapeHtml(invoice.customer_name)},</p>` +
+        `<p>A friendly reminder that invoice <b>${escapeHtml(invoice.number)}</b> ` +
+        `for <b>${inr(due)}</b> is due by ${escapeHtml(invoice.due_date)}.</p>` +
+        (invoice.payment_link_url
+          ? `<p><a href="${escapeHtml(invoice.payment_link_url)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>`
+          : "") +
+        `<p>Thank you for your business.</p>`;
+      const res = await sendEmail({
+        to: invoice.customer_email, subject, html: emailShell(subject, body),
+      });
+      if (res.ok) {
+        summary.invoiceReminders++;
+        await svc.from("invoices")
+          .update({ reminder_sent_at: now.toISOString() })
+          .eq("id", invoice.id);
+      }
+    }
+  }
+
+  /* 3) SLA-breached Desk tickets -> notify owners/admins */
+  const { data: breached } = await svc
+    .from("cases")
+    .select("id, org_id, subject")
+    .in("status", ["open", "in_progress", "waiting"])
+    .not("sla_due_at", "is", null)
+    .lt("sla_due_at", now.toISOString())
+    .limit(100);
+  const byOrg = new Map<string, number>();
+  for (const c of breached ?? []) {
+    byOrg.set(c.org_id, (byOrg.get(c.org_id) ?? 0) + 1);
+  }
+  for (const [orgId, count] of byOrg) {
+    const { data: admins } = await svc
+      .from("organization_members")
+      .select("profile_id")
+      .eq("org_id", orgId)
+      .in("role", ["owner", "admin"]);
+    const todayStart = new Date(now.toISOString().slice(0, 10)).toISOString();
+    for (const admin of admins ?? []) {
+      const { data: already } = await svc
+        .from("notifications")
+        .select("id")
+        .eq("org_id", orgId)
+        .eq("profile_id", admin.profile_id)
+        .eq("title", "Desk SLA breached")
+        .gte("created_at", todayStart)
+        .maybeSingle();
+      if (already) continue;
+      await svc.from("notifications").insert({
+        org_id: orgId,
+        profile_id: admin.profile_id,
+        title: "Desk SLA breached",
+        body: `${count} ticket${count === 1 ? "" : "s"} past SLA due time need attention.`,
+        link: "/dashboard/cases",
+      });
+      summary.slaAlerts++;
+    }
+  }
+
+  /* 4) Downgrade expired paid plans */
+  const { data: expired } = await svc
+    .from("subscriptions")
+    .select("org_id, plan")
+    .neq("plan", "free")
+    .not("current_period_end", "is", null)
+    .lt("current_period_end", now.toISOString())
+    .limit(100);
+  for (const sub of expired ?? []) {
+    await svc.from("organizations").update({ plan: "free" }).eq("id", sub.org_id);
+    await svc.from("subscriptions")
+      .update({ plan: "free", status: "cancelled" })
+      .eq("org_id", sub.org_id);
+    summary.downgraded++;
+  }
+
+  return NextResponse.json({ ok: true, ...summary });
+}

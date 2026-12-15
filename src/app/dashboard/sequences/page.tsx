@@ -1,0 +1,166 @@
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { createSequence, enrollInSequence, toggleSequence } from "../growth-actions";
+import { SubmitButton } from "@/components/submit-button";
+
+/**
+ * Email sequences (drip campaigns): timed steps sent by the daily
+ * cron through Resend, always respecting unsubscribe suppression.
+ */
+export default async function SequencesPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string; done?: string }>;
+}) {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const params = await searchParams;
+  const supabase = await createClient();
+  const [{ data: sequences }, { data: enrollments }, { count: suppressed }] =
+    await Promise.all([
+      supabase
+        .from("sequences")
+        .select("*, sequence_steps(id), sequence_enrollments(id, status)")
+        .eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("sequence_enrollments")
+        .select("id, email, status, current_step, next_send_at, sequences(name)")
+        .eq("org_id", org.orgId)
+        .order("created_at", { ascending: false })
+        .limit(20),
+      supabase
+        .from("email_suppressions")
+        .select("id", { count: "exact", head: true })
+        .eq("org_id", org.orgId),
+    ]);
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6">
+      <PageHeader
+        title="Email sequences"
+        sub="Timed follow-up emails that send themselves — unsubscribes are always honoured."
+      />
+      {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
+      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
+
+      <div className="grid gap-6 lg:grid-cols-5">
+        <Card className="p-5 lg:col-span-3">
+          <h2 className="font-semibold text-slate-900">New sequence</h2>
+          <form action={createSequence} className="mt-4 space-y-4">
+            <Field label="Sequence name">
+              <input name="name" required placeholder="New lead welcome series" className={inputCls} />
+            </Field>
+            {[0, 1, 2].map((i) => (
+              <fieldset key={i} className="rounded-2xl border border-slate-200 p-4">
+                <legend className="px-1 text-xs font-bold uppercase tracking-widest text-slate-400">
+                  Email {i + 1}
+                </legend>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <Field label="Send after (days)">
+                    <input name={`delay_${i}`} type="number" min={0} max={365} defaultValue={i === 0 ? 0 : i * 3} className={inputCls} />
+                  </Field>
+                  <div className="sm:col-span-2">
+                    <Field label="Subject">
+                      <input name={`subject_${i}`} placeholder={i === 0 ? "Welcome to {{company}}!" : "Following up"} className={inputCls} />
+                    </Field>
+                  </div>
+                </div>
+                <div className="mt-3">
+                  <Field label="Body (use {{name}} for their name)">
+                    <textarea name={`body_${i}`} rows={3} placeholder={"Hi {{name}},\n\nThanks for reaching out…"} className={inputCls} />
+                  </Field>
+                </div>
+              </fieldset>
+            ))}
+            <SubmitButton pendingText="Creating…" className="rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/30 hover:bg-indigo-700">
+              Create sequence
+            </SubmitButton>
+          </form>
+        </Card>
+
+        <div className="space-y-6 lg:col-span-2">
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Enroll someone</h2>
+            <form action={enrollInSequence} className="mt-4 space-y-3">
+              <Field label="Sequence">
+                <select name="sequence_id" required className={inputCls}>
+                  {(sequences ?? []).map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Name">
+                <input name="name" placeholder="Priya Sharma" className={inputCls} />
+              </Field>
+              <Field label="Email">
+                <input name="email" type="email" required placeholder="priya@acme.com" className={inputCls} />
+              </Field>
+              <SubmitButton pendingText="Enrolling…" className="w-full rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+                Enroll
+              </SubmitButton>
+            </form>
+            <p className="mt-3 text-xs text-slate-400">
+              {suppressed ?? 0} unsubscribed addresses are blocked from all sequences.
+            </p>
+          </Card>
+
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Recent enrollments</h2>
+            {(enrollments ?? []).length === 0 ? (
+              <p className="mt-2 text-sm text-slate-500">Nobody enrolled yet.</p>
+            ) : (
+              <ul className="mt-3 space-y-2 text-sm">
+                {(enrollments ?? []).map((e) => (
+                  <li key={e.id} className="flex items-center justify-between gap-3">
+                    <span className="min-w-0 truncate text-slate-700">
+                      {e.email}
+                      <span className="text-slate-400">
+                        {" "}· {(e.sequences as unknown as { name: string } | null)?.name ?? ""}
+                      </span>
+                    </span>
+                    <Badge tone={e.status === "active" ? "green" : "slate"}>
+                      {e.status} · step {e.current_step + 1}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+        </div>
+      </div>
+
+      {(sequences ?? []).length === 0 ? (
+        <Card>
+          <EmptyState icon="email" title="No sequences yet" sub="Create your first welcome or follow-up series above." />
+        </Card>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2">
+          {(sequences ?? []).map((s) => {
+            const steps = (s.sequence_steps as unknown as unknown[] | null)?.length ?? 0;
+            const enrolled = (s.sequence_enrollments as unknown as { status: string }[] | null) ?? [];
+            return (
+              <Card key={s.id} className="p-5">
+                <div className="flex items-start justify-between gap-3">
+                  <h3 className="font-bold text-slate-900">{s.name}</h3>
+                  <Badge tone={s.status === "active" ? "green" : "slate"}>{s.status}</Badge>
+                </div>
+                <p className="mt-1 text-sm text-slate-500">
+                  {steps} emails · {enrolled.filter((e) => e.status === "active").length} active ·{" "}
+                  {enrolled.filter((e) => e.status === "completed").length} completed
+                </p>
+                <form action={toggleSequence.bind(null, s.id, s.status)} className="mt-3">
+                  <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    {s.status === "active" ? "Pause" : "Resume"}
+                  </button>
+                </form>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

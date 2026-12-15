@@ -4,12 +4,19 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/components/ui";
 import { inr, fmtDate } from "@/lib/utils";
 import { createInvoice, createExpense, markInvoicePaid } from "../suite-actions";
+import { createInvoicePaymentLink, emailInvoice } from "../growth-actions";
+import Link from "next/link";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
   draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate",
 };
 
-export default async function BooksPage() {
+export default async function BooksPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string; done?: string }>;
+}) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -31,6 +38,8 @@ export default async function BooksPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Books" sub="GST invoices, payments and expenses for your workspace." />
+      {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
+      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
 
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <Stat label="Collected" value={inr(paidTotal)} icon="billing" tone="emerald" sub="Paid invoices" />
@@ -102,13 +111,41 @@ export default async function BooksPage() {
                   <Badge tone={overdue ? "red" : STATUS_TONE[i.status] ?? "slate"}>
                     {overdue ? "overdue" : i.status}
                   </Badge>
-                  {i.status !== "paid" && i.status !== "cancelled" && (
-                    <form action={markInvoicePaid.bind(null, i.id)}>
-                      <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
-                        Mark paid
-                      </button>
-                    </form>
-                  )}
+                  <div className="flex flex-wrap gap-1.5">
+                    <Link href={`/dashboard/books/${i.id}`} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                      View / PDF
+                    </Link>
+                    {i.status !== "paid" && i.status !== "cancelled" && (
+                      <>
+                        {i.payment_link_url ? (
+                          <a href={i.payment_link_url} target="_blank" rel="noreferrer" className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">
+                            Pay link ↗
+                          </a>
+                        ) : (
+                          <form action={createInvoicePaymentLink.bind(null, i.id)}>
+                            <button className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">
+                              Create pay link
+                            </button>
+                          </form>
+                        )}
+                        <form action={emailInvoice.bind(null, i.id, "invoice")}>
+                          <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                            Email invoice
+                          </button>
+                        </form>
+                        <form action={emailInvoice.bind(null, i.id, "reminder")}>
+                          <button className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100">
+                            Remind
+                          </button>
+                        </form>
+                        <form action={markInvoicePaid.bind(null, i.id)}>
+                          <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
+                            Mark paid
+                          </button>
+                        </form>
+                      </>
+                    )}
+                  </div>
                 </div>
               );
             })}

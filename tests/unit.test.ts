@@ -93,3 +93,24 @@ test("plans: trial gives Growth limits, paid plan always wins", () => {
   assert.equal(isPaidPlanId("free"), false);
   assert.equal(isPaidPlanId("business"), false);
 });
+
+import { parseCsv, toCsv, normalizeHeader } from "../src/lib/csv.ts";
+import { unsubscribeToken, verifyUnsubscribeToken } from "../src/lib/unsubscribe.ts";
+
+test("csv: quoted commas, quotes and newlines round-trip", () => {
+  const rows = parseCsv('Name,Email,Note\r\n"Sharma, Priya",priya@acme.com,"said ""hi""\nthen left"\r\nAmit,amit@x.com,plain');
+  assert.equal(rows.length, 3);
+  assert.equal(rows[1][0], "Sharma, Priya");
+  assert.equal(rows[1][2], 'said "hi"\nthen left');
+  assert.equal(normalizeHeader("First Name"), "firstname");
+  const out = toCsv(["a", "b"], [["x,y", 'q"z']]);
+  assert.equal(parseCsv(out)[1][0], "x,y");
+  assert.equal(parseCsv(out)[1][1], 'q"z');
+});
+
+test("unsubscribe tokens verify and cannot be forged for another email", () => {
+  const token = unsubscribeToken("org-1", "Priya@Acme.com");
+  assert.equal(verifyUnsubscribeToken("org-1", "priya@acme.com", token), true);
+  assert.equal(verifyUnsubscribeToken("org-1", "other@acme.com", token), false);
+  assert.equal(verifyUnsubscribeToken("org-2", "priya@acme.com", token), false);
+});

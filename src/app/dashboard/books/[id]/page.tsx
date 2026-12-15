@@ -1,0 +1,141 @@
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { Badge } from "@/components/ui";
+import { inr, fmtDate } from "@/lib/utils";
+import { PrintButton } from "./print-button";
+
+/**
+ * Printable GST tax invoice. "Download PDF" uses the browser's
+ * print-to-PDF with a print stylesheet that shows only the invoice.
+ */
+export default async function InvoicePage({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}) {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const { id } = await params;
+  const supabase = await createClient();
+  const [{ data: invoice }, { data: orgRow }] = await Promise.all([
+    supabase
+      .from("invoices")
+      .select("*, invoice_items(description, qty, unit_price_paise)")
+      .eq("id", id)
+      .eq("org_id", org.orgId)
+      .maybeSingle(),
+    supabase
+      .from("organizations")
+      .select("name, gstin")
+      .eq("id", org.orgId)
+      .maybeSingle(),
+  ]);
+  if (!invoice) notFound();
+  const items = (invoice.invoice_items ?? []) as unknown as {
+    description: string; qty: number; unit_price_paise: number;
+  }[];
+  const cgst = Math.round(invoice.tax_paise / 2);
+  const sgst = invoice.tax_paise - cgst;
+
+  return (
+    <div className="mx-auto max-w-3xl space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+        <Link href="/dashboard/books" className="text-sm font-medium text-indigo-600 hover:text-indigo-800">
+          ← All invoices
+        </Link>
+        <div className="flex items-center gap-2">
+          <Badge tone={invoice.status === "paid" ? "green" : "indigo"}>{invoice.status}</Badge>
+          <PrintButton />
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm print:border-0 print:shadow-none">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-6">
+          <div>
+            <p className="text-2xl font-extrabold tracking-tight text-slate-900">
+              {orgRow?.name ?? org.orgName}
+            </p>
+            {orgRow?.gstin && (
+              <p className="mt-1 text-sm text-slate-500">GSTIN: {orgRow.gstin}</p>
+            )}
+          </div>
+          <div className="text-right">
+            <p className="text-lg font-bold uppercase tracking-wide text-slate-900">Tax Invoice</p>
+            <p className="mt-1 text-sm text-slate-600">{invoice.number}</p>
+            <p className="text-sm text-slate-500">Issued {fmtDate(invoice.issue_date)}</p>
+            {invoice.due_date && (
+              <p className="text-sm text-slate-500">Due {fmtDate(invoice.due_date)}</p>
+            )}
+          </div>
+        </div>
+
+        <div className="py-6">
+          <p className="text-xs font-bold uppercase tracking-widest text-slate-400">Billed to</p>
+          <p className="mt-1 font-semibold text-slate-900">{invoice.customer_name}</p>
+          {invoice.customer_email && (
+            <p className="text-sm text-slate-500">{invoice.customer_email}</p>
+          )}
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[480px] text-left text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500">
+                <th className="py-3 pr-4">Description</th>
+                <th className="py-3 pr-4">Qty</th>
+                <th className="py-3 pr-4 text-right">Rate</th>
+                <th className="py-3 text-right">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item, idx) => (
+                <tr key={idx} className="border-b border-slate-100">
+                  <td className="py-3 pr-4 font-medium text-slate-900">{item.description}</td>
+                  <td className="py-3 pr-4 text-slate-600">{item.qty}</td>
+                  <td className="py-3 pr-4 text-right text-slate-600">{inr(item.unit_price_paise)}</td>
+                  <td className="py-3 text-right font-semibold text-slate-900">
+                    {inr(item.qty * item.unit_price_paise)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="ml-auto mt-6 w-full max-w-xs space-y-2 text-sm">
+          <p className="flex justify-between text-slate-600">
+            <span>Subtotal</span><span>{inr(invoice.subtotal_paise)}</span>
+          </p>
+          <p className="flex justify-between text-slate-600">
+            <span>CGST ({invoice.tax_percent / 2}%)</span><span>{inr(cgst)}</span>
+          </p>
+          <p className="flex justify-between text-slate-600">
+            <span>SGST ({invoice.tax_percent / 2}%)</span><span>{inr(sgst)}</span>
+          </p>
+          <p className="flex justify-between border-t border-slate-200 pt-2 text-base font-extrabold text-slate-900">
+            <span>Total</span><span>{inr(invoice.total_paise)}</span>
+          </p>
+          {invoice.amount_paid_paise > 0 && (
+            <p className="flex justify-between text-emerald-700">
+              <span>Paid</span><span>{inr(invoice.amount_paid_paise)}</span>
+            </p>
+          )}
+        </div>
+
+        {invoice.payment_link_url && invoice.status !== "paid" && (
+          <p className="mt-8 rounded-xl bg-indigo-50 px-4 py-3 text-sm text-indigo-800 print:hidden">
+            Customer pay link:{" "}
+            <a href={invoice.payment_link_url} target="_blank" rel="noreferrer" className="font-semibold underline">
+              {invoice.payment_link_url}
+            </a>
+          </p>
+        )}
+        <p className="mt-8 text-xs text-slate-400">
+          Generated with YourBizz · This is a computer-generated invoice.
+        </p>
+      </div>
+    </div>
+  );
+}

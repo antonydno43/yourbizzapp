@@ -5,6 +5,8 @@ import { PageHeader, Card, Badge, EmptyState } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createWorkflow, toggleWorkflow, deleteWorkflow } from "../actions";
 import { WorkflowForm } from "./form";
+import { installAutomationPreset } from "../growth-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 const EVENTS = [
   "lead.created",
@@ -16,7 +18,18 @@ const EVENTS = [
   "task.overdue",
 ];
 
-export default async function AutomationPage() {
+const PRESETS = [
+  { key: "welcome_lead", title: "Welcome new leads", sub: "Email + follow-up task the moment a lead arrives" },
+  { key: "deal_won_thanks", title: "Deal won → invoice task", sub: "Never forget to invoice a won deal" },
+  { key: "lead_nurture", title: "Nurture cold leads", sub: "Brochure task 3 days after a lead arrives" },
+];
+
+export default async function AutomationPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ done?: string }>;
+}) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -35,6 +48,21 @@ export default async function AutomationPage() {
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Automation" sub="Trigger → action workflows. Every run is logged, successes and failures." />
+      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
+      <div className="grid gap-4 sm:grid-cols-3">
+        {PRESETS.map((preset) => (
+          <Card key={preset.key} className="p-5">
+            <h3 className="font-bold text-slate-900">{preset.title}</h3>
+            <p className="mt-1 text-sm text-slate-500">{preset.sub}</p>
+            <form action={installAutomationPreset} className="mt-3">
+              <input type="hidden" name="preset" value={preset.key} />
+              <SubmitButton pendingText="Installing…" className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700">
+                Install in one click
+              </SubmitButton>
+            </form>
+          </Card>
+        ))}
+      </div>
       <WorkflowForm events={EVENTS} createAction={createWorkflow} />
       <h2 className="font-semibold text-slate-900">Your workflows ({(workflows ?? []).length})</h2>
       {(workflows ?? []).length === 0 ? (

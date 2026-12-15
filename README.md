@@ -35,9 +35,10 @@ in code from a single source of truth (`src/lib/plans.ts`).
 1. Create a Supabase project.
 2. **SQL Editor → New query**, paste the whole file
    `supabase/migrations/20261215000000_yourbizz_core.sql`, and **Run**.
-   It is the only migration. It is idempotent — running it again is
-   safe and will not error. Success shows
-   `YourBizz migration applied successfully`.
+   Then run the later migrations in filename order
+   (`20261215130000_…`, `20261215140000_…`, `20261215150000_…`).
+   Every migration is idempotent — running one again is safe and
+   will not error.
 3. **Authentication → URL Configuration**: set Site URL to your Vercel
    URL and add `https://your-app.vercel.app/auth/callback` to Redirect
    URLs (plus `http://localhost:3000/auth/callback` for local dev).
@@ -65,7 +66,9 @@ in code from a single source of truth (`src/lib/plans.ts`).
 
 1. Dashboard → Settings → API Keys: copy Key ID + Key Secret.
 2. Settings → Webhooks: add `https://your-app.vercel.app/api/webhooks/razorpay`,
-   subscribe to **`payment.captured`**, copy the webhook secret.
+   subscribe to **`payment.captured`**, **`subscription.activated`**,
+   **`subscription.charged`**, **`subscription.cancelled`**,
+   **`subscription.halted`** and **`payment_link.paid`**, copy the webhook secret.
 3. Complete Razorpay KYC/activation with the Privacy, Terms and Refund
    pages already in this app (`/privacy`, `/terms`, `/refund`).
 
@@ -94,6 +97,8 @@ so inbound payloads are signature-verified.
 | `WHATSAPP_VERIFY_TOKEN` | Optional | Any secret string you choose |
 | `WHATSAPP_API_VERSION` | Optional | `v21.0` |
 | `META_APP_SECRET` | With WhatsApp | Meta app → Settings → Basic |
+| `CRON_SECRET` | Optional | Any long random string; protects the daily cron (sequences, invoice reminders, SLA alerts) |
+| `UNSUBSCRIBE_SECRET` | Optional | Any long random string; signs unsubscribe links (falls back to the Supabase secret key) |
 
 Nothing else is read by the code — do not add extra variables.
 

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { CustomFieldsCard } from "@/components/custom-fields-card";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
@@ -99,6 +100,7 @@ export default async function ContactDetailPage({
               <button className="w-full rounded-xl border border-slate-300 bg-white py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Send email</button>
             </form>
           </Card>
+          <CustomFieldsCard orgId={org.orgId} entity="contact" recordId={contact.id} values={contact.custom_values as Record<string, unknown> | null} />
           <Card className="p-5">
             <h2 className="font-semibold text-red-700">Danger zone</h2>
             <form action={deleteContact.bind(null, contact.id)} className="mt-3">

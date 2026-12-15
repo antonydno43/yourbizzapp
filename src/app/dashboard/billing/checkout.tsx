@@ -87,3 +87,62 @@ export function CheckoutButton({ plan, label }: { plan: "starter" | "growth" | "
     </div>
   );
 }
+
+/** Recurring subscription checkout (auto-renews monthly via Razorpay). */
+export function SubscribeButton({ plan, label }: { plan: "starter" | "growth" | "scale"; label: string }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const router = useRouter();
+
+  async function subscribe() {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/billing/subscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          data.error === "billing_not_configured"
+            ? "Billing is not configured yet — add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Vercel env vars."
+            : data.error ?? "Could not start subscription."
+        );
+      }
+      const ok = await loadRazorpay();
+      if (!ok || !window.Razorpay) throw new Error("Could not load Razorpay checkout. Check your connection.");
+      const rz = new window.Razorpay({
+        key: data.keyId,
+        subscription_id: data.subscriptionId,
+        name: "YourBizz",
+        description: `YourBizz ${plan[0].toUpperCase() + plan.slice(1)} — monthly, auto-renews`,
+        prefill: data.email ? { email: data.email } : undefined,
+        handler: () => {
+          router.push("/dashboard/billing?upgraded=1");
+          router.refresh();
+        },
+        theme: { color: "#4f46e5" },
+      });
+      rz.open();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Subscription failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <button
+        onClick={subscribe}
+        disabled={busy}
+        className="w-full rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/30 transition hover:bg-indigo-700 disabled:opacity-60"
+      >
+        {busy ? "Starting subscription…" : label}
+      </button>
+      {error && <p className="mt-2 text-xs text-red-600">{error}</p>}
+    </div>
+  );
+}

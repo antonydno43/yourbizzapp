@@ -5,12 +5,14 @@ import { PLANS, planById, trialDaysLeft } from "@/lib/plans";
 import { PageHeader, Card, Badge } from "@/components/ui";
 import { Icon } from "@/components/icons";
 import { fmtDate, inr } from "@/lib/utils";
-import { CheckoutButton } from "./checkout";
+import { CheckoutButton, SubscribeButton } from "./checkout";
+import { cancelSubscription } from "../growth-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function BillingPage({
   searchParams,
 }: {
-  searchParams: Promise<{ upgraded?: string }>;
+  searchParams: Promise<{ upgraded?: string; done?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -118,7 +120,10 @@ export default async function BillingPage({
                     Downgrade via support
                   </p>
                 ) : (
-                  <CheckoutButton plan={p.id} label={`Upgrade to ${p.name}`} />
+                  <div className="space-y-2">
+                    <SubscribeButton plan={p.id} label={`Subscribe to ${p.name} · monthly`} />
+                    <CheckoutButton plan={p.id} label="Or pay once for 30 days" />
+                  </div>
                 )}
               </div>
             </Card>
@@ -143,14 +148,35 @@ export default async function BillingPage({
         </Card>
       )}
 
+      {params.done && (
+        <Card className="border-emerald-200 bg-emerald-50 p-5">
+          <p className="text-sm font-medium text-emerald-800">{params.done}</p>
+        </Card>
+      )}
+
+      {sub?.razorpay_subscription_id && sub.status === "active" && !sub.cancel_at_period_end && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Recurring subscription</h2>
+          <p className="mt-1 text-sm text-slate-600">
+            Auto-renews monthly{sub.current_period_end ? ` · next renewal ${fmtDate(sub.current_period_end)}` : ""}.
+            Cancel anytime — the plan stays active until the period ends.
+          </p>
+          <form action={cancelSubscription} className="mt-3">
+            <SubmitButton pendingText="Cancelling…" className="rounded-xl border border-red-200 bg-white px-4 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-50">
+              Cancel subscription
+            </SubmitButton>
+          </form>
+        </Card>
+      )}
+
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">How billing works</h2>
         <p className="mt-2 text-sm leading-relaxed text-slate-600">
-          Checkout runs on Razorpay (UPI, cards, net-banking). The plan and amount are
-          verified server-side against the Razorpay order, recorded in a payments
-          ledger, and applied for 30 days. The Razorpay webhook re-applies the same
-          state idempotently, so a missed redirect can never leave a paying customer
-          on the free plan. See our <a href="/refund" className="font-medium text-indigo-600">refund policy</a>.
+          Checkout runs on Razorpay (UPI, cards, net-banking). Subscriptions auto-renew
+          monthly; one-time payments apply the plan for 30 days. Amounts are verified
+          server-side, recorded in a payments ledger, and the Razorpay webhook
+          re-applies the same state idempotently, so a missed redirect can never
+          leave a paying customer on the free plan. See our <a href="/refund" className="font-medium text-indigo-600">refund policy</a>.
         </p>
       </Card>
     </div>

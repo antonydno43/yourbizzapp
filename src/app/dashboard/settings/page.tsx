@@ -5,6 +5,7 @@ import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { updateOrgName, updateProfile } from "../actions";
 import { deleteWorkspace, seedDefaultPipeline } from "../suite-actions";
+import { createCustomField, deleteCustomField } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 export default async function SettingsPage({
@@ -16,10 +17,11 @@ export default async function SettingsPage({
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
-  const [{ data: profile }, { data: audit }, { data: stages }] = await Promise.all([
+  const [{ data: profile }, { data: audit }, { data: stages }, { data: customFields }] = await Promise.all([
     supabase.from("profiles").select("full_name, email").eq("id", org.userId).maybeSingle(),
     supabase.from("audit_events").select("*").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(50),
     supabase.from("deal_stages").select("name, position, probability_default, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
+    supabase.from("custom_fields").select("id, entity, label, field_type").eq("org_id", org.orgId).order("entity").order("label"),
   ]);
 
   return (
@@ -77,6 +79,55 @@ export default async function SettingsPage({
             </span>
           ))}
         </div>
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Custom fields</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          Add your own fields to leads, contacts, accounts and deals — they appear on each record.
+        </p>
+        {(customFields ?? []).length > 0 && (
+          <ul className="mt-3 space-y-2">
+            {(customFields ?? []).map((f) => (
+              <li key={f.id} className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 py-2.5 text-sm">
+                <span><b>{f.label}</b> <span className="text-slate-400">· {f.entity} · {f.field_type}</span></span>
+                <form action={deleteCustomField.bind(null, f.id)}>
+                  <button className="text-xs font-semibold text-red-600 hover:text-red-800">Delete</button>
+                </form>
+              </li>
+            ))}
+          </ul>
+        )}
+        <form action={createCustomField} className="mt-4 grid gap-3 sm:grid-cols-2">
+          <Field label="Record type">
+            <select name="entity" className={inputCls} defaultValue="lead">
+              <option value="lead">Lead</option>
+              <option value="contact">Contact</option>
+              <option value="account">Account</option>
+              <option value="deal">Deal</option>
+            </select>
+          </Field>
+          <Field label="Field label">
+            <input name="label" required placeholder="GST number / Territory / …" className={inputCls} />
+          </Field>
+          <Field label="Type">
+            <select name="field_type" className={inputCls} defaultValue="text">
+              <option value="text">Text</option>
+              <option value="number">Number</option>
+              <option value="select">Dropdown</option>
+              <option value="date">Date</option>
+              <option value="checkbox">Checkbox</option>
+            </select>
+          </Field>
+          <Field label="Dropdown options (comma separated)">
+            <input name="options" placeholder="North, South, East, West" className={inputCls} />
+          </Field>
+          <div className="sm:col-span-2">
+            <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Add custom field
+            </SubmitButton>
+          </div>
+        </form>
       </Card>
 
       <Card className="p-5">

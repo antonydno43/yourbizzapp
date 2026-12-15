@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { isPaidPlanId } from "@/lib/plans";
 import { activatePlan, hmacHex, signatureMatches } from "@/lib/billing";
+import { createServiceClient } from "@/lib/supabase/server";
 
 /**
  * Razorpay webhook (payment.captured). Verified with
@@ -30,7 +31,22 @@ export async function POST(request: Request) {
           id?: string;
           order_id?: string;
           amount?: number;
+          notes?: { org_id?: string; plan?: string; invoice_id?: string };
+        };
+      };
+      subscription?: {
+        entity?: {
+          id?: string;
+          status?: string;
+          current_end?: number;
           notes?: { org_id?: string; plan?: string };
+        };
+      };
+      payment_link?: {
+        entity?: {
+          id?: string;
+          amount?: number;
+          notes?: { org_id?: string; invoice_id?: string };
         };
       };
     };
@@ -63,5 +79,76 @@ export async function POST(request: Request) {
       }
     }
   }
+  // Recurring subscription: first authorization and every renewal.
+  if (event.event === "subscription.activated" || event.event === "subscription.charged") {
+    const sub = event.payload?.subscription?.entity;
+    const payment = event.payload?.payment?.entity;
+    const orgId = sub?.notes?.org_id;
+    const plan = sub?.notes?.plan;
+    if (orgId && payment?.id && isPaidPlanId(plan)) {
+      try {
+        await activatePlan({
+          orgId,
+          plan,
+          paymentId: payment.id,
+          orderId: payment.order_id ?? null,
+          amountPaise: payment.amount ?? 0,
+          currentPeriodEnd: sub?.current_end
+            ? new Date(sub.current_end * 1000).toISOString()
+            : null,
+        });
+        const svc = await createServiceClient();
+        await svc.from("subscriptions")
+          .update({ razorpay_subscription_id: sub?.id ?? null, cancel_at_period_end: false })
+          .eq("org_id", orgId);
+      } catch (err) {
+        console.error("Razorpay subscription activation failed:",
+          err instanceof Error ? err.message : "unknown error");
+        return NextResponse.json({ error: "activation failed" }, { status: 500 });
+      }
+    }
+  }
+
+  // Subscription cancelled/halted: keep the plan until period end;
+  // the daily cron downgrades expired workspaces to Free.
+  if (event.event === "subscription.cancelled" || event.event === "subscription.halted") {
+    const sub = event.payload?.subscription?.entity;
+    const orgId = sub?.notes?.org_id;
+    if (orgId) {
+      const svc = await createServiceClient();
+      await svc.from("subscriptions")
+        .update({
+          status: event.event === "subscription.halted" ? "past_due" : "cancelled",
+          cancel_at_period_end: true,
+        })
+        .eq("org_id", orgId);
+    }
+  }
+
+  // Invoice payment link paid by the customer.
+  if (event.event === "payment_link.paid") {
+    const link = event.payload?.payment_link?.entity;
+    const payment = event.payload?.payment?.entity;
+    const orgId = link?.notes?.org_id ?? payment?.notes?.org_id;
+    const invoiceId = link?.notes?.invoice_id ?? payment?.notes?.invoice_id;
+    if (orgId && invoiceId) {
+      const svc = await createServiceClient();
+      const { data: invoice } = await svc.from("invoices")
+        .select("total_paise").eq("id", invoiceId).eq("org_id", orgId).maybeSingle();
+      if (invoice) {
+        await svc.from("invoices").update({
+          status: "paid",
+          amount_paid_paise: invoice.total_paise,
+          paid_at: new Date().toISOString(),
+        }).eq("id", invoiceId).eq("org_id", orgId);
+        await svc.from("audit_events").insert({
+          org_id: orgId, actor_id: null, action: "invoice.paid_via_link",
+          target_type: "invoice", target_id: invoiceId,
+          detail: { payment_id: payment?.id ?? null },
+        });
+      }
+    }
+  }
+
   return NextResponse.json({ received: true });
 }

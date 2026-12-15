@@ -1,0 +1,620 @@
+"use server";
+
+/**
+ * Growth batches 1–3 server actions. Every action re-resolves the
+ * workspace server-side and writes through the member's own client
+ * so RLS remains the final guard. Nothing here duplicates an
+ * existing feature — import/export, custom fields, saved views,
+ * sample data, payment links, invoice email, WhatsApp templates,
+ * sequences and automation presets are all new surface area that
+ * extends the existing apps.
+ */
+
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { createClient, createServiceClient } from "@/lib/supabase/server";
+import { getOrgContext, canManage } from "@/lib/org";
+import { planById } from "@/lib/plans";
+import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
+import { parseCsv, normalizeHeader } from "@/lib/csv";
+import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
+import { logAudit } from "@/lib/audit";
+import { inr } from "@/lib/utils";
+
+async function ctx() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  return org;
+}
+
+async function auditSafe(orgId: string, actorId: string, action: string, targetType: string, targetId?: string | null) {
+  try {
+    const svc = await createServiceClient();
+    await logAudit(svc, { orgId, actorId, action, targetType, targetId });
+  } catch {
+    /* audit must never fake-fail a saved record */
+  }
+}
+
+/* ================= BATCH 1: CSV IMPORT ================= */
+
+type ImportEntity = "leads" | "contacts" | "accounts" | "products";
+
+const ALIASES: Record<string, string[]> = {
+  first_name: ["firstname", "first", "givenname"],
+  last_name: ["lastname", "last", "surname", "familyname"],
+  name: ["name", "fullname", "company", "companyname", "accountname", "product", "productname", "item", "itemname"],
+  email: ["email", "emailaddress", "mail"],
+  phone: ["phone", "mobile", "phonenumber", "contactnumber", "whatsapp"],
+  company: ["company", "companyname", "organisation", "organization", "business"],
+  title: ["title", "jobtitle", "designation", "role"],
+  industry: ["industry", "sector"],
+  website: ["website", "url", "site"],
+  city: ["city", "billingcity", "location"],
+  sku: ["sku", "code", "itemcode"],
+  price: ["price", "rate", "amount", "unitprice"],
+  stock: ["stock", "quantity", "qty", "stockquantity", "inventory"],
+};
+
+function pick(row: Record<string, string>, field: string): string {
+  for (const alias of ALIASES[field] ?? [field]) {
+    if (row[alias]?.trim()) return row[alias].trim();
+  }
+  return "";
+}
+
+function splitName(full: string): { first: string; last: string } {
+  const parts = full.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { first: "", last: "" };
+  if (parts.length === 1) return { first: parts[0], last: "-" };
+  return { first: parts[0], last: parts.slice(1).join(" ") };
+}
+
+export async function importRecords(formData: FormData) {
+  const org = await ctx();
+  const entity = cleanText(formData.get("entity"), 20) as ImportEntity;
+  if (!["leads", "contacts", "accounts", "products"].includes(entity)) {
+    throw new Error("Choose what to import.");
+  }
+  const csvText = String(formData.get("csv_text") ?? "").slice(0, 2_000_000);
+  const rows = parseCsv(csvText);
+  if (rows.length < 2) {
+    redirect(`/dashboard/import?error=${encodeURIComponent("That file has no data rows. Include a header row plus at least one record.")}`);
+  }
+  const headers = rows[0].map(normalizeHeader);
+  const dataRows = rows.slice(1, 2001).map((cells) => {
+    const obj: Record<string, string> = {};
+    headers.forEach((h, i) => { obj[h] = cells[i] ?? ""; });
+    return obj;
+  });
+
+  const supabase = await createClient();
+
+  // Plan record limit (leads + contacts) applies to people imports.
+  if (entity === "leads" || entity === "contacts") {
+    const [{ count: leadCount }, { count: contactCount }] = await Promise.all([
+      supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+      supabase.from("contacts").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+    ]);
+    const limit = planById(org.effectivePlan).records;
+    if ((leadCount ?? 0) + (contactCount ?? 0) + dataRows.length > limit) {
+      redirect(`/dashboard/import?error=${encodeURIComponent(
+        `This import would exceed your plan limit of ${limit.toLocaleString("en-IN")} records. Upgrade in Billing or import fewer rows.`)}`);
+    }
+  }
+
+  let inserted = 0;
+  let skipped = 0;
+
+  if (entity === "leads" || entity === "contacts") {
+    const { data: existing } = await supabase
+      .from(entity).select("email").eq("org_id", org.orgId).not("email", "is", null).limit(5000);
+    const seen = new Set((existing ?? []).map((r) => (r.email ?? "").toLowerCase()));
+    const batch: Record<string, unknown>[] = [];
+    for (const row of dataRows) {
+      let first = pick(row, "first_name");
+      let last = pick(row, "last_name");
+      if (!first) ({ first, last } = splitName(pick(row, "name")));
+      const email = pick(row, "email").toLowerCase();
+      if (!first || (email && !isValidEmail(email))) { skipped++; continue; }
+      if (email && seen.has(email)) { skipped++; continue; }
+      if (email) seen.add(email);
+      const base = {
+        org_id: org.orgId, owner_id: org.userId,
+        first_name: cleanText(first, 80), last_name: cleanText(last || "-", 80),
+        email: email || null, phone: cleanText(pick(row, "phone"), 30) || null,
+      };
+      batch.push(entity === "leads"
+        ? { ...base, company: cleanText(pick(row, "company"), 120) || null, source: "other" }
+        : { ...base, title: cleanText(pick(row, "title"), 80) || null });
+    }
+    for (let i = 0; i < batch.length; i += 200) {
+      const { error } = await supabase.from(entity).insert(batch.slice(i, i + 200));
+      if (error) throw new Error(error.message);
+      inserted += Math.min(200, batch.length - i);
+    }
+  } else if (entity === "accounts") {
+    const { data: existing } = await supabase
+      .from("accounts").select("name").eq("org_id", org.orgId).limit(5000);
+    const seen = new Set((existing ?? []).map((r) => r.name.trim().toLowerCase()));
+    const batch: Record<string, unknown>[] = [];
+    for (const row of dataRows) {
+      const name = cleanText(pick(row, "name"), 120);
+      if (!name || seen.has(name.toLowerCase())) { skipped++; continue; }
+      seen.add(name.toLowerCase());
+      batch.push({
+        org_id: org.orgId, owner_id: org.userId, name,
+        industry: cleanText(pick(row, "industry"), 80) || null,
+        website: cleanText(pick(row, "website"), 200) || null,
+        phone: cleanText(pick(row, "phone"), 30) || null,
+        billing_city: cleanText(pick(row, "city"), 80) || null,
+      });
+    }
+    for (let i = 0; i < batch.length; i += 200) {
+      const { error } = await supabase.from("accounts").insert(batch.slice(i, i + 200));
+      if (error) throw new Error(error.message);
+      inserted += Math.min(200, batch.length - i);
+    }
+  } else {
+    const batch: Record<string, unknown>[] = [];
+    for (const row of dataRows) {
+      const name = cleanText(pick(row, "name"), 120);
+      if (!name) { skipped++; continue; }
+      const price = Number(pick(row, "price").replace(/[^0-9.]/g, ""));
+      const stock = Math.trunc(Number(pick(row, "stock").replace(/[^0-9-]/g, "")));
+      batch.push({
+        org_id: org.orgId, name,
+        sku: cleanText(pick(row, "sku"), 60) || null,
+        price_paise: Number.isFinite(price) ? Math.round(Math.min(price, 100_000_000) * 100) : 0,
+        stock_quantity: Number.isFinite(stock) ? Math.max(0, Math.min(stock, 1_000_000)) : 0,
+      });
+    }
+    for (let i = 0; i < batch.length; i += 200) {
+      const { error } = await supabase.from("products").insert(batch.slice(i, i + 200));
+      if (error) throw new Error(error.message);
+      inserted += Math.min(200, batch.length - i);
+    }
+  }
+
+  await auditSafe(org.orgId, org.userId, `${entity}.imported`, entity);
+  revalidatePath(`/dashboard/${entity}`);
+  redirect(`/dashboard/import?done=${encodeURIComponent(
+    `Imported ${inserted} ${entity}${skipped ? ` · skipped ${skipped} duplicate/invalid rows` : ""}.`)}`);
+}
+
+/* ================= BATCH 1: SAMPLE DATA ================= */
+
+export async function loadSampleData() {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { count } = await supabase
+    .from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId);
+  if ((count ?? 0) > 0) redirect("/dashboard");
+
+  const { data: account } = await supabase.from("accounts").insert({
+    org_id: org.orgId, owner_id: org.userId, name: "Sample: Sharma Traders",
+    type: "prospect", industry: "Retail", billing_city: "Pune",
+  }).select("id").single();
+  const { data: contact } = await supabase.from("contacts").insert({
+    org_id: org.orgId, owner_id: org.userId, account_id: account?.id ?? null,
+    first_name: "Priya", last_name: "Sharma", email: "priya@sample.example",
+    title: "Owner", lifecycle_stage: "sql",
+  }).select("id").single();
+  await supabase.from("leads").insert([
+    { org_id: org.orgId, owner_id: org.userId, first_name: "Amit", last_name: "Verma", company: "Sample: Verma Logistics", email: "amit@sample.example", source: "website", status: "new", rating: "hot", score: 82 },
+    { org_id: org.orgId, owner_id: org.userId, first_name: "Sneha", last_name: "Patil", company: "Sample: Patil Foods", email: "sneha@sample.example", source: "referral", status: "contacted", rating: "warm", score: 55 },
+  ]);
+  const { data: stages } = await supabase.from("deal_stages")
+    .select("name").eq("org_id", org.orgId).order("position").limit(1);
+  await supabase.from("deals").insert({
+    org_id: org.orgId, owner_id: org.userId, account_id: account?.id ?? null,
+    contact_id: contact?.id ?? null, title: "Sample: Annual supply contract",
+    amount_paise: 45000000, stage: stages?.[0]?.name ?? "Qualification", probability: 30,
+  });
+  await supabase.from("tasks").insert({
+    org_id: org.orgId, owner_id: org.userId, title: "Sample: Call Priya about the proposal",
+    status: "open", priority: "high",
+    due_at: new Date(Date.now() + 86400000).toISOString(),
+  });
+  await supabase.from("cases").insert({
+    org_id: org.orgId, owner_id: org.userId, account_id: account?.id ?? null,
+    subject: "Sample: Invoice copy request", status: "open", priority: "medium",
+  });
+  await auditSafe(org.orgId, org.userId, "workspace.sample_data", "organization", org.orgId);
+  revalidatePath("/dashboard");
+  redirect("/dashboard");
+}
+
+/* ================= BATCH 1: CUSTOM FIELDS ================= */
+
+export async function createCustomField(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can add custom fields.");
+  const entity = cleanText(formData.get("entity"), 20);
+  const label = cleanText(formData.get("label"), 60);
+  const fieldType = cleanText(formData.get("field_type"), 20) || "text";
+  if (!["lead", "contact", "account", "deal"].includes(entity)) throw new Error("Choose a record type.");
+  if (!label) throw new Error("Field label is required.");
+  if (!["text", "number", "select", "date", "checkbox"].includes(fieldType)) throw new Error("Invalid field type.");
+  const key = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 40);
+  const options = cleanText(formData.get("options"), 500)
+    .split(",").map((o) => o.trim()).filter(Boolean).slice(0, 30);
+  const supabase = await createClient();
+  const { error } = await supabase.from("custom_fields").insert({
+    org_id: org.orgId, entity, key, label, field_type: fieldType, options,
+  });
+  if (error) {
+    redirect("/dashboard/settings?error=" + encodeURIComponent(
+      /duplicate|unique/i.test(error.message)
+        ? "A field with that label already exists for this record type."
+        : error.message));
+  }
+  revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings");
+}
+
+export async function deleteCustomField(id: string) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can delete custom fields.");
+  const supabase = await createClient();
+  await supabase.from("custom_fields").delete().eq("id", id).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/settings");
+}
+
+export async function saveCustomValues(entity: string, recordId: string, formData: FormData) {
+  const org = await ctx();
+  const table = { lead: "leads", contact: "contacts", account: "accounts", deal: "deals" }[entity];
+  if (!table) throw new Error("Unknown record type.");
+  const supabase = await createClient();
+  const { data: fields } = await supabase.from("custom_fields")
+    .select("key, field_type").eq("org_id", org.orgId).eq("entity", entity);
+  const values: Record<string, string | number | boolean> = {};
+  for (const f of fields ?? []) {
+    const raw = formData.get(`cf_${f.key}`);
+    if (f.field_type === "checkbox") values[f.key] = raw === "on";
+    else if (f.field_type === "number") {
+      const n = Number(raw);
+      if (raw !== "" && Number.isFinite(n)) values[f.key] = n;
+    } else {
+      const v = cleanText(raw, 300);
+      if (v) values[f.key] = v;
+    }
+  }
+  const { error } = await supabase.from(table)
+    .update({ custom_values: values }).eq("id", recordId).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath(`/dashboard/${table}/${recordId}`);
+}
+
+/* ================= BATCH 1: SAVED VIEWS ================= */
+
+export async function saveView(formData: FormData) {
+  const org = await ctx();
+  const entity = cleanText(formData.get("entity"), 20);
+  const name = cleanText(formData.get("name"), 60);
+  const query = cleanText(formData.get("query"), 300);
+  if (!["leads", "contacts", "accounts", "deals"].includes(entity) || !name) {
+    throw new Error("View name is required.");
+  }
+  const supabase = await createClient();
+  const { error } = await supabase.from("saved_views").insert({
+    org_id: org.orgId, profile_id: org.userId, entity, name, query,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath(`/dashboard/${entity}`);
+  redirect(`/dashboard/${entity}${query ? `?${query}` : ""}`);
+}
+
+export async function deleteView(id: string, entity: string) {
+  const org = await ctx();
+  const supabase = await createClient();
+  await supabase.from("saved_views").delete()
+    .eq("id", id).eq("org_id", org.orgId).eq("profile_id", org.userId);
+  revalidatePath(`/dashboard/${entity}`);
+}
+
+/* ================= BATCH 2: INVOICE PAYMENT LINK / EMAIL ================= */
+
+function razorpayAuth(): string | null {
+  const id = process.env.RAZORPAY_KEY_ID;
+  const secret = process.env.RAZORPAY_KEY_SECRET;
+  if (!id || !secret) return null;
+  return "Basic " + Buffer.from(`${id}:${secret}`).toString("base64");
+}
+
+export async function createInvoicePaymentLink(invoiceId: string) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: invoice } = await supabase.from("invoices")
+    .select("*").eq("id", invoiceId).eq("org_id", org.orgId).maybeSingle();
+  if (!invoice) throw new Error("Invoice not found.");
+  if (invoice.payment_link_url) redirect("/dashboard/books");
+  const auth = razorpayAuth();
+  if (!auth) {
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      "Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Vercel to create payment links."));
+  }
+  const due = invoice.total_paise - (invoice.amount_paid_paise ?? 0);
+  if (due <= 0) redirect("/dashboard/books");
+  const res = await fetch("https://api.razorpay.com/v1/payment_links", {
+    method: "POST",
+    headers: { Authorization: auth!, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      amount: due,
+      currency: "INR",
+      description: `Invoice ${invoice.number} from ${org.orgName}`,
+      customer: {
+        name: invoice.customer_name,
+        ...(invoice.customer_email ? { email: invoice.customer_email } : {}),
+      },
+      notify: { sms: false, email: false },
+      reminder_enable: true,
+      notes: { org_id: org.orgId, invoice_id: invoice.id, invoice_number: invoice.number },
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as { id?: string; short_url?: string; error?: { description?: string } };
+  if (!res.ok || !json.short_url) {
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      `Razorpay payment link failed: ${json.error?.description ?? `HTTP ${res.status}`}`));
+  }
+  await supabase.from("invoices").update({
+    payment_link_id: json.id ?? null, payment_link_url: json.short_url,
+  }).eq("id", invoice.id).eq("org_id", org.orgId);
+  await auditSafe(org.orgId, org.userId, "invoice.payment_link", "invoice", invoice.id);
+  revalidatePath("/dashboard/books");
+  redirect("/dashboard/books");
+}
+
+export async function emailInvoice(invoiceId: string, kind: "invoice" | "reminder") {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: invoice } = await supabase.from("invoices")
+    .select("*").eq("id", invoiceId).eq("org_id", org.orgId).maybeSingle();
+  if (!invoice) throw new Error("Invoice not found.");
+  if (!invoice.customer_email || !isValidEmail(invoice.customer_email)) {
+    redirect("/dashboard/books?error=" + encodeURIComponent("This invoice has no valid customer email."));
+  }
+  if (!isEmailConfigured()) {
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      "Add RESEND_API_KEY and RESEND_FROM_EMAIL in Vercel to email invoices."));
+  }
+  const due = invoice.total_paise - (invoice.amount_paid_paise ?? 0);
+  const subject = kind === "reminder"
+    ? `Reminder: invoice ${invoice.number} from ${org.orgName} — ${inr(due)} due`
+    : `Invoice ${invoice.number} from ${org.orgName} — ${inr(invoice.total_paise)}`;
+  const body = `
+    <p>Hello ${escapeHtml(invoice.customer_name)},</p>
+    <p>${kind === "reminder" ? "A friendly reminder that" : "Here is"} invoice
+    <b>${escapeHtml(invoice.number)}</b> from <b>${escapeHtml(org.orgName)}</b>:
+    total <b>${inr(invoice.total_paise)}</b> (incl. ${invoice.tax_percent}% GST)${invoice.due_date ? `, due by ${escapeHtml(invoice.due_date)}` : ""}.</p>
+    ${invoice.payment_link_url ? `<p><a href="${escapeHtml(invoice.payment_link_url)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>` : ""}
+    <p>Thank you for your business.</p>`;
+  const res = await sendEmail({
+    to: invoice.customer_email, subject,
+    html: emailShell(subject, body),
+  });
+  await supabase.from("email_logs").insert({
+    org_id: org.orgId, to_email: invoice.customer_email, subject,
+    status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
+    related_type: "invoice", related_id: invoice.id,
+  });
+  if (res.ok && kind === "reminder") {
+    await supabase.from("invoices")
+      .update({ reminder_sent_at: new Date().toISOString() })
+      .eq("id", invoice.id).eq("org_id", org.orgId);
+  }
+  revalidatePath("/dashboard/books");
+  redirect(res.ok
+    ? "/dashboard/books?done=" + encodeURIComponent(`Invoice ${invoice.number} emailed to ${invoice.customer_email}.`)
+    : "/dashboard/books?error=" + encodeURIComponent(`Email failed: ${res.error}`));
+}
+
+/* ================= BATCH 3: WHATSAPP TEMPLATES + BROADCAST ================= */
+
+export async function createWhatsAppTemplate(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can manage templates.");
+  const name = cleanText(formData.get("name"), 64).toLowerCase().replace(/[^a-z0-9_]/g, "_");
+  const body = cleanText(formData.get("body"), 1000);
+  const category = cleanText(formData.get("category"), 20) || "utility";
+  const status = cleanText(formData.get("status"), 20) || "draft";
+  if (!name || !body) throw new Error("Template name and body are required.");
+  if (!["utility", "marketing", "authentication"].includes(category)) throw new Error("Invalid category.");
+  if (!["draft", "approved", "rejected"].includes(status)) throw new Error("Invalid status.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("whatsapp_templates").insert({
+    org_id: org.orgId, name, body, category, status,
+    language: cleanText(formData.get("language"), 10) || "en_US",
+  });
+  if (error) {
+    redirect("/dashboard/whatsapp?error=" + encodeURIComponent(
+      /duplicate|unique/i.test(error.message) ? "That template name already exists." : error.message));
+  }
+  revalidatePath("/dashboard/whatsapp");
+  redirect("/dashboard/whatsapp");
+}
+
+export async function broadcastWhatsAppTemplate(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can broadcast.");
+  const templateId = cleanText(formData.get("template_id"), 60);
+  const audience = cleanText(formData.get("audience"), 20);
+  const supabase = await createClient();
+  const { data: template } = await supabase.from("whatsapp_templates")
+    .select("*").eq("id", templateId).eq("org_id", org.orgId).maybeSingle();
+  if (!template) throw new Error("Template not found.");
+  if (template.status !== "approved") {
+    redirect("/dashboard/whatsapp?error=" + encodeURIComponent(
+      "Only approved templates can be broadcast. Mark it approved once Meta approves it."));
+  }
+  const table = audience === "contacts" ? "contacts" : "leads";
+  const { data: people } = await supabase.from(table)
+    .select("id, first_name, phone").eq("org_id", org.orgId)
+    .not("phone", "is", null).limit(200);
+  let sent = 0;
+  let queued = 0;
+  for (const person of people ?? []) {
+    const to = normalizePhone(person.phone ?? "");
+    if (to.length < 10) continue;
+    const res = await sendWhatsApp({ to, body: template.body, templateName: template.name });
+    await supabase.from("whatsapp_messages").insert({
+      org_id: org.orgId, direction: "outbound", to_phone: to,
+      body: template.body, template_name: template.name,
+      status: res.ok ? "sent" : "queued",
+      provider_message_id: res.providerId ?? null,
+      related_type: table === "leads" ? "lead" : "contact",
+      related_id: person.id,
+    });
+    if (res.ok) sent++; else queued++;
+  }
+  await auditSafe(org.orgId, org.userId, "whatsapp.broadcast", "whatsapp_template", template.id);
+  revalidatePath("/dashboard/whatsapp");
+  redirect("/dashboard/whatsapp?done=" + encodeURIComponent(
+    `Broadcast "${template.name}": ${sent} sent${queued ? `, ${queued} queued (WhatsApp not connected)` : ""}.`));
+}
+
+/* ================= BATCH 3: EMAIL SEQUENCES ================= */
+
+export async function createSequence(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can create sequences.");
+  const name = cleanText(formData.get("name"), 120);
+  if (!name) throw new Error("Sequence name is required.");
+  const steps: { delay_days: number; subject: string; body: string }[] = [];
+  for (let i = 0; i < 5; i++) {
+    const subject = cleanText(formData.get(`subject_${i}`), 200);
+    const body = cleanText(formData.get(`body_${i}`), 5000);
+    if (!subject || !body) continue;
+    const delay = Math.trunc(Number(formData.get(`delay_${i}`)));
+    steps.push({
+      delay_days: Number.isFinite(delay) ? Math.min(365, Math.max(0, delay)) : 0,
+      subject, body,
+    });
+  }
+  if (steps.length === 0) throw new Error("Add at least one email step.");
+  const supabase = await createClient();
+  const { data: sequence, error } = await supabase.from("sequences")
+    .insert({ org_id: org.orgId, name }).select("id").single();
+  if (error) throw new Error(error.message);
+  const { error: stepError } = await supabase.from("sequence_steps").insert(
+    steps.map((s, i) => ({ sequence_id: sequence.id, position: i, ...s })));
+  if (stepError) throw new Error(stepError.message);
+  revalidatePath("/dashboard/sequences");
+  redirect("/dashboard/sequences");
+}
+
+export async function enrollInSequence(formData: FormData) {
+  const org = await ctx();
+  const sequenceId = cleanText(formData.get("sequence_id"), 60);
+  const email = cleanText(formData.get("email"), 254).toLowerCase();
+  const name = cleanText(formData.get("name"), 120) || null;
+  if (!isValidEmail(email)) throw new Error("A valid email is required.");
+  const supabase = await createClient();
+  const { data: suppressed } = await supabase.from("email_suppressions")
+    .select("id").eq("org_id", org.orgId).eq("email", email).maybeSingle();
+  if (suppressed) {
+    redirect("/dashboard/sequences?error=" + encodeURIComponent(
+      `${email} has unsubscribed and cannot be enrolled.`));
+  }
+  const { data: firstStep } = await supabase.from("sequence_steps")
+    .select("delay_days").eq("sequence_id", sequenceId).eq("position", 0).maybeSingle();
+  const { error } = await supabase.from("sequence_enrollments").insert({
+    org_id: org.orgId, sequence_id: sequenceId, email, name,
+    next_send_at: new Date(Date.now() + (firstStep?.delay_days ?? 0) * 86400000).toISOString(),
+  });
+  if (error) {
+    redirect("/dashboard/sequences?error=" + encodeURIComponent(
+      /duplicate|unique/i.test(error.message) ? "That email is already enrolled in this sequence." : error.message));
+  }
+  revalidatePath("/dashboard/sequences");
+  redirect("/dashboard/sequences?done=" + encodeURIComponent(`${email} enrolled.`));
+}
+
+export async function toggleSequence(id: string, status: string) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can manage sequences.");
+  const supabase = await createClient();
+  await supabase.from("sequences")
+    .update({ status: status === "active" ? "paused" : "active" })
+    .eq("id", id).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/sequences");
+}
+
+/* ================= BATCH 3: AUTOMATION PRESETS ================= */
+
+const PRESETS: Record<string, { name: string; trigger_event: string; actions: unknown[] }> = {
+  welcome_lead: {
+    name: "Welcome new leads",
+    trigger_event: "lead.created",
+    actions: [
+      { type: "send_email", subject: "Thanks for reaching out!", body: "Hi there,\n\nThanks for your enquiry. Our team will get back to you within one business day.\n\n— Team" },
+      { type: "create_task", title: "Follow up with new lead", due_days: 1, priority: "high" },
+    ],
+  },
+  deal_won_thanks: {
+    name: "Thank customer on deal won",
+    trigger_event: "deal.won",
+    actions: [
+      { type: "create_task", title: "Send invoice + onboarding mail", due_days: 0, priority: "high" },
+    ],
+  },
+  lead_nurture: {
+    name: "Nurture cold leads",
+    trigger_event: "lead.created",
+    actions: [
+      { type: "create_task", title: "Send brochure / case study", due_days: 3, priority: "medium" },
+    ],
+  },
+};
+
+export async function installAutomationPreset(formData: FormData) {
+  const org = await ctx();
+  const key = cleanText(formData.get("preset"), 40);
+  const preset = PRESETS[key];
+  if (!preset) throw new Error("Unknown preset.");
+  const supabase = await createClient();
+  const { data: existing } = await supabase.from("workflows")
+    .select("id").eq("org_id", org.orgId).eq("name", preset.name).maybeSingle();
+  if (existing) {
+    redirect("/dashboard/automation?done=" + encodeURIComponent(`"${preset.name}" is already installed.`));
+  }
+  const { error } = await supabase.from("workflows").insert({
+    org_id: org.orgId, name: preset.name,
+    trigger_event: preset.trigger_event, actions: preset.actions,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/automation");
+  redirect("/dashboard/automation?done=" + encodeURIComponent(`"${preset.name}" installed and active.`));
+}
+
+/* ================= BATCH 2: CANCEL SUBSCRIPTION ================= */
+
+export async function cancelSubscription() {
+  const org = await ctx();
+  if (!["owner", "admin"].includes(org.role)) {
+    throw new Error("Only owners and admins can manage billing.");
+  }
+  const supabase = await createClient();
+  const { data: sub } = await supabase.from("subscriptions")
+    .select("razorpay_subscription_id").eq("org_id", org.orgId).maybeSingle();
+  const auth = razorpayAuth();
+  if (sub?.razorpay_subscription_id && auth) {
+    await fetch(
+      `https://api.razorpay.com/v1/subscriptions/${sub.razorpay_subscription_id}/cancel`,
+      {
+        method: "POST",
+        headers: { Authorization: auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ cancel_at_cycle_end: 1 }),
+      }
+    ).catch(() => null);
+  }
+  const svc = await createServiceClient();
+  await svc.from("subscriptions")
+    .update({ status: "cancelled", cancel_at_period_end: true })
+    .eq("org_id", org.orgId);
+  await auditSafe(org.orgId, org.userId, "billing.subscription_cancelled", "subscription");
+  revalidatePath("/dashboard/billing");
+  redirect("/dashboard/billing?done=" + encodeURIComponent(
+    "Subscription cancelled. Your plan stays active until the current period ends."));
+}

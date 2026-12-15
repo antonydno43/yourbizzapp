@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { CustomFieldsCard } from "@/components/custom-fields-card";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
@@ -197,6 +198,7 @@ export default async function LeadDetailPage({
             </form>
           </Card>
 
+          <CustomFieldsCard orgId={org.orgId} entity="lead" recordId={lead.id} values={lead.custom_values as Record<string, unknown> | null} />
           {/* Danger */}
           <Card className="p-5">
             <h2 className="font-semibold text-red-700">Danger zone</h2>

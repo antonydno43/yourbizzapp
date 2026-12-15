@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
+import { saveView, deleteView } from "../growth-actions";
 
 const STATUSES = ["new", "contacted", "qualified", "unqualified", "converted"];
 
@@ -29,6 +30,15 @@ export default async function LeadsPage({
     query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,company.ilike.%${q}%,email.ilike.%${q}%`);
   }
   const { data: leads } = await query;
+  const { data: views } = await supabase
+    .from("saved_views")
+    .select("id, name, query")
+    .eq("org_id", org.orgId)
+    .eq("entity", "leads")
+    .order("created_at");
+  const currentQuery = new URLSearchParams(
+    Object.entries(params).filter(([, v]) => v) as [string, string][]
+  ).toString();
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
@@ -56,14 +66,36 @@ export default async function LeadsPage({
           ))}
         </select>
         <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Filter</button>
+        <Link href="/dashboard/import" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+          Import / Export
+        </Link>
       </form>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Views</span>
+        <Link href="/dashboard/leads" className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200">All leads</Link>
+        {(views ?? []).map((v) => (
+          <span key={v.id} className="flex items-center gap-1 rounded-full bg-indigo-50 py-1 pl-3 pr-1.5 text-xs font-semibold text-indigo-700">
+            <Link href={`/dashboard/leads${v.query ? `?${v.query}` : ""}`}>{v.name}</Link>
+            <form action={deleteView.bind(null, v.id, "leads")}>
+              <button aria-label={`Delete view ${v.name}`} className="rounded-full px-1 text-indigo-400 hover:text-red-600">×</button>
+            </form>
+          </span>
+        ))}
+        <form action={saveView} className="flex items-center gap-1.5">
+          <input type="hidden" name="entity" value="leads" />
+          <input type="hidden" name="query" value={currentQuery} />
+          <input name="name" required placeholder="Save current filter as…" className="w-44 rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs outline-none focus:border-indigo-500" />
+          <button className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">Save view</button>
+        </form>
+      </div>
 
       {(leads ?? []).length === 0 ? (
         <Card>
           <EmptyState
             icon="leads"
             title="No leads yet"
-            sub="Add your first lead manually. CSV import is not available yet."
+            sub="Add your first lead manually, or import a CSV from Excel, Zoho or Tally."
             action={<Btn href="/dashboard/leads/new">+ New lead</Btn>}
           />
         </Card>

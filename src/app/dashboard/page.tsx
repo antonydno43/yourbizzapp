@@ -7,6 +7,8 @@ import { inrShort, fmtDateTime, daysAgo } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { SUITE_APPS } from "@/lib/apps";
 import { Icon } from "@/components/icons";
+import { loadSampleData } from "./growth-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function DashboardOverview() {
   const org = await getOrgContext();
@@ -53,6 +55,21 @@ export default async function DashboardOverview() {
     (sum, i) => sum + Math.max(0, i.total_paise - i.amount_paid_paise), 0);
   const lowStock = (products.data ?? []).filter(
     (p) => p.stock_quantity <= p.reorder_level).length;
+  const [{ count: memberCount }, { count: formCount }, { count: invoiceCount }] =
+    await Promise.all([
+      supabase.from("organization_members").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+      supabase.from("web_forms").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+      supabase.from("invoices").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+    ]);
+  const checklist = [
+    { label: "Add or import your first lead", done: (leadCount ?? 0) > 0, href: "/dashboard/import" },
+    { label: "Create your first deal or invoice", done: (dealCount ?? 0) > 0 || (invoiceCount ?? 0) > 0, href: "/dashboard/deals/new" },
+    { label: "Publish a web-to-lead form", done: (formCount ?? 0) > 0, href: "/dashboard/forms" },
+    { label: "Invite your team", done: (memberCount ?? 0) > 1, href: "/dashboard/team" },
+    { label: "Set up your sales pipeline", done: (stages ?? []).length > 0, href: "/dashboard/settings" },
+  ];
+  const checklistDone = checklist.filter((c) => c.done).length;
+
   const pulse = [
     { label: "Outstanding invoices", value: inrShort(outstanding), href: "/dashboard/books", sub: `${(openInvoices.data ?? []).length} unpaid · Books` },
     { label: "Open tickets", value: String(openTickets.count ?? 0), href: "/dashboard/cases", sub: "Desk" },
@@ -89,6 +106,51 @@ export default async function DashboardOverview() {
           <Link href="/dashboard/deals/new" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-indigo-600/30 hover:bg-indigo-700">+ Deal</Link>
         </div>
       </div>
+
+      {checklistDone < checklist.length && (
+        <Card className="border-indigo-100 bg-gradient-to-br from-indigo-50 to-white p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-bold text-slate-900">
+                Get {org.orgName} running — {checklistDone}/{checklist.length} done
+              </h2>
+              <div className="mt-2 h-2 w-56 overflow-hidden rounded-full bg-indigo-100">
+                <div
+                  className="h-full rounded-full bg-indigo-600 transition-all"
+                  style={{ width: `${(checklistDone / checklist.length) * 100}%` }}
+                />
+              </div>
+            </div>
+            {(leadCount ?? 0) === 0 && (
+              <form action={loadSampleData}>
+                <SubmitButton
+                  pendingText="Loading sample data…"
+                  className="rounded-xl border border-indigo-200 bg-white px-4 py-2.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-50"
+                >
+                  Explore with sample data
+                </SubmitButton>
+              </form>
+            )}
+          </div>
+          <ul className="mt-4 grid gap-2 sm:grid-cols-2">
+            {checklist.map((item) => (
+              <li key={item.label}>
+                {item.done ? (
+                  <span className="flex items-center gap-2 text-sm text-slate-500">
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500 text-[11px] font-bold text-white">✓</span>
+                    <s>{item.label}</s>
+                  </span>
+                ) : (
+                  <Link href={item.href} className="flex items-center gap-2 text-sm font-medium text-slate-800 hover:text-indigo-700">
+                    <span className="h-5 w-5 rounded-full border-2 border-indigo-300" />
+                    {item.label} →
+                  </Link>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       <section aria-label="YourBizz apps" className="flex gap-2 overflow-x-auto pb-1">
         {SUITE_APPS.map((app) => (

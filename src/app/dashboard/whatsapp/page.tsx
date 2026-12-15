@@ -4,9 +4,16 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { sendWhatsAppMessage } from "../actions";
+import { createWhatsAppTemplate, broadcastWhatsAppTemplate } from "../growth-actions";
+import { SubmitButton } from "@/components/submit-button";
 import { isWhatsAppConfigured } from "@/lib/whatsapp";
 
-export default async function WhatsAppPage() {
+export default async function WhatsAppPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string; done?: string }>;
+}) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -17,10 +24,17 @@ export default async function WhatsAppPage() {
     .order("created_at", { ascending: false })
     .limit(100);
   const configured = isWhatsAppConfigured();
+  const { data: templates } = await supabase
+    .from("whatsapp_templates")
+    .select("*")
+    .eq("org_id", org.orgId)
+    .order("created_at", { ascending: false });
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="WhatsApp" sub="Send and track WhatsApp conversations from your CRM." />
+      {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
+      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
       {!configured && (
         <Card className="border-amber-200 bg-amber-50 p-5">
           <h2 className="font-semibold text-amber-800">WhatsApp not connected yet</h2>
@@ -72,6 +86,78 @@ export default async function WhatsAppPage() {
                 </div>
               ))}
             </Card>
+          )}
+        </div>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-5">
+        <Card className="p-5 lg:col-span-2">
+          <h2 className="font-semibold text-slate-900">Message templates</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Meta requires approved templates for first contact outside a 24-hour
+            conversation. Create the same name in Meta Business Manager, then mark
+            it approved here.
+          </p>
+          <form action={createWhatsAppTemplate} className="mt-4 space-y-3">
+            <Field label="Template name (lowercase_with_underscores)">
+              <input name="name" required placeholder="order_update" className={inputCls} />
+            </Field>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Category">
+                <select name="category" className={inputCls} defaultValue="utility">
+                  <option value="utility">Utility</option>
+                  <option value="marketing">Marketing</option>
+                  <option value="authentication">Authentication</option>
+                </select>
+              </Field>
+              <Field label="Status">
+                <select name="status" className={inputCls} defaultValue="draft">
+                  <option value="draft">Draft</option>
+                  <option value="approved">Approved by Meta</option>
+                  <option value="rejected">Rejected</option>
+                </select>
+              </Field>
+            </div>
+            <Field label="Body">
+              <textarea name="body" required rows={3} placeholder="Hi! Your order is confirmed and will be delivered tomorrow." className={inputCls} />
+            </Field>
+            <SubmitButton pendingText="Saving…" className="w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+              Save template
+            </SubmitButton>
+          </form>
+        </Card>
+
+        <div className="lg:col-span-3">
+          <h2 className="mb-3 font-semibold text-slate-900">Broadcast a template</h2>
+          {(templates ?? []).length === 0 ? (
+            <Card><EmptyState icon="whatsapp" title="No templates yet" sub="Create a template, get it approved in Meta, then broadcast to leads or contacts." /></Card>
+          ) : (
+            <div className="space-y-3">
+              {(templates ?? []).map((t) => (
+                <Card key={t.id} className="p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-900">{t.name}</p>
+                      <p className="mt-0.5 text-sm text-slate-500">{t.body}</p>
+                      <p className="mt-1 text-xs capitalize text-slate-400">{t.category} · {t.language}</p>
+                    </div>
+                    <Badge tone={t.status === "approved" ? "green" : t.status === "rejected" ? "red" : "amber"}>{t.status}</Badge>
+                  </div>
+                  {t.status === "approved" && (
+                    <form action={broadcastWhatsAppTemplate} className="mt-3 flex flex-wrap gap-2">
+                      <input type="hidden" name="template_id" value={t.id} />
+                      <select name="audience" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium" defaultValue="leads">
+                        <option value="leads">All leads with phone</option>
+                        <option value="contacts">All contacts with phone</option>
+                      </select>
+                      <SubmitButton pendingText="Broadcasting…" className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700">
+                        Broadcast now
+                      </SubmitButton>
+                    </form>
+                  )}
+                </Card>
+              ))}
+            </div>
           )}
         </div>
       </div>
