@@ -2,6 +2,8 @@ import { createServiceClient } from "@/lib/supabase/server";
 import { Logo } from "@/components/brand";
 import { HoneypotFields } from "@/components/honeypot";
 import { PublicFormFields } from "@/components/public-form-fields";
+import { DynamicFormFields } from "@/components/dynamic-form-fields";
+import type { FormField } from "@/lib/form-fields";
 import { submitWebForm } from "../actions";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +26,7 @@ export default async function PublicFormPage({
     const svc = await createServiceClient();
     const { data, error } = await svc
       .from("web_forms")
-      .select("name, headline, is_active, success_message, redirect_url, multi_step, landing_headline, landing_benefits")
+      .select("name, headline, is_active, success_message, redirect_url, multi_step, landing_headline, landing_benefits, fields, display_mode, submit_label")
       .eq("slug", slug)
       .maybeSingle();
     if (error) {
@@ -55,7 +57,8 @@ export default async function PublicFormPage({
 
   return (
     <div className="flex min-h-full items-center justify-center bg-slate-50 px-4 py-12">
-      <div className="w-full max-w-md">
+      <div className={`w-full ${Array.isArray((form as { fields?: unknown })?.fields) &&
+        ((form as { fields?: unknown[] }).fields?.length ?? 0) > 0 ? "max-w-2xl" : "max-w-md"}`}>
         <div className="mb-8 flex justify-center"><Logo /></div>
         <div className="anim-pop relative rounded-3xl border border-slate-200 bg-white p-6 shadow-xl shadow-slate-900/5 sm:p-8">
           {!form || !form.is_active ? (
@@ -98,7 +101,16 @@ export default async function PublicFormPage({
                 <HoneypotFields />
                 <input type="hidden" name="utm_source" value={query.utm_source ?? ""} />
                 <input type="hidden" name="utm_campaign" value={query.utm_campaign ?? ""} />
-                <PublicFormFields multiStep={!!form.multi_step} />
+                {Array.isArray((form as { fields?: unknown }).fields) &&
+                ((form as { fields?: unknown[] }).fields?.length ?? 0) > 0 ? (
+                  <DynamicFormFields
+                    fields={(form as unknown as { fields: FormField[] }).fields}
+                    mode={(form as { display_mode?: string }).display_mode ?? "classic"}
+                    submitLabel={(form as { submit_label?: string | null }).submit_label}
+                  />
+                ) : (
+                  <PublicFormFields multiStep={!!form.multi_step} />
+                )}
                 <p className="text-center text-xs text-slate-400">
                   Protected by anti-spam checks. Your details go only to this business.
                 </p>

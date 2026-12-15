@@ -36,11 +36,16 @@ export async function submitWebForm(slug: string, formData: FormData) {
     redirect(`${base}?error=unavailable`);
   }
 
-  const { data: form } = await svc
+  const { data: formRow } = await svc
     .from("web_forms")
-    .select("id, org_id, is_active")
+    .select("id, org_id, is_active, fields, closes_at, submission_limit")
     .eq("slug", safeSlug)
-    .maybeSingle();
+    .maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const form = formRow ?? (await svc.from("web_forms")
+    .select("id, org_id, is_active").eq("slug", safeSlug).maybeSingle()).data as
+    { id: string; org_id: string; is_active: boolean; fields?: unknown;
+      closes_at?: string | null; submission_limit?: number | null } | null;
   if (!form || !form.is_active) {
     redirect(`${base}?error=closed`);
   }
@@ -60,18 +65,63 @@ export async function submitWebForm(slug: string, formData: FormData) {
     done();
   }
 
-  const name = cleanText(formData.get("name"), 120);
-  const email = cleanText(formData.get("email"), 254).toLowerCase() || null;
-  const phone = cleanText(formData.get("phone"), 20) || null;
-  const company = cleanText(formData.get("company"), 120) || null;
-  const message = cleanText(formData.get("message"), 1000) || null;
-  const utmSource = cleanText(formData.get("utm_source"), 80) || null;
-  const utmCampaign = cleanText(formData.get("utm_campaign"), 80) || null;
-  if (!name || (email && !isValidEmail(email)) || (!email && !phone)) {
+  // Builder-defined fields: collect ans_<id>, map onto lead columns,
+  // validate required, compute quiz score.
+  const builderFields = (Array.isArray(form.fields) ? form.fields : []) as {
+    id: string; type: string; label: string; required?: boolean;
+    mapTo?: string; correctOption?: string; points?: number;
+  }[];
+  const answers: Record<string, string> = {};
+  let quizScore: number | null = null;
+  const mapped: Record<string, string> = {};
+  for (const field of builderFields) {
+    const raw = formData.get(`ans_${field.id}`);
+    const value = typeof raw === "string"
+      ? (raw.startsWith("data:image") ? raw.slice(0, 200000) : cleanText(raw, 2000))
+      : "";
+    if (value) answers[field.id] = value;
+    if (field.mapTo && value && !mapped[field.mapTo]) mapped[field.mapTo] = value;
+    if (field.correctOption) {
+      quizScore = (quizScore ?? 0) +
+        (value.toLowerCase() === field.correctOption.toLowerCase()
+          ? (field.points ?? 1) : 0);
+    }
+  }
+  const missingRequired = builderFields.some(
+    (f) => f.required && !answers[f.id] &&
+      !["heading", "description", "divider", "page_break", "unique_id"].includes(f.type));
+  if (builderFields.length > 0 && missingRequired) {
     redirect(`${base}?error=invalid`);
   }
+  if (form.closes_at && new Date(form.closes_at).getTime() < Date.now()) {
+    redirect(`${base}?error=closed`);
+  }
 
-  const [firstName, ...rest] = name.split(/\s+/);
+  const name = cleanText(formData.get("name"), 120) || cleanText(mapped.name, 120);
+  const email = (cleanText(formData.get("email"), 254) ||
+    cleanText(mapped.email, 254)).toLowerCase() || null;
+  const phone = cleanText(formData.get("phone"), 20) ||
+    cleanText(mapped.phone, 20) || null;
+  const company = cleanText(formData.get("company"), 120) ||
+    cleanText(mapped.company, 120) || null;
+  const message = cleanText(formData.get("message"), 1000) ||
+    cleanText(mapped.message, 1000) ||
+    (builderFields.length > 0
+      ? builderFields
+          .filter((f) => answers[f.id] && !answers[f.id].startsWith("data:image"))
+          .map((f) => `${f.label}: ${answers[f.id]}`)
+          .join("\n").slice(0, 1000) || null
+      : null);
+  const utmSource = cleanText(formData.get("utm_source"), 80) || null;
+  const utmCampaign = cleanText(formData.get("utm_campaign"), 80) || null;
+  if (builderFields.length === 0 &&
+      (!name || (email && !isValidEmail(email)) || (!email && !phone))) {
+    redirect(`${base}?error=invalid`);
+  }
+  if (email && !isValidEmail(email)) redirect(`${base}?error=invalid`);
+  const safeName = name || "Form respondent";
+
+  const [firstName, ...rest] = safeName.split(/\s+/);
   const { score, band } = scoreLead({
     source: "website",
     status: "new",
@@ -148,16 +198,26 @@ export async function submitWebForm(slug: string, formData: FormData) {
     name, email, phone, company, message,
   });
 
-  await svc.from("form_submissions").insert({
+  const submission = {
     org_id: form.org_id,
     form_id: form.id,
     lead_id: leadId,
-    name,
+    name: safeName,
     email,
     phone,
     company,
     message,
-  });
+    answers,
+    score: quizScore,
+  };
+  const { error: subError } = await svc.from("form_submissions").insert(submission);
+  if (subError) {
+    // Pre-migration fallback: store without answers/score.
+    const { answers: _a, score: _s, ...legacy } = submission;
+    void _a; void _s;
+    await svc.from("form_submissions").insert(legacy)
+      .then(() => undefined, () => undefined);
+  }
 
   if (leadId && message) {
     await svc.from("notes").insert({

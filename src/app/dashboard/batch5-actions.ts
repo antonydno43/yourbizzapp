@@ -179,3 +179,26 @@ export async function snoozeTask(taskId: string) {
   revalidatePath("/dashboard/tasks");
   redirect("/dashboard/tasks?done=" + encodeURIComponent("Task snoozed to tomorrow."));
 }
+
+export async function saveFormBuilder(formData: FormData) {
+  const org = await ctx();
+  const formId = cleanText(formData.get("form_id"), 60);
+  let fields: unknown;
+  try {
+    fields = JSON.parse(String(formData.get("fields_json") ?? "[]"));
+  } catch {
+    throw new Error("Invalid form definition.");
+  }
+  if (!Array.isArray(fields) || fields.length > 200) {
+    throw new Error("Form is too large (max 200 fields).");
+  }
+  const mode = formData.get("display_mode") === "card" ? "card" : "classic";
+  const supabase = await createClient();
+  const { error } = await supabase.from("web_forms")
+    .update({ fields, display_mode: mode })
+    .eq("id", formId).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/forms");
+  redirect(`/dashboard/forms/${formId}/builder?done=` +
+    encodeURIComponent(`Form saved — ${fields.length} fields live on the public link.`));
+}

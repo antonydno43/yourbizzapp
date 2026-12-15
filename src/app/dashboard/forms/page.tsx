@@ -70,6 +70,12 @@ export default async function FormsPage() {
                 /f/{f.slug}
               </p>
               <div className="mt-4 flex flex-wrap gap-2">
+                <Link href={`/dashboard/forms/${f.id}/builder`} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
+                  🛠 Build form
+                </Link>
+                <Link href={`/dashboard/forms/${f.id}/responses`} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                  Responses
+                </Link>
                 <Link href={`/f/${f.slug}`} target="_blank" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">
                   Open public form
                 </Link>
