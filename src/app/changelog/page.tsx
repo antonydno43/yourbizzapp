@@ -9,6 +9,16 @@ export const metadata = {
 const RELEASES: { date: string; title: string; items: string[] }[] = [
   {
     date: "15 December 2026",
+    title: "Batches A–D: 20 efficiency upgrades",
+    items: [
+      "Saved views and bulk actions on more lists, unified record timeline, duplicate-lead guard, recent records in Ctrl+K",
+      "Quote acceptance links that auto-create invoices, one-click invoice email with payment link, low-stock purchase orders, leave balance, project budget vs actual",
+      "Ticket satisfaction ratings, form thank-you/redirect/two-step mode, WhatsApp opt-in respected in broadcasts, portal ticket raising and quote acceptance",
+      "Login history, weekly owner report email, custom domain, API usage with rate-limit headers, accessibility pass",
+    ],
+  },
+  {
+    date: "15 December 2026",
     title: "Phases 11–15: go-live, speed, money loop, growth, platform",
     items: [
       "Go-live setup wizard that checks migrations and integrations against real state",

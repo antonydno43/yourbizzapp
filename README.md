@@ -144,7 +144,7 @@ npm run build                # production build
 - `docs/DEPLOYMENT.md` — go-live checklist and operations
 
 
-Migrations run in filename order; latest is `20261215160000_phases.sql, then 20261215170000_phases6_10.sql, then 20261215180000_phases11_15.sql` (additive, idempotent).
+Migrations run in filename order; latest is `20261215180000_phases11_15.sql, then 20261215190000_batches_a_d.sql` (additive, idempotent).
 
 ## Phases 1–5 (Dec 2026)
 
@@ -170,3 +170,15 @@ Migrations run in filename order; latest is `20261215160000_phases.sql, then 202
 - **Growth:** industry templates gallery, `/changelog`, in-app feedback/NPS.
 - **Platform:** API v1 write endpoints (contacts/deals), audit-trail filtering, retention archiving, performance budget in CI.
 - Optional env: `INBOUND_EMAIL_SECRET` for email-to-record.
+
+## Batches A–D — 20 efficiency upgrades (Dec 2026)
+
+Saved views (contacts/accounts) + bulk contacts/tasks, unified record
+timeline, duplicate-lead guard, palette recents; quote acceptance links
+(`/quote/[token]`, auto-invoice), one-click invoice email + payment link,
+low-stock PO, leave balance, project budget vs actual; ticket satisfaction
+(`/rate/[caseId]` signed links), form success message/redirect/two-step,
+WhatsApp opt-in in broadcasts, portal raise-ticket + accept-quote; login
+history, Monday weekly owner report (cron), custom domain field, API usage
++ rate-limit headers, accessibility (skip link, focus states).
+Migration: `20261215190000_batches_a_d.sql` (additive, idempotent).
