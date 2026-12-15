@@ -27,7 +27,7 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -213,6 +213,78 @@ export async function GET(request: Request) {
         link: "/dashboard/cases",
       });
       summary.slaAlerts++;
+    }
+  }
+
+  /* 3b) Dunning: past-due subscriptions get a polite weekly nudge */
+  const { data: pastDue } = await svc
+    .from("subscriptions")
+    .select("org_id, plan, dunning_last_at")
+    .eq("status", "past_due")
+    .limit(100);
+  for (const sub of pastDue ?? []) {
+    const last = sub.dunning_last_at ? new Date(sub.dunning_last_at).getTime() : 0;
+    if (now.getTime() - last < 3 * 86400000) continue;
+    const { data: owners } = await svc
+      .from("organization_members")
+      .select("profile_id, profiles(email)")
+      .eq("org_id", sub.org_id)
+      .in("role", ["owner", "admin"]);
+    for (const owner of owners ?? []) {
+      await svc.from("notifications").insert({
+        org_id: sub.org_id,
+        profile_id: owner.profile_id,
+        title: "Payment needs attention",
+        body: `Your ${sub.plan} plan payment did not go through. Update billing to keep your workspace running smoothly.`,
+        link: "/dashboard/billing",
+      });
+      const email = (owner.profiles as unknown as { email?: string } | null)?.email;
+      if (email && isEmailConfigured()) {
+        await sendEmail({
+          to: email,
+          subject: "YourBizz payment needs attention",
+          html: emailShell(
+            "Payment needs attention",
+            `<p>Your <b>${escapeHtml(sub.plan)}</b> plan payment did not go through.</p><p>Please update your billing details to avoid interruption. Your data stays safe either way.</p>`
+          ),
+        }).catch(() => undefined);
+      }
+    }
+    await svc.from("subscriptions")
+      .update({ dunning_last_at: now.toISOString() })
+      .eq("org_id", sub.org_id);
+    summary.dunning++;
+  }
+
+  /* 3c) Trial reminders: day 11-13 of the 14-day Growth trial */
+  const { data: trialing } = await svc
+    .from("organizations")
+    .select("id, name, trial_ends_at, plan")
+    .eq("plan", "free")
+    .gt("trial_ends_at", now.toISOString())
+    .lt("trial_ends_at", new Date(now.getTime() + 3 * 86400000).toISOString())
+    .limit(100);
+  for (const orgRow of trialing ?? []) {
+    const { data: owners } = await svc
+      .from("organization_members")
+      .select("profile_id")
+      .eq("org_id", orgRow.id)
+      .eq("role", "owner");
+    for (const owner of owners ?? []) {
+      const todayStart = new Date(now.toISOString().slice(0, 10)).toISOString();
+      const { data: already } = await svc.from("notifications")
+        .select("id").eq("org_id", orgRow.id).eq("profile_id", owner.profile_id)
+        .eq("title", "Your Growth trial ends soon").gte("created_at", todayStart)
+        .maybeSingle();
+      if (already) continue;
+      await svc.from("notifications").insert({
+        org_id: orgRow.id,
+        profile_id: owner.profile_id,
+        title: "Your Growth trial ends soon",
+        body: "Keep every app and limit by choosing a plan — annual billing gives 12 months for the price of 10.",
+        link: "/dashboard/billing",
+      });
+      summary.trialReminders++;
     }
   }
 

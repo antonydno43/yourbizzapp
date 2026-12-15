@@ -245,6 +245,14 @@ export default async function BooksPage({
           <a href="/api/export?entity=gstr1" className="mt-4 inline-block rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
             ↓ Download GSTR-1 summary (CSV)
           </a>
+          <span className="ml-2 inline-flex flex-wrap gap-2">
+            <a href="/api/export?entity=tally" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+              ↓ Tally XML
+            </a>
+            <a href="/api/export?entity=einvoice" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+              ↓ E-invoice JSON
+            </a>
+          </span>
         </Card>
       </div>
     </div>

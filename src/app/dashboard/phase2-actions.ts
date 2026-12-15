@@ -230,9 +230,23 @@ export async function decideApproval(id: string, decision: "approved" | "rejecte
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can decide approvals.");
   const supabase = await createClient();
+  const { data: approval } = await supabase.from("approvals")
+    .select("*").eq("id", id).eq("org_id", org.orgId).eq("status", "pending")
+    .maybeSingle();
   await supabase.from("approvals")
     .update({ status: decision, decided_by: org.userId, decided_at: new Date().toISOString() })
     .eq("id", id).eq("org_id", org.orgId).eq("status", "pending");
+  // Approved expense posts straight into Books — one engine, no re-entry.
+  if (decision === "approved" && approval?.kind === "expense" && approval.amount_paise) {
+    await supabase.from("expenses").insert({
+      org_id: org.orgId,
+      owner_id: approval.requested_by,
+      category: "other",
+      description: approval.title,
+      amount_paise: approval.amount_paise,
+    }).then(() => undefined, () => undefined);
+    revalidatePath("/dashboard/books");
+  }
   revalidatePath("/dashboard/approvals");
 }
 
