@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/components/ui";
 import { createQuoteAcceptLink } from "../batch-actions";
+import { createSalesOrder } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { fmtDate } from "@/lib/utils";
 
@@ -81,6 +82,10 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
               <SubmitButton pendingText="Creating…" className="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
                 Create acceptance link
               </SubmitButton>
+              <button formAction={createSalesOrder}
+                className="ml-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                Create sales order from selected quote
+              </button>
             </div>
           </form>
         </Card>

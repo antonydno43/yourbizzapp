@@ -7,8 +7,9 @@ import { adjustStock, createInventoryItem } from "../suite-actions";
 import { createPurchaseOrder, receivePurchaseOrder } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { createLowStockPO } from "../batch-actions";
+import { adjustStockWithReason, createSupplier, emailSupplierPO, invoiceSalesOrder } from "../batch2-actions";
 
-export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string }> }) {
+export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -22,7 +23,26 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
   const { data: purchaseOrders } = await supabase
     .from("purchase_orders").select("*").eq("org_id", org.orgId)
     .order("created_at", { ascending: false }).limit(20);
-  const list = products ?? [];
+  const [{ data: suppliers }, { data: adjustments }, { data: salesOrders }] =
+    await Promise.all([
+      supabase.from("suppliers").select("*").eq("org_id", org.orgId).order("name")
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("stock_adjustments")
+        .select("id, delta, reason, created_at, products(name)")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(15)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("sales_orders").select("*").eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }).limit(15)
+        .then((r) => r, () => ({ data: null })),
+    ]);
+  const allProducts = products ?? [];
+  const q = (params.q ?? "").trim().toLowerCase();
+  const list = q
+    ? allProducts.filter((p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.sku ?? "").toLowerCase().includes(q) ||
+        ((p as { barcode?: string | null }).barcode ?? "").toLowerCase().includes(q))
+    : allProducts;
   const lowStock = list.filter((p) => (p.stock_quantity ?? 0) <= (p.reorder_level ?? 5));
   const stockValue = list.reduce((s, p) => s + p.price_paise * (p.stock_quantity ?? 0), 0);
   const manager = canManage(org.role);
@@ -31,6 +51,11 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Inventory" sub="Products and stock levels, shared with Quotes and Books." />
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>}
+      <form method="get" className="flex max-w-md gap-2">
+        <input name="q" defaultValue={params.q ?? ""} placeholder="Search name, SKU or barcode…"
+          aria-label="Search inventory" className={inputCls} />
+        <button className="shrink-0 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Search</button>
+      </form>
       <form action={createLowStockPO}>
         <SubmitButton pendingText="Creating…" className="rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700">
           Create purchase order for low-stock items
@@ -143,6 +168,121 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
           </form>
         )}
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Stock adjustment</h2>
+          <form action={adjustStockWithReason} className="mt-4 grid gap-3 sm:grid-cols-3">
+            <Field label="Item">
+              <select name="product_id" className={inputCls}>
+                {allProducts.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.stock_quantity})</option>)}
+              </select>
+            </Field>
+            <Field label="Change (+/-)"><input name="delta" type="number" required placeholder="-2" className={inputCls} /></Field>
+            <Field label="Reason">
+              <select name="reason" className={inputCls} defaultValue="audit">
+                <option value="damage">Damage</option>
+                <option value="audit">Audit count</option>
+                <option value="return">Customer return</option>
+                <option value="correction">Correction</option>
+              </select>
+            </Field>
+            <div className="sm:col-span-3">
+              <SubmitButton pendingText="Adjusting…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+                Adjust stock
+              </SubmitButton>
+            </div>
+          </form>
+          {(adjustments ?? []).length > 0 && (
+            <ul className="mt-4 divide-y divide-slate-100 text-sm">
+              {(adjustments ?? []).map((a) => (
+                <li key={a.id} className="flex justify-between py-2">
+                  <span className="text-slate-700">
+                    {(a.products as unknown as { name: string } | null)?.name ?? "Item"} · {a.reason}
+                  </span>
+                  <b className={a.delta >= 0 ? "text-emerald-600" : "text-red-600"}>
+                    {a.delta >= 0 ? "+" : ""}{a.delta}
+                  </b>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Suppliers</h2>
+          {(suppliers ?? []).length === 0 ? (
+            <p className="mt-2 text-sm text-slate-500">No suppliers yet — add your regular vendors.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-slate-100 text-sm">
+              {(suppliers ?? []).map((sup) => (
+                <li key={sup.id} className="flex flex-wrap justify-between gap-2 py-2">
+                  <span className="font-medium text-slate-800">{sup.name}</span>
+                  <span className="text-slate-500">{sup.email ?? sup.phone ?? ""}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {manager && (
+            <form action={createSupplier} className="mt-4 grid gap-3 sm:grid-cols-2">
+              <Field label="Supplier name"><input name="name" required className={inputCls} /></Field>
+              <Field label="Email"><input name="email" type="email" className={inputCls} /></Field>
+              <Field label="Phone"><input name="phone" className={inputCls} /></Field>
+              <Field label="GSTIN"><input name="gstin" maxLength={15} className={inputCls} /></Field>
+              <div className="sm:col-span-2">
+                <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                  Add supplier
+                </SubmitButton>
+              </div>
+            </form>
+          )}
+        </Card>
+      </div>
+
+      {(salesOrders ?? []).length > 0 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Sales orders</h2>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {(salesOrders ?? []).map((o) => (
+              <li key={o.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+                <span className="text-slate-700">
+                  <b>{o.customer_name}</b> · {inr(o.total_paise)} ·{" "}
+                  <Badge tone={o.status === "invoiced" ? "green" : "indigo"}>{o.status}</Badge>
+                </span>
+                {o.status !== "invoiced" && o.status !== "cancelled" && (
+                  <form action={invoiceSalesOrder.bind(null, o.id)}>
+                    <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
+                      Create invoice
+                    </button>
+                  </form>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      {(purchaseOrders ?? []).length > 0 && manager && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Email purchase order to supplier</h2>
+          <form action={emailSupplierPO} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Purchase order">
+              <select name="po_id" className={inputCls}>
+                {(purchaseOrders ?? []).map((po) => (
+                  <option key={po.id} value={po.id}>
+                    {po.supplier_name} · {inr(po.total_paise)}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Supplier email"><input name="supplier_email" type="email" required className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Sending…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Email PO
+              </SubmitButton>
+            </div>
+          </form>
+        </Card>
+      )}
     </div>
   );
 }
