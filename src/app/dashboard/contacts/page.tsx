@@ -4,27 +4,29 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
+import { Pagination, pageParams } from "@/components/pagination";
 
 export default async function ContactsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string }>;
+  searchParams: Promise<{ q?: string; page?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const params = await searchParams;
   const supabase = await createClient();
+  const paging = pageParams(params.page);
   let query = supabase
     .from("contacts")
-    .select("id, first_name, last_name, email, phone, title, lifecycle_stage, created_at, accounts(name)")
+    .select("id, first_name, last_name, email, phone, title, lifecycle_stage, created_at, accounts(name)", { count: "exact" })
     .eq("org_id", org.orgId)
     .order("created_at", { ascending: false })
-    .limit(200);
+    .range(paging.from, paging.to);
   if (params.q) {
     const q = params.q.trim();
     query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,email.ilike.%${q}%`);
   }
-  const { data: contacts } = await query;
+  const { data: contacts, count: total } = await query;
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
@@ -66,6 +68,7 @@ export default async function ContactsPage({
           </div>
         </Card>
       )}
+      <Pagination basePath="/dashboard/contacts" page={paging.page} pageSize={paging.pageSize} total={total ?? 0} params={{ q: params.q }} />
     </div>
   );
 }

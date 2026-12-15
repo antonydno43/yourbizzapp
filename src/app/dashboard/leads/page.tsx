@@ -5,31 +5,35 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
 import { saveView, deleteView } from "../growth-actions";
+import { Pagination, pageParams } from "@/components/pagination";
+import { bulkLeadAction, mergeDuplicateLeads } from "../phase-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 const STATUSES = ["new", "contacted", "qualified", "unqualified", "converted"];
 
 export default async function LeadsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; status?: string }>;
+  searchParams: Promise<{ q?: string; status?: string; page?: string; done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const params = await searchParams;
   const supabase = await createClient();
 
+  const paging = pageParams(params.page);
   let query = supabase
     .from("leads")
-    .select("id, first_name, last_name, company, email, phone, source, status, rating, score, created_at")
+    .select("id, first_name, last_name, company, email, phone, source, status, rating, score, created_at", { count: "exact" })
     .eq("org_id", org.orgId)
     .order("created_at", { ascending: false })
-    .limit(200);
+    .range(paging.from, paging.to);
   if (params.status && STATUSES.includes(params.status)) query = query.eq("status", params.status);
   if (params.q) {
     const q = params.q.trim();
     query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,company.ilike.%${q}%,email.ilike.%${q}%`);
   }
-  const { data: leads } = await query;
+  const { data: leads, count: leadTotal } = await query;
   const { data: views } = await supabase
     .from("saved_views")
     .select("id, name, query")
@@ -71,6 +75,9 @@ export default async function LeadsPage({
         </Link>
       </form>
 
+      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
+      {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
+
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Views</span>
         <Link href="/dashboard/leads" className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200">All leads</Link>
@@ -100,11 +107,26 @@ export default async function LeadsPage({
           />
         </Card>
       ) : (
+        <form action={bulkLeadAction}>
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Bulk</span>
+          <select name="bulk_action" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" defaultValue="contacted">
+            <option value="contacted">Mark contacted</option>
+            <option value="qualified">Mark qualified</option>
+            <option value="unqualified">Mark unqualified</option>
+            <option value="assign_me">Assign to me</option>
+            <option value="delete">Delete selected</option>
+          </select>
+          <SubmitButton pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
+            Apply to selected
+          </SubmitButton>
+        </div>
         <Card className="overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full min-w-[760px] text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                  <th className="px-4 py-3"><span className="sr-only">Select</span></th>
                   <th className="px-4 py-3">Lead</th>
                   <th className="px-4 py-3">Company</th>
                   <th className="px-4 py-3">Source</th>
@@ -116,6 +138,9 @@ export default async function LeadsPage({
               <tbody>
                 {(leads ?? []).map((l) => (
                   <tr key={l.id} className="border-b border-slate-100 transition last:border-0 hover:bg-indigo-50/40">
+                    <td className="px-4 py-3">
+                      <input type="checkbox" name="lead_ids" value={l.id} aria-label={`Select ${l.first_name} ${l.last_name}`} className="h-4 w-4 rounded" />
+                    </td>
                     <td className="px-4 py-3">
                       <Link href={`/dashboard/leads/${l.id}`} className="font-medium text-slate-900 hover:text-indigo-700">
                         {l.first_name} {l.last_name}
@@ -138,7 +163,16 @@ export default async function LeadsPage({
             </table>
           </div>
         </Card>
+        </form>
       )}
+      <div className="flex justify-end">
+        <form action={mergeDuplicateLeads}>
+          <SubmitButton pendingText="Merging…" className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+            Merge duplicate leads (same email)
+          </SubmitButton>
+        </form>
+      </div>
+      <Pagination basePath="/dashboard/leads" page={paging.page} pageSize={paging.pageSize} total={leadTotal ?? 0} params={{ q: params.q, status: params.status }} />
     </div>
   );
 }

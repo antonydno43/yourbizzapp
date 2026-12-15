@@ -21,6 +21,7 @@ export default async function FormsPage() {
   const subs = submissions ?? [];
   const limit = planById(org.effectivePlan).forms;
   const manager = canManage(org.role);
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "");
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
@@ -78,6 +79,28 @@ export default async function FormsPage() {
                   </form>
                 )}
               </div>
+              <details className="mt-4">
+                <summary className="cursor-pointer text-xs font-semibold text-indigo-700">
+                  Embed on your website / QR code for your shop counter
+                </summary>
+                <div className="mt-3 flex flex-wrap items-start gap-4">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=140x140&data=${encodeURIComponent(`${appUrl}/f/${f.slug}`)}`}
+                    alt={`QR code for ${f.name}`}
+                    width={140}
+                    height={140}
+                    className="rounded-xl border border-slate-200"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs text-slate-500">Paste this where the form should appear:</p>
+                    <pre className="mt-1 overflow-x-auto rounded-lg bg-slate-900 p-3 text-[11px] leading-relaxed text-slate-100">{`<iframe src="${appUrl}/f/${f.slug}" width="100%" height="640" style="border:0;border-radius:16px" loading="lazy"></iframe>`}</pre>
+                    <p className="mt-2 text-xs text-slate-500">
+                      Print the QR code for your counter — customers scan, enquire, and land in your CRM as leads.
+                    </p>
+                  </div>
+                </div>
+              </details>
             </Card>
           ))}
         </div>

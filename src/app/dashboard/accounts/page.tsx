@@ -4,25 +4,27 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
+import { Pagination, pageParams } from "@/components/pagination";
 
 export default async function AccountsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; type?: string }>;
+  searchParams: Promise<{ q?: string; type?: string; page?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const params = await searchParams;
   const supabase = await createClient();
+  const paging = pageParams(params.page);
   let query = supabase
     .from("accounts")
-    .select("id, name, type, industry, website, phone, created_at")
+    .select("id, name, type, industry, website, phone, created_at", { count: "exact" })
     .eq("org_id", org.orgId)
     .order("created_at", { ascending: false })
-    .limit(200);
+    .range(paging.from, paging.to);
   if (params.type) query = query.eq("type", params.type);
   if (params.q) query = query.ilike("name", `%${params.q.trim()}%`);
-  const { data: accounts } = await query;
+  const { data: accounts, count: total } = await query;
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
@@ -56,6 +58,7 @@ export default async function AccountsPage({
           ))}
         </div>
       )}
+      <Pagination basePath="/dashboard/accounts" page={paging.page} pageSize={paging.pageSize} total={total ?? 0} params={{ q: params.q, type: params.type }} />
     </div>
   );
 }

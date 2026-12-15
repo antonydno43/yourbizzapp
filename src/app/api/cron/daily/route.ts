@@ -27,7 +27,7 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -137,6 +137,42 @@ export async function GET(request: Request) {
           .update({ reminder_sent_at: now.toISOString() })
           .eq("id", invoice.id);
       }
+    }
+  }
+
+  /* 2b) Recurring invoices due today */
+  const today = now.toISOString().slice(0, 10);
+  const { data: recurring } = await svc
+    .from("recurring_invoices")
+    .select("*")
+    .eq("active", true)
+    .lte("next_run", today)
+    .limit(100);
+  for (const r of recurring ?? []) {
+    const { count } = await svc.from("invoices")
+      .select("id", { count: "exact", head: true }).eq("org_id", r.org_id);
+    const tax = Math.round((r.subtotal_paise * Number(r.tax_percent)) / 100);
+    const { error } = await svc.from("invoices").insert({
+      org_id: r.org_id,
+      number: `INV-${String((count ?? 0) + 1).padStart(4, "0")}`,
+      customer_name: r.customer_name,
+      customer_email: r.customer_email,
+      status: "sent",
+      subtotal_paise: r.subtotal_paise,
+      tax_percent: r.tax_percent,
+      tax_paise: tax,
+      total_paise: r.subtotal_paise + tax,
+      due_date: new Date(now.getTime() + 14 * 86400000).toISOString().slice(0, 10),
+    });
+    if (!error) {
+      summary.recurringInvoices++;
+      const next = new Date(r.next_run);
+      if (r.frequency === "monthly") next.setMonth(next.getMonth() + 1);
+      else if (r.frequency === "quarterly") next.setMonth(next.getMonth() + 3);
+      else next.setFullYear(next.getFullYear() + 1);
+      await svc.from("recurring_invoices")
+        .update({ next_run: next.toISOString().slice(0, 10) })
+        .eq("id", r.id);
     }
   }
 

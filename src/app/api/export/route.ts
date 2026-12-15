@@ -20,6 +20,10 @@ const EXPORTS: Record<string, { table: string; columns: string[] }> = {
     table: "products",
     columns: ["name", "sku", "price_paise", "stock_quantity", "reorder_level", "unit"],
   },
+  gstr1: {
+    table: "invoices",
+    columns: ["number", "issue_date", "customer_name", "customer_email", "subtotal_paise", "tax_percent", "tax_paise", "total_paise", "status"],
+  },
   invoices: {
     table: "invoices",
     columns: ["number", "customer_name", "customer_email", "status", "subtotal_paise", "tax_percent", "tax_paise", "total_paise", "amount_paid_paise", "issue_date", "due_date"],

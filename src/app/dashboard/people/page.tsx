@@ -4,6 +4,8 @@ import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Avatar, inputCls } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
 import { createEmployee, createLeaveRequest, decideLeaveRequest } from "../suite-actions";
+import { markAttendance } from "../phase-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function PeoplePage() {
   const org = await getOrgContext();
@@ -16,6 +18,11 @@ export default async function PeoplePage() {
       .eq("org_id", org.orgId)
       .order("created_at", { ascending: false }).limit(50),
   ]);
+  const today = new Date().toISOString().slice(0, 10);
+  const { data: attendanceToday } = await supabase
+    .from("attendance").select("employee_id, status")
+    .eq("org_id", org.orgId).eq("work_date", today);
+  const attendanceMap = new Map((attendanceToday ?? []).map((a) => [a.employee_id, a.status]));
   const staff = employees ?? [];
   const leaveList = (leaves ?? []) as unknown as Array<{
     id: string; leave_type: string; start_date: string; end_date: string;
@@ -144,6 +151,38 @@ export default async function PeoplePage() {
             ))}
           </div>
         )}
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Attendance — today</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          {(attendanceToday ?? []).filter((a) => a.status === "present").length} present ·{" "}
+          {(attendanceToday ?? []).filter((a) => a.status === "absent").length} absent ·{" "}
+          {(attendanceToday ?? []).filter((a) => a.status === "half_day").length} half day
+        </p>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          {staff.map((e) => (
+            <form key={e.id} action={markAttendance} className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 py-2.5">
+              <input type="hidden" name="employee_id" value={e.id} />
+              <span className="min-w-0 truncate text-sm font-medium text-slate-800">
+                {e.full_name}
+                {attendanceMap.has(e.id) && (
+                  <span className="ml-2 text-xs capitalize text-slate-400">{attendanceMap.get(e.id)?.replace("_", " ")}</span>
+                )}
+              </span>
+              <span className="flex shrink-0 gap-1.5">
+                <select name="status" defaultValue={attendanceMap.get(e.id) ?? "present"} className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs">
+                  <option value="present">Present</option>
+                  <option value="absent">Absent</option>
+                  <option value="half_day">Half day</option>
+                  <option value="leave">Leave</option>
+                </select>
+                <button className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">Mark</button>
+              </span>
+            </form>
+          ))}
+        </div>
+        {staff.length === 0 && <p className="mt-3 text-sm text-slate-500">Add employees first, then mark attendance here.</p>}
       </Card>
     </div>
   );

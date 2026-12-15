@@ -7,6 +7,8 @@ import { Logo } from "@/components/brand";
 import { Icon, type IconName } from "@/components/icons";
 import { SignOutButton } from "@/components/signout-button";
 import { OrgSwitcher } from "@/components/org-switcher";
+import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
+import { ErrorReporter } from "@/components/error-reporter";
 
 interface NavItem {
   href: string;
@@ -116,6 +118,8 @@ export default async function DashboardLayout({
 
   return (
     <div className="flex min-h-full">
+      <KeyboardShortcuts />
+      <ErrorReporter />
       <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
         <div className="flex h-16 items-center border-b border-slate-200 px-5">
           <Logo />

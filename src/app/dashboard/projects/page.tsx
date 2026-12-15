@@ -4,6 +4,8 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { inr, fmtDate } from "@/lib/utils";
 import { createProject, createProjectTask, updateProjectStatus } from "../suite-actions";
+import { addMilestone, toggleMilestone, logTime } from "../phase-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
   planned: "slate", active: "indigo", on_hold: "amber", completed: "green", cancelled: "red",
@@ -20,6 +22,14 @@ export default async function ProjectsPage() {
       .eq("org_id", org.orgId).not("project_id", "is", null)
       .order("created_at", { ascending: false }).limit(200),
   ]);
+  const [{ data: milestones }, { data: timeEntries }] = await Promise.all([
+    supabase.from("project_milestones").select("*").eq("org_id", org.orgId).order("due_date").limit(100),
+    supabase.from("time_entries").select("project_id, minutes").eq("org_id", org.orgId).limit(1000),
+  ]);
+  const hoursByProject = new Map<string, number>();
+  for (const t of timeEntries ?? []) {
+    hoursByProject.set(t.project_id, (hoursByProject.get(t.project_id) ?? 0) + t.minutes / 60);
+  }
   const list = projects ?? [];
   const taskList = tasks ?? [];
 
@@ -101,6 +111,69 @@ export default async function ProjectsPage() {
           })}
         </div>
       )}
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Milestones</h2>
+          {(milestones ?? []).length > 0 && (
+            <ul className="mt-3 space-y-2 text-sm">
+              {(milestones ?? []).map((m) => (
+                <li key={m.id} className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 py-2.5">
+                  <span className={m.done_at ? "text-slate-400 line-through" : "font-medium text-slate-800"}>
+                    {m.name}
+                    {m.due_date && <span className="ml-2 text-xs text-slate-400">{fmtDate(m.due_date)}</span>}
+                  </span>
+                  <form action={toggleMilestone.bind(null, m.id, !!m.done_at)}>
+                    <button className="text-xs font-semibold text-indigo-700">{m.done_at ? "Reopen" : "Mark done"}</button>
+                  </form>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form action={addMilestone} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Project">
+              <select name="project_id" required className={inputCls}>
+                {list.map((pr) => <option key={pr.id} value={pr.id}>{pr.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Milestone"><input name="name" required placeholder="Design approved" className={inputCls} /></Field>
+            <Field label="Due date"><input name="due_date" type="date" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Add milestone
+              </SubmitButton>
+            </div>
+          </form>
+        </Card>
+
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Time tracking</h2>
+          {list.length > 0 && (
+            <ul className="mt-3 space-y-2 text-sm">
+              {list.map((pr) => (
+                <li key={pr.id} className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-2.5">
+                  <span className="font-medium text-slate-800">{pr.name}</span>
+                  <span className="font-semibold">{(hoursByProject.get(pr.id) ?? 0).toFixed(1)} hrs</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form action={logTime} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Project">
+              <select name="project_id" required className={inputCls}>
+                {list.map((pr) => <option key={pr.id} value={pr.id}>{pr.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Hours"><input name="hours" type="number" min="0.1" max="24" step="0.1" required placeholder="2.5" className={inputCls} /></Field>
+            <Field label="Note"><input name="note" placeholder="Client call + revisions" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Logging…" className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+                Log time
+              </SubmitButton>
+            </div>
+          </form>
+        </Card>
+      </div>
     </div>
   );
 }

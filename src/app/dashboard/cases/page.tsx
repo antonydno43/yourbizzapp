@@ -2,6 +2,8 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { createCannedReply, deleteCannedReply } from "../phase-actions";
+import { SubmitButton } from "@/components/submit-button";
 import { fmtDateTime } from "@/lib/utils";
 import { createCase, updateCaseStatus } from "../actions";
 
@@ -9,10 +11,11 @@ export default async function CasesPage() {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
-  const [{ data: cases }, { data: accounts }, { data: contacts }] = await Promise.all([
+  const [{ data: cases }, { data: accounts }, { data: contacts }, { data: canned }] = await Promise.all([
     supabase.from("cases").select("*, accounts(name), contacts(first_name, last_name)").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(100),
     supabase.from("accounts").select("id, name").eq("org_id", org.orgId).order("name"),
     supabase.from("contacts").select("id, first_name, last_name").eq("org_id", org.orgId).order("first_name"),
+      supabase.from("canned_replies").select("*").eq("org_id", org.orgId).order("title"),
   ]);
 
   return (
@@ -80,6 +83,35 @@ export default async function CasesPage() {
           ))}
         </Card>
       )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Canned replies</h2>
+        <p className="mt-1 text-xs text-slate-500">Reusable answers for common tickets — copy, paste, send.</p>
+        {(canned ?? []).length > 0 && (
+          <ul className="mt-3 space-y-2">
+            {(canned ?? []).map((c) => (
+              <li key={c.id} className="rounded-xl bg-slate-50 px-4 py-3 text-sm">
+                <div className="flex items-center justify-between gap-3">
+                  <b>{c.title}</b>
+                  <form action={deleteCannedReply.bind(null, c.id)}>
+                    <button className="text-xs font-semibold text-red-600">Delete</button>
+                  </form>
+                </div>
+                <p className="mt-1 whitespace-pre-wrap text-slate-600">{c.body}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+        <form action={createCannedReply} className="mt-4 grid gap-3 sm:grid-cols-2">
+          <Field label="Title"><input name="title" required placeholder="Password reset steps" className={inputCls} /></Field>
+          <Field label="Reply text"><input name="body" required placeholder="Hi! Please follow these steps…" className={inputCls} /></Field>
+          <div className="sm:col-span-2">
+            <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Save canned reply
+            </SubmitButton>
+          </div>
+        </form>
+      </Card>
     </div>
   );
 }

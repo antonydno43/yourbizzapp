@@ -4,6 +4,8 @@ import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/components/ui";
 import { inr } from "@/lib/utils";
 import { adjustStock, createInventoryItem } from "../suite-actions";
+import { createPurchaseOrder, receivePurchaseOrder } from "../phase-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function InventoryPage() {
   const org = await getOrgContext();
@@ -15,6 +17,9 @@ export default async function InventoryPage() {
     .eq("org_id", org.orgId)
     .order("name")
     .limit(200);
+  const { data: purchaseOrders } = await supabase
+    .from("purchase_orders").select("*").eq("org_id", org.orgId)
+    .order("created_at", { ascending: false }).limit(20);
   const list = products ?? [];
   const lowStock = list.filter((p) => (p.stock_quantity ?? 0) <= (p.reorder_level ?? 5));
   const stockValue = list.reduce((s, p) => s + p.price_paise * (p.stock_quantity ?? 0), 0);
@@ -88,6 +93,46 @@ export default async function InventoryPage() {
               );
             })}
           </div>
+        )}
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Purchase orders</h2>
+        <p className="mt-1 text-xs text-slate-500">Order from suppliers; receiving adds stock automatically.</p>
+        {(purchaseOrders ?? []).length > 0 && (
+          <ul className="mt-3 space-y-2 text-sm">
+            {(purchaseOrders ?? []).map((po) => (
+              <li key={po.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-4 py-2.5">
+                <span>
+                  <b>{po.supplier_name}</b> · {inr(po.total_paise)} ·{" "}
+                  {((po.items ?? []) as { name: string; qty: number }[]).map((i) => `${i.name} × ${i.qty}`).join(", ")}
+                </span>
+                <span className="flex items-center gap-2">
+                  <Badge tone={po.status === "received" ? "green" : "amber"}>{po.status}</Badge>
+                  {po.status === "ordered" && manager && (
+                    <form action={receivePurchaseOrder.bind(null, po.id)}>
+                      <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
+                        Receive stock
+                      </button>
+                    </form>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {manager && (
+          <form action={createPurchaseOrder} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <Field label="Supplier"><input name="supplier_name" required className={inputCls} /></Field>
+            <Field label="Item"><input name="item_name" required className={inputCls} /></Field>
+            <Field label="Qty"><input name="qty" type="number" min={1} defaultValue={10} className={inputCls} /></Field>
+            <Field label="Unit price (₹)"><input name="unit_price_rupees" type="number" min={0} step="0.01" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Ordering…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Create PO
+              </SubmitButton>
+            </div>
+          </form>
         )}
       </Card>
     </div>

@@ -5,6 +5,8 @@ import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/co
 import { inr, fmtDate } from "@/lib/utils";
 import { createInvoice, createExpense, markInvoicePaid } from "../suite-actions";
 import { createInvoicePaymentLink, emailInvoice } from "../growth-actions";
+import { createRecurringInvoice, toggleRecurringInvoice, createCreditNote } from "../phase-actions";
+import { SubmitButton } from "@/components/submit-button";
 import Link from "next/link";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
@@ -20,11 +22,15 @@ export default async function BooksPage({
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
-  const [{ data: invoices }, { data: expenses }] = await Promise.all([
+  const [{ data: invoices }, { data: expenses }, { data: recurring }, { data: creditNotes }] = await Promise.all([
     supabase.from("invoices").select("*").eq("org_id", org.orgId)
       .order("created_at", { ascending: false }).limit(50),
     supabase.from("expenses").select("*").eq("org_id", org.orgId)
       .order("spent_on", { ascending: false }).limit(30),
+    supabase.from("recurring_invoices").select("*").eq("org_id", org.orgId)
+      .order("next_run").limit(30),
+    supabase.from("credit_notes").select("*").eq("org_id", org.orgId)
+      .order("created_at", { ascending: false }).limit(20),
   ]);
 
   const inv = invoices ?? [];
@@ -169,6 +175,78 @@ export default async function BooksPage({
           </div>
         </Card>
       )}
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Recurring invoices</h2>
+          <p className="mt-1 text-xs text-slate-500">Auto-created by the daily engine on schedule.</p>
+          {(recurring ?? []).length > 0 && (
+            <ul className="mt-3 space-y-2 text-sm">
+              {(recurring ?? []).map((r) => (
+                <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-4 py-2.5">
+                  <span><b>{r.customer_name}</b> · {inr(r.subtotal_paise)} · {r.frequency} · next {fmtDate(r.next_run)}</span>
+                  <form action={toggleRecurringInvoice.bind(null, r.id, r.active)}>
+                    <button className="text-xs font-semibold text-indigo-700">{r.active ? "Pause" : "Resume"}</button>
+                  </form>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form action={createRecurringInvoice} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Customer name"><input name="customer_name" required className={inputCls} /></Field>
+            <Field label="Customer email"><input name="customer_email" type="email" className={inputCls} /></Field>
+            <Field label="Description"><input name="description" placeholder="Monthly retainer" className={inputCls} /></Field>
+            <Field label="Amount before GST (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
+            <Field label="Frequency">
+              <select name="frequency" className={inputCls} defaultValue="monthly">
+                <option value="monthly">Monthly</option>
+                <option value="quarterly">Quarterly</option>
+                <option value="yearly">Yearly</option>
+              </select>
+            </Field>
+            <Field label="First invoice date"><input name="next_run" type="date" className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Scheduling…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Schedule recurring invoice
+              </SubmitButton>
+            </div>
+          </form>
+        </Card>
+
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Credit notes & GST export</h2>
+          {(creditNotes ?? []).length > 0 && (
+            <ul className="mt-3 space-y-2 text-sm">
+              {(creditNotes ?? []).map((c) => (
+                <li key={c.id} className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-2.5">
+                  <span><b>{c.number}</b>{c.reason ? ` · ${c.reason}` : ""}</span>
+                  <span className="font-semibold">-{inr(c.amount_paise)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form action={createCreditNote} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Against invoice">
+              <select name="invoice_id" className={inputCls} defaultValue="">
+                <option value="">General credit</option>
+                {inv.map((i) => (
+                  <option key={i.id} value={i.id}>{i.number} · {i.customer_name}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Credit amount (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
+            <Field label="Reason"><input name="reason" placeholder="Service not delivered" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Issuing…" className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+                Issue credit note
+              </SubmitButton>
+            </div>
+          </form>
+          <a href="/api/export?entity=gstr1" className="mt-4 inline-block rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+            ↓ Download GSTR-1 summary (CSV)
+          </a>
+        </Card>
+      </div>
     </div>
   );
 }
