@@ -566,6 +566,20 @@ const PRESETS: Record<string, { name: string; trigger_event: string; actions: un
       { type: "create_task", title: "Send invoice + onboarding mail", due_days: 0, priority: "high" },
     ],
   },
+  ticket_ack: {
+    name: "Acknowledge new tickets",
+    trigger_event: "case.created",
+    actions: [
+      { type: "create_task", title: "Respond to new ticket within SLA", due_days: 0, priority: "high" },
+    ],
+  },
+  invoice_paid_thanks: {
+    name: "Thank customer on invoice paid",
+    trigger_event: "invoice.paid",
+    actions: [
+      { type: "create_task", title: "Send thank-you + ask for referral", due_days: 1, priority: "medium" },
+    ],
+  },
   lead_nurture: {
     name: "Nurture cold leads",
     trigger_event: "lead.created",

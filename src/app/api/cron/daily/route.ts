@@ -27,7 +27,7 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -102,7 +102,7 @@ export async function GET(request: Request) {
       ).eq("id", enrollment.id);
     }
 
-    /* 2) Invoice reminders */
+    /* 2) Invoice reminders (smart timing: never on Sundays) */
     const in3Days = new Date(now.getTime() + 3 * 86400000).toISOString().slice(0, 10);
     const weekAgo = new Date(now.getTime() - 7 * 86400000).toISOString();
     const { data: invoices } = await svc
@@ -114,6 +114,7 @@ export async function GET(request: Request) {
       .lte("due_date", in3Days)
       .limit(100);
     for (const invoice of invoices ?? []) {
+      if (now.getUTCDay() === 0) break; // Sunday: let customers rest
       if (invoice.reminder_sent_at && invoice.reminder_sent_at > weekAgo) continue;
       const { data: orgRow } = await svc
         .from("organizations").select("name").eq("id", invoice.org_id).maybeSingle();
@@ -373,6 +374,41 @@ export async function GET(request: Request) {
       }
     }
   } catch { /* greetings need migration 9 columns */ }
+
+  /* 7) Weekly duplicate scan (Mondays): same email across leads+contacts */
+  if (now.getUTCDay() === 1) {
+    try {
+      const [{ data: leadRows }, { data: contactRows }] = await Promise.all([
+        svc.from("leads").select("org_id, email").not("email", "is", null).limit(2000),
+        svc.from("contacts").select("org_id, email").not("email", "is", null).limit(2000),
+      ]);
+      const seen = new Map<string, number>();
+      for (const r of [...(leadRows ?? []), ...(contactRows ?? [])]) {
+        const key = `${r.org_id}:${String(r.email).toLowerCase()}`;
+        seen.set(key, (seen.get(key) ?? 0) + 1);
+      }
+      const dupByOrg = new Map<string, number>();
+      for (const [key, count] of seen) {
+        if (count > 1) {
+          const orgId = key.split(":")[0];
+          dupByOrg.set(orgId, (dupByOrg.get(orgId) ?? 0) + 1);
+        }
+      }
+      for (const [orgId, count] of dupByOrg) {
+        const { data: owners } = await svc.from("organization_members")
+          .select("profile_id").eq("org_id", orgId).eq("role", "owner").limit(3);
+        for (const owner of owners ?? []) {
+          await svc.from("notifications").insert({
+            org_id: orgId, profile_id: owner.profile_id,
+            title: "Possible duplicates found",
+            body: `${count} email address${count === 1 ? "" : "es"} appear more than once across leads and contacts. Use merge on the Leads page.`,
+            link: "/dashboard/leads",
+          }).then(() => undefined, () => undefined);
+          summary.duplicateAlerts++;
+        }
+      }
+    } catch { /* scan is best-effort */ }
+  }
 
   return NextResponse.json({ ok: true, ...summary });
 }

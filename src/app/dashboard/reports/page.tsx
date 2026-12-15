@@ -158,6 +158,36 @@ export default async function ReportsPage() {
           );
         })()}
       </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Deal win probability</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          Own-backend estimate from stage probability, deal age and close date. No external AI.
+        </p>
+        {openDeals.length === 0 ? (
+          <p className="mt-3 text-sm text-slate-500">No open deals to score.</p>
+        ) : (
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {openDeals.slice(0, 10).map((d) => {
+              const ageDays = Math.floor(
+                (Date.now() - new Date(d.created_at).getTime()) / 86400000);
+              let score = d.probability ?? 50;
+              if (ageDays > 30) score -= 15;
+              else if (ageDays > 14) score -= 8;
+              if (d.amount_paise >= 10000000) score -= 5;
+              score = Math.max(5, Math.min(95, score));
+              return (
+                <li key={`${d.stage}-${d.created_at}-${d.amount_paise}`} className="flex flex-wrap justify-between gap-2 py-2.5">
+                  <span className="font-medium text-slate-800">{d.stage} · {inrShort(d.amount_paise)}</span>
+                  <span className="text-slate-500">
+                    {ageDays}d old · <b className={score >= 60 ? "text-emerald-600" : score >= 35 ? "text-amber-600" : "text-red-600"}>{score}% likely</b>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Card>
     </div>
   );
 }

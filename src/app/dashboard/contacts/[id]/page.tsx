@@ -6,6 +6,7 @@ import { getOrgContext } from "@/lib/org";
 import { Card, Badge, Field, inputCls } from "@/components/ui";
 import { fmtDateTime, inrShort } from "@/lib/utils";
 import { addNote, deleteContact, sendWhatsAppMessage, sendRecordEmail } from "../../actions";
+import { startChurnPlaybook } from "../../batch2-actions";
 
 export default async function ContactDetailPage({
   params,
@@ -37,7 +38,14 @@ export default async function ContactDetailPage({
         <p className="mt-1 text-sm text-slate-500">
           {contact.title ?? "No title"} · {(contact.accounts as unknown as { name: string } | null)?.name ?? "No account"} · {contact.email ?? ""} {contact.phone ?? ""}
         </p>
-        <div className="mt-2"><Badge tone={contact.lifecycle_stage === "customer" ? "green" : "indigo"}>{contact.lifecycle_stage}</Badge></div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Badge tone={contact.lifecycle_stage === "customer" ? "green" : "indigo"}>{contact.lifecycle_stage}</Badge>
+          <form action={startChurnPlaybook.bind(null, contact.id)}>
+            <button className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-100">
+              Start churn save playbook
+            </button>
+          </form>
+        </div>
       </div>
       {(() => {
         const dealList = deals ?? [];

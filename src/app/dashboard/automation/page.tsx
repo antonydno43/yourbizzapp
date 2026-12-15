@@ -22,6 +22,8 @@ const PRESETS = [
   { key: "welcome_lead", title: "Welcome new leads", sub: "Email + follow-up task the moment a lead arrives" },
   { key: "deal_won_thanks", title: "Deal won → invoice task", sub: "Never forget to invoice a won deal" },
   { key: "lead_nurture", title: "Nurture cold leads", sub: "Brochure task 3 days after a lead arrives" },
+  { key: "ticket_ack", title: "Desk: acknowledge tickets", sub: "High-priority response task on every new ticket" },
+  { key: "invoice_paid_thanks", title: "Books: thank on payment", sub: "Thank-you + referral task when an invoice is paid" },
 ];
 
 export default async function AutomationPage({
