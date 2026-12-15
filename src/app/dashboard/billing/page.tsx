@@ -9,6 +9,8 @@ import { CheckoutButton, SubscribeButton } from "./checkout";
 import { cancelSubscription } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { ensureReferralCode } from "../phase2-actions";
+import { redeemTrialCoupon, recordAffiliatePayout } from "../batch2-actions";
+import { Field, inputCls } from "@/components/ui";
 
 export default async function BillingPage({
   searchParams,
@@ -85,10 +87,19 @@ export default async function BillingPage({
               </div>
               <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-100">
                 <div
-                  className={`h-full rounded-full ${u.used >= u.limit ? "bg-rose-500" : "bg-gradient-to-r from-indigo-500 to-cyan-400"}`}
+                  className={`h-full rounded-full ${u.used >= u.limit ? "bg-rose-500" : u.used >= u.limit * 0.8 ? "bg-amber-500" : "bg-gradient-to-r from-indigo-500 to-cyan-400"}`}
                   style={{ width: `${Math.min(100, Math.max(2, (u.used / u.limit) * 100))}%` }}
                 />
               </div>
+              {u.used >= u.limit ? (
+                <p className="mt-1.5 text-xs font-semibold text-rose-600">
+                  Limit reached — upgrade below to keep growing.
+                </p>
+              ) : u.used >= u.limit * 0.8 ? (
+                <p className="mt-1.5 text-xs font-semibold text-amber-600">
+                  {Math.round((u.used / u.limit) * 100)}% used — consider upgrading soon.
+                </p>
+              ) : null}
             </div>
           ))}
         </div>
@@ -207,6 +218,43 @@ export default async function BillingPage({
           leave a paying customer on the free plan. See our <a href="/refund" className="font-medium text-indigo-600">refund policy</a>.
         </p>
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Trial extension coupon</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Got a coupon from our team? Redeem it to extend your Growth trial.
+          </p>
+          <form action={redeemTrialCoupon} className="mt-4 flex gap-2">
+            <input name="code" required placeholder="YOURBIZZ7" aria-label="Coupon code"
+              className={inputCls} />
+            <button className="shrink-0 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Redeem
+            </button>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Referral earnings ledger</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Record referral commissions owed and paid.
+          </p>
+          <form action={recordAffiliatePayout} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Amount (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
+            <Field label="Status">
+              <select name="status" className={inputCls} defaultValue="pending">
+                <option value="pending">Pending</option>
+                <option value="paid">Paid</option>
+              </select>
+            </Field>
+            <Field label="Note"><input name="note" placeholder="Referral: Acme Traders" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+                Record
+              </button>
+            </div>
+          </form>
+        </Card>
+      </div>
     </div>
   );
 }

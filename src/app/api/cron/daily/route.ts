@@ -29,7 +29,7 @@ export async function GET(request: Request) {
   const now = new Date();
   await svc.from("status_checks").insert({ ok: true })
     .then(() => undefined, () => undefined);
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -436,6 +436,48 @@ export async function GET(request: Request) {
         if (res.ok) summary.quoteReminders++;
       }
     } catch { /* quote columns need migration 8 */ }
+  }
+
+  /* 9) Onboarding drip: day 1 / 3 / 7 tips to workspace owners */
+  if (isEmailConfigured()) {
+    try {
+      const tips: Record<number, { subject: string; body: string }> = {
+        1: {
+          subject: "Day 1: get your first lead into YourBizz",
+          body: "<p>Create a form in <b>Forms</b>, share its link or QR code, and watch leads arrive scored and ready. Or import your existing list from <b>Import / Export</b>.</p>",
+        },
+        3: {
+          subject: "Day 3: send your first GST invoice",
+          body: "<p>Open <b>Books</b>, create an invoice with GST, then use <b>Email + pay link</b> so customers pay by UPI in one tap.</p>",
+        },
+        7: {
+          subject: "Day 7: automate the follow-ups",
+          body: "<p>Install a preset in <b>Automation</b> (welcome leads, ticket acknowledgement, payment thanks) and let YourBizz do the chasing.</p>",
+        },
+      };
+      const { data: orgs } = await svc.from("organizations")
+        .select("id, name, created_at").limit(500);
+      for (const orgRow of orgs ?? []) {
+        const ageDays = Math.floor(
+          (now.getTime() - new Date(orgRow.created_at).getTime()) / 86400000);
+        const tip = tips[ageDays];
+        if (!tip) continue;
+        const { data: owners } = await svc.from("organization_members")
+          .select("profile_id").eq("org_id", orgRow.id).eq("role", "owner").limit(3);
+        for (const owner of owners ?? []) {
+          const { data: profile } = await svc.from("profiles")
+            .select("email").eq("id", owner.profile_id).maybeSingle();
+          if (!profile?.email) continue;
+          const res = await sendEmail({
+            to: profile.email,
+            subject: tip.subject,
+            html: emailShell(tip.subject,
+              `<p>Hello from YourBizz — a quick tip for <b>${escapeHtml(orgRow.name)}</b>:</p>${tip.body}`),
+          });
+          if (res.ok) summary.onboardingEmails++;
+        }
+      }
+    } catch { /* drip is best-effort */ }
   }
 
   return NextResponse.json({ ok: true, ...summary });
