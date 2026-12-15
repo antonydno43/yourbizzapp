@@ -12,6 +12,7 @@ export interface DealCard {
   probability: number;
   stage: string;
   expected_close_date: string | null;
+  updated_at?: string;
   accounts: { name: string } | null;
   contacts: { first_name: string; last_name: string } | null;
 }
@@ -86,6 +87,14 @@ export function DealsBoard({ stages, deals: initialDeals }: { stages: Stage[]; d
                     <div className="mt-3 flex items-center justify-between">
                       <span className="text-sm font-bold text-slate-900">{inrShort(d.amount_paise)}</span>
                       <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">{d.probability}%</span>
+                      {d.updated_at && (() => {
+                        const days = Math.floor((Date.now() - new Date(d.updated_at).getTime()) / 86400000);
+                        return days >= 7 ? (
+                          <span className="rounded-full bg-red-50 px-2 py-0.5 text-xs font-bold text-red-700">{days}d in stage</span>
+                        ) : days >= 1 ? (
+                          <span className="text-xs text-slate-400">{days}d in stage</span>
+                        ) : null;
+                      })()}
                     </div>
                     {d.expected_close_date && (
                       <p className="mt-2 text-xs text-slate-400">Close by {d.expected_close_date}</p>

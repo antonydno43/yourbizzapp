@@ -14,7 +14,7 @@ export default async function DealsPage() {
     supabase.from("deal_stages").select("name, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
     supabase
       .from("deals")
-      .select("id, title, amount_paise, probability, stage, expected_close_date, accounts(name), contacts(first_name, last_name)")
+      .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, accounts(name), contacts(first_name, last_name)")
       .eq("org_id", org.orgId)
       .order("created_at", { ascending: false })
       .limit(500),

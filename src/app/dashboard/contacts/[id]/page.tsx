@@ -39,6 +39,30 @@ export default async function ContactDetailPage({
         </p>
         <div className="mt-2"><Badge tone={contact.lifecycle_stage === "customer" ? "green" : "indigo"}>{contact.lifecycle_stage}</Badge></div>
       </div>
+      {(() => {
+        const dealList = deals ?? [];
+        const wonValue = dealList
+          .filter((d) => /won/i.test(d.stage))
+          .reduce((sum, d) => sum + d.amount_paise, 0);
+        const openDeals = dealList.filter((d) => !/won|lost/i.test(d.stage)).length;
+        const lastTouch = (activities ?? [])[0]?.created_at as string | undefined;
+        const stats: [string, string][] = [
+          ["Lifetime value (won)", wonValue > 0 ? inrShort(wonValue) : "—"],
+          ["Open deals", String(openDeals)],
+          ["Total deals", String(dealList.length)],
+          ["Last touch", lastTouch ? fmtDateTime(lastTouch) : "No activity yet"],
+        ];
+        return (
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {stats.map(([label, value]) => (
+              <Card key={label} className="p-4">
+                <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">{label}</p>
+                <p className="mt-1 truncate text-lg font-extrabold text-slate-900">{value}</p>
+              </Card>
+            ))}
+          </div>
+        );
+      })()}
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">

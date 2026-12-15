@@ -167,7 +167,17 @@ export default async function LeadsPage({
                       </span>
                       <span className="ml-1 text-xs text-slate-400">({l.rating})</span>
                     </td>
-                    <td className="px-4 py-3 text-slate-500">{fmtDate(l.created_at)}</td>
+                    <td className="px-4 py-3 text-slate-500">
+                      {fmtDate(l.created_at)}
+                      {(() => {
+                        const days = Math.floor((Date.now() - new Date(l.created_at).getTime()) / 86400000);
+                        return days >= 7 && !["converted", "unqualified"].includes(l.status) ? (
+                          <span className="ml-2 rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-bold text-red-700">
+                            {days}d untouched
+                          </span>
+                        ) : null;
+                      })()}
+                    </td>
                   </tr>
                 ))}
               </tbody>

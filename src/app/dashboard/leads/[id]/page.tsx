@@ -212,6 +212,17 @@ export default async function LeadDetailPage({
           </Card>
         </div>
       </div>
+      {(() => {
+        const last = lastAct ? new Date(lastAct).getTime() : new Date(lead.created_at).getTime();
+        const days = Math.floor((Date.now() - last) / 86400000);
+        if (days < 3 || ["converted", "unqualified"].includes(lead.status)) return null;
+        return (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-900">
+            <b>Smart follow-up:</b> no activity for {days} days.
+            {lead.phone ? " A short WhatsApp check-in usually works best — use the WhatsApp box on this page." : lead.email ? " Send a short email check-in from this page." : " Add a phone or email to follow up."}
+          </div>
+        );
+      })()}
       <RecordTimeline orgId={org.orgId} relatedType="lead" relatedId={lead.id} />
       <RecordFiles orgId={org.orgId} relatedType="lead" relatedId={lead.id} back={`/dashboard/leads/${lead.id}`} />
     </div>
