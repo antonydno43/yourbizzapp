@@ -6,6 +6,8 @@ import { planById } from "@/lib/plans";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createWebForm, toggleWebForm } from "../suite-actions";
+import { updateFormOptions } from "../batch-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function FormsPage() {
   const org = await getOrgContext();
@@ -123,6 +125,37 @@ export default async function FormsPage() {
               </div>
             ))}
           </div>
+        </Card>
+      )}
+
+      {manager && list.length > 0 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Form success options</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Custom thank-you message, redirect after submit, and two-step mode for higher completion.
+          </p>
+          <form action={updateFormOptions} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Form">
+              <select name="form_id" className={inputCls}>
+                {list.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Redirect URL after submit (https, optional)">
+              <input name="redirect_url" type="url" placeholder="https://yourwebsite.com/thanks" className={inputCls} />
+            </Field>
+            <Field label="Thank-you message">
+              <input name="success_message" maxLength={300} placeholder="Thanks! We reply within 2 working hours." className={inputCls} />
+            </Field>
+            <label className="flex items-center gap-2 self-end pb-2 text-sm text-slate-700">
+              <input type="checkbox" name="multi_step" className="h-4 w-4 rounded" />
+              Two-step form
+            </label>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Save form options
+              </SubmitButton>
+            </div>
+          </form>
         </Card>
       )}
     </div>

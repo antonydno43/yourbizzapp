@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { ratingUrl } from "@/lib/rating";
 import { createCannedReply, deleteCannedReply } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { fmtDateTime } from "@/lib/utils";
@@ -21,6 +22,19 @@ export default async function CasesPage() {
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Cases" sub="Support tickets linked to accounts and contacts." />
+      {(() => {
+        const scored = (cases ?? []).filter(
+          (c) => (c as { satisfaction_score?: number | null }).satisfaction_score);
+        if (scored.length === 0) return null;
+        const avg = scored.reduce(
+          (sum, c) => sum + ((c as { satisfaction_score?: number }).satisfaction_score ?? 0), 0
+        ) / scored.length;
+        return (
+          <p className="rounded-xl bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900">
+            Customer satisfaction: <b>{avg.toFixed(1)} / 5</b> from {scored.length} rated ticket{scored.length === 1 ? "" : "s"}
+          </p>
+        );
+      })()}
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New case</h2>
         <form action={createCase} className="mt-4 space-y-4">
@@ -73,6 +87,14 @@ export default async function CasesPage() {
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <Badge tone={c.priority === "urgent" ? "red" : c.priority === "high" ? "amber" : "slate"}>{c.priority}</Badge>
+                {(c as { satisfaction_score?: number | null }).satisfaction_score ? (
+                  <Badge tone="amber">★ {(c as { satisfaction_score?: number }).satisfaction_score}/5</Badge>
+                ) : (c.status === "resolved" || c.status === "closed") ? (
+                  <a href={ratingUrl(c.id)} target="_blank" rel="noreferrer"
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100">
+                    Rating link
+                  </a>
+                ) : null}
                 <form action={updateCaseStatus.bind(null, c.id, c.status === "open" ? "in_progress" : c.status === "in_progress" ? "resolved" : "closed")}>
                   <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                     {c.status} →

@@ -449,9 +449,16 @@ export async function broadcastWhatsAppTemplate(formData: FormData) {
       "Only approved templates can be broadcast. Mark it approved once Meta approves it."));
   }
   const table = audience === "contacts" ? "contacts" : "leads";
-  const { data: people } = await supabase.from(table)
+  // WhatsApp opt-in respected; falls back gracefully before migration 8.
+  let { data: people, error: peopleError } = await supabase.from(table)
     .select("id, first_name, phone").eq("org_id", org.orgId)
+    .eq("whatsapp_opt_in", true)
     .not("phone", "is", null).limit(200);
+  if (peopleError) {
+    ({ data: people } = await supabase.from(table)
+      .select("id, first_name, phone").eq("org_id", org.orgId)
+      .not("phone", "is", null).limit(200));
+  }
   let sent = 0;
   let queued = 0;
   for (const person of people ?? []) {

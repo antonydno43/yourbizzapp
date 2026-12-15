@@ -1,7 +1,7 @@
 import { createServiceClient } from "@/lib/supabase/server";
 import { Logo } from "@/components/brand";
 import { HoneypotFields } from "@/components/honeypot";
-import { inputCls } from "@/components/ui";
+import { PublicFormFields } from "@/components/public-form-fields";
 import { submitWebForm } from "../actions";
 
 export const dynamic = "force-dynamic";
@@ -16,17 +16,30 @@ export default async function PublicFormPage({
   const { slug } = await params;
   const query = await searchParams;
 
-  let form: { name: string; headline: string | null; is_active: boolean } | null = null;
+  let form: {
+    name: string; headline: string | null; is_active: boolean;
+    success_message?: string | null; redirect_url?: string | null; multi_step?: boolean;
+  } | null = null;
   try {
     const svc = await createServiceClient();
-    const { data } = await svc
+    const { data, error } = await svc
       .from("web_forms")
-      .select("name, headline, is_active")
+      .select("name, headline, is_active, success_message, redirect_url, multi_step")
       .eq("slug", slug)
       .maybeSingle();
-    form = data;
+    if (error) {
+      const retry = await svc.from("web_forms")
+        .select("name, headline, is_active").eq("slug", slug).maybeSingle();
+      form = retry.data;
+    } else {
+      form = data;
+    }
   } catch {
     form = null;
+  }
+  if (query.sent && form?.redirect_url?.startsWith("https://")) {
+    const { redirect } = await import("next/navigation");
+    redirect(form.redirect_url);
   }
 
   return (
@@ -46,7 +59,8 @@ export default async function PublicFormPage({
               <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-50 text-2xl text-emerald-600">✓</div>
               <h1 className="mt-4 text-xl font-bold text-slate-900">Thank you!</h1>
               <p className="mt-2 text-sm text-slate-500">
-                Your enquiry has been received. The team will get back to you shortly.
+                {form.success_message ??
+                  "Your enquiry has been received. The team will get back to you shortly."}
               </p>
             </div>
           ) : (
@@ -64,31 +78,7 @@ export default async function PublicFormPage({
               )}
               <form action={submitWebForm.bind(null, slug)} className="relative mt-6 space-y-4">
                 <HoneypotFields />
-                <div>
-                  <label htmlFor="f-name" className="mb-1.5 block text-sm font-medium text-slate-700">Your name *</label>
-                  <input id="f-name" name="name" required maxLength={120} autoComplete="name" placeholder="Priya Sharma" className={inputCls} />
-                </div>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div>
-                    <label htmlFor="f-email" className="mb-1.5 block text-sm font-medium text-slate-700">Email</label>
-                    <input id="f-email" name="email" type="email" maxLength={254} autoComplete="email" placeholder="you@company.com" className={inputCls} />
-                  </div>
-                  <div>
-                    <label htmlFor="f-phone" className="mb-1.5 block text-sm font-medium text-slate-700">Phone / WhatsApp</label>
-                    <input id="f-phone" name="phone" type="tel" maxLength={20} autoComplete="tel" placeholder="+91…" className={inputCls} />
-                  </div>
-                </div>
-                <div>
-                  <label htmlFor="f-company" className="mb-1.5 block text-sm font-medium text-slate-700">Company</label>
-                  <input id="f-company" name="company" maxLength={120} autoComplete="organization" placeholder="Acme Traders" className={inputCls} />
-                </div>
-                <div>
-                  <label htmlFor="f-message" className="mb-1.5 block text-sm font-medium text-slate-700">How can we help?</label>
-                  <textarea id="f-message" name="message" rows={4} maxLength={1000} placeholder="Tell us what you need…" className={inputCls} />
-                </div>
-                <button type="submit" className="w-full rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/30 transition hover:bg-indigo-700">
-                  Send enquiry
-                </button>
+                <PublicFormFields multiStep={!!form.multi_step} />
                 <p className="text-center text-xs text-slate-400">
                   Protected by anti-spam checks. Your details go only to this business.
                 </p>
