@@ -9,6 +9,7 @@ import { emailInvoiceWithPaymentLink } from "../batch-actions";
 import { createRecurringInvoice, toggleRecurringInvoice, createCreditNote } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import Link from "next/link";
+import { addCashBookEntry, addCheque, setExpenseBudget, addRecurringExpense, reconcileBankCsv } from "../batch3-actions";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
   draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate",
@@ -41,6 +42,21 @@ export default async function BooksPage({
     .reduce((s, i) => s + (i.total_paise - i.amount_paid_paise), 0);
   const expenseTotal = exp.reduce((s, e) => s + e.amount_paise, 0);
   const today = new Date().toISOString().slice(0, 10);
+  const [{ data: cashBook }, { data: cheques }, { data: budgets }, { data: recurringExp }] =
+    await Promise.all([
+      supabase.from("cash_book").select("*").eq("org_id", org.orgId)
+        .order("entry_date", { ascending: false }).limit(20)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("cheques").select("*").eq("org_id", org.orgId)
+        .order("due_date").limit(20)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("expense_budgets").select("*").eq("org_id", org.orgId)
+        .eq("month", today.slice(0, 7))
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("recurring_expenses").select("*").eq("org_id", org.orgId)
+        .eq("active", true).limit(20)
+        .then((r) => r, () => ({ data: null })),
+    ]);
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
@@ -337,6 +353,126 @@ export default async function BooksPage({
               ↓ E-invoice JSON
             </a>
           </span>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Cash book</h2>
+          {(() => {
+            const balance = (cashBook ?? []).reduce(
+              (sum, e) => sum + (e.direction === "in" ? e.amount_paise : -e.amount_paise), 0);
+            return <p className="mt-1 text-sm text-slate-500">Cash balance: <b>{inr(balance)}</b></p>;
+          })()}
+          <form action={addCashBookEntry} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Direction">
+              <select name="direction" className={inputCls} defaultValue="in">
+                <option value="in">Cash in</option><option value="out">Cash out</option>
+              </select>
+            </Field>
+            <Field label="Amount (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
+            <Field label="Note"><input name="note" className={inputCls} /></Field>
+            <Field label="Date"><input name="entry_date" type="date" defaultValue={today} className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Add entry</button>
+            </div>
+          </form>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {(cashBook ?? []).slice(0, 6).map((e) => (
+              <li key={e.id} className="flex justify-between py-2">
+                <span className="text-slate-600">{e.entry_date} · {e.note ?? e.direction}</span>
+                <b className={e.direction === "in" ? "text-emerald-600" : "text-red-600"}>
+                  {e.direction === "in" ? "+" : "−"}{inr(e.amount_paise)}
+                </b>
+              </li>
+            ))}
+          </ul>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Cheques / PDC</h2>
+          <form action={addCheque} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Party"><input name="party_name" required className={inputCls} /></Field>
+            <Field label="Amount (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
+            <Field label="Due date"><input name="due_date" type="date" required className={inputCls} /></Field>
+            <div className="flex items-end">
+              <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Track cheque</button>
+            </div>
+          </form>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {(cheques ?? []).map((c) => (
+              <li key={c.id} className="flex justify-between py-2">
+                <span className="text-slate-600">{c.party_name} · due {c.due_date}</span>
+                <b>{inr(c.amount_paise)}</b>
+              </li>
+            ))}
+          </ul>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Expense budgets ({today.slice(0, 7)})</h2>
+          <form action={setExpenseBudget} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Category">
+              <select name="category" className={inputCls} defaultValue="marketing">
+                {["rent", "salary", "marketing", "software", "travel", "utilities", "inventory", "tax", "other"].map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Monthly budget (₹)"><input name="budget_rupees" type="number" min={1} required className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Set budget</button>
+            </div>
+          </form>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {(budgets ?? []).map((b) => {
+              const spent = exp
+                .filter((e) => e.category === b.category && e.spent_on.startsWith(today.slice(0, 7)))
+                .reduce((sum, e) => sum + e.amount_paise, 0);
+              const over = spent > b.budget_paise;
+              return (
+                <li key={b.id} className="flex justify-between py-2">
+                  <span className="capitalize text-slate-600">{b.category}</span>
+                  <span className={over ? "font-bold text-red-600" : "text-slate-700"}>
+                    {inr(spent)} / {inr(b.budget_paise)}{over ? " — over budget" : ""}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <h3 className="mt-5 font-semibold text-slate-900">Recurring expenses</h3>
+          <form action={addRecurringExpense} className="mt-3 grid gap-3 sm:grid-cols-2">
+            <Field label="Description"><input name="description" required placeholder="Office rent" className={inputCls} /></Field>
+            <Field label="Amount (₹)"><input name="amount_rupees" type="number" min={1} required className={inputCls} /></Field>
+            <Field label="Day of month"><input name="day_of_month" type="number" min={1} max={28} defaultValue={1} className={inputCls} /></Field>
+            <div className="flex items-end">
+              <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Add recurring</button>
+            </div>
+          </form>
+          <ul className="mt-2 text-sm text-slate-600">
+            {(recurringExp ?? []).map((r) => (
+              <li key={r.id} className="py-1">{r.description} · {inr(r.amount_paise)} on day {r.day_of_month}</li>
+            ))}
+          </ul>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Bank reconciliation</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Paste your bank statement CSV — amounts matching open invoices are marked paid.
+          </p>
+          <form action={reconcileBankCsv} className="mt-4 space-y-3">
+            <textarea name="csv" rows={5} required placeholder="Date,Description,Amount&#10;2026-12-15,UPI/ACME,29500"
+              className={inputCls} aria-label="Bank statement CSV" />
+            <button className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+              Match &amp; mark paid
+            </button>
+          </form>
+          <div className="mt-5 border-t border-slate-100 pt-4">
+            <h3 className="font-semibold text-slate-900">Year-end pack</h3>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <a href="/api/export?entity=invoices" className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white">Invoices CSV</a>
+              <a href="/api/export?entity=gstr1" className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700">GSTR-1 CSV</a>
+              <a href="/api/export-all" className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700">Full export</a>
+            </div>
+          </div>
         </Card>
       </div>
     </div>

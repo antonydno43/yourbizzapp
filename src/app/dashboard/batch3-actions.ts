@@ -409,3 +409,36 @@ export async function submitExitSurvey(formData: FormData) {
 }
 
 void isValidEmail;
+
+/* G3b: bank CSV reconciliation (paste statement, match amounts) */
+export async function reconcileBankCsv(formData: FormData) {
+  const org = await ctx();
+  const csv = cleanText(formData.get("csv"), 20000);
+  const amounts = new Set<number>();
+  for (const line of csv.split("\n")) {
+    for (const cell of line.split(",")) {
+      const n = Number(cell.replace(/[^0-9.]/g, ""));
+      if (Number.isFinite(n) && n > 0) amounts.add(Math.round(n * 100));
+    }
+  }
+  const supabase = await createClient();
+  const { data: invoices } = await supabase.from("invoices")
+    .select("id, number, total_paise, amount_paid_paise, status")
+    .eq("org_id", org.orgId).in("status", ["sent", "overdue"]).limit(200);
+  let matched = 0;
+  for (const inv of invoices ?? []) {
+    const due = inv.total_paise - (inv.amount_paid_paise ?? 0);
+    if (amounts.has(due) || amounts.has(inv.total_paise)) {
+      await supabase.from("invoices").update({
+        status: "paid", amount_paid_paise: inv.total_paise,
+        paid_at: new Date().toISOString(),
+      }).eq("id", inv.id).eq("org_id", org.orgId);
+      matched++;
+    }
+  }
+  revalidatePath("/dashboard/books");
+  redirect("/dashboard/books?done=" + encodeURIComponent(
+    matched > 0
+      ? `Bank reconciliation: ${matched} invoice(s) matched and marked paid.`
+      : "Bank reconciliation: no amounts matched open invoices."));
+}
