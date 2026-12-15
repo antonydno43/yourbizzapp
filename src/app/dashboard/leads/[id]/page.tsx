@@ -213,6 +213,27 @@ export default async function LeadDetailPage({
         </div>
       </div>
       {(() => {
+        const acts = activities ?? [];
+        const hours = acts.map((a) => new Date(a.created_at as string).getHours());
+        const bestHour = hours.length
+          ? hours.sort((a, b) =>
+              hours.filter((h) => h === b).length - hours.filter((h) => h === a).length)[0]
+          : null;
+        const engagement = Math.min(100, acts.length * 12 + (notes ?? []).length * 6);
+        return (
+          <div className="flex flex-wrap gap-3 text-sm">
+            <span className="rounded-full bg-indigo-50 px-3.5 py-1.5 font-medium text-indigo-800">
+              Engagement score: <b>{engagement}/100</b>
+            </span>
+            {bestHour !== null && (
+              <span className="rounded-full bg-cyan-50 px-3.5 py-1.5 font-medium text-cyan-800">
+                Best time to contact: around <b>{bestHour}:00</b> (from activity pattern)
+              </span>
+            )}
+          </div>
+        );
+      })()}
+      {(() => {
         const last = lastAct ? new Date(lastAct).getTime() : new Date(lead.created_at).getTime();
         const days = Math.floor((Date.now() - last) / 86400000);
         if (days < 3 || ["converted", "unqualified"].includes(lead.status)) return null;

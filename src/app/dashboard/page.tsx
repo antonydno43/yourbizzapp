@@ -108,6 +108,32 @@ export default async function DashboardOverview() {
         </div>
       </div>
 
+      {(() => {
+        const hot = (hotLeads ?? [])[0] as { id: string; first_name: string; last_name: string; score: number } | undefined;
+        const overdueTask = (tasks ?? []).find(
+          (t) => t.due_at && new Date(t.due_at).getTime() < Date.now());
+        const action = overdueTask
+          ? { text: `Overdue task: ${overdueTask.title}`, href: "/dashboard/tasks", cta: "Open tasks" }
+          : hot
+            ? { text: `Hot lead waiting: ${hot.first_name} ${hot.last_name} (score ${hot.score})`, href: `/dashboard/leads/${hot.id}`, cta: "Follow up now" }
+            : outstanding > 0
+              ? { text: `${inrShort(outstanding)} outstanding — chase the oldest invoice`, href: "/dashboard/books", cta: "Open Books" }
+              : lowStock > 0
+                ? { text: `${lowStock} item(s) low on stock`, href: "/dashboard/inventory", cta: "Reorder" }
+                : { text: "All clear — add a lead or publish a form to grow the pipeline", href: "/dashboard/forms", cta: "Grow pipeline" };
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 to-cyan-50 px-5 py-4">
+            <p className="text-sm text-indigo-950">
+              <b>Next best action:</b> {action.text}
+            </p>
+            <Link href={action.href}
+              className="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700">
+              {action.cta} →
+            </Link>
+          </div>
+        );
+      })()}
+
       {checklistDone < checklist.length && (
         <Card className="border-indigo-100 bg-gradient-to-br from-indigo-50 to-white p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">

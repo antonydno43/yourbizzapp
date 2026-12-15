@@ -10,9 +10,9 @@ export default async function ReportsPage() {
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
   const [{ data: deals }, { data: stages }, { data: leads }, { data: activities }, { data: cases }] = await Promise.all([
-    supabase.from("deals").select("stage, amount_paise, probability, source, created_at").eq("org_id", org.orgId),
+    supabase.from("deals").select("stage, amount_paise, probability, source, created_at, expected_close_date, owner_id, competitor, lost_reason, won_reason").eq("org_id", org.orgId),
     supabase.from("deal_stages").select("name, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
-    supabase.from("leads").select("source, status, created_at").eq("org_id", org.orgId),
+    supabase.from("leads").select("source, status, created_at, first_name, last_name, score").eq("org_id", org.orgId),
     supabase.from("activities").select("kind, created_at").eq("org_id", org.orgId).limit(1000),
     supabase.from("cases").select("status").eq("org_id", org.orgId),
   ]);
@@ -188,6 +188,85 @@ export default async function ReportsPage() {
           </ul>
         )}
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Pipeline velocity &amp; slip risk</h2>
+          {(() => {
+            const won = wonDeals;
+            const avgDays = won.length
+              ? Math.round(won.reduce((sum, d) =>
+                  sum + Math.max(0, (Date.now() - new Date(d.created_at).getTime()) / 86400000), 0) / won.length)
+              : null;
+            const slipping = openDeals.filter((d) =>
+              d.expected_close_date && new Date(d.expected_close_date).getTime() < Date.now());
+            return (
+              <div className="mt-3 space-y-2 text-sm text-slate-600">
+                <p>Average deal age at win: <b>{avgDays !== null ? `${avgDays} days` : "no won deals yet"}</b></p>
+                <p className={slipping.length ? "font-semibold text-red-600" : ""}>
+                  {slipping.length} open deal(s) past expected close date — slip risk.
+                </p>
+                <p>Win rate: <b>{winRate}%</b> · Weighted forecast: <b>{inrShort(forecast.weighted)}</b></p>
+              </div>
+            );
+          })()}
+          <h3 className="mt-5 font-semibold text-slate-900">Forecast by rep</h3>
+          {(() => {
+            const byRep = new Map<string, number>();
+            for (const d of openDeals) {
+              const key = d.owner_id ?? "unassigned";
+              byRep.set(key, (byRep.get(key) ?? 0) +
+                Math.round(d.amount_paise * (d.probability ?? 50) / 100));
+            }
+            return byRep.size === 0 ? (
+              <p className="mt-2 text-sm text-slate-500">No open deals.</p>
+            ) : (
+              <ul className="mt-2 divide-y divide-slate-100 text-sm">
+                {[...byRep.entries()].map(([rep, value]) => (
+                  <li key={rep} className="flex justify-between py-2">
+                    <span className="truncate text-slate-600">{rep === "unassigned" ? "Unassigned" : `Rep ${rep.slice(0, 8)}…`}</span>
+                    <b>{inrShort(value)}</b>
+                  </li>
+                ))}
+              </ul>
+            );
+          })()}
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Reactivation &amp; win/loss</h2>
+          {(() => {
+            const stale = (leads ?? []).filter((l) =>
+              ["unqualified", "new"].includes(l.status) &&
+              (Date.now() - new Date(l.created_at).getTime()) > 30 * 86400000);
+            const reasons = new Map<string, number>();
+            for (const d of lostDeals) {
+              const key = (d as { lost_reason?: string | null }).lost_reason ?? "not recorded";
+              reasons.set(key, (reasons.get(key) ?? 0) + 1);
+            }
+            const competitors = new Map<string, { won: number; lost: number }>();
+            for (const d of allDeals) {
+              const comp = (d as { competitor?: string | null }).competitor;
+              if (!comp) continue;
+              const cur = competitors.get(comp) ?? { won: 0, lost: 0 };
+              if (d.stage === wonStage) cur.won++;
+              if (d.stage === lostStage) cur.lost++;
+              competitors.set(comp, cur);
+            }
+            return (
+              <div className="mt-3 space-y-3 text-sm text-slate-600">
+                <p><b>{stale.length}</b> old/unqualified lead(s) worth a reactivation attempt
+                  {stale[0] ? ` — start with ${stale[0].first_name} ${stale[0].last_name}` : ""}.</p>
+                {[...reasons.entries()].map(([reason, count]) => (
+                  <p key={reason}>Lost — {reason}: <b>{count}</b></p>
+                ))}
+                {[...competitors.entries()].map(([comp, v]) => (
+                  <p key={comp}>vs {comp}: <b>{v.won} won / {v.lost} lost</b></p>
+                ))}
+              </div>
+            );
+          })()}
+        </Card>
+      </div>
     </div>
   );
 }
