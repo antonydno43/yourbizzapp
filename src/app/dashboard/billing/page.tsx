@@ -10,6 +10,7 @@ import { cancelSubscription } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { ensureReferralCode } from "../phase2-actions";
 import { redeemTrialCoupon, recordAffiliatePayout } from "../batch2-actions";
+import { submitExitSurvey } from "../batch3-actions";
 import { Field, inputCls } from "@/components/ui";
 
 export default async function BillingPage({
@@ -255,6 +256,32 @@ export default async function BillingPage({
           </form>
         </Card>
       </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Thinking of leaving?</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Tell us why — we will reach out with a save offer (discount, training,
+          or a plan that fits better) before anything changes.
+        </p>
+        <form action={submitExitSurvey} className="mt-4 grid gap-3 sm:grid-cols-2">
+          <Field label="Main reason">
+            <select name="reason" className={inputCls} defaultValue="price">
+              <option value="price">Too expensive</option>
+              <option value="missing_feature">Missing a feature</option>
+              <option value="hard_to_use">Hard to use</option>
+              <option value="switched">Switched to another tool</option>
+              <option value="business_closed">Business closed/paused</option>
+              <option value="other">Other</option>
+            </select>
+          </Field>
+          <Field label="Anything else?"><input name="comment" className={inputCls} /></Field>
+          <div className="sm:col-span-2">
+            <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+              Send feedback
+            </button>
+          </div>
+        </form>
+      </Card>
     </div>
   );
 }

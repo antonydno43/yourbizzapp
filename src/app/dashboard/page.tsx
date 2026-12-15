@@ -10,6 +10,7 @@ import { Icon } from "@/components/icons";
 import { loadSampleData } from "./growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { submitFeedback } from "./phase3-actions";
+import { submitNps } from "./batch3-actions";
 
 export default async function DashboardOverview() {
   const org = await getOrgContext();
@@ -335,6 +336,22 @@ export default async function DashboardOverview() {
           </SubmitButton>
         </form>
       </Card>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <h2 className="font-semibold text-slate-900">
+          How likely are you to recommend YourBizz? (0–10)
+        </h2>
+        <form action={submitNps} className="mt-3 flex flex-wrap items-center gap-1.5">
+          {Array.from({ length: 11 }, (_, n) => (
+            <button key={n} name="score" value={n} aria-label={`Score ${n}`}
+              className="h-9 w-9 rounded-full border border-slate-300 bg-white text-sm font-bold text-slate-700 transition hover:border-indigo-500 hover:bg-indigo-50 hover:text-indigo-700">
+              {n}
+            </button>
+          ))}
+          <input name="comment" placeholder="One line why (optional)"
+            className="ml-2 min-w-48 flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-indigo-500" />
+        </form>
+      </div>
     </div>
   );
 }

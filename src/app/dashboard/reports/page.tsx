@@ -267,6 +267,27 @@ export default async function ReportsPage() {
           })()}
         </Card>
       </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Business metrics (owner view)</h2>
+        {(() => {
+          const wonValue = wonDeals.reduce((sum, d) => sum + d.amount_paise, 0);
+          const avgDeal = wonDeals.length ? Math.round(wonValue / wonDeals.length) : 0;
+          const ltv = avgDeal * 12;
+          return (
+            <div className="mt-3 grid gap-4 text-sm sm:grid-cols-4">
+              <p>Won revenue<br /><b className="text-lg">{inrShort(wonValue)}</b></p>
+              <p>Avg deal size<br /><b className="text-lg">{inrShort(avgDeal)}</b></p>
+              <p>Est. customer LTV (12 deals)<br /><b className="text-lg">{inrShort(ltv)}</b></p>
+              <p>Win rate<br /><b className="text-lg">{winRate}%</b></p>
+            </div>
+          );
+        })()}
+        <p className="mt-3 text-xs text-slate-400">
+          Computed live from your records. MRR/churn for the SaaS itself live in
+          Billing; export everything from Settings for investor diligence.
+        </p>
+      </Card>
     </div>
   );
 }
