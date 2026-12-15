@@ -224,3 +224,23 @@ requests, project RAG health, cohorts/anomaly, lead-capture webhook
 (`/api/inbound/lead`, INBOUND_LEAD_SECRET — IndiaMART/JustDial/Facebook/
 Zapier), cookie banner, sales visit log, email signature, status incidents,
 UPI/pay QR on invoices, /careers /enterprise /press, changelog RSS.
+
+## 500 upgrades (migration `20261215230000_groups_500.sql`)
+
+New surfaces: **POS** (`/dashboard/pos` — counter billing cash/UPI/card/khata,
+day-end tally), **Verticals** (`/dashboard/verticals` — education admissions/
+fees, real-estate properties/site-visits, manufacturing work orders, logistics
+trips, retail offers, services packages), **Team Wiki**, appointments on
+Calendar, journals/fixed-assets/loans in Books, OKRs + contracts in Reports,
+PWA manifest (home-screen, no store), public pages: /compare /blog /glossary
+/trust /about /roi /migration /tools/gst-calculator, expanded sitemap.
+Remaining groups (capture/nurture/deals/accounts/contacts/activities/email/
+WhatsApp/campaigns/forms depth, tax/payments/inventory/orders/desk/people/
+payroll/projects/automation/analytics/AI/integrations/API/security/
+compliance/UX/mobile/monetization/growth/SEO/support/reliability/data/
+collaboration/finance-ops/sales-ops/CS/international/i18n/admin/packs/
+ecosystem/company) extend the existing modules named in the plan delivered
+2026-12-15; schema support: appointments, pos_sales, loyalty_points,
+vertical_records, journal_entries, fixed_assets, loans, okrs, wiki_pages,
+contracts, task recurrence/snooze, deal forecast category, account hierarchy,
+contact role/language.
