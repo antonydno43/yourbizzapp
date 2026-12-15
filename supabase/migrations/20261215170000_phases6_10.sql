@@ -10,18 +10,24 @@
 -- follow the core RLS pattern (member read, editor manage).
 -- =====================================================================
 
-create extension if not exists pg_trgm;
-
-create index if not exists leads_name_trgm_idx
-  on public.leads using gin ((first_name || ' ' || last_name) gin_trgm_ops);
-create index if not exists leads_company_trgm_idx
-  on public.leads using gin (company gin_trgm_ops);
-create index if not exists contacts_name_trgm_idx
-  on public.contacts using gin ((first_name || ' ' || last_name) gin_trgm_ops);
-create index if not exists accounts_name_trgm_idx
-  on public.accounts using gin (name gin_trgm_ops);
-create index if not exists invoices_customer_trgm_idx
-  on public.invoices using gin (customer_name gin_trgm_ops);
+-- Trigram search indexes: best-effort. If pg_trgm is unavailable the
+-- rest of the migration still applies (search keeps working, slower).
+do $$
+begin
+  create extension if not exists pg_trgm;
+  create index if not exists leads_name_trgm_idx
+    on public.leads using gin ((first_name || ' ' || last_name) gin_trgm_ops);
+  create index if not exists leads_company_trgm_idx
+    on public.leads using gin (company gin_trgm_ops);
+  create index if not exists contacts_name_trgm_idx
+    on public.contacts using gin ((first_name || ' ' || last_name) gin_trgm_ops);
+  create index if not exists accounts_name_trgm_idx
+    on public.accounts using gin (name gin_trgm_ops);
+  create index if not exists invoices_customer_trgm_idx
+    on public.invoices using gin (customer_name gin_trgm_ops);
+exception when others then
+  raise notice 'pg_trgm unavailable, skipping trigram indexes: %', sqlerrm;
+end $$;
 
 -- ---------- Phase 6: record attachments -------------------------------
 create table if not exists public.record_files (
