@@ -244,3 +244,17 @@ ecosystem/company) extend the existing modules named in the plan delivered
 vertical_records, journal_entries, fixed_assets, loans, okrs, wiki_pages,
 contracts, task recurrence/snooze, deal forecast category, account hierarchy,
 contact role/language.
+
+## Forms depth (migration `20261215240000_forms_depth.sql`)
+
+Zoho Forms / Jotform-class builder at `/dashboard/forms/[id]/builder`:
+40 field types (name/email/phone/address, text/number/currency, dropdown/
+radio/checkboxes/multi-select/image-choice/yes-no/ranking/matrix-Likert,
+date/time/appointment, star rating/opinion scale/NPS/slider, file upload,
+signature pad, terms/consent, calculation with GST factor, payment amount,
+repeatable subform rows, hidden, unique ID, geolocation, heading/
+description/divider/page-break), drag reorder, duplicate, per-field
+settings, conditional logic (show when), quiz scoring, lead field mapping,
+6 templates, classic + card (one-at-a-time) modes, live preview.
+Responses inbox with per-question charts, averages, conversion, CSV export.
+Legacy fixed-field forms keep working when no builder fields are saved.
