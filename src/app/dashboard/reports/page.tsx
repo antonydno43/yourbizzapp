@@ -126,6 +126,38 @@ export default async function ReportsPage() {
         </Card>
       </div>
       <p className="text-xs text-slate-400">Report generated {fmtDate(new Date().toISOString())} · live data, no caching.</p>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Lead source ROI</h2>
+        <p className="mt-1 text-xs text-slate-500">Which channels actually turn into revenue.</p>
+        {(() => {
+          const leadCount = new Map<string, number>();
+          for (const l of leads ?? []) {
+            const key = l.source ?? "unknown";
+            leadCount.set(key, (leadCount.get(key) ?? 0) + 1);
+          }
+          const rows = [...leadCount.entries()].map(([source, count]) => {
+            const won = wonDeals
+              .filter((d) => (d.source ?? "unknown") === source)
+              .reduce((sum, d) => sum + d.amount_paise, 0);
+            return { source, count, won, perLead: count ? Math.round(won / count) : 0 };
+          }).sort((a, b) => b.won - a.won);
+          return rows.length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No leads yet — source ROI appears as leads arrive.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-slate-100 text-sm">
+              {rows.map((r) => (
+                <li key={r.source} className="flex flex-wrap justify-between gap-2 py-2.5">
+                  <span className="font-medium capitalize text-slate-800">{r.source}</span>
+                  <span className="text-slate-500">
+                    {r.count} leads · <b className="text-emerald-600">{inrShort(r.won)} won</b> · {inrShort(r.perLead)}/lead
+                  </span>
+                </li>
+              ))}
+            </ul>
+          );
+        })()}
+      </Card>
     </div>
   );
 }

@@ -37,6 +37,17 @@ export default async function PublicFormPage({
   } catch {
     form = null;
   }
+  if (form && form.is_active && !query.sent) {
+    try {
+      const svc = await createServiceClient();
+      const { data: row } = await svc.from("web_forms")
+        .select("view_count").eq("slug", slug).maybeSingle();
+      if (row) {
+        await svc.from("web_forms")
+          .update({ view_count: (row.view_count ?? 0) + 1 }).eq("slug", slug);
+      }
+    } catch { /* view counting is best-effort */ }
+  }
   if (query.sent && form?.redirect_url?.startsWith("https://")) {
     const { redirect } = await import("next/navigation");
     redirect(form.redirect_url);

@@ -27,7 +27,7 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -349,6 +349,30 @@ export async function GET(request: Request) {
       } catch { /* one workspace never blocks the rest */ }
     }
   }
+
+  /* 6) Birthday / anniversary greetings due today */
+  try {
+    const mmdd = now.toISOString().slice(5, 10);
+    const { data: contacts } = await svc.from("contacts")
+      .select("org_id, first_name, last_name, birthday, anniversary")
+      .limit(1000);
+    for (const c of contacts ?? []) {
+      const isBirthday = c.birthday && String(c.birthday).slice(5, 10) === mmdd;
+      const isAnniversary = c.anniversary && String(c.anniversary).slice(5, 10) === mmdd;
+      if (!isBirthday && !isAnniversary) continue;
+      const { data: owners } = await svc.from("organization_members")
+        .select("profile_id").eq("org_id", c.org_id).eq("role", "owner").limit(3);
+      for (const owner of owners ?? []) {
+        await svc.from("notifications").insert({
+          org_id: c.org_id, profile_id: owner.profile_id,
+          title: isBirthday ? "Customer birthday today" : "Customer anniversary today",
+          body: `Wish ${c.first_name} ${c.last_name} — a small greeting builds big loyalty.`,
+          link: "/dashboard/contacts",
+        }).then(() => undefined, () => undefined);
+        summary.greetings++;
+      }
+    }
+  } catch { /* greetings need migration 9 columns */ }
 
   return NextResponse.json({ ok: true, ...summary });
 }

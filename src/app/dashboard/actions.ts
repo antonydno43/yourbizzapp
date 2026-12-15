@@ -474,6 +474,7 @@ export async function createCampaign(formData: FormData) {
     start_date: String(formData.get("start_date") ?? "") || null,
     end_date: String(formData.get("end_date") ?? "") || null,
     budget_paise: Math.round(num(formData.get("budget_rupees")) * 100),
+    subject_b: String(formData.get("subject_b") ?? "").trim() || null,
   });
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/campaigns");

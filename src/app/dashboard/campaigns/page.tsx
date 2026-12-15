@@ -43,6 +43,7 @@ export default async function CampaignsPage() {
           <Field label="Budget (₹)"><input name="budget_rupees" type="number" min={0} placeholder="50000" className={inputCls} /></Field>
           <Field label="Start date"><input name="start_date" type="date" className={inputCls} /></Field>
           <Field label="End date"><input name="end_date" type="date" className={inputCls} /></Field>
+          <Field label="A/B test subject B (email campaigns)"><input name="subject_b" placeholder="Alternative subject line to test" className={inputCls} /></Field>
           <div className="sm:col-span-2">
             <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Create campaign</button>
           </div>

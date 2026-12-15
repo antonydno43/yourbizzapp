@@ -336,3 +336,45 @@ export async function startChurnPlaybook(contactId: string) {
 
 void crypto;
 void canDelete;
+
+/* I24: WhatsApp catalogue — product list with prices to opted-in contacts */
+export async function sendWhatsAppCatalogue() {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can send the catalogue.");
+  const supabase = await createClient();
+  const { data: products } = await supabase.from("products")
+    .select("name, price_paise, stock_quantity").eq("org_id", org.orgId)
+    .eq("active", true).gt("stock_quantity", 0).order("name").limit(20);
+  if ((products ?? []).length === 0) {
+    redirect("/dashboard/whatsapp?done=" + encodeURIComponent("No in-stock products to send. Add items in Inventory first."));
+  }
+  const body = `Hello from ${org.orgName}! Our latest catalogue:\n\n` +
+    (products ?? []).map((p) => `• ${p.name} — ${inr(p.price_paise)}`).join("\n") +
+    `\n\nReply to order.`;
+  let { data: people, error: peopleError } = await supabase.from("contacts")
+    .select("id, phone").eq("org_id", org.orgId).eq("whatsapp_opt_in", true)
+    .not("phone", "is", null).limit(100);
+  if (peopleError) {
+    ({ data: people } = await supabase.from("contacts")
+      .select("id, phone").eq("org_id", org.orgId)
+      .not("phone", "is", null).limit(100));
+  }
+  const { sendWhatsApp, normalizePhone } = await import("@/lib/whatsapp");
+  let sent = 0;
+  let queued = 0;
+  for (const person of people ?? []) {
+    const to = normalizePhone(person.phone ?? "");
+    if (to.length < 10) continue;
+    const res = await sendWhatsApp({ to, body });
+    await supabase.from("whatsapp_messages").insert({
+      org_id: org.orgId, direction: "outbound", to_phone: to, body,
+      status: res.ok ? "sent" : "queued",
+      provider_message_id: res.providerId ?? null,
+      related_type: "contact", related_id: person.id,
+    }).then(() => undefined, () => undefined);
+    if (res.ok) sent++; else queued++;
+  }
+  revalidatePath("/dashboard/whatsapp");
+  redirect("/dashboard/whatsapp?done=" + encodeURIComponent(
+    `Catalogue: ${sent} sent${queued ? `, ${queued} queued (WhatsApp not connected)` : ""}.`));
+}

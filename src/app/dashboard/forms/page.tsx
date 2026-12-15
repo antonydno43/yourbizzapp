@@ -158,6 +158,28 @@ export default async function FormsPage() {
           </form>
         </Card>
       )}
+
+      {list.length > 0 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Form conversion</h2>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {list.map((f) => {
+              const views = (f as { view_count?: number }).view_count ?? 0;
+              const count = subs.filter((x) => x.form_id === f.id).length;
+              const rate = views > 0 ? Math.round((count / views) * 100) : null;
+              return (
+                <li key={f.id} className="flex flex-wrap justify-between gap-2 py-2.5">
+                  <span className="font-medium text-slate-800">{f.name}</span>
+                  <span className="text-slate-500">
+                    {views} views · {count} recent submissions
+                    {rate !== null && <> · <b className="text-indigo-700">{rate}% conversion</b></>}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </Card>
+      )}
     </div>
   );
 }

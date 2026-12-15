@@ -7,6 +7,7 @@ import { sendWhatsAppMessage } from "../actions";
 import { createWhatsAppTemplate, broadcastWhatsAppTemplate } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { isWhatsAppConfigured } from "@/lib/whatsapp";
+import { sendWhatsAppCatalogue } from "../batch2-actions";
 
 export default async function WhatsAppPage({
   searchParams,
@@ -35,6 +36,11 @@ export default async function WhatsAppPage({
       <PageHeader title="WhatsApp" sub="Send and track WhatsApp conversations from your CRM." />
       {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
+      <form action={sendWhatsAppCatalogue}>
+        <button className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+          Send product catalogue to opted-in contacts
+        </button>
+      </form>
       {!configured && (
         <Card className="border-amber-200 bg-amber-50 p-5">
           <h2 className="font-semibold text-amber-800">WhatsApp not connected yet</h2>
