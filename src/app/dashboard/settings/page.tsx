@@ -9,12 +9,13 @@ import { createCustomField, deleteCustomField } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { createApiKey, revokeApiKey, createOutboundWebhook, deleteOutboundWebhook, setLocale } from "../phase-actions";
 import { updateBranding, createPortalLink, createAssignmentRule, deleteAssignmentRule } from "../phase2-actions";
+import { saveUserPrefs, archiveOldRecords } from "../phase3-actions";
 import { MfaCard } from "@/components/mfa-card";
 
 export default async function SettingsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; api_key?: string; portal_token?: string; portal_email?: string }>;
+  searchParams: Promise<{ error?: string; api_key?: string; portal_token?: string; portal_email?: string; done?: string; audit_q?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -22,7 +23,7 @@ export default async function SettingsPage({
   const supabase = await createClient();
   const [{ data: profile }, { data: audit }, { data: stages }, { data: customFields }, { data: apiKeys }, { data: webhooks }, { data: orgRow }, { data: assignmentRules }, { data: members }] = await Promise.all([
     supabase.from("profiles").select("full_name, email").eq("id", org.userId).maybeSingle(),
-    supabase.from("audit_events").select("*").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(50),
+    supabase.from("audit_events").select("*").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(200),
     supabase.from("deal_stages").select("name, position, probability_default, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
     supabase.from("custom_fields").select("id, entity, label, field_type").eq("org_id", org.orgId).order("entity").order("label"),
       supabase.from("api_keys").select("id, name, prefix, last_used_at, revoked_at, created_at").eq("org_id", org.orgId).order("created_at", { ascending: false }),
@@ -35,6 +36,9 @@ export default async function SettingsPage({
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <PageHeader title="Settings" sub="Workspace, profile, pipeline and audit trail." />
+      {params.done && (
+        <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>
+      )}
       {params.error && (
         <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>
       )}
@@ -155,11 +159,11 @@ export default async function SettingsPage({
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Audit trail</h2>
         <p className="mt-1 text-xs text-slate-500">Append-only: nobody in the workspace can edit or delete these entries.</p>
-        {(audit ?? []).length === 0 ? (
+        {((audit ?? []).filter((a) => !params.audit_q || `${a.action} ${a.target_type}`.toLowerCase().includes(params.audit_q.toLowerCase()))).length === 0 ? (
           <p className="mt-4 text-sm text-slate-500">No audit entries yet.</p>
         ) : (
           <ul className="mt-4 space-y-2">
-            {(audit ?? []).map((a) => (
+            {(audit ?? []).filter((a) => !params.audit_q || `${a.action} ${a.target_type}`.toLowerCase().includes(params.audit_q.toLowerCase())).slice(0, 50).map((a) => (
               <li key={a.id} className="flex items-center justify-between gap-4 rounded-xl bg-slate-50 px-4 py-2.5 text-sm">
                 <span>
                   <Badge tone="slate">{a.action}</Badge>
@@ -393,6 +397,41 @@ export default async function SettingsPage({
           </div>
         </form>
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">My preferences</h2>
+          <form action={saveUserPrefs} className="mt-4 space-y-3 text-sm">
+            <label className="flex items-center gap-2.5"><input type="checkbox" name="hide_pulse" className="h-4 w-4 rounded" /> Hide cross-app pulse on dashboard</label>
+            <label className="flex items-center gap-2.5"><input type="checkbox" name="hide_checklist" className="h-4 w-4 rounded" /> Hide setup checklist</label>
+            <label className="flex items-center gap-2.5"><input type="checkbox" name="compact_lists" className="h-4 w-4 rounded" /> Compact lists</label>
+            <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Save preferences
+            </SubmitButton>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Data retention</h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+            Archive stale unqualified leads and closed tickets. Archiving hides
+            them from daily work without deleting — export first if you need a copy.
+          </p>
+          <form action={archiveOldRecords} className="mt-4 flex flex-wrap items-end gap-3">
+            <Field label="Older than (days)">
+              <input name="days" type="number" min={30} max={3650} defaultValue={365} className={inputCls} />
+            </Field>
+            <SubmitButton pendingText="Archiving…" className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+              Archive old records
+            </SubmitButton>
+          </form>
+          <form className="mt-5 flex flex-wrap gap-2 border-t border-slate-100 pt-4" action="/dashboard/settings" method="get">
+            <input name="audit_q" defaultValue={params.audit_q ?? ""} placeholder="Filter audit trail (e.g. invoice, lead, delete)…" className={`${inputCls} min-w-52 flex-1`} />
+            <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+              Filter audit
+            </button>
+          </form>
+        </Card>
+      </div>
     </div>
   );
 }
