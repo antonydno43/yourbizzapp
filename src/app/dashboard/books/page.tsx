@@ -10,6 +10,7 @@ import { createRecurringInvoice, toggleRecurringInvoice, createCreditNote } from
 import { SubmitButton } from "@/components/submit-button";
 import Link from "next/link";
 import { addCashBookEntry, addCheque, setExpenseBudget, addRecurringExpense, reconcileBankCsv } from "../batch3-actions";
+import { addInstalment, updateInvoiceCollection } from "../batch4-actions";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
   draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate",
@@ -475,6 +476,72 @@ export default async function BooksPage({
           </div>
         </Card>
       </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Collections queue</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Oldest dues first. Script: greet → reference invoice → ask payment date →
+          record promise-to-pay below. Disputed invoices pause reminders.
+        </p>
+        <ul className="mt-3 divide-y divide-slate-100 text-sm">
+          {inv.filter((i) => ["sent", "overdue"].includes(i.status))
+            .sort((a, b) => a.issue_date.localeCompare(b.issue_date))
+            .slice(0, 8)
+            .map((i) => (
+              <li key={i.id} className="flex flex-wrap justify-between gap-2 py-2.5">
+                <span className="text-slate-700">
+                  {i.number} · {i.customer_name} · issued {i.issue_date}
+                  {(i as { promise_to_pay?: string | null }).promise_to_pay
+                    ? ` · promised ${(i as { promise_to_pay?: string }).promise_to_pay}` : ""}
+                  {(i as { disputed?: boolean }).disputed ? " · ⚠ disputed" : ""}
+                </span>
+                <b>{inr(i.total_paise - i.amount_paid_paise)}</b>
+              </li>
+            ))}
+        </ul>
+        <div className="mt-4 grid gap-4 lg:grid-cols-2">
+          <form action={updateInvoiceCollection} className="grid gap-3 sm:grid-cols-2">
+            <Field label="Invoice">
+              <select name="invoice_id" className={inputCls}>
+                {inv.map((i) => <option key={i.id} value={i.id}>{i.number} · {i.customer_name}</option>)}
+              </select>
+            </Field>
+            <Field label="Document type">
+              <select name="doc_type" className={inputCls} defaultValue="invoice">
+                <option value="invoice">Tax invoice</option>
+                <option value="proforma">Proforma</option>
+                <option value="challan">Delivery challan</option>
+                <option value="debit_note">Debit note</option>
+              </select>
+            </Field>
+            <Field label="Promise to pay"><input name="promise_to_pay" type="date" className={inputCls} /></Field>
+            <Field label="Late fee % / month"><input name="late_fee_percent" type="number" min={0} step="0.5" className={inputCls} /></Field>
+            <Field label="Vehicle no (e-way)"><input name="vehicle_no" className={inputCls} /></Field>
+            <Field label="Transporter"><input name="transporter" className={inputCls} /></Field>
+            <label className="flex items-center gap-2 text-sm text-slate-700">
+              <input type="checkbox" name="disputed" className="h-4 w-4 rounded" /> Disputed (pause reminders)
+            </label>
+            <label className="flex items-center gap-2 text-sm text-slate-700">
+              <input type="checkbox" name="reverse_charge" className="h-4 w-4 rounded" /> Reverse charge
+            </label>
+            <div className="sm:col-span-2">
+              <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Save collection details</button>
+            </div>
+          </form>
+          <form action={addInstalment} className="grid gap-3 sm:grid-cols-2">
+            <Field label="Invoice (instalment plan)">
+              <select name="invoice_id" className={inputCls}>
+                {inv.map((i) => <option key={i.id} value={i.id}>{i.number} · {i.customer_name}</option>)}
+              </select>
+            </Field>
+            <Field label="Instalment amount (₹)"><input name="amount_rupees" type="number" min={1} required className={inputCls} /></Field>
+            <Field label="Due date"><input name="due_date" type="date" required className={inputCls} /></Field>
+            <div className="flex items-end">
+              <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Add instalment</button>
+            </div>
+          </form>
+        </div>
+      </Card>
     </div>
   );
 }

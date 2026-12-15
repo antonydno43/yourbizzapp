@@ -10,6 +10,8 @@ import { fmtDateTime, daysAgo } from "@/lib/utils";
 import { scoreLead } from "@/lib/ai-engine";
 import { updateLead, deleteLead, convertLead, addNote, sendWhatsAppMessage, sendRecordEmail } from "../../actions";
 import { logCallOutcome, saveMeetingNotes } from "../../batch3-actions";
+import { completeness, emailTypoSuggestion, isIndianMobile, looksJunkLead } from "@/lib/quality";
+import { toggleLeadVip, toggleDoNotContact } from "../../batch4-actions";
 
 export default async function LeadDetailPage({
   params,
@@ -243,6 +245,44 @@ export default async function LeadDetailPage({
             <b>Smart follow-up:</b> no activity for {days} days.
             {lead.phone ? " A short WhatsApp check-in usually works best — use the WhatsApp box on this page." : lead.email ? " Send a short email check-in from this page." : " Add a phone or email to follow up."}
           </div>
+        );
+      })()}
+      {(() => {
+        const pct = completeness([lead.first_name, lead.last_name, lead.email,
+          lead.phone, lead.company, (lead as { city?: string }).city]);
+        const typo = lead.email ? emailTypoSuggestion(lead.email) : null;
+        const junk = looksJunkLead(lead.first_name, lead.email);
+        const badPhone = lead.phone && !isIndianMobile(lead.phone);
+        return (
+          <Card className="p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-semibold text-slate-900">
+                Record quality: {pct}% complete
+                {(lead as { is_vip?: boolean }).is_vip ? " · ⭐ VIP" : ""}
+                {(lead as { do_not_contact?: boolean }).do_not_contact ? " · 🚫 Do not contact" : ""}
+              </h2>
+              <div className="flex gap-2">
+                <form action={toggleLeadVip.bind(null, lead.id, !(lead as { is_vip?: boolean }).is_vip)}>
+                  <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-amber-50">
+                    {(lead as { is_vip?: boolean }).is_vip ? "Remove VIP" : "Mark VIP ⭐"}
+                  </button>
+                </form>
+                <form action={toggleDoNotContact.bind(null, lead.id, !(lead as { do_not_contact?: boolean }).do_not_contact)}>
+                  <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-red-50">
+                    {(lead as { do_not_contact?: boolean }).do_not_contact ? "Allow contact" : "Do not contact"}
+                  </button>
+                </form>
+              </div>
+            </div>
+            <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100">
+              <div className="h-full rounded-full bg-emerald-500" style={{ width: `${pct}%` }} />
+            </div>
+            <div className="mt-2 space-y-1 text-sm">
+              {typo && <p className="text-amber-700">Email looks mistyped — did you mean <b>{typo}</b>?</p>}
+              {junk && <p className="font-semibold text-red-600">Possible junk lead (test name or disposable email).</p>}
+              {badPhone && <p className="text-amber-700">Phone is not a valid Indian mobile format.</p>}
+            </div>
+          </Card>
         );
       })()}
       <div className="grid gap-6 lg:grid-cols-2">

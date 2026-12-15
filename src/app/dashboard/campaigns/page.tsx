@@ -4,6 +4,8 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDate, inrShort } from "@/lib/utils";
 import { createCampaign } from "../actions";
+import { createEmailTemplate, scheduleMessage, addSegment, addSocialDraft } from "../batch4-actions";
+import { subjectScore, spamWordsIn } from "@/lib/quality";
 
 export default async function CampaignsPage() {
   const org = await getOrgContext();
@@ -93,6 +95,69 @@ export default async function CampaignsPage() {
           and source ROI on Analytics shows what worked.
         </p>
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Email templates &amp; subject scorer</h2>
+          {(campaigns ?? []).slice(0, 3).map((c) => {
+            const scored = subjectScore(c.subject ?? "");
+            const spam = spamWordsIn(`${c.subject ?? ""} ${c.body ?? ""}`);
+            return (
+              <p key={c.id} className="mt-2 text-sm text-slate-600">
+                “{c.subject}” — subject score <b>{scored.score}/100</b>
+                {scored.tips[0] ? ` · ${scored.tips[0]}` : ""}
+                {spam.length > 0 ? <span className="font-semibold text-red-600"> · spam words: {spam.join(", ")}</span> : ""}
+              </p>
+            );
+          })}
+          <form action={createEmailTemplate} className="mt-4 grid gap-3">
+            <Field label="Template name"><input name="name" required placeholder="Festive offer" className={inputCls} /></Field>
+            <Field label="Subject"><input name="subject" placeholder="20% off ends Sunday?" className={inputCls} /></Field>
+            <Field label="Body"><textarea name="body" rows={3} className={inputCls} /></Field>
+            <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save template</button>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Segments, scheduling &amp; social queue</h2>
+          <form action={addSegment} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Segment name"><input name="name" required placeholder="Chennai customers" className={inputCls} /></Field>
+            <Field label="Lifecycle">
+              <select name="lifecycle" className={inputCls} defaultValue="customer">
+                {["lead", "mql", "sql", "customer", "churned"].map((x) => <option key={x} value={x}>{x}</option>)}
+              </select>
+            </Field>
+            <Field label="City"><input name="city" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Save segment</button>
+            </div>
+          </form>
+          <form action={scheduleMessage} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Channel">
+              <select name="channel" className={inputCls} defaultValue="email">
+                <option value="email">Email</option><option value="whatsapp">WhatsApp</option><option value="sms">SMS</option>
+              </select>
+            </Field>
+            <Field label="Send at"><input name="send_at" type="datetime-local" className={inputCls} /></Field>
+            <Field label="Recipient"><input name="recipient" required className={inputCls} /></Field>
+            <Field label="Message"><input name="body" required className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Schedule message</button>
+            </div>
+          </form>
+          <form action={addSocialDraft} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Platform">
+              <select name="platform" className={inputCls} defaultValue="instagram">
+                {["instagram", "facebook", "linkedin", "x", "youtube"].map((x) => <option key={x} value={x}>{x}</option>)}
+              </select>
+            </Field>
+            <Field label="Schedule for"><input name="scheduled_for" type="datetime-local" className={inputCls} /></Field>
+            <Field label="Post"><input name="body" required placeholder="Diwali offer is live…" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Queue post</button>
+            </div>
+          </form>
+        </Card>
+      </div>
     </div>
   );
 }
