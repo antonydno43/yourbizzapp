@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { logAudit } from "@/lib/audit";
 import { findInviteByToken } from "@/lib/invite-token";
+import { ensureProfile } from "@/lib/profile";
 
 /**
  * Accept a team invite. Verified server-side with the service client:
@@ -53,6 +54,10 @@ export async function acceptInvite(token: string) {
       `This invite is for ${invite.email}, but you're signed in as ${user.email}. Sign out and sign in with the invited email address.`
     );
   }
+
+  // Self-heal the profile row (pre-migration accounts have none, and
+  // membership references profiles) before inserting membership.
+  await ensureProfile(svc, user);
 
   // Already a member (e.g. invited twice)? Just switch in.
   const { data: existing } = await svc

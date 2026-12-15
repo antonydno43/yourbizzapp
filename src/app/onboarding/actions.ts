@@ -2,6 +2,7 @@
 
 import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
+import { ensureProfile } from "@/lib/profile";
 
 const DEFAULT_STAGES = [
   { name: "Qualification", position: 0, probability_default: 10 },
@@ -30,6 +31,9 @@ function friendlyError(raw: string): string {
   if (lower.includes("supabasekey is required") || lower.includes("secret_key")) {
     return "SUPABASE_SECRET_KEY is missing in the Vercel environment variables. Add it (Project → Settings → Environment Variables), redeploy, and try again.";
   }
+  if (lower.includes("foreign key")) {
+    return "Your account profile is incomplete — sign out, sign back in, and try again. If it persists, re-run the latest migration in the Supabase SQL editor.";
+  }
   if (lower.includes("jwt") || lower.includes("not authenticated")) {
     return "Your session expired — please sign in again.";
   }
@@ -51,6 +55,11 @@ export async function createWorkspace(formData: FormData) {
     data: { user },
   } = await supabase.auth.getUser();
   if (!user) redirect("/login");
+
+  // 0) Self-heal the profile row. Accounts created before the core
+  // migration was applied have none, and membership references it —
+  // without this, workspace creation fails on a foreign key.
+  await ensureProfile(supabase, user);
 
   // 1) Create the workspace. Preferred path is the atomic RPC; if the RPC
   // is unavailable (e.g. an older migration set), fall back to two plain
