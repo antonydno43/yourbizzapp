@@ -2,7 +2,8 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge } from "@/components/ui";
+import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
+import { createAppointment } from "../batch5-actions";
 
 /** Month calendar of tasks due + activities, from existing records. */
 export default async function CalendarPage({
@@ -103,6 +104,24 @@ export default async function CalendarPage({
         </div>
         <p className="mt-4 text-xs text-slate-500">
           Tip: connect Google Calendar from your Google account settings to see these alongside personal events — tasks stay the single source here.
+        </p>
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Book appointment</h2>
+        <form action={createAppointment} className="mt-4 grid gap-3 sm:grid-cols-2">
+          <Field label="Customer"><input name="customer_name" required className={inputCls} /></Field>
+          <Field label="Phone"><input name="phone" className={inputCls} /></Field>
+          <Field label="Service"><input name="service" placeholder="Haircut / Consultation / Demo" className={inputCls} /></Field>
+          <Field label="When"><input name="starts_at" type="datetime-local" required className={inputCls} /></Field>
+          <div className="sm:col-span-2">
+            <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Book appointment
+            </button>
+          </div>
+        </form>
+        <p className="mt-2 text-xs text-slate-400">
+          Reminders go out via WhatsApp/email when those keys are configured.
         </p>
       </Card>
     </div>
