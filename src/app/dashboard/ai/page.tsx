@@ -16,11 +16,14 @@ export default async function AIPage() {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
-  const [{ data: leads }, { data: deals }, { data: stages }, { data: activities }] = await Promise.all([
+  const [{ data: leads }, { data: deals }, { data: stages }, { data: activities }, { data: invoices }, { data: accounts }, { data: openCases }] = await Promise.all([
     supabase.from("leads").select("*").eq("org_id", org.orgId).neq("status", "converted").order("created_at", { ascending: false }).limit(200),
     supabase.from("deals").select("*").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(200),
     supabase.from("deal_stages").select("name, probability_default, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
     supabase.from("activities").select("related_type, related_id, created_at").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(1000),
+      supabase.from("invoices").select("id, number, customer_name, status, total_paise, due_date").eq("org_id", org.orgId).in("status", ["sent", "partially_paid", "overdue"]).limit(500),
+    supabase.from("accounts").select("id, name, created_at").eq("org_id", org.orgId).limit(200),
+    supabase.from("cases").select("id, subject, status, priority, sla_due_at").eq("org_id", org.orgId).neq("status", "closed").limit(100),
   ]);
 
   const lastActivityFor = (type: string, id: string) => {
@@ -66,6 +69,29 @@ export default async function AIPage() {
     };
   });
   const atRisk = scoredDeals.filter((d) => d.win.probability < 30 || (lastActivityFor("deal", d.id) ?? 99) > 21);
+
+  // Phase 3: cash-flow forecast — receivables by due window + weighted pipeline.
+  const now = Date.now();
+  const bucket = (days: number) =>
+    (invoices ?? [])
+      .filter((i) => i.due_date && new Date(i.due_date).getTime() <= now + days * 86400000)
+      .reduce((sum, i) => sum + i.total_paise, 0);
+  const cashflow = [
+    { label: "Overdue now", amount: (invoices ?? []).filter((i) => i.due_date && new Date(i.due_date).getTime() < now).reduce((s2, i) => s2 + i.total_paise, 0) },
+    { label: "Due in 7 days", amount: bucket(7) },
+    { label: "Due in 30 days", amount: bucket(30) },
+    { label: "Weighted pipeline", amount: forecastPipeline(openDeals).weighted },
+  ];
+  const hotUntouched = scoredLeads.filter(
+    (l) => l.live.score >= 60 && (lastActivityFor("lead", l.id) ?? 99) >= 3
+  );
+  const churnRisk = (accounts ?? []).filter((a) => {
+    const last = lastActivityFor("account", a.id);
+    return (last ?? 999) > 60 && (daysAgo(a.created_at) ?? 0) > 60;
+  });
+  const slaRisk = (openCases ?? []).filter(
+    (c) => c.sla_due_at && new Date(c.sla_due_at).getTime() < now + 24 * 3600000
+  );
   const forecast = forecastPipeline(openDeals);
 
   // Duplicate detection: same email/phone, or very similar names.
@@ -175,6 +201,53 @@ export default async function AIPage() {
           </ul>
         )}
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Cash-flow forecast</h2>
+          <p className="mt-1 text-xs text-slate-500">Receivables by due window, plus probability-weighted pipeline.</p>
+          <ul className="mt-4 space-y-2.5">
+            {cashflow.map((c) => (
+              <li key={c.label} className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-3 text-sm">
+                <span className="font-medium text-slate-700">{c.label}</span>
+                <span className="font-bold text-slate-900">{inrShort(c.amount)}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-3 text-xs text-slate-500">
+            Tip: send payment links from Books for overdue invoices — paid links mark themselves paid.
+          </p>
+        </Card>
+
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Needs attention now</h2>
+          <ul className="mt-4 space-y-2.5 text-sm">
+            <li className="rounded-xl bg-red-50 px-4 py-3">
+              <b>{hotUntouched.length} hot leads untouched</b> for 3+ days
+              {hotUntouched.length > 0 && (
+                <span className="block text-xs text-slate-600">
+                  Start with {hotUntouched[0].first_name} {hotUntouched[0].last_name} (score {hotUntouched[0].live.score}).
+                </span>
+              )}
+            </li>
+            <li className="rounded-xl bg-amber-50 px-4 py-3">
+              <b>{churnRisk.length} accounts quiet</b> for 60+ days — churn risk.
+              {churnRisk.length > 0 && (
+                <span className="block text-xs text-slate-600">Quietest: {churnRisk[0].name}.</span>
+              )}
+            </li>
+            <li className="rounded-xl bg-indigo-50 px-4 py-3">
+              <b>{slaRisk.length} tickets</b> breach SLA within 24 hours.
+              {slaRisk.length > 0 && (
+                <span className="block text-xs text-slate-600">First: {slaRisk[0].subject}.</span>
+              )}
+            </li>
+            <li className="rounded-xl bg-slate-50 px-4 py-3">
+              <b>{atRisk.length} deals at risk</b> — low win probability or 21+ days silent.
+            </li>
+          </ul>
+        </Card>
+      </div>
 
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">How the engine works</h2>
