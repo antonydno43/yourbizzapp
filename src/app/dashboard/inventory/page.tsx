@@ -9,6 +9,7 @@ import { SubmitButton } from "@/components/submit-button";
 import { createLowStockPO } from "../batch-actions";
 import { adjustStockWithReason, createSupplier, emailSupplierPO, invoiceSalesOrder } from "../batch2-actions";
 import { updateProductMeta, createBundle } from "../batch3-actions";
+import { addSerialUnit, addStockTransfer } from "../batch4-actions";
 
 export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string }> }) {
   const params = await searchParams;
@@ -360,6 +361,72 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
           <p className="mt-2 text-xs text-slate-400">
             Print this page for a physical count, then record variances via Stock adjustment above.
             Delivery challans: print any sales order from Quotes; GRN: receiving a PO updates stock with history.
+          </p>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Serial numbers &amp; warranty</h2>
+          <form action={addSerialUnit} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Item">
+              <select name="product_id" className={inputCls}>
+                {allProducts.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Serial no"><input name="serial_no" required className={inputCls} /></Field>
+            <Field label="Warranty until"><input name="warranty_until" type="date" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+                Add unit
+              </SubmitButton>
+            </div>
+          </form>
+          <h3 className="mt-5 font-semibold text-slate-900">ABC analysis</h3>
+          {(() => {
+            const sorted = [...allProducts].sort(
+              (a, b) => b.stock_quantity * b.price_paise - a.stock_quantity * a.price_paise);
+            const total = sorted.reduce((sum, p) => sum + p.stock_quantity * p.price_paise, 0) || 1;
+            let cumulative = 0;
+            return (
+              <ul className="mt-2 space-y-1 text-sm text-slate-600">
+                {sorted.slice(0, 8).map((p) => {
+                  cumulative += p.stock_quantity * p.price_paise;
+                  const share = cumulative / total;
+                  const cls = share <= 0.7 ? "A" : share <= 0.9 ? "B" : "C";
+                  return (
+                    <li key={p.id} className="flex justify-between">
+                      <span>{p.name}</span>
+                      <b className={cls === "A" ? "text-emerald-600" : cls === "B" ? "text-amber-600" : "text-slate-400"}>
+                        Class {cls}
+                      </b>
+                    </li>
+                  );
+                })}
+              </ul>
+            );
+          })()}
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Stock transfer</h2>
+          <form action={addStockTransfer} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Item">
+              <select name="product_id" className={inputCls}>
+                {allProducts.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Qty"><input name="qty" type="number" min={1} defaultValue={1} className={inputCls} /></Field>
+            <Field label="From"><input name="from_location" placeholder="Main godown" className={inputCls} /></Field>
+            <Field label="To"><input name="to_location" placeholder="Branch store" className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Recording…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Record transfer
+              </SubmitButton>
+            </div>
+          </form>
+          <p className="mt-3 text-xs text-slate-400">
+            Barcode labels: print this page — SKU/barcode shown per item above.
+            Damaged stock: use Stock adjustment with reason “damaged”.
           </p>
         </Card>
       </div>

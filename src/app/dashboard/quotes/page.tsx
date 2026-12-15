@@ -6,6 +6,7 @@ import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/com
 import { createQuoteAcceptLink } from "../batch-actions";
 import { createSalesOrder } from "../batch2-actions";
 import { reviseQuote, requestDiscountApproval } from "../batch3-actions";
+import { updateOrderDelivery } from "../batch4-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { fmtDate } from "@/lib/utils";
 
@@ -20,6 +21,10 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
     .eq("org_id", org.orgId)
     .order("created_at", { ascending: false })
     .limit(100);
+  const { data: salesOrders } = await supabase.from("sales_orders")
+    .select("*").eq("org_id", org.orgId)
+    .order("created_at", { ascending: false }).limit(50)
+    .then((r) => r, () => ({ data: null }));
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -129,6 +134,41 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
           </div>
         </Card>
       )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Order delivery tracking</h2>
+        <form action={updateOrderDelivery} className="mt-4 grid gap-3 sm:grid-cols-2">
+          <Field label="Sales order">
+            <select name="order_id" className={inputCls}>
+              {(salesOrders ?? []).map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.customer_name ?? "Order"} · {o.status}
+                  {(o as { delivery_status?: string }).delivery_status
+                    ? ` · ${(o as { delivery_status?: string }).delivery_status}` : ""}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Delivery status">
+            <select name="delivery_status" className={inputCls} defaultValue="packed">
+              {["pending", "packed", "shipped", "delivered", "returned"].map((x) => (
+                <option key={x} value={x}>{x}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Courier"><input name="courier" placeholder="Delhivery / Shiprocket / DTDC" className={inputCls} /></Field>
+          <Field label="Tracking no"><input name="tracking_no" className={inputCls} /></Field>
+          <div className="sm:col-span-2">
+            <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+              Update delivery
+            </button>
+          </div>
+        </form>
+        <p className="mt-3 text-xs text-slate-400">
+          Returns/RMA: set status “returned”, then issue a credit note in Books.
+          Packing slip: print the sales order page.
+        </p>
+      </Card>
     </div>
   );
 }
