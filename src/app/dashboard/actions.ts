@@ -510,7 +510,39 @@ export async function createCase(formData: FormData) {
 export async function updateCaseStatus(id: string, status: string) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("cases").update({ status }).eq("id", id).eq("org_id", org.orgId);
+  const { data: ticket } = await supabase.from("cases")
+    .select("subject, contact_id, first_response_at")
+    .eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  await supabase.from("cases").update({
+    status,
+    ...(!ticket?.first_response_at
+      ? { first_response_at: new Date().toISOString() } : {}),
+  }).eq("id", id).eq("org_id", org.orgId)
+    .then(() => undefined, () =>
+      supabase.from("cases").update({ status })
+        .eq("id", id).eq("org_id", org.orgId).then(() => undefined, () => undefined));
+  // WhatsApp status update to the customer (opt-in respected).
+  if (ticket?.contact_id && ["resolved", "closed", "in_progress"].includes(status)) {
+    try {
+      const { data: contact } = await supabase.from("contacts")
+        .select("phone, whatsapp_opt_in").eq("id", ticket.contact_id)
+        .eq("org_id", org.orgId).maybeSingle();
+      if (contact?.phone && contact.whatsapp_opt_in !== false) {
+        const { sendWhatsApp, normalizePhone } = await import("@/lib/whatsapp");
+        const to = normalizePhone(contact.phone);
+        if (to.length >= 10) {
+          const body = `Update from ${org.orgName}: your ticket "${ticket.subject}" is now ${status.replace("_", " ")}.`;
+          const res = await sendWhatsApp({ to, body });
+          await supabase.from("whatsapp_messages").insert({
+            org_id: org.orgId, direction: "outbound", to_phone: to, body,
+            status: res.ok ? "sent" : "queued",
+            provider_message_id: res.providerId ?? null,
+            related_type: "case", related_id: id,
+          }).then(() => undefined, () => undefined);
+        }
+      }
+    } catch { /* status update already saved */ }
+  }
   revalidatePath("/dashboard/cases");
 }
 

@@ -27,7 +27,7 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -408,6 +408,30 @@ export async function GET(request: Request) {
         }
       }
     } catch { /* scan is best-effort */ }
+  }
+
+  /* 8) Quote expiry reminders (2 days before valid_until) */
+  if (isEmailConfigured()) {
+    try {
+      const in2Days = new Date(now.getTime() + 2 * 86400000).toISOString().slice(0, 10);
+      const { data: expiring } = await svc.from("quotes")
+        .select("id, org_id, customer_name, customer_email, total_paise, valid_until")
+        .eq("status", "sent").eq("valid_until", in2Days)
+        .not("customer_email", "is", null).limit(50);
+      for (const quote of expiring ?? []) {
+        const { data: orgRow } = await svc.from("organizations")
+          .select("name").eq("id", quote.org_id).maybeSingle();
+        const subject = `Your quote from ${orgRow?.name ?? "YourBizz"} expires in 2 days`;
+        const body = `
+          <p>Hello ${escapeHtml(quote.customer_name ?? "there")},</p>
+          <p>Your quote of <b>${inr(quote.total_paise ?? 0)}</b> is valid until
+          <b>${escapeHtml(quote.valid_until)}</b>. Accept it before then to lock this price.</p>`;
+        const res = await sendEmail({
+          to: quote.customer_email, subject, html: emailShell(subject, body),
+        });
+        if (res.ok) summary.quoteReminders++;
+      }
+    } catch { /* quote columns need migration 8 */ }
   }
 
   return NextResponse.json({ ok: true, ...summary });

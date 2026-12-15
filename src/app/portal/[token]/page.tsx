@@ -69,12 +69,28 @@ async function acceptPortalQuote(token: string, quoteId: string) {
   redirect(`/portal/${token}?quote=1`);
 }
 
+async function requestCallback(token: string, formData: FormData) {
+  "use server";
+  const ctx = await portalRow(token).catch(() => null);
+  if (!ctx) redirect(`/portal/${token}`);
+  const when = String(formData.get("when") ?? "").trim().slice(0, 60);
+  const phone = String(formData.get("phone") ?? "").trim().slice(0, 20);
+  await ctx.svc.from("tasks").insert({
+    org_id: ctx.row.org_id,
+    title: `Callback requested by ${ctx.row.email}`,
+    description: `Preferred time: ${when || "any"}${phone ? ` · Phone: ${phone}` : ""}`,
+    priority: "high", status: "open",
+    due_at: new Date(Date.now() + 86400000).toISOString(),
+  }).then(() => undefined, () => undefined);
+  redirect(`/portal/${token}?callback=1`);
+}
+
 export default async function PortalPage({
   params,
   searchParams,
 }: {
   params: Promise<{ token: string }>;
-  searchParams: Promise<{ ticket?: string; quote?: string }>;
+  searchParams: Promise<{ ticket?: string; quote?: string; callback?: string }>;
 }) {
   const { token } = await params;
   const query = await searchParams;
@@ -110,6 +126,12 @@ export default async function PortalPage({
           .eq("org_id", row.org_id)
           .order("created_at", { ascending: false }).limit(20),
       ]);
+      const { data: paymentHistory } = await svc.from("invoices")
+        .select("number, total_paise, amount_paid_paise, paid_at, status")
+        .eq("org_id", row.org_id).ilike("customer_email", row.email)
+        .gt("amount_paid_paise", 0)
+        .order("paid_at", { ascending: false }).limit(20)
+        .then((r) => r, () => ({ data: null }));
       const { data: portalQuotes } = await svc.from("quotes")
         .select("id, status, total_paise, valid_until")
         .eq("org_id", row.org_id).ilike("customer_email", row.email)
@@ -158,9 +180,13 @@ export default async function PortalPage({
             </ul>
           )}
 
-          {(query.ticket || query.quote) && (
+          {(query.ticket || query.quote || query.callback) && (
             <p className="mt-6 rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
-              {query.ticket ? "Ticket raised — the team will respond soon." : "Quote accepted — your invoice is below."}
+              {query.ticket
+                ? "Ticket raised — the team will respond soon."
+                : query.callback
+                  ? "Callback requested — the team will call you."
+                  : "Quote accepted — your invoice is below."}
             </p>
           )}
           {(portalQuotes ?? []).length > 0 && (
@@ -201,6 +227,41 @@ export default async function PortalPage({
               ))}
             </ul>
           )}
+          {(paymentHistory ?? []).length > 0 && (
+            <>
+              <h2 className="mt-8 font-bold text-slate-900">Payment history</h2>
+              <ul className="mt-3 space-y-2">
+                {(paymentHistory ?? []).map((pay) => (
+                  <li key={pay.number} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
+                    <span><b>{pay.number}</b>{" "}
+                      <span className="text-xs text-slate-500">
+                        {pay.paid_at ? `paid ${fmtDate(pay.paid_at)}` : pay.status}
+                      </span>
+                    </span>
+                    <b className="text-emerald-600">{inr(pay.amount_paid_paise)}</b>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs text-slate-400">
+                Tip: use your browser&apos;s Print → Save as PDF on any invoice for a PDF copy.
+              </p>
+            </>
+          )}
+
+          <form action={requestCallback.bind(null, token)}
+            className="mt-6 space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="font-bold text-slate-900">Book a callback</h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input name="when" placeholder="Preferred time, e.g. Tomorrow 11 AM"
+                className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500" />
+              <input name="phone" placeholder="Your phone / WhatsApp"
+                className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500" />
+            </div>
+            <button className="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+              Request callback
+            </button>
+          </form>
+
           <form action={raiseTicket.bind(null, token)}
             className="mt-6 space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <h3 className="font-bold text-slate-900">Raise a support ticket</h3>

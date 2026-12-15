@@ -13,14 +13,24 @@ import { PrintButton } from "./print-button";
  * Printable GST tax invoice. "Download PDF" uses the browser's
  * print-to-PDF with a print stylesheet that shows only the invoice.
  */
+const LABELS: Record<string, Record<string, string>> = {
+  en: { taxInvoice: "Tax Invoice", billedTo: "Billed to", description: "Description", qty: "Qty", rate: "Rate", amount: "Amount", subtotal: "Subtotal", total: "Total", paid: "Paid", issued: "Issued", due: "Due" },
+  hi: { taxInvoice: "कर चालान", billedTo: "बिल किसे", description: "विवरण", qty: "मात्रा", rate: "दर", amount: "राशि", subtotal: "उप-योग", total: "कुल", paid: "भुगतान किया", issued: "जारी", due: "देय" },
+  ta: { taxInvoice: "வரி விலைப்பட்டியல்", billedTo: "பில் செய்யப்பட்டவர்", description: "விவரம்", qty: "அளவு", rate: "விலை", amount: "தொகை", subtotal: "துணை மொத்தம்", total: "மொத்தம்", paid: "செலுத்தப்பட்டது", issued: "வழங்கப்பட்டது", due: "செலுத்த வேண்டியது" },
+};
+
 export default async function InvoicePage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ lang?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
+  const { lang } = await searchParams;
+  const L = LABELS[lang ?? "en"] ?? LABELS.en;
   const supabase = await createClient();
   const [{ data: invoice }, { data: orgRow }, { data: payments }] = await Promise.all([
     supabase
@@ -53,6 +63,11 @@ export default async function InvoicePage({
         </Link>
         <div className="flex items-center gap-2">
           <Badge tone={invoice.status === "paid" ? "green" : "indigo"}>{invoice.status}</Badge>
+          <span className="flex gap-1 text-xs font-semibold">
+            <Link href={`/dashboard/books/${invoice.id}`} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 hover:bg-slate-50">EN</Link>
+            <Link href={`/dashboard/books/${invoice.id}?lang=hi`} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 hover:bg-slate-50">हिंदी</Link>
+            <Link href={`/dashboard/books/${invoice.id}?lang=ta`} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 hover:bg-slate-50">தமிழ்</Link>
+          </span>
           <PrintButton />
         </div>
       </div>
@@ -72,20 +87,27 @@ export default async function InvoicePage({
             )}
           </div>
           <div className="text-right">
-            <p className="text-lg font-bold uppercase tracking-wide text-slate-900">Tax Invoice</p>
+            <p className="text-lg font-bold uppercase tracking-wide text-slate-900">{L.taxInvoice}</p>
             <p className="mt-1 text-sm text-slate-600">{invoice.number}</p>
-            <p className="text-sm text-slate-500">Issued {fmtDate(invoice.issue_date)}</p>
+            <p className="text-sm text-slate-500">{L.issued} {fmtDate(invoice.issue_date)}</p>
             {invoice.due_date && (
-              <p className="text-sm text-slate-500">Due {fmtDate(invoice.due_date)}</p>
+              <p className="text-sm text-slate-500">{L.due} {fmtDate(invoice.due_date)}</p>
             )}
           </div>
         </div>
 
         <div className="py-6">
-          <p className="text-xs font-bold uppercase tracking-widest text-slate-400">Billed to</p>
+          <p className="text-xs font-bold uppercase tracking-widest text-slate-400">{L.billedTo}</p>
           <p className="mt-1 font-semibold text-slate-900">{invoice.customer_name}</p>
           {invoice.customer_email && (
             <p className="text-sm text-slate-500">{invoice.customer_email}</p>
+          )}
+          {(invoice as { customer_gstin?: string | null }).customer_gstin && (
+            <p className="text-sm text-slate-500">
+              GSTIN: {(invoice as { customer_gstin?: string }).customer_gstin}
+              {(invoice as { customer_state?: string | null }).customer_state
+                ? ` · ${(invoice as { customer_state?: string }).customer_state}` : ""}
+            </p>
           )}
         </div>
 
@@ -93,10 +115,10 @@ export default async function InvoicePage({
           <table className="w-full min-w-[480px] text-left text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500">
-                <th className="py-3 pr-4">Description</th>
-                <th className="py-3 pr-4">Qty</th>
-                <th className="py-3 pr-4 text-right">Rate</th>
-                <th className="py-3 text-right">Amount</th>
+                <th className="py-3 pr-4">{L.description}</th>
+                <th className="py-3 pr-4">{L.qty}</th>
+                <th className="py-3 pr-4 text-right">{L.rate}</th>
+                <th className="py-3 text-right">{L.amount}</th>
               </tr>
             </thead>
             <tbody>
@@ -116,7 +138,7 @@ export default async function InvoicePage({
 
         <div className="ml-auto mt-6 w-full max-w-xs space-y-2 text-sm">
           <p className="flex justify-between text-slate-600">
-            <span>Subtotal</span><span>{inr(invoice.subtotal_paise)}</span>
+            <span>{L.subtotal}</span><span>{inr(invoice.subtotal_paise)}</span>
           </p>
           <p className="flex justify-between text-slate-600">
             <span>CGST ({invoice.tax_percent / 2}%)</span><span>{inr(cgst)}</span>
@@ -125,11 +147,11 @@ export default async function InvoicePage({
             <span>SGST ({invoice.tax_percent / 2}%)</span><span>{inr(sgst)}</span>
           </p>
           <p className="flex justify-between border-t border-slate-200 pt-2 text-base font-extrabold text-slate-900">
-            <span>Total</span><span>{inr(invoice.total_paise)}</span>
+            <span>{L.total}</span><span>{inr(invoice.total_paise)}</span>
           </p>
           {invoice.amount_paid_paise > 0 && (
             <p className="flex justify-between text-emerald-700">
-              <span>Paid</span><span>{inr(invoice.amount_paid_paise)}</span>
+              <span>{L.paid}</span><span>{inr(invoice.amount_paid_paise)}</span>
             </p>
           )}
         </div>
