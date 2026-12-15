@@ -4,6 +4,7 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { ratingUrl } from "@/lib/rating";
 import { autoAssignTickets, mergeTickets } from "../batch2-actions";
+import { tagTicket } from "../batch3-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { createCannedReply, deleteCannedReply } from "../phase-actions";
 import { fmtDateTime } from "@/lib/utils";
@@ -182,6 +183,83 @@ export default async function CasesPage() {
               Merge tickets
             </SubmitButton>
           </form>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Ticket tags</h2>
+          <form action={tagTicket} className="mt-4 grid gap-3">
+            <Field label="Ticket">
+              <select name="case_id" className={inputCls}>
+                {(cases ?? []).map((c) => <option key={c.id} value={c.id}>{c.subject}</option>)}
+              </select>
+            </Field>
+            <Field label="Tags (comma-separated)"><input name="tags" placeholder="billing, urgent, vip" className={inputCls} /></Field>
+            <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+              Save tags
+            </SubmitButton>
+          </form>
+          {(() => {
+            const tagCount = new Map<string, number>();
+            for (const c of cases ?? []) {
+              const tags = (c as { tags?: string | null }).tags;
+              if (!tags) continue;
+              for (const t of tags.split(",").map((x) => x.trim()).filter(Boolean)) {
+                tagCount.set(t, (tagCount.get(t) ?? 0) + 1);
+              }
+            }
+            return tagCount.size ? (
+              <p className="mt-3 flex flex-wrap gap-1.5">
+                {[...tagCount.entries()].map(([tag, count]) => (
+                  <span key={tag} className="rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700">
+                    {tag} · {count}
+                  </span>
+                ))}
+              </p>
+            ) : null;
+          })()}
+          <a href="/api/export?entity=cases"
+            className="mt-4 inline-block rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+            Export tickets + CSAT (CSV)
+          </a>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Agent leaderboard</h2>
+          {(() => {
+            const byAgent = new Map<string, { resolved: number; csat: number[] }>();
+            for (const c of cases ?? []) {
+              const agent = (c as { owner_id?: string | null }).owner_id ?? "unassigned";
+              const cur = byAgent.get(agent) ?? { resolved: 0, csat: [] };
+              if (["resolved", "closed"].includes(c.status)) cur.resolved++;
+              const score = (c as { satisfaction_score?: number | null }).satisfaction_score;
+              if (score) cur.csat.push(score);
+              byAgent.set(agent, cur);
+            }
+            return (
+              <ul className="mt-3 divide-y divide-slate-100 text-sm">
+                {[...byAgent.entries()]
+                  .sort((a, b) => b[1].resolved - a[1].resolved)
+                  .map(([agent, v]) => (
+                    <li key={agent} className="flex justify-between py-2.5">
+                      <span className="truncate text-slate-600">
+                        {agent === "unassigned" ? "Unassigned" : `Agent ${agent.slice(0, 8)}…`}
+                      </span>
+                      <span className="text-slate-700">
+                        {v.resolved} resolved
+                        {v.csat.length > 0 && (
+                          <> · ★ {(v.csat.reduce((a, b) => a + b, 0) / v.csat.length).toFixed(1)}</>
+                        )}
+                      </span>
+                    </li>
+                  ))}
+              </ul>
+            );
+          })()}
+          <p className="mt-3 text-xs text-slate-400">
+            Repeat-issue detection: tickets from the same customer with similar subjects
+            surface via tags + merge. Support hours &amp; escalation live in Settings.
+          </p>
         </Card>
       </div>
     </div>

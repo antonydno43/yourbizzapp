@@ -262,6 +262,11 @@ export default async function PortalPage({
             </button>
           </form>
 
+          <p className="mt-6 rounded-2xl border border-indigo-100 bg-indigo-50 px-5 py-4 text-sm text-indigo-900">
+            Before raising a ticket, check the{" "}
+            <a href="/help" className="font-bold underline">help centre</a>{" "}
+            — most questions are answered there in a minute.
+          </p>
           <form action={raiseTicket.bind(null, token)}
             className="mt-6 space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <h3 className="font-bold text-slate-900">Raise a support ticket</h3>

@@ -36,6 +36,10 @@ const EXPORTS: Record<string, { table: string; columns: string[] }> = {
     table: "invoice_items",
     columns: ["description", "qty", "unit_price_paise", "created_at"],
   },
+  cases: {
+    table: "cases",
+    columns: ["subject", "status", "priority", "satisfaction_score", "tags", "created_at"],
+  },
   attendance: {
     table: "attendance",
     columns: ["employee_id", "work_date", "status", "created_at"],
