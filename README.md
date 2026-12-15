@@ -197,3 +197,17 @@ playbook, Sunday-safe reminders, duplicate scan; portal payment history
 invoice; export-everything JSON, status history, session/IP settings;
 usage warnings, trial coupons, referral ledger, onboarding drip, public
 roadmap (`/roadmap`). Migration: `20261215200000_batches_e_n.sql`.
+
+## Groups 1–10 (100 upgrades, migration `20261215210000_groups_1_10.sql`)
+
+CRM intelligence (next-best-action, velocity/slip/forecast-by-rep, reactivation,
+win/loss, engagement, best-time), sales execution (quote versioning, discount
+approval, call outcomes, meeting notes, UTM), finance (cash book, cheques,
+expense budgets, recurring expenses, bank CSV reconciliation), inventory
+(batch/expiry/location, bundles, dead-stock/expiry alerts, audit sheet), desk
+(tags, agent leaderboard, CSAT export), marketing (landing/lead-magnet,
+festive calendar, review requests, sequence performance), people
+(announcements, holidays, assets, expense claims), projects (deliverable
+checklist, risks/retainer, profitability), platform (API scopes, webhook
+delivery log, platform controls), company (NPS, investor metrics, exit
+survey, /partners, /academy).
