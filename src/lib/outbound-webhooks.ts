@@ -28,16 +28,25 @@ export async function fireOutboundWebhooks(
           .createHmac("sha256", hook.secret)
           .update(body)
           .digest("hex");
-        await fetch(hook.url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-YourBizz-Signature": signature,
-            "X-YourBizz-Event": event,
-          },
-          body,
-          signal: AbortSignal.timeout(5000),
-        });
+        let status = "sent";
+        try {
+          const res = await fetch(hook.url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-YourBizz-Signature": signature,
+              "X-YourBizz-Event": event,
+            },
+            body,
+            signal: AbortSignal.timeout(5000),
+          });
+          status = res.ok ? "delivered" : `failed_${res.status}`;
+        } catch {
+          status = "failed_network";
+        }
+        await svc.from("webhook_deliveries").insert({
+          org_id: orgId, event, url: hook.url, status,
+        }).then(() => undefined, () => undefined);
       })
     );
   } catch {

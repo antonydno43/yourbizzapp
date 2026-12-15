@@ -14,10 +14,12 @@ export async function authenticateApiKey(request: Request) {
   const hash = crypto.createHash("sha256").update(plain).digest("hex");
   const { data: key } = await svc
     .from("api_keys")
-    .select("id, org_id, revoked_at")
+    .select("id, org_id, revoked_at, scope")
     .eq("key_hash", hash)
     .maybeSingle();
   if (!key || key.revoked_at) return null;
+  const scope = (key as { scope?: string }).scope ?? "write";
+  if (scope === "read" && request.method !== "GET") return null;
   await svc.from("api_keys")
     .update({ last_used_at: new Date().toISOString() })
     .eq("id", key.id);
