@@ -4,6 +4,8 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createTask, toggleTask } from "../actions";
+import { bulkTaskAction } from "../batch-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function TasksPage() {
   const org = await getOrgContext();
@@ -41,14 +43,28 @@ export default async function TasksPage() {
         </form>
       </Card>
 
-      <h2 className="font-semibold text-slate-900">Open ({open.length})</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="font-semibold text-slate-900">Open ({open.length})</h2>
+      </div>
+      <form action={bulkTaskAction} id="bulk-tasks" className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Bulk</span>
+        <select name="bulk_action" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" defaultValue="complete">
+          <option value="complete">Mark done</option>
+          <option value="assign_me">Assign to me</option>
+          <option value="delete">Delete selected</option>
+        </select>
+        <SubmitButton pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
+          Apply to selected
+        </SubmitButton>
+      </form>
       {open.length === 0 ? (
         <Card><EmptyState icon="tasks" title="All caught up" sub="No open tasks. Create one above." /></Card>
       ) : (
         <Card className="divide-y divide-slate-100">
           {open.map((t) => (
             <div key={t.id} className="flex items-center justify-between gap-4 px-5 py-4">
-              <div className="min-w-0">
+              <input type="checkbox" name="task_ids" value={t.id} form="bulk-tasks" aria-label={`Select ${t.title}`} className="h-4 w-4 shrink-0 rounded" />
+              <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-slate-900">{t.title}</p>
                 <p className="text-xs text-slate-500">
                   {t.description ?? ""} {t.due_at ? `· Due ${fmtDateTime(t.due_at)}` : "· No due date"}

@@ -5,6 +5,7 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
 import { Pagination, pageParams } from "@/components/pagination";
+import { SavedViewsBar } from "@/components/saved-views-bar";
 
 export default async function AccountsPage({
   searchParams,
@@ -58,6 +59,7 @@ export default async function AccountsPage({
           ))}
         </div>
       )}
+      <SavedViewsBar orgId={org.orgId} userId={org.userId} entity="accounts" currentQuery={[params.q && `q=${encodeURIComponent(params.q)}`, params.type && `type=${encodeURIComponent(params.type)}`].filter(Boolean).join("&")} />
       <Pagination basePath="/dashboard/accounts" page={paging.page} pageSize={paging.pageSize} total={total ?? 0} params={{ q: params.q, type: params.type }} />
     </div>
   );

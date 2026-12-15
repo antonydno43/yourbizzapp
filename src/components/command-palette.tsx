@@ -40,7 +40,12 @@ export function CommandPalette() {
   useEffect(() => {
     if (open) {
       setQuery("");
-      setResults(ACTIONS);
+      try {
+        const recents = JSON.parse(localStorage.getItem("yourbizz_recents") ?? "[]") as Result[];
+        setResults([...recents.slice(0, 5), ...ACTIONS]);
+      } catch {
+        setResults(ACTIONS);
+      }
       setActive(0);
       setTimeout(() => inputRef.current?.focus(), 30);
     }
@@ -65,6 +70,11 @@ export function CommandPalette() {
 
   function go(result: Result | undefined) {
     if (!result) return;
+    try {
+      const recents = JSON.parse(localStorage.getItem("yourbizz_recents") ?? "[]") as Result[];
+      const next = [result, ...recents.filter((r) => r.href !== result.href)].slice(0, 8);
+      localStorage.setItem("yourbizz_recents", JSON.stringify(next));
+    } catch { /* recents are best-effort */ }
     setOpen(false);
     router.push(result.href);
   }

@@ -50,6 +50,13 @@ export async function createLead(formData: FormData) {
   const company = String(formData.get("company") ?? "").trim() || null;
   const source = String(formData.get("source") ?? "website");
   if (!first || !last) throw new Error("First and last name are required.");
+  // Duplicate guard: same email or phone already a lead -> open it instead.
+  if (email || phone) {
+    let dupQuery = supabase.from("leads").select("id").eq("org_id", org.orgId).limit(1);
+    dupQuery = email ? dupQuery.ilike("email", email) : dupQuery.eq("phone", phone as string);
+    const { data: dup } = await dupQuery.maybeSingle();
+    if (dup) redirect(`/dashboard/leads/${dup.id}?duplicate=1`);
+  }
   const { score, band } = scoreLead({
     source, status: "new", hasEmail: !!email, hasPhone: !!phone, hasCompany: !!company,
     daysSinceCreated: 0, activityCount: 0, lastActivityDaysAgo: null,
