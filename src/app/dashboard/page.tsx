@@ -9,6 +9,7 @@ import { SUITE_APPS } from "@/lib/apps";
 import { Icon } from "@/components/icons";
 import { loadSampleData } from "./growth-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { submitFeedback } from "./phase3-actions";
 
 export default async function DashboardOverview() {
   const org = await getOrgContext();
@@ -294,6 +295,20 @@ export default async function DashboardOverview() {
           </Card>
         </div>
       </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">How is YourBizz working for you?</h2>
+        <p className="mt-1 text-xs text-slate-500">Score 0–10 and tell us one thing to improve. Read by the team, shown on Analytics.</p>
+        <form action={submitFeedback} className="mt-4 flex flex-wrap items-center gap-2">
+          <select name="score" defaultValue="9" aria-label="Score out of 10" className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm">
+            {[10,9,8,7,6,5,4,3,2,1,0].map((n) => <option key={n} value={n}>{n} / 10</option>)}
+          </select>
+          <input name="message" placeholder="One thing to improve…" maxLength={1000} className="min-w-52 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500" />
+          <SubmitButton pendingText="Sending…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+            Send feedback
+          </SubmitButton>
+        </form>
+      </Card>
     </div>
   );
 }
