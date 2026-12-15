@@ -86,6 +86,13 @@ export default async function DashboardLayout({
   if (!org) redirect("/onboarding");
   const orgs = await getUserOrgs();
 
+  const { count: unreadCount } = await supabase
+    .from("notifications")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", org.orgId)
+    .eq("profile_id", user.id)
+    .eq("is_read", false);
+
   const { data: profile } = await supabase
     .from("profiles")
     .select("full_name")
@@ -112,6 +119,29 @@ export default async function DashboardLayout({
           <Logo />
         </div>
         <OrgSwitcher orgs={orgs} activeId={org.orgId} />
+        <div className="flex items-center gap-2 px-3 pt-3">
+          <form action="/dashboard/search" method="get" className="relative flex-1">
+            <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              name="q"
+              placeholder="Search everything…"
+              aria-label="Search everything"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-sm outline-none focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20"
+            />
+          </form>
+          <Link
+            href="/dashboard/notifications"
+            aria-label={`Notifications${unreadCount ? ` (${unreadCount} unread)` : ""}`}
+            className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+          >
+            <Icon name="bell" className="h-5 w-5" />
+            {!!unreadCount && (
+              <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
+                {unreadCount > 9 ? "9+" : unreadCount}
+              </span>
+            )}
+          </Link>
+        </div>
         <nav className="flex-1 overflow-y-auto p-3" aria-label="YourBizz apps">
           {visibleSections.map((section) => (
             <div key={section.title} className="mb-4">
@@ -154,12 +184,25 @@ export default async function DashboardLayout({
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-4 md:hidden">
           <Logo />
-          <Link
-            href="/dashboard/apps"
-            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white"
-          >
-            All apps
-          </Link>
+          <div className="flex items-center gap-2">
+            <Link href="/dashboard/search" aria-label="Search" className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600">
+              <Icon name="search" className="h-5 w-5" />
+            </Link>
+            <Link href="/dashboard/notifications" aria-label="Notifications" className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600">
+              <Icon name="bell" className="h-5 w-5" />
+              {!!unreadCount && (
+                <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
+                  {unreadCount > 9 ? "9+" : unreadCount}
+                </span>
+              )}
+            </Link>
+            <Link
+              href="/dashboard/apps"
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white"
+            >
+              All apps
+            </Link>
+          </div>
         </header>
         <nav className="flex gap-1 overflow-x-auto border-b border-slate-200 bg-white px-3 py-2 md:hidden" aria-label="YourBizz apps">
           {flatNav.map((item) => (

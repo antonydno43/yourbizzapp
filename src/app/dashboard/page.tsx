@@ -35,6 +35,32 @@ export default async function DashboardOverview() {
     supabase.from("deals").select("amount_paise, probability, stage").eq("org_id", org.orgId),
   ]);
 
+  // Cross-app pulse: Books, Desk, Inventory, People, Projects at a glance.
+  const [openInvoices, openTickets, products, pendingLeave, activeProjects] =
+    await Promise.all([
+      supabase.from("invoices").select("total_paise, amount_paid_paise")
+        .eq("org_id", org.orgId).in("status", ["sent", "overdue"]),
+      supabase.from("cases").select("id", { count: "exact", head: true })
+        .eq("org_id", org.orgId).in("status", ["open", "in_progress", "waiting"]),
+      supabase.from("products").select("stock_quantity, reorder_level")
+        .eq("org_id", org.orgId),
+      supabase.from("leave_requests").select("id", { count: "exact", head: true })
+        .eq("org_id", org.orgId).eq("status", "pending"),
+      supabase.from("projects").select("id", { count: "exact", head: true })
+        .eq("org_id", org.orgId).eq("status", "active"),
+    ]);
+  const outstanding = (openInvoices.data ?? []).reduce(
+    (sum, i) => sum + Math.max(0, i.total_paise - i.amount_paid_paise), 0);
+  const lowStock = (products.data ?? []).filter(
+    (p) => p.stock_quantity <= p.reorder_level).length;
+  const pulse = [
+    { label: "Outstanding invoices", value: inrShort(outstanding), href: "/dashboard/books", sub: `${(openInvoices.data ?? []).length} unpaid · Books` },
+    { label: "Open tickets", value: String(openTickets.count ?? 0), href: "/dashboard/cases", sub: "Desk" },
+    { label: "Low-stock items", value: String(lowStock), href: "/dashboard/inventory", sub: "Inventory" },
+    { label: "Leave approvals", value: String(pendingLeave.count ?? 0), href: "/dashboard/people", sub: "People" },
+    { label: "Active projects", value: String(activeProjects.count ?? 0), href: "/dashboard/projects", sub: "Projects" },
+  ];
+
   const closedWon = (stages ?? []).find((s) => s.is_closed_won)?.name;
   const closedLost = (stages ?? []).find((s) => s.is_closed_lost)?.name;
   const openDeals = (allDeals ?? []).filter((d) => d.stage !== closedWon && d.stage !== closedLost);
@@ -84,6 +110,18 @@ export default async function DashboardOverview() {
         <Stat label="Open deals" value={String(openDeals.length)} icon="deals" tone="cyan" sub={`${inrShort(forecast.total)} pipeline`} />
         <Stat label="Weighted forecast" value={inrShort(forecast.weighted)} icon="trend" tone="emerald" sub="Probability-adjusted" />
         <Stat label="Won value" value={inrShort(wonValue)} icon="target" tone="amber" sub={`${wonDeals.length} deals closed won`} />
+      </section>
+
+      <section aria-label="Across your apps" className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+        {pulse.map((item) => (
+          <Link key={item.label} href={item.href}>
+            <Card className="p-4 transition hover:border-indigo-200 hover:shadow-md">
+              <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">{item.label}</p>
+              <p className="mt-1 text-2xl font-extrabold tracking-tight text-slate-900">{item.value}</p>
+              <p className="mt-0.5 text-xs text-slate-500">{item.sub}</p>
+            </Card>
+          </Link>
+        ))}
       </section>
 
       <div className="grid gap-6 lg:grid-cols-5">

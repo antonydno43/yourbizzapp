@@ -5,6 +5,8 @@ import { getOrgContext } from "@/lib/org";
 import { Card, Badge, Btn } from "@/components/ui";
 import { fmtDate, inr } from "@/lib/utils";
 import { updateQuoteStatus } from "../../actions";
+import { convertQuoteToInvoice } from "../../suite-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function QuoteDetailPage({
   params,
@@ -40,7 +42,17 @@ export default async function QuoteDetailPage({
             Valid until {quote.valid_until ? fmtDate(quote.valid_until) : "—"}
           </p>
         </div>
-        <Badge tone={quote.status === "accepted" ? "green" : quote.status === "sent" ? "indigo" : quote.status === "rejected" ? "red" : "slate"}>{quote.status}</Badge>
+        <div className="flex items-center gap-2">
+          <Badge tone={quote.status === "accepted" ? "green" : quote.status === "sent" ? "indigo" : quote.status === "rejected" ? "red" : "slate"}>{quote.status}</Badge>
+          <form action={convertQuoteToInvoice.bind(null, quote.id)}>
+            <SubmitButton
+              pendingText="Creating invoice…"
+              className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-emerald-600/30 hover:bg-emerald-700"
+            >
+              Convert to invoice →
+            </SubmitButton>
+          </form>
+        </div>
       </div>
 
       <Card className="overflow-hidden">

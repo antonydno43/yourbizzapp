@@ -56,7 +56,36 @@ export async function createWorkspace(formData: FormData) {
   } = await supabase.auth.getUser();
   if (!user) redirect("/login");
 
-  // 0) Self-heal the profile row. Accounts created before the core
+  // 0a) Duplicate-submit guard. Double-clicks, Enter-spam and browser
+  // retries must create ONE workspace: if this user already owns a
+  // workspace with the same name created in the last 10 minutes, this
+  // submission is a repeat — switch into that workspace instead of
+  // creating another. (The DB function also serializes with an
+  // advisory lock; see migration 20261215140000.)
+  const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const { data: recentOwned } = await supabase
+    .from("organization_members")
+    .select("org_id, organizations!inner(name, created_at)")
+    .eq("profile_id", user.id)
+    .eq("role", "owner")
+    .gte("organizations.created_at", tenMinutesAgo);
+  const duplicate = (recentOwned ?? []).find(
+    (m) =>
+      ((m.organizations as unknown as { name: string } | null)?.name ?? "")
+        .trim()
+        .toLowerCase() === name.toLowerCase()
+  );
+  if (duplicate) {
+    const { cookies } = await import("next/headers");
+    (await cookies()).set("yourbizz_org_id", duplicate.org_id, {
+      path: "/",
+      maxAge: 60 * 60 * 24 * 365,
+      sameSite: "lax",
+    });
+    redirect("/dashboard");
+  }
+
+  // 0b) Self-heal the profile row. Accounts created before the core
   // migration was applied have none, and membership references it —
   // without this, workspace creation fails on a foreign key.
   await ensureProfile(supabase, user);
@@ -99,18 +128,24 @@ export async function createWorkspace(formData: FormData) {
   // The dashboard works without these rows (pipeline falls back gracefully),
   // and they can be re-seeded later.
   try {
+    const { count: stageCount } = await supabase
+      .from("deal_stages")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", orgId as string);
+    if (!stageCount) {
+      await supabase.from("deal_stages").insert(
+        DEFAULT_STAGES.map((s) => ({ org_id: orgId as string, ...s }))
+      );
+      await supabase.from("workflows").insert({
+        org_id: orgId as string,
+        name: "Welcome new leads",
+        trigger_event: "lead.created",
+        actions: [
+          { type: "create_task", title: "Follow up with new lead", due_days: 1, priority: "high" },
+        ],
+      });
+    }
     const svc = await createServiceClient();
-    await svc.from("deal_stages").insert(
-      DEFAULT_STAGES.map((s) => ({ org_id: orgId as string, ...s }))
-    );
-    await svc.from("workflows").insert({
-      org_id: orgId as string,
-      name: "Welcome new leads",
-      trigger_event: "lead.created",
-      actions: [
-        { type: "create_task", title: "Follow up with new lead", due_days: 1, priority: "high" },
-      ],
-    });
     await svc.from("subscriptions").insert({ org_id: orgId as string, plan: "free", status: "trialing" });
   } catch {
     // Seeding is optional — the workspace itself is already created.

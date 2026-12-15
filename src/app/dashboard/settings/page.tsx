@@ -4,8 +4,15 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { updateOrgName, updateProfile } from "../actions";
+import { deleteWorkspace, seedDefaultPipeline } from "../suite-actions";
+import { SubmitButton } from "@/components/submit-button";
 
-export default async function SettingsPage() {
+export default async function SettingsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string }>;
+}) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -18,6 +25,9 @@ export default async function SettingsPage() {
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <PageHeader title="Settings" sub="Workspace, profile, pipeline and audit trail." />
+      {params.error && (
+        <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>
+      )}
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Workspace</h2>
@@ -48,7 +58,17 @@ export default async function SettingsPage() {
 
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Sales pipeline stages</h2>
-        <p className="mt-1 text-xs text-slate-500">Stages are set at workspace creation. Editing stages is coming in the next update — the kanban reads these rows live.</p>
+        <p className="mt-1 text-xs text-slate-500">Stages are set at workspace creation — the kanban reads these rows live.</p>
+        {(stages ?? []).length === 0 && (
+          <form action={seedDefaultPipeline} className="mt-3">
+            <SubmitButton
+              pendingText="Creating pipeline…"
+              className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+            >
+              Create default pipeline
+            </SubmitButton>
+          </form>
+        )}
         <div className="mt-4 flex flex-wrap gap-2">
           {(stages ?? []).map((s) => (
             <span key={s.name} className="rounded-full bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800">
@@ -78,6 +98,32 @@ export default async function SettingsPage() {
           </ul>
         )}
       </Card>
+
+      {org.role === "owner" && (
+        <Card className="border-red-200 p-5">
+          <h2 className="font-semibold text-red-700">Delete this workspace</h2>
+          <p className="mt-1 text-sm text-slate-600">
+            Permanently deletes <b>{org.orgName}</b> and everything in it —
+            leads, invoices, tickets, projects, all of it. Use this to remove
+            duplicate or test workspaces. This cannot be undone.
+          </p>
+          <form action={deleteWorkspace} className="mt-4 flex flex-wrap gap-2">
+            <input
+              name="confirm_name"
+              required
+              placeholder={`Type ${org.orgName} to confirm`}
+              aria-label="Type the workspace name to confirm deletion"
+              className={`${inputCls} min-w-56 flex-1`}
+            />
+            <SubmitButton
+              pendingText="Deleting…"
+              className="rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-red-700"
+            >
+              Delete workspace
+            </SubmitButton>
+          </form>
+        </Card>
+      )}
     </div>
   );
 }

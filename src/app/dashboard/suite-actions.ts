@@ -375,3 +375,172 @@ export async function createInventoryItem(formData: FormData) {
   revalidatePath("/dashboard/inventory");
   redirect("/dashboard/inventory");
 }
+
+/* ===================== CROSS-APP INTEGRATION ===================== */
+
+/**
+ * Quote → Invoice (CRM × Books): one click turns an accepted quote
+ * into a GST invoice with the same line items, linked by quote_id.
+ * Idempotent — converting twice returns the existing invoice.
+ */
+export async function convertQuoteToInvoice(quoteId: string) {
+  const org = await ctx();
+  const supabase = await createClient();
+
+  const { data: existing } = await supabase
+    .from("invoices")
+    .select("id")
+    .eq("org_id", org.orgId)
+    .eq("quote_id", quoteId)
+    .maybeSingle();
+  if (existing) redirect("/dashboard/books");
+
+  const { data: quote } = await supabase
+    .from("quotes")
+    .select("id, account_id, contact_id, accounts(name), contacts(first_name, last_name, email), quote_items(description, qty, unit_price_paise, product_id)")
+    .eq("id", quoteId)
+    .eq("org_id", org.orgId)
+    .maybeSingle();
+  if (!quote) throw new Error("Quote not found.");
+
+  const items = (quote.quote_items ?? []) as unknown as {
+    description: string; qty: number; unit_price_paise: number; product_id: string | null;
+  }[];
+  if (items.length === 0) throw new Error("This quote has no line items to invoice.");
+
+  const account = quote.accounts as unknown as { name: string } | null;
+  const contact = quote.contacts as unknown as
+    { first_name: string; last_name: string; email: string | null } | null;
+  const customerName =
+    account?.name ??
+    (contact ? `${contact.first_name} ${contact.last_name}`.trim() : "Customer");
+
+  const subtotal = items.reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
+  const taxPercent = 18;
+  const tax = Math.round((subtotal * taxPercent) / 100);
+  const { count } = await supabase
+    .from("invoices")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", org.orgId);
+  const number = `INV-${String((count ?? 0) + 1).padStart(4, "0")}`;
+
+  const { data: invoice, error } = await supabase
+    .from("invoices")
+    .insert({
+      org_id: org.orgId,
+      owner_id: org.userId,
+      account_id: quote.account_id,
+      contact_id: quote.contact_id,
+      quote_id: quote.id,
+      number,
+      customer_name: customerName,
+      customer_email: contact?.email ?? null,
+      status: "sent",
+      subtotal_paise: subtotal,
+      tax_percent: taxPercent,
+      tax_paise: tax,
+      total_paise: subtotal + tax,
+      due_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
+    })
+    .select("id")
+    .single();
+  if (error) throw new Error(error.message);
+
+  await supabase.from("invoice_items").insert(
+    items.map((i) => ({
+      invoice_id: invoice.id,
+      product_id: i.product_id,
+      description: i.description,
+      qty: i.qty,
+      unit_price_paise: i.unit_price_paise,
+    }))
+  );
+  await supabase
+    .from("quotes")
+    .update({ status: "accepted" })
+    .eq("id", quote.id)
+    .eq("org_id", org.orgId);
+  await auditSafe(org.orgId, org.userId, "invoice.created_from_quote", "invoice", invoice.id);
+  revalidatePath("/dashboard/books");
+  revalidatePath(`/dashboard/quotes/${quoteId}`);
+  redirect("/dashboard/books");
+}
+
+/** Seed the default pipeline for workspaces created before seeding worked. */
+export async function seedDefaultPipeline() {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { count } = await supabase
+    .from("deal_stages")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", org.orgId);
+  if (!count) {
+    const stages = [
+      { name: "Qualification", position: 0, probability_default: 10 },
+      { name: "Needs Analysis", position: 1, probability_default: 25 },
+      { name: "Proposal", position: 2, probability_default: 50 },
+      { name: "Negotiation", position: 3, probability_default: 75 },
+      { name: "Closed Won", position: 4, probability_default: 100, is_closed_won: true },
+      { name: "Closed Lost", position: 5, probability_default: 0, is_closed_lost: true },
+    ];
+    const { error } = await supabase
+      .from("deal_stages")
+      .insert(stages.map((s) => ({ org_id: org.orgId, ...s })));
+    if (error) throw new Error(error.message);
+  }
+  revalidatePath("/dashboard");
+  revalidatePath("/dashboard/settings");
+  revalidatePath("/dashboard/deals");
+}
+
+/**
+ * Delete the current workspace (owner only, name must be typed to
+ * confirm). Everything in it cascades. Switches to another workspace
+ * if one exists, otherwise back to onboarding. This is how duplicate
+ * or test workspaces get cleaned up safely.
+ */
+export async function deleteWorkspace(formData: FormData) {
+  const org = await ctx();
+  if (org.role !== "owner") throw new Error("Only the workspace owner can delete it.");
+  const confirm = cleanText(formData.get("confirm_name"), 120);
+  if (confirm.toLowerCase() !== org.orgName.trim().toLowerCase()) {
+    redirect("/dashboard/settings?error=" + encodeURIComponent(
+      "Workspace name did not match — nothing was deleted."));
+  }
+  const supabase = await createClient();
+  const { data: others } = await supabase
+    .from("organization_members")
+    .select("org_id")
+    .eq("profile_id", org.userId)
+    .neq("org_id", org.orgId)
+    .limit(1);
+  const { error } = await supabase
+    .from("organizations")
+    .delete()
+    .eq("id", org.orgId);
+  if (error) throw new Error(error.message);
+
+  const { cookies } = await import("next/headers");
+  const jar = await cookies();
+  if (others && others.length > 0) {
+    jar.set("yourbizz_org_id", others[0].org_id, {
+      path: "/", maxAge: 60 * 60 * 24 * 365, sameSite: "lax",
+    });
+    redirect("/dashboard");
+  }
+  jar.delete("yourbizz_org_id");
+  redirect("/onboarding");
+}
+
+/** Mark all of my notifications in this workspace as read. */
+export async function markNotificationsRead() {
+  const org = await ctx();
+  const supabase = await createClient();
+  await supabase
+    .from("notifications")
+    .update({ is_read: true })
+    .eq("org_id", org.orgId)
+    .eq("profile_id", org.userId)
+    .eq("is_read", false);
+  revalidatePath("/dashboard/notifications");
+}

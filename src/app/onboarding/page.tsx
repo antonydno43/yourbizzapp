@@ -3,6 +3,7 @@ import { createClient } from "@/lib/supabase/server";
 import { createWorkspace } from "./actions";
 import { inputCls } from "@/components/ui";
 import { Logo } from "@/components/brand";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function OnboardingPage({
   searchParams,
@@ -57,12 +58,12 @@ export default async function OnboardingPage({
                 className={inputCls}
               />
             </div>
-            <button
-              type="submit"
+            <SubmitButton
+              pendingText="Creating your workspace…"
               className="w-full rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/30 transition hover:bg-indigo-700"
             >
               Create workspace →
-            </button>
+            </SubmitButton>
           </form>
           <p className="mt-4 text-xs leading-relaxed text-slate-400">
             We&apos;ll set up your default sales pipeline (Qualification →
