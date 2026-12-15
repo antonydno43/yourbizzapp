@@ -383,6 +383,48 @@ export default async function PeoplePage() {
           </p>
         </Card>
       </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Salary structure (indicative)</h2>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {staff.map((e) => {
+              const salary = (e as { salary_paise?: number }).salary_paise ?? 0;
+              const basic = Math.round(salary * 0.5);
+              const hra = Math.round(salary * 0.2);
+              const pf = Math.round(Math.min(basic, 1500000) * 0.12);
+              return (
+                <li key={e.id} className="py-2.5">
+                  <span className="font-medium text-slate-800">{e.full_name}</span>
+                  <span className="block text-xs text-slate-500">
+                    {salary > 0
+                      ? `CTC ₹${(salary / 100).toLocaleString("en-IN")} · Basic ₹${(basic / 100).toLocaleString("en-IN")} · HRA ₹${(hra / 100).toLocaleString("en-IN")} · PF (12%) ₹${(pf / 100).toLocaleString("en-IN")}`
+                      : "Salary not set — add it on the employee record."}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-2 text-xs text-slate-400">
+            Indicative breakup for payslips; confirm PF/ESI/TDS with your CA.
+            Form 16 helper: export employees + attendance CSV for your accountant.
+          </p>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Org chart &amp; emergency contacts</h2>
+          <ul className="mt-3 space-y-1.5 text-sm text-slate-600">
+            {staff.map((e) => (
+              <li key={e.id}>
+                <b className="text-slate-800">{e.full_name}</b>
+                {e.designation ? ` · ${e.designation}` : ""}
+                {e.department ? ` · ${e.department}` : ""}
+                {(e as { emergency_contact?: string | null }).emergency_contact
+                  ? ` · 🚨 ${(e as { emergency_contact?: string }).emergency_contact}` : ""}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      </div>
     </div>
   );
 }

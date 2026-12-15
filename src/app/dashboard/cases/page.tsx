@@ -5,6 +5,8 @@ import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/componen
 import { ratingUrl } from "@/lib/rating";
 import { autoAssignTickets, mergeTickets } from "../batch2-actions";
 import { tagTicket } from "../batch3-actions";
+import { addKbArticle } from "../batch4-actions";
+import { sentimentOf } from "@/lib/quality";
 import { SubmitButton } from "@/components/submit-button";
 import { createCannedReply, deleteCannedReply } from "../phase-actions";
 import { fmtDateTime } from "@/lib/utils";
@@ -260,6 +262,42 @@ export default async function CasesPage() {
             Repeat-issue detection: tickets from the same customer with similar subjects
             surface via tags + merge. Support hours &amp; escalation live in Settings.
           </p>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Knowledge base</h2>
+          <form action={addKbArticle} className="mt-4 grid gap-3">
+            <Field label="Category"><input name="category" placeholder="billing / delivery / returns" className={inputCls} /></Field>
+            <Field label="Title"><input name="title" required placeholder="How to track my order" className={inputCls} /></Field>
+            <Field label="Answer"><textarea name="body" rows={3} className={inputCls} /></Field>
+            <SubmitButton pendingText="Publishing…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Publish article
+            </SubmitButton>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Sentiment watch</h2>
+          {(() => {
+            const negative = (cases ?? []).filter(
+              (c) => sentimentOf(`${c.subject} ${c.description ?? ""}`) === "negative");
+            const positive = (cases ?? []).filter(
+              (c) => sentimentOf(`${c.subject} ${c.description ?? ""}`) === "positive");
+            return (
+              <div className="mt-3 space-y-2 text-sm text-slate-600">
+                <p>😊 Positive tickets: <b>{positive.length}</b></p>
+                <p className={negative.length ? "font-semibold text-red-600" : ""}>
+                  😠 Negative tickets: <b>{negative.length}</b>
+                  {negative[0] ? ` — handle first: ${negative[0].subject}` : ""}
+                </p>
+                <p className="text-xs text-slate-400">
+                  Own-backend sentiment from ticket text. Smart reply: start from a
+                  canned reply, personalise the first line.
+                </p>
+              </div>
+            );
+          })()}
         </Card>
       </div>
     </div>
