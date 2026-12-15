@@ -29,7 +29,7 @@ export async function GET(request: Request) {
   const now = new Date();
   await svc.from("status_checks").insert({ ok: true })
     .then(() => undefined, () => undefined);
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -502,6 +502,28 @@ export async function GET(request: Request) {
           to: inv.customer_email, subject, html: emailShell(subject, body),
         });
         if (res.ok) summary.reviewRequests++;
+      }
+    } catch { /* best-effort */ }
+  }
+
+  /* 11) Scheduled messages due now (email channel) */
+  if (isEmailConfigured()) {
+    try {
+      const { data: due } = await svc.from("scheduled_messages")
+        .select("id, recipient, body")
+        .eq("channel", "email").is("sent_at", null)
+        .lte("send_at", now.toISOString()).limit(50);
+      for (const msg of due ?? []) {
+        const res = await sendEmail({
+          to: msg.recipient,
+          subject: "Message from your team",
+          html: emailShell("Hello", `<p>${escapeHtml(msg.body)}</p>`),
+        });
+        if (res.ok) {
+          await svc.from("scheduled_messages")
+            .update({ sent_at: now.toISOString() }).eq("id", msg.id);
+          summary.scheduledSent++;
+        }
       }
     } catch { /* best-effort */ }
   }

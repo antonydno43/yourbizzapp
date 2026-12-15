@@ -288,6 +288,37 @@ export default async function ReportsPage() {
           Billing; export everything from Settings for investor diligence.
         </p>
       </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Cohorts &amp; anomaly watch</h2>
+        {(() => {
+          const cohorts = new Map<string, number>();
+          for (const l of leads ?? []) {
+            const month = l.created_at.slice(0, 7);
+            cohorts.set(month, (cohorts.get(month) ?? 0) + 1);
+          }
+          const months = [...cohorts.entries()].sort().slice(-6);
+          const last = months[months.length - 1]?.[1] ?? 0;
+          const prev = months[months.length - 2]?.[1] ?? 0;
+          const anomaly = prev > 0 && (last > prev * 1.8 || last < prev * 0.4);
+          return (
+            <div className="mt-3 space-y-2 text-sm text-slate-600">
+              <p>Leads by signup month:{" "}
+                {months.map(([m, c]) => `${m}: ${c}`).join(" · ") || "no data yet"}
+              </p>
+              {anomaly && (
+                <p className="font-semibold text-amber-700">
+                  ⚠ Anomaly: latest month ({last}) vs previous ({prev}) — check campaigns/sources.
+                </p>
+              )}
+              <p className="text-xs text-slate-400">
+                RFM: sort contacts by last activity + deal value on Contacts;
+                champions = recent + frequent + high value.
+              </p>
+            </div>
+          );
+        })()}
+      </Card>
     </div>
   );
 }

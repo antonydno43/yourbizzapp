@@ -8,6 +8,7 @@ import { addMilestone, toggleMilestone, logTime } from "../phase-actions";
 import { updateProjectRate } from "../batch-actions";
 import { cloneProject } from "../batch2-actions";
 import { addChecklistItem, toggleChecklistItem, updateProjectRisks } from "../batch3-actions";
+import { addChangeRequest, setProjectHealth } from "../batch4-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
@@ -292,6 +293,49 @@ export default async function ProjectsPage() {
           </p>
         </Card>
       </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Change requests &amp; health</h2>
+        <div className="mt-4 grid gap-4 lg:grid-cols-2">
+          <form action={addChangeRequest} className="grid gap-3 sm:grid-cols-2">
+            <Field label="Project">
+              <select name="project_id" className={inputCls}>
+                {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Extra cost (₹)"><input name="cost_rupees" type="number" min={0} className={inputCls} /></Field>
+            <Field label="Change requested"><input name="title" required placeholder="Add Hindi version" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Log change request
+              </SubmitButton>
+            </div>
+          </form>
+          <form action={setProjectHealth} className="grid gap-3 sm:grid-cols-2">
+            <Field label="Project">
+              <select name="project_id" className={inputCls}>
+                {list.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} · {(p as { health?: string }).health ?? "green"}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Health (RAG)">
+              <select name="health" className={inputCls} defaultValue="green">
+                <option value="green">🟢 On track</option>
+                <option value="amber">🟠 At risk</option>
+                <option value="red">🔴 Blocked</option>
+              </select>
+            </Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+                Update health
+              </SubmitButton>
+            </div>
+          </form>
+        </div>
+      </Card>
     </div>
   );
 }
