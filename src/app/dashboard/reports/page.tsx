@@ -1,9 +1,10 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card } from "@/components/ui";
+import { PageHeader, Card, Field, inputCls } from "@/components/ui";
 import { inrShort, fmtDate } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
+import { addOkr, addContract } from "../batch5-actions";
 
 export default async function ReportsPage() {
   const org = await getOrgContext();
@@ -319,6 +320,33 @@ export default async function ReportsPage() {
           );
         })()}
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Team OKRs</h2>
+          <form action={addOkr} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Objective"><input name="objective" required placeholder="Become #1 in our city" className={inputCls} /></Field>
+            <Field label="Key result"><input name="key_result" placeholder="500 active customers" className={inputCls} /></Field>
+            <Field label="Progress %"><input name="progress_percent" type="number" min={0} max={100} className={inputCls} /></Field>
+            <Field label="Quarter"><input name="quarter" placeholder="Q1 FY27" className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save OKR</button>
+            </div>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Contracts &amp; renewals</h2>
+          <form action={addContract} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Contract"><input name="title" required placeholder="AMC — Acme Traders" className={inputCls} /></Field>
+            <Field label="Counterparty"><input name="counterparty" className={inputCls} /></Field>
+            <Field label="Value (₹)"><input name="value_rupees" type="number" min={0} className={inputCls} /></Field>
+            <Field label="Renewal date"><input name="renewal_date" type="date" className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Track contract</button>
+            </div>
+          </form>
+        </Card>
+      </div>
     </div>
   );
 }

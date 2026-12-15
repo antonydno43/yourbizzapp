@@ -11,6 +11,7 @@ import { SubmitButton } from "@/components/submit-button";
 import Link from "next/link";
 import { addCashBookEntry, addCheque, setExpenseBudget, addRecurringExpense, reconcileBankCsv } from "../batch3-actions";
 import { addInstalment, updateInvoiceCollection } from "../batch4-actions";
+import { addJournalEntry, addFixedAsset, addLoan } from "../batch5-actions";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
   draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate",
@@ -542,6 +543,40 @@ export default async function BooksPage({
           </form>
         </div>
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-3">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Journal entries</h2>
+          <form action={addJournalEntry} className="mt-4 grid gap-3">
+            <Field label="Account"><input name="account" required placeholder="Rent expense" className={inputCls} /></Field>
+            <Field label="Debit (₹)"><input name="debit_rupees" type="number" min={0} className={inputCls} /></Field>
+            <Field label="Credit (₹)"><input name="credit_rupees" type="number" min={0} className={inputCls} /></Field>
+            <Field label="Note"><input name="note" className={inputCls} /></Field>
+            <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Post journal</button>
+          </form>
+          <p className="mt-2 text-xs text-slate-400">Trial balance = sum of debits vs credits across journals + invoices/expenses.</p>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Fixed assets</h2>
+          <form action={addFixedAsset} className="mt-4 grid gap-3">
+            <Field label="Asset"><input name="name" required placeholder="Delivery van" className={inputCls} /></Field>
+            <Field label="Cost (₹)"><input name="cost_rupees" type="number" min={1} required className={inputCls} /></Field>
+            <Field label="Depreciation % / year"><input name="depreciation_percent" type="number" min={0} step="0.5" defaultValue={10} className={inputCls} /></Field>
+            <Field label="Purchased on"><input name="purchased_on" type="date" className={inputCls} /></Field>
+            <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Add asset</button>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Loans &amp; EMIs</h2>
+          <form action={addLoan} className="mt-4 grid gap-3">
+            <Field label="Lender"><input name="lender" required placeholder="HDFC Bank" className={inputCls} /></Field>
+            <Field label="Principal (₹)"><input name="principal_rupees" type="number" min={1} required className={inputCls} /></Field>
+            <Field label="EMI (₹/month)"><input name="emi_rupees" type="number" min={1} required className={inputCls} /></Field>
+            <Field label="Due day"><input name="due_day" type="number" min={1} max={28} defaultValue={5} className={inputCls} /></Field>
+            <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Track loan</button>
+          </form>
+        </Card>
+      </div>
     </div>
   );
 }
