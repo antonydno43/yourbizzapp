@@ -20,16 +20,19 @@ import {
 } from "@/lib/security";
 import { rateLimitRequest } from "@/lib/rate-limit";
 import { scoreLead } from "@/lib/ai-engine";
+import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
 
 export async function submitWebForm(slug: string, formData: FormData) {
   const safeSlug = cleanText(slug, 120);
-  const done = () => redirect(`/f/${safeSlug}?sent=1`);
+  const returnTo = cleanText(formData.get("return_to"), 60);
+  const base = returnTo === "widget" ? `/widget/${safeSlug}` : `/f/${safeSlug}`;
+  const done = () => redirect(`${base}?sent=1`);
 
   let svc;
   try {
     svc = await createServiceClient();
   } catch {
-    redirect(`/f/${safeSlug}?error=unavailable`);
+    redirect(`${base}?error=unavailable`);
   }
 
   const { data: form } = await svc
@@ -38,7 +41,7 @@ export async function submitWebForm(slug: string, formData: FormData) {
     .eq("slug", safeSlug)
     .maybeSingle();
   if (!form || !form.is_active) {
-    redirect(`/f/${safeSlug}?error=closed`);
+    redirect(`${base}?error=closed`);
   }
 
   const bot = looksLikeBot({
@@ -62,7 +65,7 @@ export async function submitWebForm(slug: string, formData: FormData) {
   const company = cleanText(formData.get("company"), 120) || null;
   const message = cleanText(formData.get("message"), 1000) || null;
   if (!name || (email && !isValidEmail(email)) || (!email && !phone)) {
-    redirect(`/f/${safeSlug}?error=invalid`);
+    redirect(`${base}?error=invalid`);
   }
 
   const [firstName, ...rest] = name.split(/\s+/);
@@ -106,6 +109,10 @@ export async function submitWebForm(slug: string, formData: FormData) {
       .maybeSingle();
     leadId = existing?.id ?? null;
   }
+
+  await fireOutboundWebhooks(form.org_id, "form.submitted", {
+    name, email, phone, company, message,
+  });
 
   await svc.from("form_submissions").insert({
     org_id: form.org_id,

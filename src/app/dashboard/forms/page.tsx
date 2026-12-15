@@ -98,6 +98,8 @@ export default async function FormsPage() {
                     <p className="mt-2 text-xs text-slate-500">
                       Print the QR code for your counter — customers scan, enquire, and land in your CRM as leads.
                     </p>
+                    <p className="mt-3 text-xs text-slate-500">Or add the chat widget to any page:</p>
+                    <pre className="mt-1 overflow-x-auto rounded-lg bg-slate-900 p-3 text-[11px] leading-relaxed text-slate-100">{`<iframe src="${appUrl}/widget/${f.slug}" style="position:fixed;bottom:0;right:0;width:380px;height:560px;border:0;z-index:9999" loading="lazy"></iframe>`}</pre>
                   </div>
                 </div>
               </details>

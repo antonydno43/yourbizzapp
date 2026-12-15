@@ -26,4 +26,11 @@ export async function ensureProfile(
       { id: user.id, email, full_name: fullName },
       { onConflict: "id", ignoreDuplicates: true }
     );
+  // DPDP consent record: stamp first time only (schema-gated, best-effort).
+  await client
+    .from("profiles")
+    .update({ consent_at: new Date().toISOString() })
+    .eq("id", user.id)
+    .is("consent_at", null)
+    .then(() => undefined, () => undefined);
 }

@@ -9,6 +9,36 @@ import { SignOutButton } from "@/components/signout-button";
 import { OrgSwitcher } from "@/components/org-switcher";
 import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
 import { ErrorReporter } from "@/components/error-reporter";
+import { cookies } from "next/headers";
+
+const HINDI_LABELS: Record<string, string> = {
+  "/dashboard": "अवलोकन",
+  "/dashboard/apps": "सभी ऐप्स",
+  "/dashboard/leads": "लीड्स",
+  "/dashboard/contacts": "संपर्क",
+  "/dashboard/accounts": "खाते",
+  "/dashboard/deals": "डील्स",
+  "/dashboard/activities": "गतिविधियाँ",
+  "/dashboard/tasks": "कार्य",
+  "/dashboard/quotes": "कोटेशन",
+  "/dashboard/forms": "फ़ॉर्म",
+  "/dashboard/import": "आयात / निर्यात",
+  "/dashboard/books": "खाता-बही",
+  "/dashboard/inventory": "इन्वेंटरी",
+  "/dashboard/products": "उत्पाद",
+  "/dashboard/cases": "सहायता डेस्क",
+  "/dashboard/whatsapp": "व्हाट्सएप",
+  "/dashboard/campaigns": "अभियान",
+  "/dashboard/sequences": "ईमेल क्रम",
+  "/dashboard/projects": "परियोजनाएँ",
+  "/dashboard/people": "कर्मचारी",
+  "/dashboard/automation": "स्वचालन",
+  "/dashboard/ai": "बुद्धिमत्ता",
+  "/dashboard/reports": "विश्लेषण",
+  "/dashboard/team": "टीम और निमंत्रण",
+  "/dashboard/settings": "सेटिंग्स",
+  "/dashboard/billing": "बिलिंग",
+};
 
 interface NavItem {
   href: string;
@@ -103,13 +133,20 @@ export default async function DashboardLayout({
     .eq("id", user.id)
     .maybeSingle();
 
+  const locale = (await cookies()).get("yourbizz_locale")?.value;
   const visibleSections = NAV_SECTIONS.map((section) => ({
     ...section,
-    items: section.items.filter((item) => {
+    items: section.items
+      .map((item) =>
+        locale === "hi" && HINDI_LABELS[item.href]
+          ? { ...item, label: HINDI_LABELS[item.href] }
+          : item
+      )
+      .filter((item) => {
       if (item.href === "/dashboard/billing" && !["owner", "admin"].includes(org.role)) return false;
       if (item.href === "/dashboard/team" && org.role === "viewer") return false;
-      return true;
-    }),
+        return true;
+      }),
   })).filter((section) => section.items.length > 0);
   const flatNav = visibleSections.flatMap((s) => s.items);
 
