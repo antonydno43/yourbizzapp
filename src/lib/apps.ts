@@ -30,6 +30,9 @@ export const SUITE_APPS: SuiteApp[] = [
   { id: "projects", name: "Projects", tagline: "Projects, milestones & team tasks", href: "/dashboard/projects", icon: "kanban", group: "Operations", tone: "bg-blue-600" },
   { id: "analytics", name: "Analytics", tagline: "Reports, forecast & YourBizz Intelligence", href: "/dashboard/reports", icon: "reports", group: "Operations", tone: "bg-sky-600" },
   { id: "people", name: "People", tagline: "Employees, departments & leave requests", href: "/dashboard/people", icon: "team", group: "Team", tone: "bg-orange-600" },
+  { id: "pos", name: "POS", tagline: "Counter billing, khata & day-end tally", href: "/dashboard/pos", icon: "billing", group: "Finance", tone: "bg-lime-600" },
+  { id: "verticals", name: "Verticals", tagline: "Education, real estate, manufacturing, logistics", href: "/dashboard/verticals", icon: "products", group: "Operations", tone: "bg-purple-600" },
+  { id: "wiki", name: "Team Wiki", tagline: "SOPs and internal playbooks", href: "/dashboard/help-internal", icon: "edit", group: "Team", tone: "bg-slate-600" },
 ];
 
 export const APP_GROUPS = ["Sales", "Finance", "Service", "Marketing", "Operations", "Team"] as const;
