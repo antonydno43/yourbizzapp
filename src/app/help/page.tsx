@@ -41,7 +41,17 @@ const GUIDES: { title: string; body: string }[] = [
   },
 ];
 
-export default function HelpPage() {
+export default async function HelpPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string }>;
+}) {
+  const { q } = await searchParams;
+  const query = (q ?? "").trim().toLowerCase();
+  const guides = query
+    ? GUIDES.filter((g) =>
+        g.title.toLowerCase().includes(query) || g.body.toLowerCase().includes(query))
+    : GUIDES;
   return (
     <main className="min-h-full bg-slate-50">
       <header className="mx-auto flex max-w-5xl items-center justify-between px-4 py-6 sm:px-6">
@@ -62,8 +72,21 @@ export default function HelpPage() {
           </a>{" "}
           and a human will reply.
         </p>
+        <form method="get" className="mt-8 flex max-w-lg gap-2">
+          <input name="q" defaultValue={q ?? ""} placeholder="Search guides… e.g. WhatsApp, billing, import"
+            aria-label="Search help guides"
+            className="w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm outline-none focus:border-indigo-500" />
+          <button className="shrink-0 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+            Search
+          </button>
+        </form>
+        {guides.length === 0 && (
+          <p className="mt-8 text-sm text-slate-500">
+            No guides match “{q}”. Try another word, or email support@yourbizz.app.
+          </p>
+        )}
         <div className="mt-10 grid gap-5 sm:grid-cols-2">
-          {GUIDES.map((g) => (
+          {guides.map((g) => (
             <article key={g.title} className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
               <h2 className="font-bold text-slate-900">{g.title}</h2>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">{g.body}</p>

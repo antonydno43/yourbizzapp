@@ -3,8 +3,9 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { ratingUrl } from "@/lib/rating";
-import { createCannedReply, deleteCannedReply } from "../phase-actions";
+import { autoAssignTickets, mergeTickets } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { createCannedReply, deleteCannedReply } from "../phase-actions";
 import { fmtDateTime } from "@/lib/utils";
 import { createCase, updateCaseStatus } from "../actions";
 
@@ -83,6 +84,23 @@ export default async function CasesPage() {
                     ? `· ${(c.contacts as unknown as { first_name: string; last_name: string }).first_name} ${(c.contacts as unknown as { first_name: string; last_name: string }).last_name} · `
                     : ""}
                   {fmtDateTime(c.created_at)}
+                  {(() => {
+                    const first = (c as { first_response_at?: string | null }).first_response_at;
+                    if (first) {
+                      const mins = Math.max(1, Math.round(
+                        (new Date(first).getTime() - new Date(c.created_at).getTime()) / 60000));
+                      return <span className="ml-2 font-semibold text-emerald-600">first response {mins}m</span>;
+                    }
+                    if (["open", "in_progress"].includes(c.status)) {
+                      const hours = Math.floor((Date.now() - new Date(c.created_at).getTime()) / 3600000);
+                      return (
+                        <span className={`ml-2 font-semibold ${hours >= 4 ? "text-red-600" : "text-amber-600"}`}>
+                          waiting first response {hours}h
+                        </span>
+                      );
+                    }
+                    return null;
+                  })()}
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -134,6 +152,38 @@ export default async function CasesPage() {
           </div>
         </form>
       </Card>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Auto-assign tickets</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Unassigned open tickets are distributed round-robin across your team.
+          </p>
+          <form action={autoAssignTickets} className="mt-4">
+            <SubmitButton pendingText="Assigning…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Auto-assign unassigned tickets
+            </SubmitButton>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Merge duplicate tickets</h2>
+          <form action={mergeTickets} className="mt-4 grid gap-3">
+            <Field label="Keep this ticket">
+              <select name="keep_id" className={inputCls}>
+                {(cases ?? []).map((c) => <option key={c.id} value={c.id}>{c.subject}</option>)}
+              </select>
+            </Field>
+            <Field label="Merge &amp; close this duplicate">
+              <select name="merge_id" className={inputCls}>
+                {(cases ?? []).map((c) => <option key={c.id} value={c.id}>{c.subject}</option>)}
+              </select>
+            </Field>
+            <SubmitButton pendingText="Merging…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+              Merge tickets
+            </SubmitButton>
+          </form>
+        </Card>
+      </div>
     </div>
   );
 }

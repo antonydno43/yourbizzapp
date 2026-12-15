@@ -187,6 +187,10 @@ export async function GET(request: Request) {
   const byOrg = new Map<string, number>();
   for (const c of breached ?? []) {
     byOrg.set(c.org_id, (byOrg.get(c.org_id) ?? 0) + 1);
+    // Escalation: breached tickets jump to urgent priority.
+    await svc.from("cases").update({ priority: "urgent" })
+      .eq("id", c.id).neq("priority", "urgent")
+      .then(() => undefined, () => undefined);
   }
   for (const [orgId, count] of byOrg) {
     const { data: admins } = await svc
