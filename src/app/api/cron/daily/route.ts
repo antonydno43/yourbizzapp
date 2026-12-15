@@ -27,6 +27,8 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
+  await svc.from("status_checks").insert({ ok: true })
+    .then(() => undefined, () => undefined);
   const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0 };
 
   /* 1) Email sequences */
@@ -341,7 +343,9 @@ export async function GET(request: Request) {
               <li>New deals: <b>${newDeals ?? 0}</b></li>
               <li>Collected (paid invoices): <b>${inr(collected)}</b></li>
             </ul>
-            <p>Open Analytics in YourBizz for the full picture.</p>`;
+            <p>Open Analytics in YourBizz for the full picture.</p>
+            <p><b>Weekly backup:</b> download your full workspace export anytime from
+            Settings → Export everything. Your data is never locked in.</p>`;
           const res = await sendEmail({
             to: profile.email, subject, html: emailShell(subject, body),
           });

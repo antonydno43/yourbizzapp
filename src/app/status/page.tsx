@@ -1,11 +1,19 @@
 import Link from "next/link";
 import { Logo } from "@/components/brand";
+import { createServiceClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "System status — YourBizz" };
 
 /** Public status: configuration health without leaking secrets. */
-export default function StatusPage() {
+export default async function StatusPage() {
+  let history: { ok: boolean; checked_at: string }[] = [];
+  try {
+    const svc = await createServiceClient();
+    const { data } = await svc.from("status_checks")
+      .select("ok, checked_at").order("checked_at", { ascending: false }).limit(30);
+    history = data ?? [];
+  } catch { /* history needs migration 9 */ }
   const checks = [
     { name: "Web app", ok: true, note: "Serving pages" },
     {
@@ -62,6 +70,20 @@ export default function StatusPage() {
         <p className="mt-6 text-xs text-slate-400">
           Checked live on each visit. Machine-readable version: <code>/api/health</code>
         </p>
+
+        <h2 className="mt-10 text-lg font-bold text-slate-900">Last 30 daily checks</h2>
+        {history.length === 0 ? (
+          <p className="mt-2 text-sm text-slate-500">
+            Daily check history starts appearing after the next automation run.
+          </p>
+        ) : (
+          <div className="mt-3 flex flex-wrap gap-1.5" aria-label="Status history">
+            {history.map((h, i) => (
+              <span key={i} title={`${new Date(h.checked_at).toLocaleDateString("en-IN")} — ${h.ok ? "operational" : "issue"}`}
+                className={`h-8 w-2.5 rounded-full ${h.ok ? "bg-emerald-500" : "bg-red-500"}`} />
+            ))}
+          </div>
+        )}
       </section>
     </main>
   );

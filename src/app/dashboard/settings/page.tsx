@@ -12,6 +12,7 @@ import { updateBranding, createPortalLink, createAssignmentRule, deleteAssignmen
 import { saveUserPrefs, archiveOldRecords } from "../phase3-actions";
 import { MfaCard } from "@/components/mfa-card";
 import { updateCustomDomain } from "../batch-actions";
+import { updateSecuritySettings } from "../batch2-actions";
 
 export default async function SettingsPage({
   searchParams,
@@ -488,6 +489,37 @@ export default async function SettingsPage({
               </li>
             ))}
           </ul>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Export everything</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            One file with leads, contacts, deals, invoices, expenses, products,
+            tickets, projects and more. Your data is never locked in.
+          </p>
+          <a href="/api/export-all"
+            className="mt-4 inline-block rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+            Download workspace export (JSON)
+          </a>
+          <p className="mt-3 text-xs text-slate-400">
+            Owners also receive a weekly backup summary email every Monday.
+          </p>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Session &amp; IP security</h2>
+          <form action={updateSecuritySettings} className="mt-4 grid gap-3">
+            <Field label="Session timeout (hours, blank = default)">
+              <input name="session_timeout_hours" type="number" min={1} max={720} placeholder="24" className={inputCls} />
+            </Field>
+            <Field label="IP allowlist for admins (comma-separated, optional)">
+              <input name="ip_allowlist" placeholder="103.21.44.10, 49.37.12.8" className={inputCls} />
+            </Field>
+            <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Save security settings
+            </SubmitButton>
+          </form>
         </Card>
       </div>
     </div>
