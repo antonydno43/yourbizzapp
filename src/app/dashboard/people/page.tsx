@@ -6,6 +6,7 @@ import { fmtDate } from "@/lib/utils";
 import { createEmployee, createLeaveRequest, decideLeaveRequest } from "../suite-actions";
 import { markAttendance } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { RecordFiles } from "@/components/record-files";
 
 export default async function PeoplePage() {
   const org = await getOrgContext();
@@ -209,6 +210,31 @@ export default async function PeoplePage() {
             })}
           </ul>
         </Card>
+      )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Attendance report</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Download this month&apos;s attendance and the employee directory as CSV.
+        </p>
+        <div className="mt-4 flex flex-wrap gap-2">
+          <a href="/api/export?entity=attendance"
+            className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+            Attendance CSV
+          </a>
+          <a href="/api/export?entity=employees"
+            className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+            Employees CSV
+          </a>
+        </div>
+      </Card>
+      {staff[0] && (
+        <div>
+          <p className="mb-2 text-xs font-bold uppercase tracking-widest text-slate-400">
+            Employee documents — {staff[0].full_name} (offer letters, ID proofs; private bucket)
+          </p>
+          <RecordFiles orgId={org.orgId} relatedType="employee" relatedId={staff[0].id} back="/dashboard/people" />
+        </div>
       )}
     </div>
   );

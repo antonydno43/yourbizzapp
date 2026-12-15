@@ -6,6 +6,7 @@ import { inr, fmtDate } from "@/lib/utils";
 import { createProject, createProjectTask, updateProjectStatus } from "../suite-actions";
 import { addMilestone, toggleMilestone, logTime } from "../phase-actions";
 import { updateProjectRate } from "../batch-actions";
+import { cloneProject } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
@@ -127,6 +128,11 @@ export default async function ProjectsPage() {
                   </button>
                 </form>
 
+                <form action={cloneProject.bind(null, p.id)} className="mt-3">
+                  <button className="w-full rounded-xl border border-dashed border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                    Clone as template (tasks + milestones)
+                  </button>
+                </form>
                 <form action={updateProjectStatus.bind(null, p.id)} className="mt-3 flex items-center gap-2">
                   <select name="status" defaultValue={p.status} className={`${inputCls} w-auto flex-1`} aria-label="Project status">
                     {["planned", "active", "on_hold", "completed", "cancelled"].map((s) => (

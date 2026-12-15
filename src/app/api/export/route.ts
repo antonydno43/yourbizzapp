@@ -36,6 +36,14 @@ const EXPORTS: Record<string, { table: string; columns: string[] }> = {
     table: "invoice_items",
     columns: ["description", "qty", "unit_price_paise", "created_at"],
   },
+  attendance: {
+    table: "attendance",
+    columns: ["employee_id", "work_date", "status", "created_at"],
+  },
+  employees: {
+    table: "employees",
+    columns: ["full_name", "email", "phone", "department", "job_title", "joined_on", "status"],
+  },
   invoices: {
     table: "invoices",
     columns: ["number", "customer_name", "customer_email", "status", "subtotal_paise", "tax_percent", "tax_paise", "total_paise", "amount_paid_paise", "issue_date", "due_date"],

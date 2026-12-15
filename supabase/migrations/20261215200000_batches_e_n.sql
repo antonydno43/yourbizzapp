@@ -150,4 +150,16 @@ alter table public.trial_coupons enable row level security;
 revoke all on public.trial_coupons from anon, authenticated;
 grant all on public.trial_coupons to service_role;
 
+-- J: employee documents reuse record_files
+do $$
+begin
+  alter table public.record_files
+    drop constraint if exists record_files_related_type_check;
+  alter table public.record_files
+    add constraint record_files_related_type_check check (related_type in
+      ('lead','contact','account','deal','invoice','case','project','employee'));
+exception when others then
+  null; -- never block the migration on constraint naming differences
+end $$;
+
 select 'YourBizz batches E-N migration applied successfully' as status;

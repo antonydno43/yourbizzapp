@@ -5,6 +5,7 @@ import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/com
 import { fmtDateTime } from "@/lib/utils";
 import { createTask, toggleTask } from "../actions";
 import { bulkTaskAction } from "../batch-actions";
+import { setTaskBlocker } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 export default async function TasksPage() {
@@ -94,6 +95,44 @@ export default async function TasksPage() {
             ))}
           </Card>
         </>
+      )}
+
+      {open.length > 1 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Task dependencies</h2>
+          <p className="mt-1 text-sm text-slate-500">Mark a task as blocked by another — finish the blocker first.</p>
+          <form action={setTaskBlocker} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Task">
+              <select name="task_id" className={inputCls}>
+                {open.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+              </select>
+            </Field>
+            <Field label="Blocked by">
+              <select name="blocked_by" className={inputCls} defaultValue="">
+                <option value="">Nothing (clear blocker)</option>
+                {open.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+              </select>
+            </Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+                Save dependency
+              </SubmitButton>
+            </div>
+          </form>
+          <ul className="mt-3 space-y-1 text-sm text-slate-600">
+            {open
+              .filter((t) => (t as { blocked_by?: string | null }).blocked_by)
+              .map((t) => {
+                const blocker = open.find(
+                  (x) => x.id === (t as { blocked_by?: string | null }).blocked_by);
+                return (
+                  <li key={t.id}>
+                    <b>{t.title}</b> is blocked by <b>{blocker?.title ?? "a completed task"}</b>
+                  </li>
+                );
+              })}
+          </ul>
+        </Card>
       )}
     </div>
   );

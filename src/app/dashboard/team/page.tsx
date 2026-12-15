@@ -25,6 +25,25 @@ export default async function TeamPage() {
     .gt("expires_at", new Date().toISOString())
     .order("created_at", { ascending: false });
   const members = membersRes.data;
+  const [{ data: openTasks }, { data: openDeals }, { data: openCases }] = await Promise.all([
+    supabase.from("tasks").select("owner_id").eq("org_id", org.orgId)
+      .in("status", ["open", "in_progress"]).limit(1000),
+    supabase.from("deals").select("owner_id, stage").eq("org_id", org.orgId).limit(1000),
+    supabase.from("cases").select("owner_id").eq("org_id", org.orgId)
+      .in("status", ["open", "in_progress"]).limit(1000),
+  ]);
+  const workload = new Map<string, { tasks: number; deals: number; cases: number }>();
+  const bump = (id: string | null, key: "tasks" | "deals" | "cases") => {
+    if (!id) return;
+    const cur = workload.get(id) ?? { tasks: 0, deals: 0, cases: 0 };
+    cur[key]++;
+    workload.set(id, cur);
+  };
+  for (const t of openTasks ?? []) bump(t.owner_id, "tasks");
+  for (const d of openDeals ?? []) {
+    if (!/won|lost/i.test(d.stage)) bump(d.owner_id, "deals");
+  }
+  for (const c of openCases ?? []) bump(c.owner_id, "cases");
   const invites = (invitesRes.data ?? []).filter(
     (inv: { revoked_at?: string | null }) => !inv.revoked_at,
   );
@@ -220,6 +239,31 @@ export default async function TeamPage() {
           )}
         </Card>
       )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Team workload</h2>
+        <p className="mt-1 text-sm text-slate-500">Open work per member — balance before someone burns out.</p>
+        <ul className="mt-3 divide-y divide-slate-100 text-sm">
+          {(members ?? []).map((m) => {
+            const profile = m.profiles as unknown as { id: string; full_name: string | null; email: string } | null;
+            const load = profile ? workload.get(profile.id) : undefined;
+            const total = (load?.tasks ?? 0) + (load?.deals ?? 0) + (load?.cases ?? 0);
+            return (
+              <li key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <span className="font-medium text-slate-800">
+                  {profile?.full_name ?? profile?.email ?? "Member"}
+                </span>
+                <span className="text-slate-500">
+                  {load?.tasks ?? 0} tasks · {load?.deals ?? 0} deals · {load?.cases ?? 0} tickets ·{" "}
+                  <b className={total >= 15 ? "text-red-600" : total >= 8 ? "text-amber-600" : "text-emerald-600"}>
+                    {total} open
+                  </b>
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
     </div>
   );
 }
