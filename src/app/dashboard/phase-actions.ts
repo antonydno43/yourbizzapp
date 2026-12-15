@@ -324,7 +324,8 @@ export async function deleteOutboundWebhook(id: string) {
 
 export async function setLocale(formData: FormData) {
   const org = await ctx();
-  const locale = cleanText(formData.get("locale"), 10) === "hi" ? "hi" : "en";
+  const rawLocale = cleanText(formData.get("locale"), 10);
+  const locale = ["hi", "ta", "te", "mr"].includes(rawLocale) ? rawLocale : "en";
   const supabase = await createClient();
   await supabase.from("profiles").update({ locale }).eq("id", org.userId);
   (await cookies()).set("yourbizz_locale", locale, {

@@ -283,6 +283,9 @@ export default async function SettingsPage({
               <select name="locale" className={inputCls} defaultValue="en">
                 <option value="en">English</option>
                 <option value="hi">हिन्दी (Hindi navigation)</option>
+                <option value="ta">தமிழ் (Tamil navigation)</option>
+                <option value="te">తెలుగు (Telugu navigation)</option>
+                <option value="mr">मराठी (Marathi navigation)</option>
               </select>
             </Field>
             <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">

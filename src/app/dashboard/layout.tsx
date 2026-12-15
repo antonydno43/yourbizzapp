@@ -42,6 +42,40 @@ const HINDI_LABELS: Record<string, string> = {
   "/dashboard/billing": "बिलिंग",
 };
 
+const TAMIL_LABELS: Record<string, string> = {
+  "/dashboard": "மேலோட்டம்", "/dashboard/apps": "அனைத்து செயலிகள்",
+  "/dashboard/leads": "லீட்கள்", "/dashboard/contacts": "தொடர்புகள்",
+  "/dashboard/accounts": "கணக்குகள்", "/dashboard/deals": "ஒப்பந்தங்கள்",
+  "/dashboard/tasks": "பணிகள்", "/dashboard/calendar": "நாட்காட்டி",
+  "/dashboard/books": "கணக்கு புத்தகம்", "/dashboard/inventory": "சரக்கு",
+  "/dashboard/cases": "உதவி மையம்", "/dashboard/projects": "திட்டங்கள்",
+  "/dashboard/people": "பணியாளர்கள்", "/dashboard/settings": "அமைப்புகள்",
+  "/dashboard/billing": "கட்டணம்", "/dashboard/team": "குழு",
+};
+const TELUGU_LABELS: Record<string, string> = {
+  "/dashboard": "అవలోకనం", "/dashboard/apps": "అన్ని యాప్‌లు",
+  "/dashboard/leads": "లీడ్స్", "/dashboard/contacts": "సంప్రదింపులు",
+  "/dashboard/accounts": "ఖాతాలు", "/dashboard/deals": "డీల్స్",
+  "/dashboard/tasks": "పనులు", "/dashboard/calendar": "క్యాలెండర్",
+  "/dashboard/books": "ఖాతా పుస్తకం", "/dashboard/inventory": "ఇన్వెంటరీ",
+  "/dashboard/cases": "సహాయ కేంద్రం", "/dashboard/projects": "ప్రాజెక్టులు",
+  "/dashboard/people": "ఉద్యోగులు", "/dashboard/settings": "సెట్టింగ్‌లు",
+  "/dashboard/billing": "బిల్లింగ్", "/dashboard/team": "బృందం",
+};
+const MARATHI_LABELS: Record<string, string> = {
+  "/dashboard": "आढावा", "/dashboard/apps": "सर्व अॅप्स",
+  "/dashboard/leads": "लीड्स", "/dashboard/contacts": "संपर्क",
+  "/dashboard/accounts": "खाती", "/dashboard/deals": "डील्स",
+  "/dashboard/tasks": "कामे", "/dashboard/calendar": "दिनदर्शिका",
+  "/dashboard/books": "खातेवही", "/dashboard/inventory": "साठा",
+  "/dashboard/cases": "मदत केंद्र", "/dashboard/projects": "प्रकल्प",
+  "/dashboard/people": "कर्मचारी", "/dashboard/settings": "सेटिंग्ज",
+  "/dashboard/billing": "बिलिंग", "/dashboard/team": "संघ",
+};
+const LOCALE_LABELS: Record<string, Record<string, string>> = {
+  hi: HINDI_LABELS, ta: TAMIL_LABELS, te: TELUGU_LABELS, mr: MARATHI_LABELS,
+};
+
 interface NavItem {
   href: string;
   label: string;
@@ -141,11 +175,10 @@ export default async function DashboardLayout({
   const visibleSections = NAV_SECTIONS.map((section) => ({
     ...section,
     items: section.items
-      .map((item) =>
-        locale === "hi" && HINDI_LABELS[item.href]
-          ? { ...item, label: HINDI_LABELS[item.href] }
-          : item
-      )
+      .map((item) => {
+        const dict = locale ? LOCALE_LABELS[locale] : undefined;
+        return dict && dict[item.href] ? { ...item, label: dict[item.href] } : item;
+      })
       .filter((item) => {
       if (item.href === "/dashboard/billing" && !["owner", "admin"].includes(org.role)) return false;
       if (item.href === "/dashboard/team" && org.role === "viewer") return false;

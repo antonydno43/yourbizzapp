@@ -114,3 +114,17 @@ test("unsubscribe tokens verify and cannot be forged for another email", () => {
   assert.equal(verifyUnsubscribeToken("org-1", "other@acme.com", token), false);
   assert.equal(verifyUnsubscribeToken("org-2", "priya@acme.com", token), false);
 });
+
+import { annualPricePaise } from "../src/lib/plans.ts";
+import { formatMoney } from "../src/lib/utils.ts";
+
+test("annual billing is 10x monthly (2 months free)", () => {
+  assert.equal(annualPricePaise(planById("growth")), 99900 * 10);
+  assert.equal(annualPricePaise(planById("free")), 0);
+});
+
+test("formatMoney handles INR and other currencies", () => {
+  assert.match(formatMoney(100000, "INR"), /1,000/);
+  assert.match(formatMoney(100000, "USD"), /\$1,000/);
+  assert.match(formatMoney(500, "XXX"), /XXX|5/);
+});

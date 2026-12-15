@@ -144,7 +144,7 @@ npm run build                # production build
 - `docs/DEPLOYMENT.md` — go-live checklist and operations
 
 
-Migrations run in filename order; latest is `20261215160000_phases.sql` (additive, idempotent).
+Migrations run in filename order; latest is `20261215160000_phases.sql, then 20261215170000_phases6_10.sql` (additive, idempotent).
 
 ## Phases 1–5 (Dec 2026)
 
@@ -153,3 +153,11 @@ Migrations run in filename order; latest is `20261215160000_phases.sql` (additiv
 - **Intelligence:** cash-flow forecast, hot-untouched leads, churn-risk accounts, SLA-risk tickets on Analytics.
 - **Integrations:** API keys + `GET/POST /api/v1/leads`, signed outbound webhooks, website chat widget, Google sign-in (enable the Google provider in Supabase Auth → Providers).
 - **Trust:** TOTP MFA in Settings, audit-trail CSV export, `/help` centre, Hindi navigation toggle, DPDP consent record at signup.
+
+## Phases 6–10 (Dec 2026)
+
+- **Speed/quality:** trigram search indexes, record attachments (private bucket, signed URLs), public `/status`, optimistic kanban.
+- **Revenue:** partial invoice payments + receipts, customer statement + HSN CSV exports, deal line items (amount auto-syncs), round-robin lead assignment rules.
+- **Team:** custom per-app roles, one approvals engine (discount/expense/leave), calendar month view, @mention notifications in notes.
+- **Customer-facing:** magic-link customer portal, workspace branding + white-label name, referral link, annual billing (12 months for the price of 10).
+- **Scale:** Hindi/Tamil/Telugu/Marathi navigation, multi-currency setting, `/security` trust page, API v1 contacts/deals/invoices + `/docs/api`.

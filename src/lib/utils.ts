@@ -48,3 +48,16 @@ export function initials(name: string): string {
     .slice(0, 2)
     .toUpperCase();
 }
+
+/** Format minor units in any supported workspace currency. */
+export function formatMoney(minorUnits: number, currency = "INR"): string {
+  try {
+    return new Intl.NumberFormat(currency === "INR" ? "en-IN" : "en-US", {
+      style: "currency",
+      currency,
+      maximumFractionDigits: 0,
+    }).format(minorUnits / 100);
+  } catch {
+    return `${currency} ${(minorUnits / 100).toLocaleString("en-IN")}`;
+  }
+}
