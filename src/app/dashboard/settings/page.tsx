@@ -1,0 +1,83 @@
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
+import { fmtDateTime } from "@/lib/utils";
+import { updateOrgName, updateProfile } from "../actions";
+
+export default async function SettingsPage() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const supabase = await createClient();
+  const [{ data: profile }, { data: audit }, { data: stages }] = await Promise.all([
+    supabase.from("profiles").select("full_name, email").eq("id", org.userId).maybeSingle(),
+    supabase.from("audit_events").select("*").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(50),
+    supabase.from("deal_stages").select("name, position, probability_default, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
+  ]);
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-6">
+      <PageHeader title="Settings" sub="Workspace, profile, pipeline and audit trail." />
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Workspace</h2>
+          <form action={updateOrgName} className="mt-4 space-y-3">
+            <Field label="Workspace name">
+              <input name="name" required defaultValue={org.orgName} className={inputCls} />
+            </Field>
+            <p className="text-xs text-slate-400">Plan: {org.plan} · Role: {org.role}</p>
+            <button disabled={org.role !== "owner"} className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">
+              Save workspace
+            </button>
+            {org.role !== "owner" && <p className="text-xs text-amber-600">Only the owner can rename the workspace.</p>}
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">My profile</h2>
+          <form action={updateProfile} className="mt-4 space-y-3">
+            <Field label="Full name">
+              <input name="full_name" defaultValue={profile?.full_name ?? ""} className={inputCls} />
+            </Field>
+            <Field label="Email">
+              <input value={profile?.email ?? ""} disabled className={`${inputCls} opacity-60`} />
+            </Field>
+            <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save profile</button>
+          </form>
+        </Card>
+      </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Sales pipeline stages</h2>
+        <p className="mt-1 text-xs text-slate-500">Stages are set at workspace creation. Editing stages is coming in the next update — the kanban reads these rows live.</p>
+        <div className="mt-4 flex flex-wrap gap-2">
+          {(stages ?? []).map((s) => (
+            <span key={s.name} className="rounded-full bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800">
+              {s.name} · {s.probability_default}%
+              {s.is_closed_won ? " · won" : s.is_closed_lost ? " · lost" : ""}
+            </span>
+          ))}
+        </div>
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Audit trail</h2>
+        <p className="mt-1 text-xs text-slate-500">Append-only: nobody in the workspace can edit or delete these entries.</p>
+        {(audit ?? []).length === 0 ? (
+          <p className="mt-4 text-sm text-slate-500">No audit entries yet.</p>
+        ) : (
+          <ul className="mt-4 space-y-2">
+            {(audit ?? []).map((a) => (
+              <li key={a.id} className="flex items-center justify-between gap-4 rounded-xl bg-slate-50 px-4 py-2.5 text-sm">
+                <span>
+                  <Badge tone="slate">{a.action}</Badge>
+                  <span className="ml-2 text-slate-600">{a.target_type}</span>
+                </span>
+                <span className="shrink-0 text-xs text-slate-400">{fmtDateTime(a.created_at)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+    </div>
+  );
+}

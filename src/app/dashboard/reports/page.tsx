@@ -1,0 +1,131 @@
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { PageHeader, Card } from "@/components/ui";
+import { inrShort, fmtDate } from "@/lib/utils";
+import { forecastPipeline } from "@/lib/ai-engine";
+
+export default async function ReportsPage() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const supabase = await createClient();
+  const [{ data: deals }, { data: stages }, { data: leads }, { data: activities }, { data: cases }] = await Promise.all([
+    supabase.from("deals").select("stage, amount_paise, probability, source, created_at").eq("org_id", org.orgId),
+    supabase.from("deal_stages").select("name, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
+    supabase.from("leads").select("source, status, created_at").eq("org_id", org.orgId),
+    supabase.from("activities").select("kind, created_at").eq("org_id", org.orgId).limit(1000),
+    supabase.from("cases").select("status").eq("org_id", org.orgId),
+  ]);
+
+  const wonStage = (stages ?? []).find((s) => s.is_closed_won)?.name;
+  const lostStage = (stages ?? []).find((s) => s.is_closed_lost)?.name;
+  const allDeals = deals ?? [];
+  const openDeals = allDeals.filter((d) => d.stage !== wonStage && d.stage !== lostStage);
+  const wonDeals = allDeals.filter((d) => d.stage === wonStage);
+  const lostDeals = allDeals.filter((d) => d.stage === lostStage);
+  const winRate = wonDeals.length + lostDeals.length > 0
+    ? Math.round((wonDeals.length / (wonDeals.length + lostDeals.length)) * 100)
+    : 0;
+  const forecast = forecastPipeline(openDeals);
+
+  const bySource = new Map<string, { count: number; value: number }>();
+  for (const d of allDeals) {
+    const key = d.source ?? "unknown";
+    const cur = bySource.get(key) ?? { count: 0, value: 0 };
+    cur.count++;
+    cur.value += d.amount_paise;
+    bySource.set(key, cur);
+  }
+
+  const leadByStatus = new Map<string, number>();
+  for (const l of leads ?? []) {
+    leadByStatus.set(l.status, (leadByStatus.get(l.status) ?? 0) + 1);
+  }
+  const actByKind = new Map<string, number>();
+  for (const a of activities ?? []) {
+    actByKind.set(a.kind, (actByKind.get(a.kind) ?? 0) + 1);
+  }
+  const openCases = (cases ?? []).filter((c) => c.status === "open" || c.status === "in_progress").length;
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-8">
+      <PageHeader title="Reports" sub="Your business, measured. All figures computed live from your records." />
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Card className="p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Total pipeline</p>
+          <p className="mt-2 text-2xl font-extrabold text-slate-900">{inrShort(allDeals.reduce((s, d) => s + d.amount_paise, 0))}</p>
+          <p className="mt-1 text-xs text-slate-500">{allDeals.length} deals all time</p>
+        </Card>
+        <Card className="p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Won revenue</p>
+          <p className="mt-2 text-2xl font-extrabold text-emerald-600">{inrShort(wonDeals.reduce((s, d) => s + d.amount_paise, 0))}</p>
+          <p className="mt-1 text-xs text-slate-500">{wonDeals.length} deals won · {winRate}% win rate</p>
+        </Card>
+        <Card className="p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Weighted forecast</p>
+          <p className="mt-2 text-2xl font-extrabold text-slate-900">{inrShort(forecast.weighted)}</p>
+          <p className="mt-1 text-xs text-slate-500">from {inrShort(forecast.total)} open</p>
+        </Card>
+        <Card className="p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Open cases</p>
+          <p className="mt-2 text-2xl font-extrabold text-slate-900">{openCases}</p>
+          <p className="mt-1 text-xs text-slate-500">{(cases ?? []).length} cases total</p>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Deals by stage</h2>
+          <div className="mt-4 space-y-3">
+            {(stages ?? []).map((s) => {
+              const list = allDeals.filter((d) => d.stage === s.name);
+              const value = list.reduce((sum, d) => sum + d.amount_paise, 0);
+              return (
+                <div key={s.name} className="flex items-center gap-3 text-sm">
+                  <span className="w-32 shrink-0 truncate text-slate-600">{s.name}</span>
+                  <div className="h-3 flex-1 overflow-hidden rounded-full bg-slate-100">
+                    <div className="h-full rounded-full bg-indigo-500" style={{ width: `${Math.max(2, (value / Math.max(1, allDeals.reduce((a, d) => a + d.amount_paise, 0))) * 100)}%` }} />
+                  </div>
+                  <span className="w-24 shrink-0 text-right text-xs text-slate-500">{list.length} · {inrShort(value)}</span>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Deals by source</h2>
+          <div className="mt-4 space-y-2">
+            {[...bySource.entries()].map(([source, v]) => (
+              <div key={source} className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-2.5 text-sm">
+                <span className="font-medium text-slate-900">{source}</span>
+                <span className="text-slate-500">{v.count} deals · <span className="font-bold text-slate-900">{inrShort(v.value)}</span></span>
+              </div>
+            ))}
+            {bySource.size === 0 && <p className="text-sm text-slate-500">No deals yet.</p>}
+          </div>
+          <h2 className="mt-6 font-semibold text-slate-900">Leads by status</h2>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {[...leadByStatus.entries()].map(([status, n]) => (
+              <span key={status} className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700">
+                {status}: {n}
+              </span>
+            ))}
+            {leadByStatus.size === 0 && <p className="text-sm text-slate-500">No leads yet.</p>}
+          </div>
+          <h2 className="mt-6 font-semibold text-slate-900">Activity mix</h2>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {[...actByKind.entries()].map(([kind, n]) => (
+              <span key={kind} className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700">
+                {kind}: {n}
+              </span>
+            ))}
+            {actByKind.size === 0 && <p className="text-sm text-slate-500">No activities yet.</p>}
+          </div>
+        </Card>
+      </div>
+      <p className="text-xs text-slate-400">Report generated {fmtDate(new Date().toISOString())} · live data, no caching.</p>
+    </div>
+  );
+}

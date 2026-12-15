@@ -1,0 +1,139 @@
+# YourBizz
+
+The all-in-one business suite for small companies — our own apps for the
+jobs businesses buy Zoho One for, under one login and one workspace.
+Built on **Next.js 16 + Supabase (auth, Postgres, storage) + Resend
+(email) + Razorpay (billing) + Vercel**. No Zoho integration, no
+external AI calls.
+
+## Apps in the suite
+
+| App | What it does |
+| --- | --- |
+| **CRM** | Leads (scored), contacts, accounts, deals kanban, activities, tasks, quotes |
+| **Forms** | Public web-to-lead forms with honeypot anti-spam → leads automatically |
+| **Books** | GST invoices, mark-paid, expenses, collected/outstanding totals |
+| **Inventory** | Products, stock levels, reorder alerts, stock adjustments |
+| **Desk** | Support tickets with priority, status and SLA due dates |
+| **Campaigns** | Email campaigns sent through Resend |
+| **WhatsApp** | Send from record timelines; signed inbound webhook |
+| **Projects** | Projects with budgets, progress and their own tasks |
+| **People** | Employees, departments, leave requests and approvals |
+| **Automation** | Trigger → action workflows with run logs |
+| **Analytics** | Reports, weighted forecast, YourBizz Intelligence insights |
+| **Team & Billing** | Email invites with strict roles; Razorpay plans with enforced limits |
+
+Plans (per workspace/month, + GST): **Free ₹0** · **Starter ₹499** ·
+**Growth ₹999** · **Scale ₹2,499**. Every new workspace gets a 14-day
+Growth trial. Limits (seats, records, forms, workflows) are enforced
+in code from a single source of truth (`src/lib/plans.ts`).
+
+## Setup — exactly these steps
+
+### 1. Supabase (database, auth, storage)
+
+1. Create a Supabase project.
+2. **SQL Editor → New query**, paste the whole file
+   `supabase/migrations/20261215000000_yourbizz_core.sql`, and **Run**.
+   It is the only migration. It is idempotent — running it again is
+   safe and will not error. Success shows
+   `YourBizz migration applied successfully`.
+3. **Authentication → URL Configuration**: set Site URL to your Vercel
+   URL and add `https://your-app.vercel.app/auth/callback` to Redirect
+   URLs (plus `http://localhost:3000/auth/callback` for local dev).
+4. **Authentication → SMTP Settings** (all mail through Resend only):
+   host `smtp.resend.com`, port `465`, username `resend`, password =
+   your Resend API key, sender = your verified From address.
+5. **Authentication → Policies**: minimum password length **10**,
+   require letters + digits. Optional but recommended:
+   **Bot and Abuse Protection** → enable CAPTCHA (Turnstile/hCaptcha).
+
+### 2. Resend (email)
+
+1. Verify your sending domain in Resend (SPF/DKIM DNS records).
+2. Create an API key. `RESEND_FROM_EMAIL` must be on the verified domain.
+
+### 3. Vercel (hosting)
+
+1. Import this GitHub repo. Framework preset: **Next.js** (auto-detected).
+   No build settings to change.
+2. Add the environment variables below, then deploy.
+3. Open `https://your-app.vercel.app/api/health` — every `configured`
+   flag you set up should read `true`.
+
+### 4. Razorpay (monetization)
+
+1. Dashboard → Settings → API Keys: copy Key ID + Key Secret.
+2. Settings → Webhooks: add `https://your-app.vercel.app/api/webhooks/razorpay`,
+   subscribe to **`payment.captured`**, copy the webhook secret.
+3. Complete Razorpay KYC/activation with the Privacy, Terms and Refund
+   pages already in this app (`/privacy`, `/terms`, `/refund`).
+
+### 5. WhatsApp (optional)
+
+Meta app → WhatsApp → API Setup for the token + phone number ID;
+webhook URL `https://your-app.vercel.app/api/webhooks/whatsapp` with
+your `WHATSAPP_VERIFY_TOKEN`; set `META_APP_SECRET` from App Settings
+so inbound payloads are signature-verified.
+
+## Environment variables (Vercel)
+
+| Variable | Required | Where to get it |
+| --- | --- | --- |
+| `NEXT_PUBLIC_APP_URL` | ✅ | Your Vercel URL, no trailing slash |
+| `NEXT_PUBLIC_SUPABASE_URL` | ✅ | Supabase → Settings → API |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | ✅ | Supabase → Settings → API |
+| `SUPABASE_SECRET_KEY` | ✅ | Supabase → Settings → API (secret key, server only) |
+| `RESEND_API_KEY` | ✅ | Resend → API Keys |
+| `RESEND_FROM_EMAIL` | ✅ | e.g. `YourBizz <hello@yourdomain.com>` |
+| `RAZORPAY_KEY_ID` | For billing | Razorpay → Settings → API Keys |
+| `RAZORPAY_KEY_SECRET` | For billing | Razorpay → Settings → API Keys |
+| `RAZORPAY_WEBHOOK_SECRET` | For billing | Razorpay → Settings → Webhooks |
+| `WHATSAPP_TOKEN` | Optional | Meta app → WhatsApp → API Setup |
+| `WHATSAPP_PHONE_NUMBER_ID` | Optional | Meta app → WhatsApp → API Setup |
+| `WHATSAPP_VERIFY_TOKEN` | Optional | Any secret string you choose |
+| `WHATSAPP_API_VERSION` | Optional | `v21.0` |
+| `META_APP_SECRET` | With WhatsApp | Meta app → Settings → Basic |
+
+Nothing else is read by the code — do not add extra variables.
+
+## Security model
+
+- **Tenant isolation in Postgres**: Row Level Security on all 36 tables;
+  a workspace can only ever access its own rows. Verified against a
+  real Postgres instance, including the classic self-join hole
+  (joining another workspace as owner) — closed.
+- **Honeypot anti-bot** on signup, login, password reset and public
+  forms, plus minimum fill-time and per-IP rate limits. Bots get a
+  silent fake success.
+- **Auth**: Supabase email/password + magic links, 10+ character
+  password policy, generic errors (no account enumeration),
+  open-redirect-proof callbacks, session refresh in `src/proxy.ts`.
+- **Invites**: 256-bit tokens stored only as SHA-256 hashes, 7-day
+  expiry, email match required, owner can never be invited.
+- **Payments**: plan/amount read from the Razorpay order server-side,
+  constant-time signature checks, idempotent payments ledger, and a
+  database trigger so a workspace cannot upgrade its own plan.
+- **Headers**: CSP, HSTS, anti-clickjacking, nosniff, referrer and
+  permissions policies on every response.
+- **Audit**: append-only audit trail; security events (honeypot hits,
+  rate limits) logged for owner/admin review.
+- **Storage**: private `org-files` bucket; paths are `<org_id>/…` and
+  policies enforce workspace membership.
+
+## Development
+
+```bash
+npm ci
+cp .env.example .env.local   # fill in your values
+npm run dev                  # http://localhost:3000
+npm run typecheck            # tsc --noEmit
+npm test                     # unit tests (node --test)
+npm run build                # production build
+```
+
+## Docs
+
+- `docs/ARCHITECTURE.md` — system design and data model
+- `docs/SECURITY.md` — threat model and controls
+- `docs/DEPLOYMENT.md` — go-live checklist and operations

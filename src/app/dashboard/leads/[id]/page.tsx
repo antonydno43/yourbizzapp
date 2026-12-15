@@ -1,0 +1,213 @@
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { Card, Badge, Btn, Field, inputCls } from "@/components/ui";
+import { fmtDateTime, daysAgo } from "@/lib/utils";
+import { scoreLead } from "@/lib/ai-engine";
+import { updateLead, deleteLead, convertLead, addNote, sendWhatsAppMessage, sendRecordEmail } from "../../actions";
+
+export default async function LeadDetailPage({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}) {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const { id } = await params;
+  const supabase = await createClient();
+
+  const { data: lead } = await supabase
+    .from("leads")
+    .select("*")
+    .eq("id", id)
+    .eq("org_id", org.orgId)
+    .single();
+  if (!lead) notFound();
+
+  const [{ data: notes }, { data: activities }] = await Promise.all([
+    supabase.from("notes").select("*").eq("org_id", org.orgId).eq("related_type", "lead").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
+    supabase.from("activities").select("*").eq("org_id", org.orgId).eq("related_type", "lead").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
+  ]);
+
+  const lastAct = activities?.[0]?.created_at as string | undefined;
+  const breakdown = scoreLead({
+    source: lead.source,
+    status: lead.status,
+    hasEmail: !!lead.email,
+    hasPhone: !!lead.phone,
+    hasCompany: !!lead.company,
+    daysSinceCreated: daysAgo(lead.created_at) ?? 0,
+    activityCount: activities?.length ?? 0,
+    lastActivityDaysAgo: lastAct ? daysAgo(lastAct) : null,
+  });
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <Link href="/dashboard/leads" className="text-sm font-medium text-indigo-600 hover:text-indigo-800">← All leads</Link>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+            {lead.first_name} {lead.last_name}
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            {lead.company ?? "No company"} · {lead.email ?? "No email"} · {lead.phone ?? "No phone"}
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Badge tone={lead.status === "converted" ? "green" : lead.status === "qualified" ? "indigo" : "amber"}>{lead.status}</Badge>
+          <Badge tone={lead.score >= 70 ? "red" : lead.score >= 40 ? "amber" : "slate"}>
+            Score {lead.score} · {lead.rating}
+          </Badge>
+        </div>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-3">
+        <div className="space-y-6 lg:col-span-2">
+          {/* AI score breakdown */}
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">✦ YourBizz Intelligence — why this score</h2>
+            <p className="mt-1 text-xs text-slate-500">Computed in your backend from this record only. No external AI calls.</p>
+            {breakdown.reasons.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">No strong signals yet — add contact details and log activity.</p>
+            ) : (
+              <ul className="mt-3 space-y-1.5">
+                {breakdown.reasons.map((r) => (
+                  <li key={r} className="text-sm text-slate-700">• {r}</li>
+                ))}
+              </ul>
+            )}
+            <div className="mt-4 h-3 overflow-hidden rounded-full bg-slate-100">
+              <div className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400" style={{ width: `${breakdown.score}%` }} />
+            </div>
+          </Card>
+
+          {/* Edit */}
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Edit lead</h2>
+            <form action={updateLead.bind(null, lead.id)} className="mt-4 space-y-4">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="First name"><input name="first_name" required defaultValue={lead.first_name} className={inputCls} /></Field>
+                <Field label="Last name"><input name="last_name" required defaultValue={lead.last_name} className={inputCls} /></Field>
+                <Field label="Email"><input name="email" type="email" defaultValue={lead.email ?? ""} className={inputCls} /></Field>
+                <Field label="Phone"><input name="phone" defaultValue={lead.phone ?? ""} className={inputCls} /></Field>
+                <Field label="Company"><input name="company" defaultValue={lead.company ?? ""} className={inputCls} /></Field>
+                <Field label="Source">
+                  <select name="source" defaultValue={lead.source} className={inputCls}>
+                    {["website", "referral", "social", "advertisement", "event", "cold_call", "other"].map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Status">
+                  <select name="status" defaultValue={lead.status} className={inputCls}>
+                    {["new", "contacted", "qualified", "unqualified", "converted"].map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save changes</button>
+            </form>
+          </Card>
+
+          {/* Timeline */}
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Timeline</h2>
+            {(activities ?? []).length === 0 && (notes ?? []).length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">No activity yet. Log a call, send a WhatsApp, or add a note.</p>
+            ) : (
+              <ul className="mt-3 space-y-3">
+                {(notes ?? []).map((n) => (
+                  <li key={n.id} className="rounded-xl bg-amber-50 px-4 py-3 text-sm">
+                    <span className="font-medium text-amber-800">📝 Note</span>
+                    <p className="mt-1 text-slate-700">{n.body}</p>
+                    <p className="mt-1 text-xs text-slate-400">{fmtDateTime(n.created_at)}</p>
+                  </li>
+                ))}
+                {(activities ?? []).map((a) => (
+                  <li key={a.id} className="rounded-xl bg-slate-50 px-4 py-3 text-sm">
+                    <Badge tone="slate">{a.kind}</Badge>
+                    <span className="ml-2 font-medium text-slate-900">{a.subject}</span>
+                    {a.body && <p className="mt-1 text-slate-600">{a.body}</p>}
+                    <p className="mt-1 text-xs text-slate-400">{fmtDateTime(a.created_at)}</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <form action={addNote} className="mt-4 flex gap-2">
+              <input type="hidden" name="related_type" value="lead" />
+              <input type="hidden" name="related_id" value={lead.id} />
+              <input name="body" required placeholder="Add a private note…" className={`${inputCls} flex-1`} />
+              <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Add</button>
+            </form>
+          </Card>
+        </div>
+
+        <div className="space-y-6">
+          {/* Convert */}
+          {lead.status !== "converted" && (
+            <Card className="p-5">
+              <h2 className="font-semibold text-slate-900">Convert lead</h2>
+              <p className="mt-1 text-xs text-slate-500">Creates a contact, an account (from company) and optionally a deal.</p>
+              <form action={convertLead.bind(null, lead.id)} className="mt-4 space-y-3">
+                <label className="flex items-center gap-2 text-sm text-slate-700">
+                  <input type="checkbox" name="make_deal" defaultChecked className="h-4 w-4 accent-indigo-600" />
+                  Also create a deal
+                </label>
+                <Field label="Deal value (₹, optional)">
+                  <input name="amount_rupees" type="number" min={0} placeholder="50000" className={inputCls} />
+                </Field>
+                <button className="w-full rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+                  Convert to customer →
+                </button>
+              </form>
+            </Card>
+          )}
+
+          {/* Reach out */}
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Reach out</h2>
+            <form action={sendWhatsAppMessage} className="mt-4 space-y-3">
+              <input type="hidden" name="related_type" value="lead" />
+              <input type="hidden" name="related_id" value={lead.id} />
+              <input type="hidden" name="to" value={lead.phone ?? ""} />
+              <Field label="WhatsApp message">
+                <textarea name="body" required rows={3} placeholder="Hi! Thanks for your interest…" className={inputCls} />
+              </Field>
+              <button className="w-full rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+                Send WhatsApp
+              </button>
+              {!lead.phone && <p className="text-xs text-amber-600">Add a phone number to enable WhatsApp.</p>}
+            </form>
+            <form action={sendRecordEmail} className="mt-5 space-y-3 border-t border-slate-100 pt-4">
+              <input type="hidden" name="related_type" value="lead" />
+              <input type="hidden" name="related_id" value={lead.id} />
+              <input type="hidden" name="to" value={lead.email ?? ""} />
+              <Field label="Email subject">
+                <input name="subject" required placeholder="Quick question" className={inputCls} />
+              </Field>
+              <Field label="Email body">
+                <textarea name="body" required rows={3} placeholder="Hi…" className={inputCls} />
+              </Field>
+              <button className="w-full rounded-xl border border-slate-300 bg-white py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                Send email
+              </button>
+              {!lead.email && <p className="text-xs text-amber-600">Add an email address to enable email.</p>}
+            </form>
+          </Card>
+
+          {/* Danger */}
+          <Card className="p-5">
+            <h2 className="font-semibold text-red-700">Danger zone</h2>
+            <form action={deleteLead.bind(null, lead.id)} className="mt-3">
+              <button className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700">
+                Delete lead
+              </button>
+            </form>
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+}

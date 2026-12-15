@@ -1,0 +1,95 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { safeRedirectPath } from "../src/lib/redirect.ts";
+import { hashInviteToken, generateInviteToken, inviteIsUsable } from "../src/lib/invite-token.ts";
+
+// Pure-function unit tests for the Phase 1 security slice.
+// Run with: npm test   (node --test, Node 24 type-stripping; no test framework dependency)
+
+test("safeRedirectPath allows internal paths, blocks external redirects", () => {
+  assert.equal(safeRedirectPath("/dashboard"), "/dashboard");
+  assert.equal(safeRedirectPath("/invite/abc"), "/invite/abc");
+  assert.equal(safeRedirectPath("https://evil.example/phish"), "/dashboard");
+  assert.equal(safeRedirectPath("//evil.example/phish"), "/dashboard");
+  assert.equal(safeRedirectPath("/\\evil.example"), "/dashboard");
+  assert.equal(safeRedirectPath("javascript:alert(1)"), "/dashboard");
+  assert.equal(safeRedirectPath(null), "/dashboard");
+  assert.equal(safeRedirectPath(undefined), "/dashboard");
+});
+
+test("invite token hashing is deterministic and does not leak the token", () => {
+  const token = generateInviteToken();
+  const hash = hashInviteToken(token);
+  assert.equal(hash, hashInviteToken(token));
+  assert.notEqual(hash, token);
+  assert.match(hash, /^[0-9a-f]{64}$/);
+  assert.notEqual(hashInviteToken(token + "x"), hash);
+});
+
+test("invite usability rejects accepted, revoked and expired invites", () => {
+  const base = {
+    id: "1", org_id: "o", email: "a@b.co", role: "rep",
+    accepted_at: null, expires_at: new Date(Date.now() + 3600_000).toISOString(),
+  };
+  assert.equal(inviteIsUsable(base), true);
+  assert.equal(inviteIsUsable({ ...base, accepted_at: new Date().toISOString() }), false);
+  assert.equal(inviteIsUsable({ ...base, revoked_at: new Date().toISOString() }), false);
+  assert.equal(
+    inviteIsUsable({ ...base, expires_at: new Date(Date.now() - 1000).toISOString() }),
+    false,
+  );
+  assert.equal(inviteIsUsable(null), false);
+});
+
+import {
+  isHoneypotTripped,
+  submittedTooFast,
+  looksLikeBot,
+  validatePassword,
+  isValidEmail,
+  escapeHtml,
+} from "../src/lib/security.ts";
+import { effectivePlanId, planById, isPaidPlanId } from "../src/lib/plans.ts";
+
+test("honeypot: filled hidden field means bot, empty means human", () => {
+  assert.equal(isHoneypotTripped("https://spam.example"), true);
+  assert.equal(isHoneypotTripped(""), false);
+  assert.equal(isHoneypotTripped(null), false);
+  assert.equal(isHoneypotTripped(undefined), false);
+});
+
+test("timing: sub-second submissions are bots, normal fills are not", () => {
+  const now = 1_000_000;
+  assert.equal(submittedTooFast(String(now - 200), now), true);
+  assert.equal(submittedTooFast(String(now - 5000), now), false);
+  assert.equal(submittedTooFast("", now), false);
+  assert.equal(looksLikeBot({ honeypot: "x", startedAt: String(now - 9000), now }), true);
+  assert.equal(looksLikeBot({ honeypot: "", startedAt: String(now - 9000), now }), false);
+});
+
+test("password policy: 10+ chars with letter and number", () => {
+  assert.match(validatePassword("short1") ?? "", /at least 10/);
+  assert.match(validatePassword("onlyletters") ?? "", /number/);
+  assert.match(validatePassword("1234567890") ?? "", /letter/);
+  assert.equal(validatePassword("correct horse 9"), null);
+});
+
+test("email validation and HTML escaping", () => {
+  assert.equal(isValidEmail("priya@company.com"), true);
+  assert.equal(isValidEmail("not-an-email"), false);
+  assert.equal(escapeHtml('<script>alert("x")</script>'),
+    "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;");
+});
+
+test("plans: trial gives Growth limits, paid plan always wins", () => {
+  const future = new Date(Date.now() + 86400000).toISOString();
+  const past = new Date(Date.now() - 86400000).toISOString();
+  assert.equal(effectivePlanId("free", future), "growth");
+  assert.equal(effectivePlanId("free", past), "free");
+  assert.equal(effectivePlanId("starter", future), "starter");
+  assert.equal(effectivePlanId("nonsense", null), "free");
+  assert.equal(planById("growth").pricePaise, 99900);
+  assert.equal(isPaidPlanId("scale"), true);
+  assert.equal(isPaidPlanId("free"), false);
+  assert.equal(isPaidPlanId("business"), false);
+});

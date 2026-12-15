@@ -1,0 +1,96 @@
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { Card, Badge, Btn } from "@/components/ui";
+import { fmtDate, inr } from "@/lib/utils";
+import { updateQuoteStatus } from "../../actions";
+
+export default async function QuoteDetailPage({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}) {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const { id } = await params;
+  const supabase = await createClient();
+  const { data: quote } = await supabase
+    .from("quotes")
+    .select("*, deals(title), accounts(name), contacts(first_name, last_name, email), quote_items(*, products(name))")
+    .eq("id", id)
+    .eq("org_id", org.orgId)
+    .single();
+  if (!quote) notFound();
+  const items = (quote.quote_items as unknown as { id: string; description: string; qty: number; unit_price_paise: number; products: { name: string } | null }[]);
+  const total = items.reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <Link href="/dashboard/quotes" className="text-sm font-medium text-indigo-600 hover:text-indigo-800">← All quotes</Link>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+            Quote for {(quote.accounts as unknown as { name: string } | null)?.name ?? (quote.deals as unknown as { title: string } | null)?.title ?? "—"}
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            {(quote.contacts as unknown as { first_name: string; last_name: string; email: string } | null)
+              ? `${(quote.contacts as unknown as { first_name: string; last_name: string }).first_name} ${(quote.contacts as unknown as { first_name: string; last_name: string }).last_name} · `
+              : ""}
+            Valid until {quote.valid_until ? fmtDate(quote.valid_until) : "—"}
+          </p>
+        </div>
+        <Badge tone={quote.status === "accepted" ? "green" : quote.status === "sent" ? "indigo" : quote.status === "rejected" ? "red" : "slate"}>{quote.status}</Badge>
+      </div>
+
+      <Card className="overflow-hidden">
+        <div className="overflow-x-auto">
+        <table className="w-full min-w-[560px] text-left text-sm">
+          <thead>
+            <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+              <th className="px-5 py-3">Item</th>
+              <th className="px-5 py-3">Qty</th>
+              <th className="px-5 py-3">Unit price</th>
+              <th className="px-5 py-3 text-right">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((i) => (
+              <tr key={i.id} className="border-b border-slate-100 last:border-0">
+                <td className="px-5 py-3 font-medium text-slate-900">{i.description}</td>
+                <td className="px-5 py-3 text-slate-600">{i.qty}</td>
+                <td className="px-5 py-3 text-slate-600">{inr(i.unit_price_paise)}</td>
+                <td className="px-5 py-3 text-right font-semibold text-slate-900">{inr(i.qty * i.unit_price_paise)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        </div>
+        <div className="flex items-center justify-between bg-slate-50 px-5 py-4">
+          <span className="text-sm font-medium text-slate-600">Total</span>
+          <span className="text-xl font-extrabold text-slate-900">{inr(total)}</span>
+        </div>
+      </Card>
+
+      {quote.notes && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Notes</h2>
+          <p className="mt-2 text-sm text-slate-600">{quote.notes}</p>
+        </Card>
+      )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Change status</h2>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {(["draft", "sent", "accepted", "rejected", "expired"] as const).map((s) => (
+            <form key={s} action={updateQuoteStatus.bind(null, quote.id, s)}>
+              <button className={`rounded-xl px-4 py-2 text-sm font-semibold transition ${quote.status === s ? "bg-indigo-600 text-white" : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"}`}>
+                {s}
+              </button>
+            </form>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+}

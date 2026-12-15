@@ -1,0 +1,85 @@
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { fmtDateTime } from "@/lib/utils";
+import { createCase, updateCaseStatus } from "../actions";
+
+export default async function CasesPage() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const supabase = await createClient();
+  const [{ data: cases }, { data: accounts }, { data: contacts }] = await Promise.all([
+    supabase.from("cases").select("*, accounts(name), contacts(first_name, last_name)").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(100),
+    supabase.from("accounts").select("id, name").eq("org_id", org.orgId).order("name"),
+    supabase.from("contacts").select("id, first_name, last_name").eq("org_id", org.orgId).order("first_name"),
+  ]);
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6">
+      <PageHeader title="Cases" sub="Support tickets linked to accounts and contacts." />
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">New case</h2>
+        <form action={createCase} className="mt-4 space-y-4">
+          <Field label="Subject"><input name="subject" required placeholder="Login issue on dashboard" className={inputCls} /></Field>
+          <Field label="Description"><textarea name="description" rows={2} placeholder="What's wrong?" className={inputCls} /></Field>
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Field label="Priority">
+              <select name="priority" className={inputCls} defaultValue="medium">
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="urgent">Urgent</option>
+              </select>
+            </Field>
+            <Field label="Account">
+              <select name="account_id" className={inputCls} defaultValue="">
+                <option value="">No account</option>
+                {(accounts ?? []).map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Contact">
+              <select name="contact_id" className={inputCls} defaultValue="">
+                <option value="">No contact</option>
+                {(contacts ?? []).map((c) => (
+                  <option key={c.id} value={c.id}>{c.first_name} {c.last_name}</option>
+                ))}
+              </select>
+            </Field>
+          </div>
+          <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Create case</button>
+        </form>
+      </Card>
+      {(cases ?? []).length === 0 ? (
+        <Card><EmptyState icon="cases" title="No cases yet" sub="Great — nothing broken. When it is, log it here." /></Card>
+      ) : (
+        <Card className="divide-y divide-slate-100">
+          {(cases ?? []).map((c) => (
+            <div key={c.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-slate-900">{c.subject}</p>
+                <p className="truncate text-xs text-slate-500">
+                  {(c.accounts as unknown as { name: string } | null)?.name ?? ""}{" "}
+                  {(c.contacts as unknown as { first_name: string; last_name: string } | null)
+                    ? `· ${(c.contacts as unknown as { first_name: string; last_name: string }).first_name} ${(c.contacts as unknown as { first_name: string; last_name: string }).last_name} · `
+                    : ""}
+                  {fmtDateTime(c.created_at)}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Badge tone={c.priority === "urgent" ? "red" : c.priority === "high" ? "amber" : "slate"}>{c.priority}</Badge>
+                <form action={updateCaseStatus.bind(null, c.id, c.status === "open" ? "in_progress" : c.status === "in_progress" ? "resolved" : "closed")}>
+                  <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    {c.status} →
+                  </button>
+                </form>
+              </div>
+            </div>
+          ))}
+        </Card>
+      )}
+    </div>
+  );
+}

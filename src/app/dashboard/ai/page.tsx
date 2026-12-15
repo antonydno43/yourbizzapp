@@ -1,0 +1,192 @@
+import Link from "next/link";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { PageHeader, Card, Badge } from "@/components/ui";
+import { fmtDateTime, inrShort, daysAgo } from "@/lib/utils";
+import {
+  scoreLead,
+  winProbability,
+  nextBestActions,
+  stringSimilarity,
+  forecastPipeline,
+} from "@/lib/ai-engine";
+
+export default async function AIPage() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const supabase = await createClient();
+  const [{ data: leads }, { data: deals }, { data: stages }, { data: activities }] = await Promise.all([
+    supabase.from("leads").select("*").eq("org_id", org.orgId).neq("status", "converted").order("created_at", { ascending: false }).limit(200),
+    supabase.from("deals").select("*").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(200),
+    supabase.from("deal_stages").select("name, probability_default, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
+    supabase.from("activities").select("related_type, related_id, created_at").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(1000),
+  ]);
+
+  const lastActivityFor = (type: string, id: string) => {
+    const a = (activities ?? []).find((x) => x.related_type === type && x.related_id === id);
+    return a ? daysAgo(a.created_at) : null;
+  };
+
+  // Lead scores, recomputed live.
+  const scoredLeads = (leads ?? []).map((l) => ({
+    ...l,
+    live: scoreLead({
+      source: l.source, status: l.status, hasEmail: !!l.email, hasPhone: !!l.phone, hasCompany: !!l.company,
+      daysSinceCreated: daysAgo(l.created_at) ?? 0,
+      activityCount: (activities ?? []).filter((a) => a.related_type === "lead" && a.related_id === l.id).length,
+      lastActivityDaysAgo: lastActivityFor("lead", l.id),
+    }),
+    next: nextBestActions({
+      type: "lead", status: l.status, daysSinceActivity: lastActivityFor("lead", l.id), daysOpen: daysAgo(l.created_at) ?? 0,
+    }),
+  })).sort((a, b) => b.live.score - a.live.score);
+
+  const wonStage = (stages ?? []).find((s) => s.is_closed_won)?.name;
+  const lostStage = (stages ?? []).find((s) => s.is_closed_lost)?.name;
+  const openDeals = (deals ?? []).filter((d) => d.stage !== wonStage && d.stage !== lostStage);
+  const scoredDeals = openDeals.map((d) => {
+    const stageRow = (stages ?? []).find((s) => s.name === d.stage);
+    const win = winProbability({
+      stageProbability: stageRow?.probability_default ?? d.probability,
+      amountPaise: d.amount_paise,
+      daysOpen: daysAgo(d.created_at) ?? 0,
+      daysSinceActivity: lastActivityFor("deal", d.id),
+      expectedClosePassed: d.expected_close_date ? new Date(d.expected_close_date).getTime() < Date.now() : false,
+      hasContact: !!d.contact_id,
+      hasAccount: !!d.account_id,
+    });
+    return {
+      ...d,
+      win,
+      next: nextBestActions({
+        type: "deal", status: d.stage, daysSinceActivity: lastActivityFor("deal", d.id),
+        daysOpen: daysAgo(d.created_at) ?? 0, stage: d.stage,
+      }),
+    };
+  });
+  const atRisk = scoredDeals.filter((d) => d.win.probability < 30 || (lastActivityFor("deal", d.id) ?? 99) > 21);
+  const forecast = forecastPipeline(openDeals);
+
+  // Duplicate detection: same email/phone, or very similar names.
+  const dupes: { a: string; b: string; reason: string }[] = [];
+  const all = leads ?? [];
+  for (let i = 0; i < all.length; i++) {
+    for (let j = i + 1; j < all.length; j++) {
+      const x = all[i];
+      const y = all[j];
+      if (x.email && y.email && x.email.toLowerCase() === y.email.toLowerCase()) {
+        dupes.push({ a: `${x.first_name} ${x.last_name}`, b: `${y.first_name} ${y.last_name}`, reason: "Same email" });
+      } else if (x.phone && y.phone && x.phone.replace(/\D/g, "") === y.phone.replace(/\D/g, "")) {
+        dupes.push({ a: `${x.first_name} ${x.last_name}`, b: `${y.first_name} ${y.last_name}`, reason: "Same phone" });
+      } else if (stringSimilarity(`${x.first_name} ${x.last_name}`, `${y.first_name} ${y.last_name}`) > 0.85) {
+        dupes.push({ a: `${x.first_name} ${x.last_name}`, b: `${y.first_name} ${y.last_name}`, reason: "Very similar name" });
+      }
+      if (dupes.length >= 10) break;
+    }
+    if (dupes.length >= 10) break;
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-8">
+      <PageHeader
+        title="✦ AI Insights"
+        sub="YourBizz Intelligence — computed in your own backend from your data. Zero external AI calls, every result explainable."
+      />
+
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Card className="p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Hot leads (70+)</p>
+          <p className="mt-2 text-3xl font-extrabold text-slate-900">{scoredLeads.filter((l) => l.live.score >= 70).length}</p>
+          <p className="mt-1 text-xs text-slate-500">Call these first — they convert fastest.</p>
+        </Card>
+        <Card className="p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Deals at risk</p>
+          <p className="mt-2 text-3xl font-extrabold text-red-600">{atRisk.length}</p>
+          <p className="mt-1 text-xs text-slate-500">Low win probability or quiet 21+ days.</p>
+        </Card>
+        <Card className="p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Weighted forecast</p>
+          <p className="mt-2 text-3xl font-extrabold text-slate-900">{inrShort(forecast.weighted)}</p>
+          <p className="mt-1 text-xs text-slate-500">from {inrShort(forecast.total)} open pipeline.</p>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Top scored leads</h2>
+          {scoredLeads.length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No open leads yet.</p>
+          ) : (
+            <ul className="mt-3 space-y-2">
+              {scoredLeads.slice(0, 8).map((l) => (
+                <li key={l.id}>
+                  <Link href={`/dashboard/leads/${l.id}`} className="block rounded-xl bg-slate-50 px-4 py-3 transition hover:bg-indigo-50">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-medium text-slate-900">{l.first_name} {l.last_name} <span className="text-slate-500">· {l.company ?? "—"}</span></span>
+                      <Badge tone={l.live.score >= 70 ? "red" : l.live.score >= 40 ? "amber" : "slate"}>{l.live.score} · {l.live.band}</Badge>
+                    </div>
+                    {l.next[0] && <p className="mt-1 text-xs text-indigo-700">→ {l.next[0]}</p>}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Deals that need attention</h2>
+          {atRisk.length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">Nothing at risk — your pipeline is healthy.</p>
+          ) : (
+            <ul className="mt-3 space-y-2">
+              {atRisk.slice(0, 8).map((d) => (
+                <li key={d.id}>
+                  <Link href={`/dashboard/deals/${d.id}`} className="block rounded-xl bg-slate-50 px-4 py-3 transition hover:bg-indigo-50">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-medium text-slate-900">{d.title}</span>
+                      <Badge tone="red">{d.win.probability}% win</Badge>
+                    </div>
+                    {d.next[0] && <p className="mt-1 text-xs text-indigo-700">→ {d.next[0]}</p>}
+                    {d.win.reasons[0] && <p className="mt-0.5 text-xs text-slate-500">{d.win.reasons.join(" · ")}</p>}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Possible duplicates</h2>
+        <p className="mt-1 text-xs text-slate-500">Same email/phone or near-identical names — merge them before they split your pipeline.</p>
+        {dupes.length === 0 ? (
+          <p className="mt-3 text-sm text-slate-500">No duplicates found. Clean data, clean pipeline.</p>
+        ) : (
+          <ul className="mt-3 space-y-2">
+            {dupes.map((d, i) => (
+              <li key={i} className="flex flex-wrap items-center gap-2 rounded-xl bg-amber-50 px-4 py-3 text-sm">
+                <span className="font-medium text-slate-900">{d.a}</span>
+                <span className="text-slate-400">≈</span>
+                <span className="font-medium text-slate-900">{d.b}</span>
+                <Badge tone="amber">{d.reason}</Badge>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">How the engine works</h2>
+        <p className="mt-2 text-sm leading-relaxed text-slate-600">
+          Lead score = source quality (referral 25, website 15…) + profile completeness
+          (email/phone/company, up to 30) + status (qualified +20) + recent activity
+          (active in 2 days +15) − staleness penalties. Win probability starts at the
+          stage default and adjusts for activity recency, deal age, passed close dates
+          and linked records. All formulas live in <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">src/lib/ai-engine.ts</code> —
+          read them, audit them, tune them.
+        </p>
+      </Card>
+    </div>
+  );
+}

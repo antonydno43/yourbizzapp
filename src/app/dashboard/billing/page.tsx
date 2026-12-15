@@ -1,0 +1,158 @@
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { PLANS, planById, trialDaysLeft } from "@/lib/plans";
+import { PageHeader, Card, Badge } from "@/components/ui";
+import { Icon } from "@/components/icons";
+import { fmtDate, inr } from "@/lib/utils";
+import { CheckoutButton } from "./checkout";
+
+export default async function BillingPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ upgraded?: string }>;
+}) {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const params = await searchParams;
+  if (!["owner", "admin"].includes(org.role)) redirect("/dashboard");
+  const supabase = await createClient();
+  const [{ data: sub }, { count: memberCount }, { count: leadCount }, { count: contactCount }, { data: payments }] =
+    await Promise.all([
+      supabase.from("subscriptions").select("*").eq("org_id", org.orgId).maybeSingle(),
+      supabase.from("organization_members").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+      supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+      supabase.from("contacts").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+      supabase.from("payments").select("*").eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }).limit(10),
+    ]);
+
+  const currentPlan = planById(org.plan);
+  const effective = planById(org.effectivePlan);
+  const trialLeft = org.plan === "free" ? trialDaysLeft(org.trialEndsAt) : 0;
+  const records = (leadCount ?? 0) + (contactCount ?? 0);
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6">
+      <PageHeader
+        title="Billing"
+        sub={`Current plan: ${currentPlan.name} · Status: ${sub?.status ?? (trialLeft > 0 ? "trialing" : "active")}${
+          sub?.current_period_end ? ` · Renews ${fmtDate(sub.current_period_end)}` : ""
+        }`}
+      />
+      {params.upgraded && (
+        <Card className="border-emerald-200 bg-emerald-50 p-5">
+          <p className="font-semibold text-emerald-800">Welcome to your new plan!</p>
+          <p className="mt-1 text-sm text-emerald-700">
+            Payment verified and your workspace plan is active for the next 30 days.
+          </p>
+        </Card>
+      )}
+      {trialLeft > 0 && (
+        <Card className="border-indigo-200 bg-indigo-50 p-5">
+          <p className="font-semibold text-indigo-900">
+            Growth trial — {trialLeft} day{trialLeft === 1 ? "" : "s"} left
+          </p>
+          <p className="mt-1 text-sm text-indigo-700">
+            Every app is unlocked during the trial. Pick a plan below before it ends
+            to keep your limits; your data stays either way.
+          </p>
+        </Card>
+      )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Usage on {effective.name}</h2>
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          {[
+            { label: "Team members", used: memberCount ?? 0, limit: effective.seats },
+            { label: "Records (leads + contacts)", used: records, limit: effective.records },
+          ].map((u) => (
+            <div key={u.label}>
+              <div className="flex justify-between text-sm">
+                <span className="text-slate-600">{u.label}</span>
+                <span className="font-semibold text-slate-900">
+                  {u.used.toLocaleString("en-IN")} / {u.limit.toLocaleString("en-IN")}
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className={`h-full rounded-full ${u.used >= u.limit ? "bg-rose-500" : "bg-gradient-to-r from-indigo-500 to-cyan-400"}`}
+                  style={{ width: `${Math.min(100, Math.max(2, (u.used / u.limit) * 100))}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
+        {PLANS.map((p) => {
+          const current = org.plan === p.id;
+          return (
+            <Card key={p.id} className={`flex flex-col p-6 ${current ? "border-indigo-600 ring-2 ring-indigo-600/20" : ""}`}>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-slate-900">{p.name}</h3>
+                {current && <Badge tone="indigo">Current</Badge>}
+                {!current && p.id === "growth" && <Badge tone="green">Popular</Badge>}
+              </div>
+              <p className="mt-1 text-xs text-slate-500">{p.tagline}</p>
+              <p className="mt-4">
+                <span className="text-4xl font-extrabold text-slate-900">{p.priceLabel}</span>{" "}
+                <span className="text-sm text-slate-500">{p.per}</span>
+              </p>
+              {p.pricePaise > 0 && <p className="mt-1 text-xs text-slate-400">+ GST as applicable</p>}
+              <ul className="mt-6 flex-1 space-y-2.5 text-sm text-slate-600">
+                {p.features.map((f) => (
+                  <li key={f} className="flex items-start gap-2">
+                    <Icon name="check" className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" /> {f}
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-7">
+                {current ? (
+                  <p className="rounded-xl bg-slate-100 py-3 text-center text-sm font-semibold text-slate-500">
+                    You are on this plan
+                  </p>
+                ) : p.id === "free" ? (
+                  <p className="rounded-xl border border-slate-300 py-3 text-center text-sm font-semibold text-slate-500">
+                    Downgrade via support
+                  </p>
+                ) : (
+                  <CheckoutButton plan={p.id} label={`Upgrade to ${p.name}`} />
+                )}
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+
+      {(payments ?? []).length > 0 && (
+        <Card className="overflow-hidden">
+          <h2 className="border-b border-slate-100 px-5 py-4 font-semibold text-slate-900">Payment history</h2>
+          <div className="divide-y divide-slate-100">
+            {(payments ?? []).map((pay) => (
+              <div key={pay.id} className="flex flex-wrap items-center gap-3 px-5 py-3 text-sm">
+                <span className="min-w-0 flex-1 truncate font-medium capitalize text-slate-900">
+                  {pay.plan} plan · {fmtDate(pay.created_at)}
+                </span>
+                <span className="font-semibold text-slate-900">{inr(pay.amount_paise)}</span>
+                <Badge tone="green">{pay.status}</Badge>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">How billing works</h2>
+        <p className="mt-2 text-sm leading-relaxed text-slate-600">
+          Checkout runs on Razorpay (UPI, cards, net-banking). The plan and amount are
+          verified server-side against the Razorpay order, recorded in a payments
+          ledger, and applied for 30 days. The Razorpay webhook re-applies the same
+          state idempotently, so a missed redirect can never leave a paying customer
+          on the free plan. See our <a href="/refund" className="font-medium text-indigo-600">refund policy</a>.
+        </p>
+      </Card>
+    </div>
+  );
+}
