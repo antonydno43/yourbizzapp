@@ -9,6 +9,17 @@ export const metadata = {
 const RELEASES: { date: string; title: string; items: string[] }[] = [
   {
     date: "15 December 2026",
+    title: "Batches E–N: 50 efficiency upgrades",
+    items: [
+      "CRM speed: lead/deal ageing, quick-add everywhere, contact 360, smart follow-ups",
+      "Books & inventory: GST slabs + GSTIN, P&L, receivables ageing, suppliers, sales orders, stock adjustments",
+      "Desk & marketing: first-response timer, ticket merge/auto-assign, source ROI, form conversion, WhatsApp catalogue",
+      "Team & intelligence: workload view, project templates, win probability, churn playbook, duplicate scan",
+      "Trust & growth: export everything, status history, usage warnings, trial coupons, public roadmap",
+    ],
+  },
+  {
+    date: "15 December 2026",
     title: "Batches A–D: 20 efficiency upgrades",
     items: [
       "Saved views and bulk actions on more lists, unified record timeline, duplicate-lead guard, recent records in Ctrl+K",

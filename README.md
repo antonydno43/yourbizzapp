@@ -144,7 +144,7 @@ npm run build                # production build
 - `docs/DEPLOYMENT.md` — go-live checklist and operations
 
 
-Migrations run in filename order; latest is `20261215180000_phases11_15.sql, then 20261215190000_batches_a_d.sql` (additive, idempotent).
+Migrations run in filename order; latest is `20261215180000_phases11_15.sql, then 20261215190000_batches_a_d.sql, then 20261215200000_batches_e_n.sql` (additive, idempotent).
 
 ## Phases 1–5 (Dec 2026)
 
@@ -182,3 +182,18 @@ WhatsApp opt-in in broadcasts, portal raise-ticket + accept-quote; login
 history, Monday weekly owner report (cron), custom domain field, API usage
 + rate-limit headers, accessibility (skip link, focus states).
 Migration: `20261215190000_batches_a_d.sql` (additive, idempotent).
+
+## Batches E–N — 50 efficiency upgrades (Dec 2026)
+
+CRM ageing/quick-add/contact-360/follow-ups; GST slabs, GSTIN/state,
+expense payment mode, P&L, receivables ageing; SKU/barcode search, stock
+adjustments, suppliers, sales orders, supplier PO email; first-response
+timer, ticket auto-assign/merge, SLA escalation, help search; campaign
+A/B subject, source ROI, form conversion, WhatsApp catalogue, birthday
+greetings; employee documents, attendance CSV, project clone, task
+dependencies, workload; Desk/Books presets, win probability, churn
+playbook, Sunday-safe reminders, duplicate scan; portal payment history
++ callback, quote expiry reminders, WhatsApp ticket updates, Hindi/Tamil
+invoice; export-everything JSON, status history, session/IP settings;
+usage warnings, trial coupons, referral ledger, onboarding drip, public
+roadmap (`/roadmap`). Migration: `20261215200000_batches_e_n.sql`.
