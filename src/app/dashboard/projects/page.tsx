@@ -7,6 +7,7 @@ import { createProject, createProjectTask, updateProjectStatus } from "../suite-
 import { addMilestone, toggleMilestone, logTime } from "../phase-actions";
 import { updateProjectRate } from "../batch-actions";
 import { cloneProject } from "../batch2-actions";
+import { addChecklistItem, toggleChecklistItem, updateProjectRisks } from "../batch3-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
@@ -32,6 +33,9 @@ export default async function ProjectsPage() {
   for (const t of timeEntries ?? []) {
     hoursByProject.set(t.project_id, (hoursByProject.get(t.project_id) ?? 0) + t.minutes / 60);
   }
+  const { data: checklist } = await supabase.from("project_checklist")
+    .select("*").eq("org_id", org.orgId).order("created_at").limit(100)
+    .then((r) => r, () => ({ data: null }));
   const list = projects ?? [];
   const taskList = tasks ?? [];
 
@@ -209,6 +213,83 @@ export default async function ProjectsPage() {
               </SubmitButton>
             </div>
           </form>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Deliverable checklist</h2>
+          <form action={addChecklistItem} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Project">
+              <select name="project_id" className={inputCls}>
+                {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Deliverable"><input name="title" required placeholder="Homepage design approved" className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Add deliverable
+              </SubmitButton>
+            </div>
+          </form>
+          <ul className="mt-3 space-y-1.5 text-sm">
+            {(checklist ?? []).map((item) => (
+              <li key={item.id} className="flex items-center justify-between gap-2">
+                <span className={item.done ? "text-slate-400 line-through" : "text-slate-700"}>
+                  {list.find((p) => p.id === item.project_id)?.name ?? "Project"} · {item.title}
+                </span>
+                <form action={toggleChecklistItem.bind(null, item.id, !item.done)}>
+                  <button className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                    {item.done ? "Reopen" : "Done ✓"}
+                  </button>
+                </form>
+              </li>
+            ))}
+          </ul>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Risks, retainer &amp; profitability</h2>
+          <form action={updateProjectRisks} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Project">
+              <select name="project_id" className={inputCls}>
+                {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Retainer hours / month"><input name="retainer_hours" type="number" min={0} step="0.5" className={inputCls} /></Field>
+            <Field label="Risks"><input name="risks" placeholder="Client feedback delays, scope creep…" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
+                Save
+              </SubmitButton>
+            </div>
+          </form>
+          <ul className="mt-4 divide-y divide-slate-100 text-sm">
+            {list.map((p) => {
+              const hours = hoursByProject.get(p.id) ?? 0;
+              const rate = (p as { hourly_rate_paise?: number }).hourly_rate_paise ?? 0;
+              const cost = Math.round(hours * rate);
+              const margin = p.budget_paise - cost;
+              const retainer = (p as { retainer_hours?: number }).retainer_hours ?? 0;
+              return (
+                <li key={p.id} className="py-2.5">
+                  <span className="font-medium text-slate-800">{p.name}</span>
+                  <span className="block text-xs text-slate-500">
+                    {hours.toFixed(1)}h logged
+                    {retainer > 0 ? ` of ${retainer}h retainer (${Math.round(hours / retainer * 100)}% burned)` : ""}
+                    {p.budget_paise > 0 && rate > 0
+                      ? ` · margin ${margin >= 0 ? "+" : "−"}${inr(Math.abs(margin))}`
+                      : ""}
+                    {(p as { risks?: string | null }).risks
+                      ? ` · ⚠ ${(p as { risks?: string }).risks}` : ""}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-3 text-xs text-slate-400">
+            Milestone timeline above is your Gantt-lite; client milestone approval
+            happens in the customer portal. Weekly client status: use the portal link.
+          </p>
         </Card>
       </div>
     </div>
