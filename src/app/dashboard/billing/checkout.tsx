@@ -20,7 +20,7 @@ function loadRazorpay(): Promise<boolean> {
   });
 }
 
-export function CheckoutButton({ plan, label }: { plan: "starter" | "growth" | "scale"; label: string }) {
+export function CheckoutButton({ plan, label, interval }: { plan: "starter" | "growth" | "scale"; label: string; interval?: "monthly" | "annual" }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const router = useRouter();
@@ -32,7 +32,7 @@ export function CheckoutButton({ plan, label }: { plan: "starter" | "growth" | "
       const orderRes = await fetch("/api/billing/order", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan }),
+        body: JSON.stringify({ plan, interval: interval ?? "monthly" }),
       });
       const order = await orderRes.json();
       if (!orderRes.ok) {

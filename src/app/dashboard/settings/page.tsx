@@ -8,24 +8,28 @@ import { deleteWorkspace, seedDefaultPipeline } from "../suite-actions";
 import { createCustomField, deleteCustomField } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { createApiKey, revokeApiKey, createOutboundWebhook, deleteOutboundWebhook, setLocale } from "../phase-actions";
+import { updateBranding, createPortalLink, createAssignmentRule, deleteAssignmentRule } from "../phase2-actions";
 import { MfaCard } from "@/components/mfa-card";
 
 export default async function SettingsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; api_key?: string }>;
+  searchParams: Promise<{ error?: string; api_key?: string; portal_token?: string; portal_email?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
-  const [{ data: profile }, { data: audit }, { data: stages }, { data: customFields }, { data: apiKeys }, { data: webhooks }] = await Promise.all([
+  const [{ data: profile }, { data: audit }, { data: stages }, { data: customFields }, { data: apiKeys }, { data: webhooks }, { data: orgRow }, { data: assignmentRules }, { data: members }] = await Promise.all([
     supabase.from("profiles").select("full_name, email").eq("id", org.userId).maybeSingle(),
     supabase.from("audit_events").select("*").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(50),
     supabase.from("deal_stages").select("name, position, probability_default, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
     supabase.from("custom_fields").select("id, entity, label, field_type").eq("org_id", org.orgId).order("entity").order("label"),
       supabase.from("api_keys").select("id, name, prefix, last_used_at, revoked_at, created_at").eq("org_id", org.orgId).order("created_at", { ascending: false }),
     supabase.from("outbound_webhooks").select("id, url, event, active").eq("org_id", org.orgId).order("created_at", { ascending: false }),
+      supabase.from("organizations").select("brand_color, logo_url, custom_brand_name, currency").eq("id", org.orgId).maybeSingle(),
+    supabase.from("assignment_rules").select("id, source, assignee_id, active").eq("org_id", org.orgId).order("created_at"),
+    supabase.from("organization_members").select("profile_id, profiles(full_name, email)").eq("org_id", org.orgId),
   ]);
 
   return (
@@ -33,6 +37,14 @@ export default async function SettingsPage({
       <PageHeader title="Settings" sub="Workspace, profile, pipeline and audit trail." />
       {params.error && (
         <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>
+      )}
+      {params.portal_token && (
+        <div className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <b>Customer portal link for {params.portal_email} — shown only once, valid 30 days:</b>
+          <code className="mt-1 block break-all rounded-lg bg-white px-3 py-2 font-mono text-xs">
+            {(process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "")}/portal/{params.portal_token}
+          </code>
+        </div>
       )}
       {params.api_key && (
         <div className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
@@ -292,6 +304,92 @@ export default async function SettingsPage({
         </Card>
       </div>
 
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Branding & currency</h2>
+          <p className="mt-1 text-xs text-slate-500">Shown on invoices and the customer portal. White-label name replaces YourBizz there.</p>
+          <form action={updateBranding} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Brand colour">
+              <input name="brand_color" type="color" defaultValue={orgRow?.brand_color ?? "#4f46e5"} className="h-11 w-full rounded-xl border border-slate-300 bg-white px-2" />
+            </Field>
+            <Field label="Currency">
+              <select name="currency" className={inputCls} defaultValue={orgRow?.currency ?? "INR"}>
+                {["INR", "USD", "AED", "SGD", "GBP", "EUR"].map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </Field>
+            <Field label="Logo URL (https)"><input name="logo_url" type="url" defaultValue={orgRow?.logo_url ?? ""} placeholder="https://…" className={inputCls} /></Field>
+            <Field label="White-label name"><input name="custom_brand_name" defaultValue={orgRow?.custom_brand_name ?? ""} placeholder="Your brand" className={inputCls} /></Field>
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Save branding
+              </SubmitButton>
+            </div>
+          </form>
+        </Card>
+
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Customer portal link</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Send a customer a magic link to see their invoices and tickets and
+            pay online — no password needed. Link is shown once, valid 30 days.
+          </p>
+          <form action={createPortalLink} className="mt-4 flex flex-wrap gap-2">
+            <input name="email" type="email" required placeholder="customer@company.com" className={`${inputCls} min-w-52 flex-1`} />
+            <SubmitButton pendingText="Creating…" className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+              Create portal link
+            </SubmitButton>
+          </form>
+        </Card>
+      </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Lead assignment rules</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          New website/API leads are assigned round-robin to the teammates below
+          (least recently assigned first). Source “any” catches everything.
+        </p>
+        {(assignmentRules ?? []).length > 0 && (
+          <ul className="mt-3 space-y-2 text-sm">
+            {(assignmentRules ?? []).map((r) => {
+              const member = (members ?? []).find((mem) => mem.profile_id === r.assignee_id);
+              const prof = member?.profiles as unknown as { full_name: string | null; email: string } | null;
+              return (
+                <li key={r.id} className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 py-2.5">
+                  <span><Badge tone="indigo">{r.source}</Badge> → {prof?.full_name ?? prof?.email ?? "teammate"}</span>
+                  <form action={deleteAssignmentRule.bind(null, r.id)}>
+                    <button className="text-xs font-semibold text-red-600">Remove</button>
+                  </form>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        <form action={createAssignmentRule} className="mt-4 grid gap-3 sm:grid-cols-3">
+          <Field label="Lead source">
+            <select name="source" className={inputCls} defaultValue="any">
+              <option value="any">Any source</option>
+              <option value="website">Website form</option>
+              <option value="api">API</option>
+              <option value="whatsapp">WhatsApp</option>
+              <option value="referral">Referral</option>
+            </select>
+          </Field>
+          <Field label="Assign to">
+            <select name="assignee_id" className={inputCls}>
+              {(members ?? []).map((mem) => {
+                const prof = mem.profiles as unknown as { full_name: string | null; email: string } | null;
+                return <option key={mem.profile_id} value={mem.profile_id}>{prof?.full_name ?? prof?.email}</option>;
+              })}
+            </select>
+          </Field>
+          <div className="flex items-end">
+            <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Add rule
+            </SubmitButton>
+          </div>
+        </form>
+      </Card>
     </div>
   );
 }

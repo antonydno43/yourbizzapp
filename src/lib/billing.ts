@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { createServiceClient } from "@/lib/supabase/server";
-import { planById, type PlanId } from "@/lib/plans";
+import { planById, annualPricePaise, type PlanId } from "@/lib/plans";
 
 /** Constant-time hex signature comparison. */
 export function signatureMatches(expectedHex: string, actual: string): boolean {
@@ -49,7 +49,9 @@ export async function activatePlan(input: {
     throw new Error(paymentError.message);
   }
 
-  const periodEnd = input.currentPeriodEnd ?? new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const isAnnual = input.amountPaise >= annualPricePaise(planById(input.plan));
+  const periodEnd = input.currentPeriodEnd ??
+    new Date(Date.now() + (isAnnual ? 365 : 30) * 24 * 60 * 60 * 1000).toISOString();
   await svc.from("subscriptions").upsert(
     {
       org_id: input.orgId,

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getOrgContext } from "@/lib/org";
-import { isPaidPlanId, planById } from "@/lib/plans";
+import { isPaidPlanId, planById, annualPricePaise } from "@/lib/plans";
 import { rateLimitRequest } from "@/lib/rate-limit";
 
 /**
@@ -24,6 +24,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "unknown plan" }, { status: 400 });
   }
   const plan = planById(planId);
+  const interval = (body as { interval?: unknown }).interval === "annual" ? "annual" : "monthly";
+  const amount = interval === "annual" ? annualPricePaise(plan) : plan.pricePaise;
   const keyId = process.env.RAZORPAY_KEY_ID;
   const secret = process.env.RAZORPAY_KEY_SECRET;
   if (!keyId || !secret) {
@@ -36,11 +38,11 @@ export async function POST(request: Request) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      amount: plan.pricePaise,
+      amount,
       currency: "INR",
       // Razorpay receipts are capped at 40 characters.
       receipt: `yb_${org.orgId.slice(0, 8)}_${planId}_${Date.now().toString(36)}`,
-      notes: { org_id: org.orgId, plan: planId },
+      notes: { org_id: org.orgId, plan: planId, interval },
     }),
   });
   const json = await res.json().catch(() => ({}));
@@ -52,7 +54,7 @@ export async function POST(request: Request) {
   }
   return NextResponse.json({
     orderId: (json as { id: string }).id,
-    amount: plan.pricePaise,
+    amount,
     keyId,
     plan: planId,
   });

@@ -142,3 +142,8 @@ export function trialDaysLeft(
   const ms = new Date(trialEndsAt).getTime() - now.getTime();
   return ms <= 0 ? 0 : Math.ceil(ms / 86400000);
 }
+
+/** Annual billing: pay for 10 months, get 12 (2 months free). */
+export function annualPricePaise(plan: Plan): number {
+  return plan.pricePaise * 10;
+}

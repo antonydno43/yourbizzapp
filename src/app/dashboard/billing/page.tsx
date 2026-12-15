@@ -8,6 +8,7 @@ import { fmtDate, inr } from "@/lib/utils";
 import { CheckoutButton, SubscribeButton } from "./checkout";
 import { cancelSubscription } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { ensureReferralCode } from "../phase2-actions";
 
 export default async function BillingPage({
   searchParams,
@@ -28,6 +29,12 @@ export default async function BillingPage({
       supabase.from("payments").select("*").eq("org_id", org.orgId)
         .order("created_at", { ascending: false }).limit(10),
     ]);
+  const [{ data: orgRow }, { count: referralCount }] = await Promise.all([
+    supabase.from("organizations").select("referral_code").eq("id", org.orgId).maybeSingle(),
+    supabase.from("referrals").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+  ]);
+  const referralCode = orgRow?.referral_code ?? null;
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "");
 
   const currentPlan = planById(org.plan);
   const effective = planById(org.effectivePlan);
@@ -123,6 +130,7 @@ export default async function BillingPage({
                   <div className="space-y-2">
                     <SubscribeButton plan={p.id} label={`Subscribe to ${p.name} · monthly`} />
                     <CheckoutButton plan={p.id} label="Or pay once for 30 days" />
+                    <CheckoutButton plan={p.id} interval="annual" label={`Annual: 12 months for the price of 10`} />
                   </div>
                 )}
               </div>
@@ -130,6 +138,26 @@ export default async function BillingPage({
           );
         })}
       </div>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Refer & earn</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Share YourBizz with another business. When they become a paying
+          customer, both workspaces get a free month of Growth.
+        </p>
+        {referralCode ? (
+          <p className="mt-3 rounded-xl bg-slate-50 px-4 py-3 font-mono text-sm">
+            {appUrl}/signup?ref={referralCode}
+          </p>
+        ) : (
+          <form action={ensureReferralCode} className="mt-3">
+            <SubmitButton pendingText="Creating…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Get my referral link
+            </SubmitButton>
+          </form>
+        )}
+        <p className="mt-2 text-xs text-slate-400">{referralCount} referral{referralCount === 1 ? "" : "s"} so far.</p>
+      </Card>
 
       {(payments ?? []).length > 0 && (
         <Card className="overflow-hidden">
