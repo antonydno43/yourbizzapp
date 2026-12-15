@@ -161,6 +161,28 @@ export default async function SequencesPage({
           })}
         </div>
       )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Sequence performance</h2>
+        <ul className="mt-3 divide-y divide-slate-100 text-sm">
+          {(sequences ?? []).map((seq) => {
+            const enrolled = (enrollments ?? []).filter(
+              (e) => (e.sequences as unknown as { name: string } | null)?.name === seq.name);
+            const active = enrolled.filter((e) => e.status === "active").length;
+            const done = enrolled.filter((e) => e.status === "completed").length;
+            const unsub = enrolled.filter((e) => e.status === "unsubscribed").length;
+            return (
+              <li key={seq.id} className="flex flex-wrap justify-between gap-2 py-2.5">
+                <span className="font-medium text-slate-800">{seq.name}</span>
+                <span className="text-slate-500">
+                  {enrolled.length} enrolled · {active} active · {done} completed · {unsub} unsubscribed
+                  {suppressed ? ` · ${suppressed} suppressed overall` : ""}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
     </div>
   );
 }

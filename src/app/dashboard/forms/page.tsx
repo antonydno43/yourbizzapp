@@ -143,6 +143,15 @@ export default async function FormsPage() {
             <Field label="Redirect URL after submit (https, optional)">
               <input name="redirect_url" type="url" placeholder="https://yourwebsite.com/thanks" className={inputCls} />
             </Field>
+            <Field label="Lead magnet download URL (https, auto-emailed)">
+              <input name="lead_magnet_url" type="url" placeholder="https://…/brochure.pdf" className={inputCls} />
+            </Field>
+            <Field label="Landing headline">
+              <input name="landing_headline" placeholder="Get 20% off your first order" className={inputCls} />
+            </Field>
+            <Field label="Landing benefits (one per line)">
+              <input name="landing_benefits" placeholder="Free delivery, COD available" className={inputCls} />
+            </Field>
             <Field label="Thank-you message">
               <input name="success_message" maxLength={300} placeholder="Thanks! We reply within 2 working hours." className={inputCls} />
             </Field>

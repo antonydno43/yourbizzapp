@@ -29,7 +29,7 @@ export async function GET(request: Request) {
   const now = new Date();
   await svc.from("status_checks").insert({ ok: true })
     .then(() => undefined, () => undefined);
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0 };
 
   /* 1) Email sequences */
   if (isEmailConfigured()) {
@@ -478,6 +478,32 @@ export async function GET(request: Request) {
         }
       }
     } catch { /* drip is best-effort */ }
+  }
+
+  /* 10) Google review requests: invoices paid in the last day */
+  if (isEmailConfigured()) {
+    try {
+      const yesterday = new Date(now.getTime() - 86400000).toISOString();
+      const { data: paidInvoices } = await svc.from("invoices")
+        .select("org_id, customer_name, customer_email, number")
+        .eq("status", "paid").gte("paid_at", yesterday)
+        .not("customer_email", "is", null).limit(50);
+      for (const inv of paidInvoices ?? []) {
+        const { data: orgRow } = await svc.from("organizations")
+          .select("name").eq("id", inv.org_id).maybeSingle();
+        const subject = `Thanks for choosing ${orgRow?.name ?? "us"} — a quick review?`;
+        const body = `
+          <p>Hello ${escapeHtml(inv.customer_name)},</p>
+          <p>Thanks for your payment on invoice <b>${escapeHtml(inv.number)}</b>.
+          If you were happy with our service, a short Google review helps other
+          customers find us. Search <b>${escapeHtml(orgRow?.name ?? "")}</b> on Google
+          and tap "Write a review".</p>`;
+        const res = await sendEmail({
+          to: inv.customer_email, subject, html: emailShell(subject, body),
+        });
+        if (res.ok) summary.reviewRequests++;
+      }
+    } catch { /* best-effort */ }
   }
 
   return NextResponse.json({ ok: true, ...summary });

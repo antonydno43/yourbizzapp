@@ -24,7 +24,7 @@ export default async function PublicFormPage({
     const svc = await createServiceClient();
     const { data, error } = await svc
       .from("web_forms")
-      .select("name, headline, is_active, success_message, redirect_url, multi_step")
+      .select("name, headline, is_active, success_message, redirect_url, multi_step, landing_headline, landing_benefits")
       .eq("slug", slug)
       .maybeSingle();
     if (error) {
@@ -77,8 +77,15 @@ export default async function PublicFormPage({
           ) : (
             <>
               <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                {form.headline ?? form.name}
+                {(form as { landing_headline?: string | null }).landing_headline ?? form.headline ?? form.name}
               </h1>
+              {(form as { landing_benefits?: string | null }).landing_benefits && (
+                <ul className="mt-3 space-y-1 text-sm text-slate-600">
+                  {String((form as { landing_benefits?: string }).landing_benefits)
+                    .split(",").map((b) => b.trim()).filter(Boolean)
+                    .map((b) => <li key={b}>✓ {b}</li>)}
+                </ul>
+              )}
               <p className="mt-1 text-sm text-slate-500">
                 Share your details and we will reach out shortly.
               </p>

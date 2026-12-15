@@ -69,6 +69,30 @@ export default async function CampaignsPage() {
           ))}
         </div>
       )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Festive campaign calendar</h2>
+        <ul className="mt-3 grid gap-2 text-sm text-slate-600 sm:grid-cols-2">
+          {[
+            ["Pongal / Makar Sankranti", "January — harvest offers, new-year pricing"],
+            ["Ramadan / Eid", "Gifting bundles, evening WhatsApp broadcasts"],
+            ["Akshaya Tritiya", "Gold/jewellery & big-ticket offers"],
+            ["Onam", "Kerala-focused festive combos"],
+            ["Navratri / Dussehra", "9-day drip sequence"],
+            ["Diwali", "Biggest sale — start 3 weeks early, A/B test subjects"],
+            ["Christmas / New Year", "Year-end clearance + loyalty rewards"],
+            ["Financial year-end", "March — GST-ready invoicing push for B2B"],
+          ].map(([name, tip]) => (
+            <li key={name} className="rounded-xl bg-slate-50 px-4 py-3">
+              <b className="text-slate-800">{name}</b> — {tip}
+            </li>
+          ))}
+        </ul>
+        <p className="mt-3 text-xs text-slate-400">
+          Tip: add UTM tags to form links (e.g. ?utm_source=instagram&amp;utm_campaign=diwali)
+          and source ROI on Analytics shows what worked.
+        </p>
+      </Card>
     </div>
   );
 }

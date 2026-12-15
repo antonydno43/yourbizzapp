@@ -125,7 +125,12 @@ export async function updateFormOptions(formData: FormData) {
     success_message: cleanText(formData.get("success_message"), 300) || null,
     redirect_url: redirectUrl.startsWith("https://") ? redirectUrl : null,
     multi_step: formData.get("multi_step") === "on",
-  }).eq("id", formId).eq("org_id", org.orgId);
+    lead_magnet_url: cleanText(formData.get("lead_magnet_url"), 500).startsWith("https://")
+      ? cleanText(formData.get("lead_magnet_url"), 500) : null,
+    landing_headline: cleanText(formData.get("landing_headline"), 160) || null,
+    landing_benefits: cleanText(formData.get("landing_benefits"), 500) || null,
+  }).eq("id", formId).eq("org_id", org.orgId)
+    .then((r) => r, () => ({ error: null }));
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/forms");
   redirect("/dashboard/forms");
