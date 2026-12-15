@@ -1,0 +1,286 @@
+"use server";
+
+/**
+ * Phases 6-10 actions — attachments, payments, deal items,
+ * assignment rules, custom roles, approvals, portal, branding,
+ * referrals. Member client + RLS throughout; portal token plaintext
+ * is shown once (hash stored), same pattern as API keys/invites.
+ */
+
+import crypto from "crypto";
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext, canManage } from "@/lib/org";
+import { cleanText, isValidEmail } from "@/lib/security";
+
+async function ctx() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  return org;
+}
+
+function rupeesToPaise(v: FormDataEntryValue | null): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(Math.min(n, 100_000_000) * 100) : 0;
+}
+
+/* ---------- Phase 6: record attachments ---------- */
+
+export async function uploadRecordFile(formData: FormData) {
+  const org = await ctx();
+  const relatedType = cleanText(formData.get("related_type"), 20);
+  const relatedId = cleanText(formData.get("related_id"), 60);
+  const back = cleanText(formData.get("back"), 120);
+  const file = formData.get("file");
+  if (!(file instanceof File) || file.size === 0) throw new Error("Choose a file to upload.");
+  if (file.size > 10 * 1024 * 1024) throw new Error("Files must be 10 MB or smaller.");
+  if (!["lead", "contact", "account", "deal", "invoice", "case", "project"].includes(relatedType)) {
+    throw new Error("Invalid record type.");
+  }
+  const safeName = file.name.replace(/[^\w.\- ]+/g, "_").slice(0, 120);
+  const path = `${org.orgId}/${relatedType}/${relatedId}/${Date.now()}-${safeName}`;
+  const supabase = await createClient();
+  const { error: uploadError } = await supabase.storage
+    .from("org-files")
+    .upload(path, file, { contentType: file.type || "application/octet-stream" });
+  if (uploadError) throw new Error(`Upload failed: ${uploadError.message}`);
+  const { error } = await supabase.from("record_files").insert({
+    org_id: org.orgId,
+    related_type: relatedType,
+    related_id: relatedId,
+    file_name: safeName,
+    storage_path: path,
+    size_bytes: file.size,
+    uploaded_by: org.userId,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath(back || "/dashboard");
+  redirect(back || "/dashboard");
+}
+
+export async function deleteRecordFile(id: string, back: string) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: row } = await supabase.from("record_files")
+    .select("storage_path").eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  if (row) {
+    await supabase.storage.from("org-files").remove([row.storage_path]);
+    await supabase.from("record_files").delete().eq("id", id).eq("org_id", org.orgId);
+  }
+  revalidatePath(back);
+}
+
+/* ---------- Phase 7: invoice payments ---------- */
+
+export async function recordInvoicePayment(formData: FormData) {
+  const org = await ctx();
+  const invoiceId = cleanText(formData.get("invoice_id"), 60);
+  const amount = rupeesToPaise(formData.get("amount_rupees"));
+  const method = cleanText(formData.get("method"), 20) || "upi";
+  if (amount <= 0) throw new Error("Payment amount must be more than ₹0.");
+  if (!["upi", "bank", "cash", "card", "razorpay", "other"].includes(method)) {
+    throw new Error("Invalid payment method.");
+  }
+  const supabase = await createClient();
+  const { data: invoice } = await supabase.from("invoices")
+    .select("id, total_paise, status").eq("id", invoiceId).eq("org_id", org.orgId).maybeSingle();
+  if (!invoice) throw new Error("Invoice not found.");
+  const { error } = await supabase.from("invoice_payments").insert({
+    org_id: org.orgId,
+    invoice_id: invoiceId,
+    amount_paise: amount,
+    method,
+    reference: cleanText(formData.get("reference"), 80) || null,
+    paid_on: cleanText(formData.get("paid_on"), 10) || new Date().toISOString().slice(0, 10),
+  });
+  if (error) throw new Error(error.message);
+  const { data: payments } = await supabase.from("invoice_payments")
+    .select("amount_paise").eq("invoice_id", invoiceId).eq("org_id", org.orgId);
+  const paid = (payments ?? []).reduce((s, p) => s + p.amount_paise, 0);
+  const status = paid >= invoice.total_paise ? "paid" : "partially_paid";
+  await supabase.from("invoices").update({ status })
+    .eq("id", invoiceId).eq("org_id", org.orgId);
+  revalidatePath(`/dashboard/books/${invoiceId}`);
+  revalidatePath("/dashboard/books");
+  redirect(`/dashboard/books/${invoiceId}`);
+}
+
+/* ---------- Phase 7: deal line items ---------- */
+
+export async function addDealItem(formData: FormData) {
+  const org = await ctx();
+  const dealId = cleanText(formData.get("deal_id"), 60);
+  const name = cleanText(formData.get("name"), 160);
+  const qty = Math.min(100000, Math.max(0.01, Number(formData.get("qty")) || 1));
+  const unitPrice = rupeesToPaise(formData.get("unit_price_rupees"));
+  if (!name) throw new Error("Item name is required.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("deal_items").insert({
+    org_id: org.orgId, deal_id: dealId, name, qty, unit_price_paise: unitPrice,
+  });
+  if (error) throw new Error(error.message);
+  await syncDealAmount(org.orgId, dealId);
+  revalidatePath(`/dashboard/deals/${dealId}`);
+  redirect(`/dashboard/deals/${dealId}`);
+}
+
+export async function deleteDealItem(id: string, dealId: string) {
+  const org = await ctx();
+  const supabase = await createClient();
+  await supabase.from("deal_items").delete().eq("id", id).eq("org_id", org.orgId);
+  await syncDealAmount(org.orgId, dealId);
+  revalidatePath(`/dashboard/deals/${dealId}`);
+}
+
+async function syncDealAmount(orgId: string, dealId: string) {
+  const supabase = await createClient();
+  const { data: items } = await supabase.from("deal_items")
+    .select("qty, unit_price_paise").eq("deal_id", dealId).eq("org_id", orgId);
+  if (items && items.length > 0) {
+    const total = items.reduce((s, i) => s + Math.round(Number(i.qty) * i.unit_price_paise), 0);
+    await supabase.from("deals").update({ amount_paise: total })
+      .eq("id", dealId).eq("org_id", orgId);
+  }
+}
+
+/* ---------- Phase 7: assignment rules ---------- */
+
+export async function createAssignmentRule(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can set assignment rules.");
+  const source = cleanText(formData.get("source"), 40) || "any";
+  const assigneeId = cleanText(formData.get("assignee_id"), 60);
+  const supabase = await createClient();
+  const { error } = await supabase.from("assignment_rules").insert({
+    org_id: org.orgId, source, assignee_id: assigneeId,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings");
+}
+
+export async function deleteAssignmentRule(id: string) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can change assignment rules.");
+  const supabase = await createClient();
+  await supabase.from("assignment_rules").delete().eq("id", id).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/settings");
+}
+
+/* ---------- Phase 8: custom roles ---------- */
+
+const APPS = ["crm", "books", "inventory", "desk", "projects", "people", "marketing", "analytics"];
+
+export async function createCustomRole(formData: FormData) {
+  const org = await ctx();
+  if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can create roles.");
+  const name = cleanText(formData.get("name"), 60);
+  if (!name) throw new Error("Role name is required.");
+  const permissions: Record<string, string> = {};
+  for (const app of APPS) {
+    const v = cleanText(formData.get(`perm_${app}`), 10);
+    permissions[app] = ["none", "view", "edit"].includes(v) ? v : "view";
+  }
+  const supabase = await createClient();
+  const { error } = await supabase.from("custom_roles").insert({
+    org_id: org.orgId, name, permissions,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/team");
+  redirect("/dashboard/team");
+}
+
+export async function assignCustomRole(formData: FormData) {
+  const org = await ctx();
+  if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can assign roles.");
+  const memberId = cleanText(formData.get("member_id"), 60);
+  const customRoleId = cleanText(formData.get("custom_role_id"), 60) || null;
+  const supabase = await createClient();
+  const { error } = await supabase.from("organization_members")
+    .update({ custom_role_id: customRoleId })
+    .eq("id", memberId).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/team");
+  redirect("/dashboard/team");
+}
+
+/* ---------- Phase 8: approvals ---------- */
+
+export async function requestApproval(formData: FormData) {
+  const org = await ctx();
+  const kind = cleanText(formData.get("kind"), 20) || "other";
+  const title = cleanText(formData.get("title"), 160);
+  if (!title) throw new Error("Approval title is required.");
+  if (!["discount", "expense", "leave", "other"].includes(kind)) throw new Error("Invalid kind.");
+  const amount = rupeesToPaise(formData.get("amount_rupees"));
+  const supabase = await createClient();
+  const { error } = await supabase.from("approvals").insert({
+    org_id: org.orgId, kind, title,
+    detail: cleanText(formData.get("detail"), 500) || null,
+    amount_paise: amount > 0 ? amount : null,
+    requested_by: org.userId,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/approvals");
+  redirect("/dashboard/approvals");
+}
+
+export async function decideApproval(id: string, decision: "approved" | "rejected") {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can decide approvals.");
+  const supabase = await createClient();
+  await supabase.from("approvals")
+    .update({ status: decision, decided_by: org.userId, decided_at: new Date().toISOString() })
+    .eq("id", id).eq("org_id", org.orgId).eq("status", "pending");
+  revalidatePath("/dashboard/approvals");
+}
+
+/* ---------- Phase 9: customer portal + branding + referral ---------- */
+
+export async function createPortalLink(formData: FormData) {
+  const org = await ctx();
+  const email = cleanText(formData.get("email"), 254).toLowerCase();
+  if (!isValidEmail(email)) throw new Error("Enter a valid customer email.");
+  const plain = crypto.randomBytes(24).toString("hex");
+  const hash = crypto.createHash("sha256").update(plain).digest("hex");
+  const supabase = await createClient();
+  const { error } = await supabase.from("portal_tokens").insert({
+    org_id: org.orgId, email, token_hash: hash,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/settings");
+  redirect(`/dashboard/settings?portal_token=${encodeURIComponent(plain)}&portal_email=${encodeURIComponent(email)}`);
+}
+
+export async function updateBranding(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can change branding.");
+  const brandColor = cleanText(formData.get("brand_color"), 9);
+  const logoUrl = cleanText(formData.get("logo_url"), 500);
+  const currency = cleanText(formData.get("currency"), 3).toUpperCase();
+  const supabase = await createClient();
+  const { error } = await supabase.from("organizations").update({
+    brand_color: /^#[0-9a-fA-F]{6}$/.test(brandColor) ? brandColor : null,
+    logo_url: logoUrl.startsWith("https://") ? logoUrl : null,
+    custom_brand_name: cleanText(formData.get("custom_brand_name"), 60) || null,
+    currency: ["INR", "USD", "AED", "SGD", "GBP", "EUR"].includes(currency) ? currency : "INR",
+  }).eq("id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings");
+}
+
+export async function ensureReferralCode() {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: row } = await supabase.from("organizations")
+    .select("referral_code").eq("id", org.orgId).maybeSingle();
+  if (!row?.referral_code) {
+    const code = `YB-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+    await supabase.from("organizations")
+      .update({ referral_code: code }).eq("id", org.orgId);
+  }
+  revalidatePath("/dashboard/billing");
+  redirect("/dashboard/billing");
+}

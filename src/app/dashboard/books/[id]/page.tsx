@@ -2,7 +2,10 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Badge } from "@/components/ui";
+import { Badge, Card, Field, inputCls } from "@/components/ui";
+import { RecordFiles } from "@/components/record-files";
+import { recordInvoicePayment } from "../../phase2-actions";
+import { SubmitButton } from "@/components/submit-button";
 import { inr, fmtDate } from "@/lib/utils";
 import { PrintButton } from "./print-button";
 
@@ -19,7 +22,7 @@ export default async function InvoicePage({
   if (!org) redirect("/onboarding");
   const { id } = await params;
   const supabase = await createClient();
-  const [{ data: invoice }, { data: orgRow }] = await Promise.all([
+  const [{ data: invoice }, { data: orgRow }, { data: payments }] = await Promise.all([
     supabase
       .from("invoices")
       .select("*, invoice_items(description, qty, unit_price_paise)")
@@ -28,14 +31,17 @@ export default async function InvoicePage({
       .maybeSingle(),
     supabase
       .from("organizations")
-      .select("name, gstin")
+      .select("name, gstin, brand_color, logo_url, custom_brand_name")
       .eq("id", org.orgId)
       .maybeSingle(),
+      supabase.from("invoice_payments").select("*").eq("invoice_id", id).eq("org_id", org.orgId).order("paid_on"),
   ]);
   if (!invoice) notFound();
   const items = (invoice.invoice_items ?? []) as unknown as {
     description: string; qty: number; unit_price_paise: number;
   }[];
+  const paidPaise = (payments ?? []).reduce((sum, pay) => sum + pay.amount_paise, 0);
+  const balancePaise = Math.max(0, invoice.total_paise - paidPaise);
   const cgst = Math.round(invoice.tax_paise / 2);
   const sgst = invoice.tax_paise - cgst;
 
@@ -54,8 +60,12 @@ export default async function InvoicePage({
       <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm print:border-0 print:shadow-none">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-6">
           <div>
-            <p className="text-2xl font-extrabold tracking-tight text-slate-900">
-              {orgRow?.name ?? org.orgName}
+            {orgRow?.logo_url && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={orgRow.logo_url} alt="" className="mb-2 h-10 w-auto" />
+            )}
+            <p className="text-2xl font-extrabold tracking-tight" style={{ color: orgRow?.brand_color ?? "#0f172a" }}>
+              {orgRow?.custom_brand_name ?? orgRow?.name ?? org.orgName}
             </p>
             {orgRow?.gstin && (
               <p className="mt-1 text-sm text-slate-500">GSTIN: {orgRow.gstin}</p>
@@ -136,6 +146,52 @@ export default async function InvoicePage({
           Generated with YourBizz · This is a computer-generated invoice.
         </p>
       </div>
+
+      <Card className="p-5 print:hidden">
+        <h2 className="font-semibold text-slate-900">Payments & receipts</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Paid {inr(paidPaise)} of {inr(invoice.total_paise)}
+          {balancePaise > 0 ? ` · balance ${inr(balancePaise)}` : " · fully paid ✓"}
+        </p>
+        {(payments ?? []).length > 0 && (
+          <ul className="mt-3 space-y-2 text-sm">
+            {(payments ?? []).map((pay) => (
+              <li key={pay.id} className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-2.5">
+                <span>{fmtDate(pay.paid_on)} · <span className="capitalize">{pay.method}</span>{pay.reference ? ` · ${pay.reference}` : ""}</span>
+                <b>{inr(pay.amount_paise)}</b>
+              </li>
+            ))}
+          </ul>
+        )}
+        {balancePaise > 0 && (
+          <form action={recordInvoicePayment} className="mt-4 grid gap-3 sm:grid-cols-4">
+            <input type="hidden" name="invoice_id" value={invoice.id} />
+            <Field label="Amount (₹)">
+              <input name="amount_rupees" type="number" min={1} step="0.01" required defaultValue={balancePaise / 100} className={inputCls} />
+            </Field>
+            <Field label="Method">
+              <select name="method" className={inputCls} defaultValue="upi">
+                <option value="upi">UPI</option>
+                <option value="bank">Bank transfer</option>
+                <option value="cash">Cash</option>
+                <option value="card">Card</option>
+                <option value="other">Other</option>
+              </select>
+            </Field>
+            <Field label="Reference"><input name="reference" placeholder="UTR / txn id" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <SubmitButton pendingText="Recording…" className="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+                Record payment
+              </SubmitButton>
+            </div>
+          </form>
+        )}
+        <a href={`/api/export?entity=statement&customer=${encodeURIComponent(invoice.customer_name)}`} className="mt-4 inline-block text-sm font-semibold text-indigo-700 hover:underline">
+          Download customer statement (CSV) →
+        </a>
+      </Card>
+
+      <RecordFiles orgId={org.orgId} relatedType="invoice" relatedId={invoice.id} back={`/dashboard/books/${invoice.id}`} />
     </div>
   );
 }

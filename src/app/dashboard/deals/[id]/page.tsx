@@ -6,6 +6,8 @@ import { Card, Badge, Field, inputCls } from "@/components/ui";
 import { fmtDate, fmtDateTime, inr, inrShort, daysAgo } from "@/lib/utils";
 import { winProbability, nextBestActions } from "@/lib/ai-engine";
 import { moveDealStage, deleteDeal, addNote, refreshDealProbability, sendWhatsAppMessage } from "../../actions";
+import { addDealItem, deleteDealItem } from "../../phase2-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function DealDetailPage({
   params,
@@ -22,6 +24,9 @@ export default async function DealDetailPage({
     .eq("id", id)
     .eq("org_id", org.orgId)
     .single();
+  const { data: dealItems } = await supabase
+    .from("deal_items").select("*").eq("deal_id", id).eq("org_id", org.orgId)
+    .order("created_at");
   if (!deal) notFound();
   const [{ data: stages }, { data: notes }, { data: activities }] = await Promise.all([
     supabase.from("deal_stages").select("name, probability_default").eq("org_id", org.orgId).order("position"),
@@ -158,6 +163,36 @@ export default async function DealDetailPage({
           </Card>
         </div>
       </div>
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Line items</h2>
+        <p className="mt-1 text-xs text-slate-500">Deal amount updates automatically from items.</p>
+        {(dealItems ?? []).length > 0 && (
+          <ul className="mt-3 space-y-2 text-sm">
+            {(dealItems ?? []).map((item) => (
+              <li key={item.id} className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 py-2.5">
+                <span>{item.name} · {Number(item.qty)} × {inr(item.unit_price_paise)}</span>
+                <span className="flex items-center gap-3">
+                  <b>{inr(Math.round(Number(item.qty) * item.unit_price_paise))}</b>
+                  <form action={deleteDealItem.bind(null, item.id, deal.id)}>
+                    <button className="text-xs font-semibold text-red-600">Remove</button>
+                  </form>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <form action={addDealItem} className="mt-4 grid gap-3 sm:grid-cols-4">
+          <input type="hidden" name="deal_id" value={deal.id} />
+          <Field label="Item"><input name="name" required placeholder="Website design" className={inputCls} /></Field>
+          <Field label="Qty"><input name="qty" type="number" min="0.01" step="0.01" defaultValue={1} className={inputCls} /></Field>
+          <Field label="Unit price (₹)"><input name="unit_price_rupees" type="number" min={0} step="0.01" required className={inputCls} /></Field>
+          <div className="flex items-end">
+            <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Add item
+            </SubmitButton>
+          </div>
+        </form>
+      </Card>
     </div>
   );
 }

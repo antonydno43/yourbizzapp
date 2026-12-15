@@ -21,6 +21,7 @@ import {
 import { rateLimitRequest } from "@/lib/rate-limit";
 import { scoreLead } from "@/lib/ai-engine";
 import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
+import { pickAssignee } from "@/lib/assignment";
 
 export async function submitWebForm(slug: string, formData: FormData) {
   const safeSlug = cleanText(slug, 120);
@@ -83,6 +84,7 @@ export async function submitWebForm(slug: string, formData: FormData) {
   // Create the lead; a duplicate email reuses the existing lead
   // instead of erroring (unique index on org + lower(email)).
   let leadId: string | null = null;
+  const ownerId = await pickAssignee(form.org_id, "website");
   const { data: lead, error: leadError } = await svc
     .from("leads")
     .insert({
@@ -93,6 +95,7 @@ export async function submitWebForm(slug: string, formData: FormData) {
       email,
       phone,
       source: "website",
+      owner_id: ownerId,
       rating: band,
       score,
     })

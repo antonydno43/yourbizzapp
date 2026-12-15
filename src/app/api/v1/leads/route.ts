@@ -4,6 +4,7 @@ import { createServiceClient } from "@/lib/supabase/server";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { rateLimitRequest } from "@/lib/rate-limit";
 import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
+import { pickAssignee } from "@/lib/assignment";
 
 /**
  * Public API v1 — leads.
@@ -66,6 +67,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "email is not valid" }, { status: 400 });
   }
   const [firstName, ...rest] = name.split(/\s+/);
+  const source = cleanText(body.source, 40) || "api";
+  const ownerId = await pickAssignee(auth.orgId, source);
   const { data, error } = await auth.svc
     .from("leads")
     .insert({
@@ -75,7 +78,8 @@ export async function POST(request: Request) {
       company: cleanText(body.company, 120) || null,
       email,
       phone,
-      source: cleanText(body.source, 40) || "api",
+      source,
+      owner_id: ownerId,
       status: "new",
     })
     .select("id")

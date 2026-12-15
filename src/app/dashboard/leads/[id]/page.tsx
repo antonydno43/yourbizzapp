@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { CustomFieldsCard } from "@/components/custom-fields-card";
+import { RecordFiles } from "@/components/record-files";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
@@ -210,6 +211,7 @@ export default async function LeadDetailPage({
           </Card>
         </div>
       </div>
+      <RecordFiles orgId={org.orgId} relatedType="lead" relatedId={lead.id} back={`/dashboard/leads/${lead.id}`} />
     </div>
   );
 }

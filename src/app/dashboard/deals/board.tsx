@@ -22,7 +22,8 @@ export interface Stage {
   is_closed_lost: boolean;
 }
 
-export function DealsBoard({ stages, deals }: { stages: Stage[]; deals: DealCard[] }) {
+export function DealsBoard({ stages, deals: initialDeals }: { stages: Stage[]; deals: DealCard[] }) {
+  const [deals, setDeals] = useState(initialDeals);
   const [dragId, setDragId] = useState<string | null>(null);
   const [overStage, setOverStage] = useState<string | null>(null);
   const [, startTransition] = useTransition();
@@ -31,8 +32,13 @@ export function DealsBoard({ stages, deals }: { stages: Stage[]; deals: DealCard
     if (!dragId) return;
     const deal = deals.find((d) => d.id === dragId);
     if (deal && deal.stage !== stage) {
+      // Optimistic: move the card instantly, roll back if the server refuses.
+      const previous = deals;
+      setDeals((current) =>
+        current.map((d) => (d.id === dragId ? { ...d, stage } : d))
+      );
       startTransition(() => {
-        moveDealStage(dragId, stage).catch(() => {});
+        moveDealStage(dragId, stage).catch(() => setDeals(previous));
       });
     }
     setDragId(null);
