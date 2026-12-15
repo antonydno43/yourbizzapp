@@ -14,6 +14,15 @@ export default async function StatusPage() {
       .select("ok, checked_at").order("checked_at", { ascending: false }).limit(30);
     history = data ?? [];
   } catch { /* history needs migration 9 */ }
+  let incidents: { id: string; title: string; detail: string | null; status: string; created_at: string }[] = [];
+  try {
+    const { createServiceClient } = await import("@/lib/supabase/server");
+    const svc = await createServiceClient();
+    const { data } = await svc.from("incidents")
+      .select("id, title, detail, status, created_at")
+      .order("created_at", { ascending: false }).limit(5);
+    incidents = data ?? [];
+  } catch { incidents = []; }
   const checks = [
     { name: "Web app", ok: true, note: "Serving pages" },
     {
@@ -81,6 +90,20 @@ export default async function StatusPage() {
             {history.map((h, i) => (
               <span key={i} title={`${new Date(h.checked_at).toLocaleDateString("en-IN")} — ${h.ok ? "operational" : "issue"}`}
                 className={`h-8 w-2.5 rounded-full ${h.ok ? "bg-emerald-500" : "bg-red-500"}`} />
+            ))}
+          </div>
+        )}
+        {incidents.length > 0 && (
+          <div className="mt-8 space-y-3">
+            <h2 className="font-bold text-slate-900">Recent incidents</h2>
+            {incidents.map((i) => (
+              <div key={i.id} className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4">
+                <p className="font-semibold text-amber-950">
+                  {i.title} · <span className="capitalize">{i.status}</span>
+                </p>
+                {i.detail && <p className="mt-1 text-sm text-amber-900">{i.detail}</p>}
+                <p className="mt-1 text-xs text-amber-700">{new Date(i.created_at).toLocaleString("en-IN")}</p>
+              </div>
             ))}
           </div>
         )}

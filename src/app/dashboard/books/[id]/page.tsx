@@ -157,12 +157,21 @@ export default async function InvoicePage({
         </div>
 
         {invoice.payment_link_url && invoice.status !== "paid" && (
-          <p className="mt-8 rounded-xl bg-indigo-50 px-4 py-3 text-sm text-indigo-800 print:hidden">
-            Customer pay link:{" "}
-            <a href={invoice.payment_link_url} target="_blank" rel="noreferrer" className="font-semibold underline">
-              {invoice.payment_link_url}
-            </a>
-          </p>
+          <div className="mt-8 flex flex-wrap items-center gap-5 rounded-xl bg-indigo-50 px-4 py-3 text-sm text-indigo-800">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={`https://api.qrserver.com/v1/create-qr-code/?size=140x140&data=${encodeURIComponent(invoice.payment_link_url)}`}
+              alt="Scan to pay (UPI / card)"
+              width={140} height={140}
+              className="rounded-lg bg-white p-1"
+            />
+            <p>
+              <b>Scan to pay</b> {inr(balancePaise)} via UPI/card, or open:{" "}
+              <a href={invoice.payment_link_url} target="_blank" rel="noreferrer" className="font-semibold underline">
+                payment link
+              </a>
+            </p>
+          </div>
         )}
         <p className="mt-8 text-xs text-slate-400">
           Generated with YourBizz · This is a computer-generated invoice.

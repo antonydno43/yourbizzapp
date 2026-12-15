@@ -14,6 +14,7 @@ import { MfaCard } from "@/components/mfa-card";
 import { updateCustomDomain } from "../batch-actions";
 import { updateSecuritySettings } from "../batch2-actions";
 import { updatePlatformSettings, addTestimonial } from "../batch3-actions";
+import { saveSignature, addIncident } from "../batch4-actions";
 
 export default async function SettingsPage({
   searchParams,
@@ -558,6 +559,30 @@ export default async function SettingsPage({
             </label>
             <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
               Save testimonial
+            </SubmitButton>
+          </form>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Email signature</h2>
+          <form action={saveSignature} className="mt-4 grid gap-3">
+            <Field label="Your signature">
+              <textarea name="signature" rows={3} placeholder={"Best regards,\nYour name\nYour company · +91 …"} className={inputCls} />
+            </Field>
+            <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Save signature
+            </SubmitButton>
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Post status incident</h2>
+          <form action={addIncident} className="mt-4 grid gap-3">
+            <Field label="Title"><input name="title" placeholder="Email delays" className={inputCls} /></Field>
+            <Field label="Detail"><input name="detail" placeholder="Resend queue delayed; monitoring." className={inputCls} /></Field>
+            <SubmitButton pendingText="Posting…" className="rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700">
+              Post to /status
             </SubmitButton>
           </form>
         </Card>

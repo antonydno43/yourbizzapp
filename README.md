@@ -211,3 +211,16 @@ festive calendar, review requests, sequence performance), people
 checklist, risks/retainer, profitability), platform (API scopes, webhook
 delivery log, platform controls), company (NPS, investor metrics, exit
 survey, /partners, /academy).
+
+## 200 upgrades (migration `20261215220000_groups_200.sql`)
+
+Lead quality (phone/email-typo/junk/completeness, VIP, do-not-contact),
+collections queue + instalments + promise-to-pay/dispute/late-fee + doc types
+(proforma/challan/debit note) + e-way fields, email templates + subject
+scorer + spam check, segments, scheduled messages (cron-sent), social queue,
+serial/warranty, ABC analysis, stock transfers, order delivery tracking,
+knowledge base, sentiment watch, salary structure, org chart, change
+requests, project RAG health, cohorts/anomaly, lead-capture webhook
+(`/api/inbound/lead`, INBOUND_LEAD_SECRET — IndiaMART/JustDial/Facebook/
+Zapier), cookie banner, sales visit log, email signature, status incidents,
+UPI/pay QR on invoices, /careers /enterprise /press, changelog RSS.

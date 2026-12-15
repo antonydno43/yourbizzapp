@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import { CookieBanner } from "@/components/cookie-banner";
 
 const appUrl = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "");
 
@@ -44,7 +45,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body>{children}<CookieBanner /></body>
     </html>
   );
 }

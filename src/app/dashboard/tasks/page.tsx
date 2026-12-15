@@ -7,6 +7,7 @@ import { createTask, toggleTask } from "../actions";
 import { bulkTaskAction } from "../batch-actions";
 import { setTaskBlocker } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { addVisitLog } from "../batch4-actions";
 
 export default async function TasksPage() {
   const org = await getOrgContext();
@@ -134,6 +135,23 @@ export default async function TasksPage() {
           </ul>
         </Card>
       )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Sales visit log</h2>
+        <form action={addVisitLog} className="mt-4 grid gap-3 sm:grid-cols-2">
+          <Field label="Customer"><input name="customer_name" className={inputCls} /></Field>
+          <Field label="Location note"><input name="location_note" placeholder="Anna Nagar, Chennai" className={inputCls} /></Field>
+          <Field label="Visit note"><input name="note" placeholder="Demo done, quote requested" className={inputCls} /></Field>
+          <div className="flex items-end">
+            <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Log visit
+            </button>
+          </div>
+        </form>
+        <p className="mt-2 text-xs text-slate-400">
+          Tip: attach visit photos from the record&apos;s Files section (camera works on mobile web).
+        </p>
+      </Card>
     </div>
   );
 }
