@@ -144,7 +144,7 @@ npm run build                # production build
 - `docs/DEPLOYMENT.md` — go-live checklist and operations
 
 
-Migrations run in filename order; latest is `20261215160000_phases.sql, then 20261215170000_phases6_10.sql` (additive, idempotent).
+Migrations run in filename order; latest is `20261215160000_phases.sql, then 20261215170000_phases6_10.sql, then 20261215180000_phases11_15.sql` (additive, idempotent).
 
 ## Phases 1–5 (Dec 2026)
 
@@ -161,3 +161,12 @@ Migrations run in filename order; latest is `20261215160000_phases.sql, then 202
 - **Team:** custom per-app roles, one approvals engine (discount/expense/leave), calendar month view, @mention notifications in notes.
 - **Customer-facing:** magic-link customer portal, workspace branding + white-label name, referral link, annual billing (12 months for the price of 10).
 - **Scale:** Hindi/Tamil/Telugu/Marathi navigation, multi-currency setting, `/security` trust page, API v1 contacts/deals/invoices + `/docs/api`.
+
+## Phases 11–15 (Dec 2026)
+
+- **Go-live:** `/dashboard/setup` wizard checking migrations + integrations against real state; `node scripts/smoke.mjs` post-deploy checks.
+- **Daily speed:** Ctrl+K command palette, inline lead status, email-to-record (`POST /api/inbound/email`, secret header, fail-closed), per-user preferences.
+- **Money loop:** dunning + trial-ending reminders in the daily cron, Tally XML + e-invoice JSON exports, approved expenses post into Books.
+- **Growth:** industry templates gallery, `/changelog`, in-app feedback/NPS.
+- **Platform:** API v1 write endpoints (contacts/deals), audit-trail filtering, retention archiving, performance budget in CI.
+- Optional env: `INBOUND_EMAIL_SECRET` for email-to-record.
