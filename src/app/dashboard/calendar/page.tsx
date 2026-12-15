@@ -1,0 +1,110 @@
+import Link from "next/link";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import { PageHeader, Card, Badge } from "@/components/ui";
+
+/** Month calendar of tasks due + activities, from existing records. */
+export default async function CalendarPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ month?: string }>;
+}) {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const params = await searchParams;
+  const now = new Date();
+  const [y, m] = (params.month ?? "").match(/^\d{4}-\d{2}$/)
+    ? params.month!.split("-").map(Number)
+    : [now.getFullYear(), now.getMonth() + 1];
+  const first = new Date(y, m - 1, 1);
+  const last = new Date(y, m, 0);
+  const supabase = await createClient();
+  const [{ data: tasks }, { data: activities }] = await Promise.all([
+    supabase.from("tasks").select("id, title, status, due_at")
+      .eq("org_id", org.orgId)
+      .gte("due_at", first.toISOString())
+      .lte("due_at", new Date(last.getTime() + 86400000).toISOString())
+      .limit(500),
+    supabase.from("activities").select("id, kind, subject, created_at")
+      .eq("org_id", org.orgId)
+      .gte("created_at", first.toISOString())
+      .lte("created_at", new Date(last.getTime() + 86400000).toISOString())
+      .limit(500),
+  ]);
+
+  const byDay = new Map<number, { tasks: number; activities: number }>();
+  for (const t of tasks ?? []) {
+    if (!t.due_at) continue;
+    const d = new Date(t.due_at).getDate();
+    const entry = byDay.get(d) ?? { tasks: 0, activities: 0 };
+    entry.tasks++;
+    byDay.set(d, entry);
+  }
+  for (const a of activities ?? []) {
+    const d = new Date(a.created_at).getDate();
+    const entry = byDay.get(d) ?? { tasks: 0, activities: 0 };
+    entry.activities++;
+    byDay.set(d, entry);
+  }
+
+  const prev = new Date(y, m - 2, 1);
+  const next = new Date(y, m, 1);
+  const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  const monthName = first.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
+  const startOffset = (first.getDay() + 6) % 7; // Monday first
+  const cells: (number | null)[] = [
+    ...Array.from({ length: startOffset }, () => null),
+    ...Array.from({ length: last.getDate() }, (_, i) => i + 1),
+  ];
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6">
+      <PageHeader
+        title="Calendar"
+        sub="Tasks due and team activity, month by month."
+        action={
+          <div className="flex items-center gap-2">
+            <Link href={`/dashboard/calendar?month=${fmt(prev)}`} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">← Prev</Link>
+            <span className="text-sm font-bold text-slate-900">{monthName}</span>
+            <Link href={`/dashboard/calendar?month=${fmt(next)}`} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Next →</Link>
+          </div>
+        }
+      />
+      <Card className="p-4 sm:p-5">
+        <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-bold uppercase tracking-wide text-slate-400">
+          {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => <div key={d} className="py-1">{d}</div>)}
+        </div>
+        <div className="grid grid-cols-7 gap-1.5">
+          {cells.map((day, i) => {
+            const entry = day ? byDay.get(day) : undefined;
+            const isToday = day === now.getDate() && m === now.getMonth() + 1 && y === now.getFullYear();
+            return (
+              <div
+                key={i}
+                className={`min-h-20 rounded-xl border p-2 text-left ${
+                  day ? "border-slate-200 bg-white" : "border-transparent bg-transparent"
+                } ${isToday ? "ring-2 ring-indigo-500" : ""}`}
+              >
+                {day && (
+                  <>
+                    <p className={`text-xs font-bold ${isToday ? "text-indigo-700" : "text-slate-700"}`}>{day}</p>
+                    {entry && entry.tasks > 0 && (
+                      <p className="mt-1"><Badge tone="amber">{entry.tasks} task{entry.tasks > 1 ? "s" : ""}</Badge></p>
+                    )}
+                    {entry && entry.activities > 0 && (
+                      <p className="mt-1"><Badge tone="indigo">{entry.activities} activit{entry.activities > 1 ? "ies" : "y"}</Badge></p>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <p className="mt-4 text-xs text-slate-500">
+          Tip: connect Google Calendar from your Google account settings to see these alongside personal events — tasks stay the single source here.
+        </p>
+      </Card>
+    </div>
+  );
+}

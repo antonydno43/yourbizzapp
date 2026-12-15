@@ -369,6 +369,26 @@ export async function addNote(formData: FormData) {
     org_id: org.orgId, owner_id: org.userId, related_type: relatedType, related_id: relatedId, body,
   });
   if (error) throw new Error(error.message);
+  // @mentions: notify mentioned teammates (by email) in-app.
+  const mentioned = [...new Set(
+    (body.match(/@[\w.+-]+@[\w-]+\.[\w.]+/g) ?? []).map((m) => m.slice(1).toLowerCase())
+  )].slice(0, 10);
+  if (mentioned.length > 0) {
+    const { data: profiles } = await supabase
+      .from("profiles").select("id, email").in("email", mentioned);
+    const targets = (profiles ?? []).filter((pr) => pr.id !== org.userId);
+    if (targets.length > 0) {
+      await supabase.from("notifications").insert(
+        targets.map((t) => ({
+          org_id: org.orgId,
+          profile_id: t.id,
+          title: "You were mentioned in a note",
+          body: body.slice(0, 180),
+          link: `/dashboard/${relatedType}s/${relatedId}`,
+        }))
+      ).then(() => undefined, () => undefined);
+    }
+  }
   revalidatePath(`/dashboard/${relatedType}s/${relatedId}`);
 }
 

@@ -5,6 +5,8 @@ import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/componen
 import { Avatar } from "@/components/ui";
 import { createInvite, removeMember, revokeInvite, resendInvite, changeMemberRole, transferOwnership } from "../actions";
 import { isEmailConfigured } from "@/lib/email";
+import { createCustomRole, assignCustomRole } from "../phase2-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function TeamPage() {
   const org = await getOrgContext();
@@ -26,6 +28,9 @@ export default async function TeamPage() {
   const invites = (invitesRes.data ?? []).filter(
     (inv: { revoked_at?: string | null }) => !inv.revoked_at,
   );
+  const { data: customRoles } = await supabase
+    .from("custom_roles").select("id, name, permissions")
+    .eq("org_id", org.orgId).order("name");
   const canInvite = ["owner", "admin"].includes(org.role);
   const mailOk = isEmailConfigured();
 
@@ -151,6 +156,70 @@ export default async function TeamPage() {
           <li>Every table enforces these rules again in Postgres RLS — the UI rules are not the only line of defense.</li>
         </ul>
       </Card>
+
+      {canInvite && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Custom roles</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Per-app permissions on top of the standard roles — e.g. a support
+            agent who edits Desk but only views Books.
+          </p>
+          {(customRoles ?? []).length > 0 && (
+            <ul className="mt-3 space-y-2 text-sm">
+              {(customRoles ?? []).map((r) => (
+                <li key={r.id} className="rounded-xl bg-slate-50 px-4 py-2.5">
+                  <b>{r.name}</b>{" "}
+                  <span className="text-xs text-slate-500">
+                    {Object.entries((r.permissions ?? {}) as Record<string, string>)
+                      .map(([app, perm]) => `${app}: ${perm}`).join(" · ")}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form action={createCustomRole} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Role name"><input name="name" required placeholder="Support agent" className={inputCls} /></Field>
+            <div />
+            {["crm", "books", "inventory", "desk", "projects", "people", "marketing", "analytics"].map((app) => (
+              <Field key={app} label={app}>
+                <select name={`perm_${app}`} className={inputCls} defaultValue="view">
+                  <option value="none">No access</option>
+                  <option value="view">View</option>
+                  <option value="edit">Edit</option>
+                </select>
+              </Field>
+            ))}
+            <div className="sm:col-span-2">
+              <SubmitButton pendingText="Creating…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Create custom role
+              </SubmitButton>
+            </div>
+          </form>
+          {(customRoles ?? []).length > 0 && (
+            <form action={assignCustomRole} className="mt-5 grid gap-3 border-t border-slate-100 pt-4 sm:grid-cols-3">
+              <Field label="Member">
+                <select name="member_id" className={inputCls}>
+                  {(members ?? []).map((mem) => {
+                    const prof = mem.profiles as unknown as { full_name: string | null; email: string } | null;
+                    return <option key={mem.id} value={mem.id}>{prof?.full_name ?? prof?.email ?? mem.id}</option>;
+                  })}
+                </select>
+              </Field>
+              <Field label="Custom role">
+                <select name="custom_role_id" className={inputCls} defaultValue="">
+                  <option value="">Standard role only</option>
+                  {(customRoles ?? []).map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                </select>
+              </Field>
+              <div className="flex items-end">
+                <SubmitButton pendingText="Assigning…" className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+                  Assign role
+                </SubmitButton>
+              </div>
+            </form>
+          )}
+        </Card>
+      )}
     </div>
   );
 }
