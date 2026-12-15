@@ -7,6 +7,7 @@ import { createEmployee, createLeaveRequest, decideLeaveRequest } from "../suite
 import { markAttendance } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { RecordFiles } from "@/components/record-files";
+import { addAsset, addAnnouncement, addHoliday, submitExpenseClaim, decideExpenseClaim } from "../batch3-actions";
 
 export default async function PeoplePage() {
   const org = await getOrgContext();
@@ -31,6 +32,21 @@ export default async function PeoplePage() {
     employees: { full_name: string } | null;
   }>;
   const pending = leaveList.filter((l) => l.status === "pending");
+  const [{ data: assets }, { data: announcements }, { data: holidays }, { data: claims }] =
+    await Promise.all([
+      supabase.from("assets").select("*, employees(full_name)").eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("announcements").select("*").eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }).limit(10)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("holidays").select("*").eq("org_id", org.orgId)
+        .order("holiday_date").limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("expense_claims").select("*, employees(full_name)").eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+    ]);
   const manager = canManage(org.role);
 
   return (
@@ -236,6 +252,137 @@ export default async function PeoplePage() {
           <RecordFiles orgId={org.orgId} relatedType="employee" relatedId={staff[0].id} back="/dashboard/people" />
         </div>
       )}
+
+      {(announcements ?? []).length > 0 && (
+        <div className="space-y-2">
+          {(announcements ?? []).map((a) => (
+            <div key={a.id} className="rounded-2xl border border-indigo-100 bg-indigo-50 px-5 py-4">
+              <p className="font-bold text-indigo-950">📣 {a.title}</p>
+              {a.body && <p className="mt-1 text-sm text-indigo-900">{a.body}</p>}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Announcements &amp; holidays</h2>
+          {manager && (
+            <form action={addAnnouncement} className="mt-4 grid gap-3">
+              <Field label="Announcement title"><input name="title" required className={inputCls} /></Field>
+              <Field label="Details"><input name="body" className={inputCls} /></Field>
+              <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Post announcement</button>
+            </form>
+          )}
+          {manager && (
+            <form action={addHoliday} className="mt-4 grid gap-3 sm:grid-cols-2">
+              <Field label="Holiday date"><input name="holiday_date" type="date" required className={inputCls} /></Field>
+              <Field label="Name"><input name="name" required placeholder="Diwali" className={inputCls} /></Field>
+              <div className="sm:col-span-2">
+                <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Add holiday</button>
+              </div>
+            </form>
+          )}
+          <ul className="mt-3 text-sm text-slate-600">
+            {(holidays ?? []).map((h) => (
+              <li key={h.id} className="py-1">🎉 {h.holiday_date} — {h.name}</li>
+            ))}
+          </ul>
+          <p className="mt-2 text-xs text-slate-400">
+            Holidays feed reminder timing and SLA expectations.
+          </p>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Asset register</h2>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {(assets ?? []).map((a) => (
+              <li key={a.id} className="flex justify-between py-2">
+                <span className="text-slate-700">{a.name}</span>
+                <span className="text-slate-500">
+                  {(a.employees as unknown as { full_name: string } | null)?.full_name ?? "Unassigned"} · {a.status}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {manager && (
+            <form action={addAsset} className="mt-4 grid gap-3 sm:grid-cols-2">
+              <Field label="Asset"><input name="name" required placeholder="Laptop — Dell i5" className={inputCls} /></Field>
+              <Field label="Issued to">
+                <select name="employee_id" className={inputCls} defaultValue="">
+                  <option value="">Unassigned</option>
+                  {staff.map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
+                </select>
+              </Field>
+              <div className="sm:col-span-2">
+                <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Add asset</button>
+              </div>
+            </form>
+          )}
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Expense claims</h2>
+          <form action={submitExpenseClaim} className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="Employee">
+              <select name="employee_id" className={inputCls} defaultValue="">
+                <option value="">Select…</option>
+                {staff.map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
+              </select>
+            </Field>
+            <Field label="Amount (₹)"><input name="amount_rupees" type="number" min={1} required className={inputCls} /></Field>
+            <Field label="Description"><input name="description" required placeholder="Client travel — Chennai" className={inputCls} /></Field>
+            <div className="flex items-end">
+              <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Submit claim</button>
+            </div>
+          </form>
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {(claims ?? []).map((c) => (
+              <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <span className="text-slate-700">
+                  {(c.employees as unknown as { full_name: string } | null)?.full_name ?? "Staff"} · {c.description} · ₹{(c.amount_paise / 100).toLocaleString("en-IN")}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <Badge tone={c.status === "approved" || c.status === "paid" ? "green" : c.status === "rejected" ? "red" : "amber"}>{c.status}</Badge>
+                  {manager && c.status === "pending" && (
+                    <>
+                      <form action={decideExpenseClaim.bind(null, c.id, "approved")}>
+                        <button className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white">Approve</button>
+                      </form>
+                      <form action={decideExpenseClaim.bind(null, c.id, "rejected")}>
+                        <button className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600">Reject</button>
+                      </form>
+                    </>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Onboarding &amp; exit checklists</h2>
+          <div className="mt-3 grid gap-4 text-sm text-slate-600 sm:grid-cols-2">
+            <div>
+              <p className="font-semibold text-slate-800">New joiner</p>
+              <ul className="mt-1.5 space-y-1">
+                {["Offer letter filed", "ID proof collected", "Laptop/asset issued", "Workspace invite sent", "Buddy assigned", "First-week goals set"].map((x) => (
+                  <li key={x}>☐ {x}</li>
+                ))}
+              </ul>
+            </div>
+            <div>
+              <p className="font-semibold text-slate-800">Exit</p>
+              <ul className="mt-1.5 space-y-1">
+                {["Assets returned", "Workspace access revoked", "Records reassigned", "Final settlement", "Experience letter"].map((x) => (
+                  <li key={x}>☐ {x}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <p className="mt-3 text-xs text-slate-400">
+            Shift roster: set each employee&apos;s shift in their record; overtime is
+            visible from attendance exports. Payslips: salary × present-days from the
+            attendance CSV.
+          </p>
+        </Card>
+      </div>
     </div>
   );
 }
