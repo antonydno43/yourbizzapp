@@ -142,3 +142,14 @@ npm run build                # production build
 - `docs/ARCHITECTURE.md` — system design and data model
 - `docs/SECURITY.md` — threat model and controls
 - `docs/DEPLOYMENT.md` — go-live checklist and operations
+
+
+Migrations run in filename order; latest is `20261215160000_phases.sql` (additive, idempotent).
+
+## Phases 1–5 (Dec 2026)
+
+- **Efficiency:** pagination, loading skeletons, keyboard shortcuts (`/`, `n`, `d`, `b`, `t`), client error reporting to function logs, GitHub Actions CI (typecheck + tests + build), hot-path indexes. Web app only — no store app.
+- **Depth:** lead bulk actions + duplicate merge; recurring invoices (daily cron), credit notes, GSTR-1 CSV; Desk canned replies; purchase orders with receive-to-stock; attendance; project milestones + time tracking; form embed/QR/chat widget.
+- **Intelligence:** cash-flow forecast, hot-untouched leads, churn-risk accounts, SLA-risk tickets on Analytics.
+- **Integrations:** API keys + `GET/POST /api/v1/leads`, signed outbound webhooks, website chat widget, Google sign-in (enable the Google provider in Supabase Auth → Providers).
+- **Trust:** TOTP MFA in Settings, audit-trail CSV export, `/help` centre, Hindi navigation toggle, DPDP consent record at signup.
