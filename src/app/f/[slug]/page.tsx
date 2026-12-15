@@ -11,7 +11,7 @@ export default async function PublicFormPage({
   searchParams,
 }: {
   params: Promise<{ slug: string }>;
-  searchParams: Promise<{ sent?: string; error?: string }>;
+  searchParams: Promise<{ sent?: string; error?: string; utm_source?: string; utm_campaign?: string }>;
 }) {
   const { slug } = await params;
   const query = await searchParams;
@@ -89,6 +89,8 @@ export default async function PublicFormPage({
               )}
               <form action={submitWebForm.bind(null, slug)} className="relative mt-6 space-y-4">
                 <HoneypotFields />
+                <input type="hidden" name="utm_source" value={query.utm_source ?? ""} />
+                <input type="hidden" name="utm_campaign" value={query.utm_campaign ?? ""} />
                 <PublicFormFields multiStep={!!form.multi_step} />
                 <p className="text-center text-xs text-slate-400">
                   Protected by anti-spam checks. Your details go only to this business.

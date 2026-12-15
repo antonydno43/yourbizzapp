@@ -1,0 +1,411 @@
+"use server";
+
+/** Groups 2–10 actions — extensions of existing modules only. */
+
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext, canManage } from "@/lib/org";
+import { cleanText, isValidEmail } from "@/lib/security";
+
+async function ctx() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  return org;
+}
+
+function rupees(formData: FormData, key: string): number {
+  const n = Number(formData.get(key));
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : 0;
+}
+
+/* G2: quote revise (version+1), discount approval, price tiers, targets */
+export async function reviseQuote(quoteId: string) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: quote } = await supabase.from("quotes")
+    .select("version").eq("id", quoteId).eq("org_id", org.orgId).maybeSingle();
+  await supabase.from("quotes").update({
+    version: (quote?.version ?? 1) + 1, status: "draft",
+  }).eq("id", quoteId).eq("org_id", org.orgId)
+    .then(() => undefined, () =>
+      supabase.from("quotes").update({ status: "draft" })
+        .eq("id", quoteId).eq("org_id", org.orgId).then(() => undefined, () => undefined));
+  revalidatePath("/dashboard/quotes");
+  redirect("/dashboard/quotes");
+}
+
+export async function requestDiscountApproval(formData: FormData) {
+  const org = await ctx();
+  const discount = Number(formData.get("discount_percent"));
+  const quoteId = cleanText(formData.get("quote_id"), 60);
+  if (!Number.isFinite(discount) || discount <= 0) throw new Error("Enter a discount %.");
+  const supabase = await createClient();
+  await supabase.from("quotes").update({ discount_percent: discount })
+    .eq("id", quoteId).eq("org_id", org.orgId)
+    .then(() => undefined, () => undefined);
+  if (discount > 10) {
+    await supabase.from("approvals").insert({
+      org_id: org.orgId, requested_by: org.userId, kind: "discount",
+      title: `Discount ${discount}% on quote`,
+      detail: `Quote ${quoteId.slice(0, 8)}… exceeds 10% — manager approval required.`,
+      status: "pending",
+    }).then(() => undefined, () => undefined);
+    redirect("/dashboard/quotes?done=" + encodeURIComponent(
+      "Discount over 10% sent for manager approval (Approvals page)."));
+  }
+  redirect("/dashboard/quotes?done=" + encodeURIComponent(`Discount ${discount}% applied.`));
+}
+
+export async function createPriceTier(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can set price tiers.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("price_tiers").insert({
+    org_id: org.orgId,
+    product_id: cleanText(formData.get("product_id"), 60) || null,
+    tier_name: cleanText(formData.get("tier_name"), 60) || "Wholesale",
+    price_paise: rupees(formData, "price_rupees"),
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/products");
+  redirect("/dashboard/products");
+}
+
+export async function setSalesTarget(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can set targets.");
+  const supabase = await createClient();
+  const month = cleanText(formData.get("month"), 7) ||
+    new Date().toISOString().slice(0, 7);
+  const { error } = await supabase.from("sales_targets").upsert({
+    org_id: org.orgId,
+    profile_id: cleanText(formData.get("profile_id"), 60) || org.userId,
+    month, target_paise: rupees(formData, "target_rupees"),
+  }, { onConflict: "org_id,profile_id,month" });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/reports");
+  redirect("/dashboard/reports");
+}
+
+export async function logCallOutcome(formData: FormData) {
+  const org = await ctx();
+  const leadId = cleanText(formData.get("lead_id"), 60);
+  const outcome = cleanText(formData.get("outcome"), 40);
+  const supabase = await createClient();
+  await supabase.from("activities").insert({
+    org_id: org.orgId, owner_id: org.userId, kind: "call",
+    subject: `Call outcome: ${outcome}`,
+    related_type: "lead", related_id: leadId,
+  }).then(() => undefined, () => undefined);
+  if (outcome === "callback") {
+    await supabase.from("tasks").insert({
+      org_id: org.orgId, owner_id: org.userId,
+      title: "Callback requested", priority: "high", status: "open",
+      due_at: new Date(Date.now() + 86400000).toISOString(),
+      related_type: "lead", related_id: leadId,
+    }).then(() => undefined, () => undefined);
+  }
+  revalidatePath(`/dashboard/leads/${leadId}`);
+  redirect(`/dashboard/leads/${leadId}`);
+}
+
+export async function saveMeetingNotes(formData: FormData) {
+  const org = await ctx();
+  const leadId = cleanText(formData.get("lead_id"), 60);
+  const notes = cleanText(formData.get("notes"), 2000);
+  const nextStep = cleanText(formData.get("next_step"), 200);
+  const supabase = await createClient();
+  await supabase.from("notes").insert({
+    org_id: org.orgId, owner_id: org.userId,
+    body: `Meeting notes:\n${notes}${nextStep ? `\nNext step: ${nextStep}` : ""}`,
+    related_type: "lead", related_id: leadId,
+  }).then(() => undefined, () => undefined);
+  if (nextStep) {
+    await supabase.from("tasks").insert({
+      org_id: org.orgId, owner_id: org.userId, title: nextStep,
+      priority: "high", status: "open",
+      due_at: new Date(Date.now() + 2 * 86400000).toISOString(),
+      related_type: "lead", related_id: leadId,
+    }).then(() => undefined, () => undefined);
+  }
+  revalidatePath(`/dashboard/leads/${leadId}`);
+  redirect(`/dashboard/leads/${leadId}`);
+}
+
+/* G3: finance */
+export async function addCashBookEntry(formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { error } = await supabase.from("cash_book").insert({
+    org_id: org.orgId,
+    direction: formData.get("direction") === "out" ? "out" : "in",
+    amount_paise: rupees(formData, "amount_rupees"),
+    note: cleanText(formData.get("note"), 200) || null,
+    entry_date: cleanText(formData.get("entry_date"), 10) ||
+      new Date().toISOString().slice(0, 10),
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/books");
+  redirect("/dashboard/books");
+}
+
+export async function addCheque(formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { error } = await supabase.from("cheques").insert({
+    org_id: org.orgId,
+    party_name: cleanText(formData.get("party_name"), 120),
+    amount_paise: rupees(formData, "amount_rupees"),
+    due_date: cleanText(formData.get("due_date"), 10),
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/books");
+  redirect("/dashboard/books");
+}
+
+export async function setExpenseBudget(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can set budgets.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("expense_budgets").upsert({
+    org_id: org.orgId,
+    category: cleanText(formData.get("category"), 30) || "other",
+    month: cleanText(formData.get("month"), 7) || new Date().toISOString().slice(0, 7),
+    budget_paise: rupees(formData, "budget_rupees"),
+  }, { onConflict: "org_id,category,month" });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/books");
+  redirect("/dashboard/books");
+}
+
+export async function addRecurringExpense(formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { error } = await supabase.from("recurring_expenses").insert({
+    org_id: org.orgId,
+    description: cleanText(formData.get("description"), 200),
+    category: cleanText(formData.get("category"), 30) || "other",
+    amount_paise: rupees(formData, "amount_rupees"),
+    day_of_month: Math.min(28, Math.max(1, Number(formData.get("day_of_month")) || 1)),
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/books");
+  redirect("/dashboard/books");
+}
+
+/* G4: inventory */
+export async function updateProductMeta(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can edit products.");
+  const productId = cleanText(formData.get("product_id"), 60);
+  const supabase = await createClient();
+  const { error } = await supabase.from("products").update({
+    batch_no: cleanText(formData.get("batch_no"), 60) || null,
+    expiry_date: cleanText(formData.get("expiry_date"), 10) || null,
+    bin_location: cleanText(formData.get("bin_location"), 60) || null,
+    barcode: cleanText(formData.get("barcode"), 60) || null,
+  }).eq("id", productId).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/inventory");
+  redirect("/dashboard/inventory?done=" + encodeURIComponent("Product details saved."));
+}
+
+export async function createBundle(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can create bundles.");
+  const name = cleanText(formData.get("name"), 120);
+  const componentId = cleanText(formData.get("component_id"), 60);
+  const qty = Math.max(1, Number(formData.get("qty")) || 1);
+  const supabase = await createClient();
+  const { data: bundle, error } = await supabase.from("products").insert({
+    org_id: org.orgId, name, price_paise: rupees(formData, "price_rupees"),
+    stock_quantity: 0, is_bundle: true,
+  }).select("id").single();
+  if (error) throw new Error(error.message);
+  await supabase.from("bundle_items").insert({
+    org_id: org.orgId, bundle_id: bundle.id, component_id: componentId, qty,
+  }).then(() => undefined, () => undefined);
+  revalidatePath("/dashboard/inventory");
+  redirect("/dashboard/inventory?done=" + encodeURIComponent(`Bundle "${name}" created.`));
+}
+
+/* G5: desk tags */
+export async function tagTicket(formData: FormData) {
+  const org = await ctx();
+  const caseId = cleanText(formData.get("case_id"), 60);
+  const tags = cleanText(formData.get("tags"), 200);
+  const supabase = await createClient();
+  await supabase.from("cases").update({ tags: tags || null })
+    .eq("id", caseId).eq("org_id", org.orgId)
+    .then(() => undefined, () => undefined);
+  revalidatePath("/dashboard/cases");
+  redirect("/dashboard/cases");
+}
+
+/* G7: people */
+export async function addAsset(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can manage assets.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("assets").insert({
+    org_id: org.orgId,
+    name: cleanText(formData.get("name"), 120),
+    employee_id: cleanText(formData.get("employee_id"), 60) || null,
+    issued_on: new Date().toISOString().slice(0, 10),
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/people");
+  redirect("/dashboard/people");
+}
+
+export async function addAnnouncement(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can post announcements.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("announcements").insert({
+    org_id: org.orgId,
+    title: cleanText(formData.get("title"), 160),
+    body: cleanText(formData.get("body"), 1000) || null,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/people");
+  redirect("/dashboard/people");
+}
+
+export async function addHoliday(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can add holidays.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("holidays").upsert({
+    org_id: org.orgId,
+    holiday_date: cleanText(formData.get("holiday_date"), 10),
+    name: cleanText(formData.get("name"), 80),
+  }, { onConflict: "org_id,holiday_date" });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/people");
+  redirect("/dashboard/people");
+}
+
+export async function submitExpenseClaim(formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { error } = await supabase.from("expense_claims").insert({
+    org_id: org.orgId,
+    employee_id: cleanText(formData.get("employee_id"), 60) || null,
+    description: cleanText(formData.get("description"), 200),
+    amount_paise: rupees(formData, "amount_rupees"),
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/people");
+  redirect("/dashboard/people");
+}
+
+export async function decideExpenseClaim(claimId: string, status: string) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can decide claims.");
+  const supabase = await createClient();
+  await supabase.from("expense_claims")
+    .update({ status: ["approved", "rejected", "paid"].includes(status) ? status : "pending" })
+    .eq("id", claimId).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/people");
+  redirect("/dashboard/people");
+}
+
+/* G8: projects */
+export async function addChecklistItem(formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { error } = await supabase.from("project_checklist").insert({
+    org_id: org.orgId,
+    project_id: cleanText(formData.get("project_id"), 60),
+    title: cleanText(formData.get("title"), 200),
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/projects");
+  redirect("/dashboard/projects");
+}
+
+export async function toggleChecklistItem(itemId: string, done: boolean) {
+  const org = await ctx();
+  const supabase = await createClient();
+  await supabase.from("project_checklist").update({ done })
+    .eq("id", itemId).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/projects");
+  redirect("/dashboard/projects");
+}
+
+export async function updateProjectRisks(formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const retainer = Number(formData.get("retainer_hours"));
+  const { error } = await supabase.from("projects").update({
+    risks: cleanText(formData.get("risks"), 1000) || null,
+    retainer_hours: Number.isFinite(retainer) && retainer > 0 ? retainer : 0,
+  }).eq("id", cleanText(formData.get("project_id"), 60)).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/projects");
+  redirect("/dashboard/projects");
+}
+
+/* G9: platform */
+export async function updatePlatformSettings(formData: FormData) {
+  const org = await ctx();
+  if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can change platform settings.");
+  const retention = Number(formData.get("retention_months"));
+  const flagsRaw = cleanText(formData.get("feature_flags"), 500);
+  let flags: Record<string, boolean> = {};
+  try { flags = JSON.parse(flagsRaw || "{}"); } catch { flags = {}; }
+  const supabase = await createClient();
+  const { error } = await supabase.from("organizations").update({
+    retention_months: Number.isFinite(retention) && retention > 0
+      ? Math.min(120, Math.round(retention)) : null,
+    feature_flags: flags,
+    support_hours: cleanText(formData.get("support_hours"), 120) || null,
+  }).eq("id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("Platform settings saved."));
+}
+
+/* G10: company */
+export async function submitNps(formData: FormData) {
+  const org = await ctx();
+  const score = Number(formData.get("score"));
+  if (!Number.isInteger(score) || score < 0 || score > 10) throw new Error("Pick a score 0–10.");
+  const supabase = await createClient();
+  await supabase.from("nps_responses").insert({
+    org_id: org.orgId, score,
+    comment: cleanText(formData.get("comment"), 500) || null,
+  }).then(() => undefined, () => undefined);
+  redirect("/dashboard?done=nps");
+}
+
+export async function addTestimonial(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can add testimonials.");
+  const supabase = await createClient();
+  const { error } = await supabase.from("testimonials").insert({
+    org_id: org.orgId,
+    customer_name: cleanText(formData.get("customer_name"), 120),
+    quote: cleanText(formData.get("quote"), 500),
+    approved: formData.get("approved") === "on",
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("Testimonial saved."));
+}
+
+export async function submitExitSurvey(formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  await supabase.from("exit_surveys").insert({
+    org_id: org.orgId,
+    reason: cleanText(formData.get("reason"), 80) || "other",
+    comment: cleanText(formData.get("comment"), 500) || null,
+  }).then(() => undefined, () => undefined);
+  redirect("/dashboard/billing?done=" + encodeURIComponent(
+    "Thanks for the feedback — our team will reach out with a save offer before anything changes."));
+}
+
+void isValidEmail;

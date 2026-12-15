@@ -65,6 +65,8 @@ export async function submitWebForm(slug: string, formData: FormData) {
   const phone = cleanText(formData.get("phone"), 20) || null;
   const company = cleanText(formData.get("company"), 120) || null;
   const message = cleanText(formData.get("message"), 1000) || null;
+  const utmSource = cleanText(formData.get("utm_source"), 80) || null;
+  const utmCampaign = cleanText(formData.get("utm_campaign"), 80) || null;
   if (!name || (email && !isValidEmail(email)) || (!email && !phone)) {
     redirect(`${base}?error=invalid`);
   }
@@ -94,15 +96,24 @@ export async function submitWebForm(slug: string, formData: FormData) {
       company,
       email,
       phone,
-      source: "website",
+      source: utmSource ? `website:${utmSource}`.slice(0, 40) : "website",
       owner_id: ownerId,
       rating: band,
       score,
+      utm_source: utmSource,
+      utm_campaign: utmCampaign,
     })
     .select("id")
     .single();
   if (lead) {
     leadId = lead.id;
+  } else if (leadError && /utm_/.test(leadError.message)) {
+    const retry = await svc.from("leads").insert({
+      org_id: form.org_id, first_name: firstName,
+      last_name: rest.join(" ") || "-", company, email, phone,
+      source: "website", owner_id: ownerId, rating: band, score,
+    }).select("id").single();
+    leadId = retry.data?.id ?? null;
   } else if (leadError && email) {
     const { data: existing } = await svc
       .from("leads")
@@ -112,6 +123,26 @@ export async function submitWebForm(slug: string, formData: FormData) {
       .maybeSingle();
     leadId = existing?.id ?? null;
   }
+
+  // Lead magnet: auto-email the promised download.
+  try {
+    if (email) {
+      const { data: formFull } = await svc.from("web_forms")
+        .select("lead_magnet_url, name").eq("id", form.id).maybeSingle();
+      if (formFull?.lead_magnet_url) {
+        const { sendEmail, emailShell, isEmailConfigured } = await import("@/lib/email");
+        if (isEmailConfigured()) {
+          await sendEmail({
+            to: email,
+            subject: `Your download from ${formFull.name}`,
+            html: emailShell("Your download",
+              `<p>Thanks for your enquiry. Here is your download:</p>
+               <p><a href="${formFull.lead_magnet_url}">Download now</a></p>`),
+          });
+        }
+      }
+    }
+  } catch { /* lead magnet is best-effort */ }
 
   await fireOutboundWebhooks(form.org_id, "form.submitted", {
     name, email, phone, company, message,

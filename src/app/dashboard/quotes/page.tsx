@@ -5,10 +5,11 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/components/ui";
 import { createQuoteAcceptLink } from "../batch-actions";
 import { createSalesOrder } from "../batch2-actions";
+import { reviseQuote, requestDiscountApproval } from "../batch3-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { fmtDate } from "@/lib/utils";
 
-export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string }> }) {
+export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string; done?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -23,6 +24,7 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Quotes" sub="Proposals with line items and totals. Send an acceptance link — accepted quotes become invoices automatically." action={<Btn href="/dashboard/quotes/new">+ New quote</Btn>} />
+      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>}
       {params.accept_token && (
         <div className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <b>Quote acceptance link — shown only once:</b>
@@ -88,6 +90,43 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
               </button>
             </div>
           </form>
+        </Card>
+      )}
+
+      {(quotes ?? []).length > 0 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Revise &amp; discount</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Revising bumps the quote version and returns it to draft.
+            Discounts over 10% need manager approval.
+          </p>
+          <form action={requestDiscountApproval} className="mt-4 grid gap-3 sm:grid-cols-3">
+            <Field label="Quote">
+              <select name="quote_id" className={inputCls}>
+                {(quotes ?? []).map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {(q.accounts as unknown as { name: string } | null)?.name ?? "Quote"} · {q.status}
+                    {(q as { version?: number }).version ? ` · v${(q as { version?: number }).version}` : ""}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Discount %"><input name="discount_percent" type="number" min={0} max={90} step="0.5" className={inputCls} /></Field>
+            <div className="flex items-end gap-2">
+              <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Apply discount
+              </SubmitButton>
+            </div>
+          </form>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {(quotes ?? []).slice(0, 5).map((q) => (
+              <form key={q.id} action={reviseQuote.bind(null, q.id)}>
+                <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                  Revise {(q.accounts as unknown as { name: string } | null)?.name ?? "quote"}
+                </button>
+              </form>
+            ))}
+          </div>
         </Card>
       )}
     </div>

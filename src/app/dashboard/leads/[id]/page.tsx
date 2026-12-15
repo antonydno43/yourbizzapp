@@ -9,6 +9,7 @@ import { Card, Badge, Btn, Field, inputCls } from "@/components/ui";
 import { fmtDateTime, daysAgo } from "@/lib/utils";
 import { scoreLead } from "@/lib/ai-engine";
 import { updateLead, deleteLead, convertLead, addNote, sendWhatsAppMessage, sendRecordEmail } from "../../actions";
+import { logCallOutcome, saveMeetingNotes } from "../../batch3-actions";
 
 export default async function LeadDetailPage({
   params,
@@ -244,6 +245,31 @@ export default async function LeadDetailPage({
           </div>
         );
       })()}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Call outcome</h2>
+          <form action={logCallOutcome} className="mt-3 flex flex-wrap gap-2">
+            <input type="hidden" name="lead_id" value={lead.id} />
+            {["interested", "callback", "not_interested", "no_answer", "wrong_number"].map((o) => (
+              <button key={o} name="outcome" value={o}
+                className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold capitalize text-slate-700 hover:bg-indigo-50 hover:text-indigo-700">
+                {o.replace("_", " ")}
+              </button>
+            ))}
+          </form>
+        </Card>
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">Meeting notes</h2>
+          <form action={saveMeetingNotes} className="mt-3 space-y-3">
+            <input type="hidden" name="lead_id" value={lead.id} />
+            <Field label="Notes"><textarea name="notes" rows={2} className={inputCls} placeholder="What was discussed…" /></Field>
+            <Field label="Next step (creates a task)"><input name="next_step" className={inputCls} placeholder="Send revised quote" /></Field>
+            <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Save notes
+            </button>
+          </form>
+        </Card>
+      </div>
       <RecordTimeline orgId={org.orgId} relatedType="lead" relatedId={lead.id} />
       <RecordFiles orgId={org.orgId} relatedType="lead" relatedId={lead.id} back={`/dashboard/leads/${lead.id}`} />
     </div>
