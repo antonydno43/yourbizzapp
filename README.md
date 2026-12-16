@@ -273,3 +273,17 @@ email/call/WhatsApp/task — non-email steps create tasks via daily cron),
 and validation rules on custom fields (required, regex, min/max).
 Legacy deals/stages are backfilled into a default pipeline by the
 migration; gating defaults off so nothing breaks.
+
+## Desk depth (migration `20261216190000_desk_depth.sql`)
+
+Zoho Desk + Zendesk depth: departments (Support/Billing/Technical seeded),
+SLA policies per priority (first-response + resolution targets seeded,
+editable; new tickets get both clocks, breach escalation already in cron),
+agent workspace per ticket (`/dashboard/cases/[id]`: conversation thread
+with public replies vs internal notes, customer context + history,
+child tickets, time logging, SLA panel), macros (reply + status/priority/
+tags/assignee in one click; canned replies kept as text-only), saved views
++ built-in queues (mine/unassigned/urgent/breaching/waiting), ticket
+type/channel/category, custom fields on tickets, and a public help center
+at `/kb/<workspace-slug>` from published KB articles. Public replies email
+the customer via Resend when configured.
