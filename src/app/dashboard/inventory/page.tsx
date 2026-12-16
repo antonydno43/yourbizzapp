@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { InventoryDepth } from "@/components/depth2/inventory-depth";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/components/ui";
 import { inr } from "@/lib/utils";
@@ -52,6 +53,7 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Inventory" sub="Products and stock levels, shared with Quotes and Books." />
+      <InventoryDepth orgId={org.orgId} />
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>}
       <form method="get" className="flex max-w-md gap-2">
         <input name="q" defaultValue={params.q ?? ""} placeholder="Search name, SKU or barcode…"

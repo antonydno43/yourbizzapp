@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { WhatsAppDepth } from "@/components/depth2/whatsapp-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
@@ -12,7 +13,7 @@ import { sendWhatsAppCatalogue } from "../batch2-actions";
 export default async function WhatsAppPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; done?: string }>;
+  searchParams: Promise<{ error?: string; done?: string; phone?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -34,6 +35,7 @@ export default async function WhatsAppPage({
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="WhatsApp" sub="Send and track WhatsApp conversations from your CRM." />
+      <WhatsAppDepth orgId={org.orgId} selectedPhone={params.phone} />
       {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
       <form action={sendWhatsAppCatalogue}>

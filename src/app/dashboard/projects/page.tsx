@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { ProjectsDepth } from "@/components/depth2/projects-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { inr, fmtDate } from "@/lib/utils";
@@ -43,6 +44,7 @@ export default async function ProjectsPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Projects" sub="Deliver client work on time — projects with their own tasks and budgets." />
+      <ProjectsDepth orgId={org.orgId} />
 
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New project</h2>

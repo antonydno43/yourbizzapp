@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { BooksDepth } from "@/components/depth2/books-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/components/ui";
 import { inr, fmtDate } from "@/lib/utils";
@@ -63,6 +64,7 @@ export default async function BooksPage({
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Books" sub="GST invoices, payments and expenses for your workspace." />
+      <BooksDepth orgId={org.orgId} />
       {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
 

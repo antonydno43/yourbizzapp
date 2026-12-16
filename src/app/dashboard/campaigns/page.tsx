@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { CampaignsDepth } from "@/components/depth2/campaigns-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDate, inrShort } from "@/lib/utils";
@@ -20,6 +21,7 @@ export default async function CampaignsPage() {
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Campaigns" sub="Email, WhatsApp, social and event campaigns." />
+      <CampaignsDepth orgId={org.orgId} />
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New campaign</h2>
         <form action={createCampaign} className="mt-4 grid gap-4 sm:grid-cols-2">

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase/server";
 import { hmacHex, signatureMatches } from "@/lib/billing";
 import { cleanText } from "@/lib/security";
+import { sendWhatsApp } from "@/lib/whatsapp";
 
 /**
  * Meta WhatsApp webhook.
@@ -87,6 +88,27 @@ export async function POST(request: Request) {
             related_type: relatedType,
             related_id: relatedId,
           });
+          // Shared inbox: open/refresh the conversation.
+          await svc.from("whatsapp_conversations").upsert({
+            org_id: orgId, phone: from, status: "open",
+            last_message_at: new Date().toISOString(),
+          }, { onConflict: "org_id,phone" }).then(() => undefined, () => undefined);
+          // Keyword auto-reply (chatbot-lite).
+          const keyword = text.trim().toLowerCase().split(/\s+/)[0];
+          if (keyword) {
+            const { data: rule } = await svc.from("whatsapp_auto_replies")
+              .select("reply").eq("org_id", orgId).eq("keyword", keyword)
+              .eq("is_active", true).maybeSingle()
+              .then((r) => r, () => ({ data: null }));
+            if (rule?.reply) {
+              const sent = await sendWhatsApp({ to: from, body: rule.reply });
+              await svc.from("whatsapp_messages").insert({
+                org_id: orgId, direction: "outbound", to_phone: from,
+                body: rule.reply, status: sent.ok ? "sent" : "queued",
+                related_type: relatedType, related_id: relatedId,
+              });
+            }
+          }
           await svc.from("activities").insert({
             org_id: orgId,
             kind: "whatsapp",
