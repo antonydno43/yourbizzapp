@@ -568,25 +568,52 @@ export async function createCampaign(formData: FormData) {
 export async function createCase(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("cases")
-    .insert({
-      org_id: org.orgId, owner_id: org.userId,
-      subject: String(formData.get("subject") ?? "").trim(),
-      description: String(formData.get("description") ?? "").trim() || null,
-      priority: String(formData.get("priority") ?? "medium"),
-      account_id: String(formData.get("account_id") ?? "") || null,
-      contact_id: String(formData.get("contact_id") ?? "") || null,
-    })
-    .select("id, subject, priority, owner_id")
-    .single();
-  if (error) throw new Error(error.message);
+  const priority = ["low", "medium", "high", "urgent"]
+    .includes(String(formData.get("priority"))) ? String(formData.get("priority")) : "medium";
+  // SLA targets from the workspace policy for this priority (Desk depth).
+  const { data: policy } = await supabase.from("sla_policies")
+    .select("first_response_hours, resolution_hours")
+    .eq("org_id", org.orgId).eq("priority", priority).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const defaults: Record<string, { frt: number; res: number }> = {
+    urgent: { frt: 1, res: 8 }, high: { frt: 2, res: 24 },
+    medium: { frt: 4, res: 48 }, low: { frt: 8, res: 120 },
+  };
+  const frt = Number(policy?.first_response_hours ?? defaults[priority].frt);
+  const res = Number(policy?.resolution_hours ?? defaults[priority].res);
+  const base = {
+    org_id: org.orgId, owner_id: org.userId,
+    subject: String(formData.get("subject") ?? "").trim(),
+    description: String(formData.get("description") ?? "").trim() || null,
+    priority,
+    account_id: String(formData.get("account_id") ?? "") || null,
+    contact_id: String(formData.get("contact_id") ?? "") || null,
+    sla_due_at: new Date(Date.now() + res * 3600000).toISOString(),
+  };
+  const extended = {
+    ...base,
+    department_id: String(formData.get("department_id") ?? "") || null,
+    ticket_type: String(formData.get("ticket_type") ?? "question"),
+    channel: String(formData.get("channel") ?? "manual"),
+    category: String(formData.get("category") ?? "").trim() || null,
+    customer_email: String(formData.get("customer_email") ?? "").trim() || null,
+    first_response_due_at: new Date(Date.now() + frt * 3600000).toISOString(),
+  };
+  let { data, error } = await supabase.from("cases").insert(extended)
+    .select("id, subject, priority, owner_id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (error) {
+    const retry = await supabase.from("cases").insert(base)
+      .select("id, subject, priority, owner_id").single();
+    data = retry.data; error = retry.error;
+  }
+  if (error || !data) throw new Error(error?.message ?? "Could not create case.");
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "case.created", targetType: "case",
     targetId: data.id, event: "case.created", record: data as unknown as Record<string, unknown>,
   });
   revalidatePath("/dashboard/cases");
-  redirect("/dashboard/cases");
+  redirect(`/dashboard/cases/${data.id}`);
 }
 
 export async function updateCaseStatus(id: string, status: string) {

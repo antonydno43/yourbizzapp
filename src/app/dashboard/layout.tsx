@@ -125,6 +125,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     title: "Service & marketing",
     items: [
       { href: "/dashboard/cases", label: "Desk", icon: "cases" },
+      { href: "/dashboard/cases/settings", label: "Desk settings", icon: "check" },
       { href: "/dashboard/whatsapp", label: "WhatsApp", icon: "whatsapp" },
       { href: "/dashboard/campaigns", label: "Campaigns", icon: "campaigns" },
       { href: "/dashboard/sequences", label: "Cadences", icon: "email" },

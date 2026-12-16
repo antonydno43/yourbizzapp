@@ -163,13 +163,21 @@ export async function addKbArticle(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can publish articles.");
   const supabase = await createClient();
-  const { error } = await supabase.from("kb_articles").insert({
+  const title = cleanText(formData.get("title"), 160);
+  const article = {
     org_id: org.orgId,
     category: cleanText(formData.get("category"), 40) || "general",
-    title: cleanText(formData.get("title"), 160),
+    title,
     body: cleanText(formData.get("body"), 4000) || null,
-  });
-  if (error) throw new Error(error.message);
+  };
+  const { error } = await supabase.from("kb_articles").insert({
+    ...article,
+    slug: title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80),
+  }).then((r) => r, () => ({ error: { message: "pre-migration" } }));
+  if (error) {
+    const retry = await supabase.from("kb_articles").insert(article);
+    if (retry.error) throw new Error(retry.error.message);
+  }
   revalidatePath("/dashboard/cases");
   redirect("/dashboard/cases");
 }
