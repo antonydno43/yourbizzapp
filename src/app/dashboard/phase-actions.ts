@@ -41,6 +41,17 @@ export async function bulkLeadAction(formData: FormData) {
     await supabase.from("leads").update({ status: action }).eq("org_id", org.orgId).in("id", ids);
   } else if (action === "assign_me") {
     await supabase.from("leads").update({ owner_id: org.userId }).eq("org_id", org.orgId).in("id", ids);
+  } else if (action === "set_territory") {
+    const territory = cleanText(formData.get("bulk_value"), 80);
+    if (!territory) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a territory name first."));
+    const { error } = await supabase.from("leads").update({ territory })
+      .eq("org_id", org.orgId).in("id", ids);
+    if (error) redirect("/dashboard/leads?error=" + encodeURIComponent(
+      "Run migration 20261216170000_crm_depth.sql first for territories."));
+  } else if (action === "set_source") {
+    const source = cleanText(formData.get("bulk_value"), 60);
+    if (!source) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a source first."));
+    await supabase.from("leads").update({ source }).eq("org_id", org.orgId).in("id", ids);
   } else {
     throw new Error("Unknown bulk action.");
   }

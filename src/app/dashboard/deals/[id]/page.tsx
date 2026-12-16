@@ -7,16 +7,20 @@ import { fmtDate, fmtDateTime, inr, inrShort, daysAgo } from "@/lib/utils";
 import { winProbability, nextBestActions } from "@/lib/ai-engine";
 import { moveDealStage, deleteDeal, addNote, refreshDealProbability, sendWhatsAppMessage } from "../../actions";
 import { addDealItem, deleteDealItem } from "../../phase2-actions";
+import { togglePlaybookItem, updateDealCrmFields } from "../../crm-actions";
+import { forecastMeta } from "@/lib/crm";
 import { SubmitButton } from "@/components/submit-button";
 
 export default async function DealDetailPage({
-  params,
+  params, searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
+  const query = await searchParams;
   const supabase = await createClient();
   const { data: deal } = await supabase
     .from("deals")
@@ -29,12 +33,19 @@ export default async function DealDetailPage({
     .order("created_at");
   if (!deal) notFound();
   const [{ data: stages }, { data: notes }, { data: activities }] = await Promise.all([
-    supabase.from("deal_stages").select("name, probability_default").eq("org_id", org.orgId).order("position"),
+    (deal.pipeline_id
+      ? supabase.from("deal_stages").select("name, probability_default, required_fields, requires_note, forecast_category, playbook").eq("org_id", org.orgId).eq("pipeline_id", deal.pipeline_id).order("position")
+      : supabase.from("deal_stages").select("name, probability_default, required_fields, requires_note, forecast_category, playbook").eq("org_id", org.orgId).order("position"))
+      .then((r) => r, () => ({ data: null })),
     supabase.from("notes").select("*").eq("org_id", org.orgId).eq("related_type", "deal").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
     supabase.from("activities").select("*").eq("org_id", org.orgId).eq("related_type", "deal").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
   ]);
+  const stageList = (stages ?? (await supabase.from("deal_stages")
+    .select("name, probability_default").eq("org_id", org.orgId).order("position")).data ?? []) as
+    { name: string; probability_default: number; required_fields?: string[];
+      requires_note?: boolean; forecast_category?: string; playbook?: string[] }[];
   const lastAct = activities?.[0]?.created_at as string | undefined;
-  const stageRow = (stages ?? []).find((s) => s.name === deal.stage);
+  const stageRow = stageList.find((s) => s.name === deal.stage);
   const win = winProbability({
     stageProbability: stageRow?.probability_default ?? deal.probability,
     amountPaise: deal.amount_paise,
@@ -67,8 +78,14 @@ export default async function DealDetailPage({
           <Badge tone="indigo">{deal.stage}</Badge>
           <Badge tone="slate">{inr(deal.amount_paise)}</Badge>
           <Badge tone="green">{deal.probability}% probability</Badge>
+          <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${forecastMeta(deal.forecast_category ?? stageRow?.forecast_category).tone}`}>
+            {forecastMeta(deal.forecast_category ?? stageRow?.forecast_category).label} forecast
+          </span>
+          {deal.territory && <Badge tone="cyan">📍 {deal.territory}</Badge>}
         </div>
       </div>
+      {query.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{query.done}</p>}
+      {query.error && <p role="alert" className="rounded-xl bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900">🔒 {query.error}</p>}
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
@@ -101,10 +118,14 @@ export default async function DealDetailPage({
             <h2 className="font-semibold text-slate-900">Move stage</h2>
             <form action={async (fd: FormData) => {
               "use server";
-              await moveDealStage(deal.id, String(fd.get("stage")));
+              const result = await moveDealStage(deal.id, String(fd.get("stage")));
+              const { redirect: go } = await import("next/navigation");
+              go(result.ok
+                ? `/dashboard/deals/${deal.id}?done=${encodeURIComponent("Stage updated.")}`
+                : `/dashboard/deals/${deal.id}?error=${encodeURIComponent(result.error ?? "Move blocked.")}`);
             }} className="mt-3 flex flex-wrap gap-2">
               <select name="stage" defaultValue={deal.stage} className={`${inputCls} max-w-xs`}>
-                {(stages ?? []).map((s) => (
+                {stageList.map((s) => (
                   <option key={s.name} value={s.name}>{s.name} ({s.probability_default}%)</option>
                 ))}
               </select>
@@ -119,6 +140,79 @@ export default async function DealDetailPage({
             <p className="mt-2 text-xs text-slate-400">
               Expected close: {deal.expected_close_date ? fmtDate(deal.expected_close_date) : "—"} · Open {daysAgo(deal.created_at)} days · Weighted value {inrShort(Math.round(deal.amount_paise * (deal.probability / 100)))}
             </p>
+          </Card>
+
+          {(stageRow?.playbook?.length ?? 0) > 0 && (
+            <Card className="p-5">
+              <h2 className="font-semibold text-slate-900">
+                📋 {deal.stage} playbook
+                <span className="ml-2 text-sm font-normal text-slate-400">
+                  {stageRow!.playbook!.filter((item) =>
+                    (deal.playbook_done as Record<string, Record<string, boolean>> | null)
+                      ?.[deal.stage]?.[item]).length}/{stageRow!.playbook!.length} done
+                </span>
+              </h2>
+              <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100">
+                <div className="h-full rounded-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all"
+                  style={{ width: `${Math.round(100 * stageRow!.playbook!.filter((item) =>
+                    (deal.playbook_done as Record<string, Record<string, boolean>> | null)
+                      ?.[deal.stage]?.[item]).length / stageRow!.playbook!.length)}%` }} />
+              </div>
+              <ul className="mt-4 space-y-2">
+                {stageRow!.playbook!.map((item) => {
+                  const done = !!(deal.playbook_done as
+                    Record<string, Record<string, boolean>> | null)?.[deal.stage]?.[item];
+                  return (
+                    <li key={item}>
+                      <form action={togglePlaybookItem.bind(null, deal.id, deal.stage, item, !done)}>
+                        <button className={`flex w-full items-center gap-3 rounded-xl border px-4 py-2.5 text-left text-sm transition ${
+                          done
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                            : "border-slate-200 bg-white text-slate-700 hover:border-violet-300 hover:bg-violet-50/50"}`}>
+                          <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                            done ? "bg-emerald-500 text-white" : "border-2 border-slate-300 text-transparent"}`}>
+                            ✓
+                          </span>
+                          <span className={done ? "line-through opacity-70" : ""}>{item}</span>
+                        </button>
+                      </form>
+                    </li>
+                  );
+                })}
+              </ul>
+            </Card>
+          )}
+
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Deal details</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Next step and decision maker can be required by stage rules before a deal moves.
+            </p>
+            <form action={updateDealCrmFields.bind(null, deal.id)}
+              className="mt-4 grid gap-3 sm:grid-cols-2">
+              <Field label="Next step">
+                <input name="next_step" defaultValue={deal.next_step ?? ""}
+                  placeholder="Send revised quote Friday" className={inputCls} />
+              </Field>
+              <Field label="Decision maker">
+                <input name="decision_maker" defaultValue={deal.decision_maker ?? ""}
+                  placeholder="Owner / MD name" className={inputCls} />
+              </Field>
+              <Field label="Competitors">
+                <input name="competitors" defaultValue={deal.competitors ?? ""}
+                  placeholder="Zoho, local vendor…" className={inputCls} />
+              </Field>
+              <Field label="Territory">
+                <input name="territory" defaultValue={deal.territory ?? ""}
+                  placeholder="Tamil Nadu" className={inputCls} />
+              </Field>
+              <div className="sm:col-span-2">
+                <SubmitButton pendingText="Saving…"
+                  className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                  Save details
+                </SubmitButton>
+              </div>
+            </form>
           </Card>
 
           <Card className="p-5">

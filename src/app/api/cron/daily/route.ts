@@ -31,8 +31,8 @@ export async function GET(request: Request) {
     .then(() => undefined, () => undefined);
   const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0 };
 
-  /* 1) Email sequences */
-  if (isEmailConfigured()) {
+  /* 1) Cadences: email steps auto-send; call/WhatsApp/task steps create tasks */
+  {
     const { data: due } = await svc
       .from("sequence_enrollments")
       .select("*, sequences(name, status, org_id)")
@@ -68,6 +68,32 @@ export async function GET(request: Request) {
         continue;
       }
 
+      const stepKind = (step as { step_kind?: string }).step_kind ?? "email";
+      if (stepKind !== "email") {
+        const { data: owner } = await svc.from("organization_members")
+          .select("profile_id").eq("org_id", enrollment.org_id)
+          .eq("role", "owner").maybeSingle();
+        await svc.from("tasks").insert({
+          org_id: enrollment.org_id,
+          owner_id: owner?.profile_id ?? null,
+          title: `${stepKind === "call" ? "📞 Call" : stepKind === "whatsapp" ? "💬 WhatsApp" : "✅"} ${enrollment.name ?? enrollment.email}: ${step.subject}`,
+          description: step.body,
+          due_at: now.toISOString(),
+          priority: "high",
+          related_type: enrollment.lead_id ? "lead" : enrollment.contact_id ? "contact" : null,
+          related_id: enrollment.lead_id ?? enrollment.contact_id ?? null,
+        }).then(() => undefined, () => undefined);
+        summary.sequenceEmails++;
+        const nextTask = (steps ?? [])[enrollment.current_step + 1];
+        await svc.from("sequence_enrollments").update(
+          nextTask
+            ? { current_step: enrollment.current_step + 1,
+                next_send_at: new Date(now.getTime() + nextTask.delay_days * 86400000).toISOString() }
+            : { current_step: enrollment.current_step + 1, status: "completed" }
+        ).eq("id", enrollment.id);
+        continue;
+      }
+      if (!isEmailConfigured()) continue;
       const { data: orgRow } = await svc
         .from("organizations").select("name").eq("id", enrollment.org_id).maybeSingle();
       const fill = (text: string) =>

@@ -1,0 +1,328 @@
+"use server";
+
+/** CRM depth actions — pipelines, Blueprint-lite gating config,
+ *  custom modules, playbooks, territories. Additive; schema-gated. */
+
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext, canManage, canDelete } from "@/lib/org";
+import { cleanText } from "@/lib/security";
+import { REQUIRED_FIELD_OPTIONS } from "@/lib/crm";
+
+async function ctx() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  return org;
+}
+
+const MIGRATION_HINT =
+  "Run migration 20261216170000_crm_depth.sql in Supabase first, then retry.";
+
+
+const PIPELINE_TEMPLATES: Record<string, {
+  name: string; probability_default: number; forecast_category: string;
+  required_fields: string[]; playbook: string[];
+  is_closed_won?: boolean; is_closed_lost?: boolean;
+}[]> = {
+  sales: [
+    { name: "Qualification", probability_default: 10, forecast_category: "pipeline", required_fields: [], playbook: ["Confirm budget range", "Identify decision maker", "Agree next meeting date"] },
+    { name: "Discovery", probability_default: 25, forecast_category: "pipeline", required_fields: ["next_step"], playbook: ["Pain points documented", "Current process mapped", "Success criteria agreed"] },
+    { name: "Proposal", probability_default: 50, forecast_category: "best_case", required_fields: ["amount", "expected_close_date"], playbook: ["Proposal sent", "Pricing explained on call", "Objections listed"] },
+    { name: "Negotiation", probability_default: 75, forecast_category: "most_likely", required_fields: ["decision_maker"], playbook: ["Terms agreed", "Legal/GST details collected", "Champion confirmed"] },
+    { name: "Closed Won", probability_default: 100, forecast_category: "closed", required_fields: [], playbook: ["Invoice raised", "Onboarding booked"], is_closed_won: true },
+    { name: "Closed Lost", probability_default: 0, forecast_category: "closed", required_fields: [], playbook: ["Lost reason recorded"], is_closed_lost: true },
+  ],
+  renewals: [
+    { name: "Renewal due", probability_default: 40, forecast_category: "pipeline", required_fields: [], playbook: ["Usage reviewed", "Renewal quote ready"] },
+    { name: "Quote sent", probability_default: 60, forecast_category: "best_case", required_fields: ["amount"], playbook: ["Quote explained", "Upsell checked"] },
+    { name: "Negotiation", probability_default: 80, forecast_category: "commit", required_fields: ["expected_close_date"], playbook: ["Discount approved if any"] },
+    { name: "Renewed", probability_default: 100, forecast_category: "closed", required_fields: [], playbook: ["Payment received"], is_closed_won: true },
+    { name: "Churned", probability_default: 0, forecast_category: "closed", required_fields: [], playbook: ["Exit reason recorded"], is_closed_lost: true },
+  ],
+  partners: [
+    { name: "Partner lead", probability_default: 15, forecast_category: "pipeline", required_fields: [], playbook: ["Partner confirmed interest"] },
+    { name: "Joint discovery", probability_default: 35, forecast_category: "pipeline", required_fields: ["next_step"], playbook: ["Joint call done", "Commission agreed"] },
+    { name: "Proposal", probability_default: 55, forecast_category: "best_case", required_fields: ["amount"], playbook: ["Co-branded proposal sent"] },
+    { name: "Closed Won", probability_default: 100, forecast_category: "closed", required_fields: [], playbook: ["Partner payout scheduled"], is_closed_won: true },
+    { name: "Closed Lost", probability_default: 0, forecast_category: "closed", required_fields: [], playbook: ["Lost reason recorded"], is_closed_lost: true },
+  ],
+};
+
+export async function createPipeline(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can create pipelines.");
+  const name = cleanText(formData.get("name"), 80);
+  const template = String(formData.get("template") ?? "sales");
+  if (!name) redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent("Give the pipeline a name."));
+  const supabase = await createClient();
+  const { count } = await supabase.from("pipelines")
+    .select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
+    .then((r) => r, () => ({ count: null }));
+  const { data: pipeline, error } = await supabase.from("pipelines")
+    .insert({ org_id: org.orgId, name, position: count ?? 0,
+      color: cleanText(formData.get("color"), 20) || "indigo" })
+    .select("id").single();
+  if (error || !pipeline) {
+    redirect("/dashboard/deals/pipelines?error=" +
+      encodeURIComponent(error?.message?.includes("duplicate")
+        ? "A pipeline with that name already exists." : MIGRATION_HINT));
+  }
+  const stages = PIPELINE_TEMPLATES[template] ?? PIPELINE_TEMPLATES.sales;
+  const { error: stageError } = await supabase.from("deal_stages").insert(
+    stages.map((s, i) => ({
+      org_id: org.orgId, pipeline_id: pipeline.id, position: i,
+      name: s.name, probability_default: s.probability_default,
+      forecast_category: s.forecast_category,
+      required_fields: s.required_fields, playbook: s.playbook,
+      is_closed_won: !!s.is_closed_won, is_closed_lost: !!s.is_closed_lost,
+    })));
+  if (stageError) throw new Error(stageError.message);
+  revalidatePath("/dashboard/deals");
+  redirect("/dashboard/deals/pipelines?done=" +
+    encodeURIComponent(`Pipeline “${name}” created with ${stages.length} stages.`));
+}
+
+export async function deletePipeline(formData: FormData) {
+  const org = await ctx();
+  if (!canDelete(org.role)) throw new Error("Only owners and admins can delete pipelines.");
+  const id = cleanText(formData.get("pipeline_id"), 60);
+  const supabase = await createClient();
+  const { data: pipeline } = await supabase.from("pipelines")
+    .select("is_default").eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  if (pipeline?.is_default) {
+    redirect("/dashboard/deals/pipelines?error=" +
+      encodeURIComponent("The default pipeline cannot be deleted."));
+  }
+  const { count } = await supabase.from("deals")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", org.orgId).eq("pipeline_id", id);
+  if ((count ?? 0) > 0) {
+    redirect("/dashboard/deals/pipelines?error=" +
+      encodeURIComponent(`Move its ${count} deal(s) first — pipeline not deleted.`));
+  }
+  await supabase.from("pipelines").delete().eq("id", id).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/deals");
+  redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Pipeline deleted."));
+}
+
+export async function addStage(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("No permission.");
+  const pipelineId = cleanText(formData.get("pipeline_id"), 60);
+  const name = cleanText(formData.get("name"), 60);
+  if (!name) redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent("Stage needs a name."));
+  const supabase = await createClient();
+  const { count } = await supabase.from("deal_stages")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", org.orgId).eq("pipeline_id", pipelineId);
+  const { error } = await supabase.from("deal_stages").insert({
+    org_id: org.orgId, pipeline_id: pipelineId, name,
+    position: count ?? 0,
+    probability_default: Math.min(100, Math.max(0, Number(formData.get("probability")) || 10)),
+    forecast_category: ["pipeline", "best_case", "most_likely", "commit", "omitted"]
+      .includes(String(formData.get("forecast_category")))
+      ? String(formData.get("forecast_category")) : "pipeline",
+  });
+  if (error) {
+    redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent(
+      error.message.includes("duplicate") ? "That stage already exists in this pipeline." : error.message));
+  }
+  revalidatePath("/dashboard/deals");
+  redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent(`Stage “${name}” added.`));
+}
+
+export async function updateStageSettings(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("No permission.");
+  const stageId = cleanText(formData.get("stage_id"), 60);
+  const allowed = new Set(REQUIRED_FIELD_OPTIONS.map((o) => o.key as string));
+  const required = formData.getAll("required_fields").map(String)
+    .filter((k) => allowed.has(k));
+  const playbook = cleanText(formData.get("playbook"), 2000)
+    .split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 20);
+  const supabase = await createClient();
+  const { error } = await supabase.from("deal_stages").update({
+    probability_default: Math.min(100, Math.max(0, Number(formData.get("probability")) || 0)),
+    forecast_category: ["pipeline", "best_case", "most_likely", "commit", "closed", "omitted"]
+      .includes(String(formData.get("forecast_category")))
+      ? String(formData.get("forecast_category")) : "pipeline",
+    required_fields: required,
+    requires_note: formData.get("requires_note") === "on",
+    playbook,
+  }).eq("id", stageId).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/deals");
+  redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Stage rules saved."));
+}
+
+export async function deleteStage(formData: FormData) {
+  const org = await ctx();
+  if (!canDelete(org.role)) throw new Error("No permission.");
+  const stageId = cleanText(formData.get("stage_id"), 60);
+  const supabase = await createClient();
+  const { data: stage } = await supabase.from("deal_stages")
+    .select("name, pipeline_id").eq("id", stageId).eq("org_id", org.orgId).maybeSingle();
+  if (!stage) redirect("/dashboard/deals/pipelines");
+  const { count } = await supabase.from("deals")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", org.orgId).eq("stage", stage.name)
+    .eq("pipeline_id", stage.pipeline_id);
+  if ((count ?? 0) > 0) {
+    redirect("/dashboard/deals/pipelines?error=" +
+      encodeURIComponent(`“${stage.name}” still has ${count} deal(s) — move them first.`));
+  }
+  await supabase.from("deal_stages").delete().eq("id", stageId).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/deals");
+  redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Stage deleted."));
+}
+
+/* ---------------- Custom modules ---------------- */
+
+export async function createCustomModule(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can create modules.");
+  const name = cleanText(formData.get("name"), 60);
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
+  if (!name || !slug) redirect("/dashboard/modules?error=" + encodeURIComponent("Give the module a name."));
+  const types = ["text", "number", "date", "select", "checkbox", "textarea"];
+  const fields = cleanText(formData.get("fields"), 4000).split("\n")
+    .map((line) => line.trim()).filter(Boolean).slice(0, 30)
+    .map((line) => {
+      const [labelRaw, typeRaw, optionsRaw] = line.split("|").map((s) => s?.trim());
+      const label = (labelRaw ?? "").slice(0, 60);
+      const type = types.includes(typeRaw ?? "") ? typeRaw : "text";
+      return {
+        key: label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""),
+        label, type,
+        options: type === "select"
+          ? (optionsRaw ?? "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 30)
+          : [],
+        required: (optionsRaw ?? "").includes("*required") || label.endsWith("*"),
+      };
+    }).filter((f) => f.key && f.label);
+  const supabase = await createClient();
+  const { error } = await supabase.from("custom_modules").insert({
+    org_id: org.orgId, name, slug,
+    icon: cleanText(formData.get("icon"), 8) || "🧩", fields,
+  });
+  if (error) {
+    redirect("/dashboard/modules?error=" + encodeURIComponent(
+      error.message.includes("duplicate") ? "A module with that name already exists." : MIGRATION_HINT));
+  }
+  revalidatePath("/dashboard/modules");
+  redirect(`/dashboard/modules/${slug}?done=` +
+    encodeURIComponent(`Module “${name}” created — add your first record.`));
+}
+
+export async function deleteCustomModule(formData: FormData) {
+  const org = await ctx();
+  if (!canDelete(org.role)) throw new Error("No permission.");
+  const id = cleanText(formData.get("module_id"), 60);
+  const supabase = await createClient();
+  await supabase.from("custom_modules").delete().eq("id", id).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/modules");
+  redirect("/dashboard/modules?done=" + encodeURIComponent("Module deleted."));
+}
+
+export async function createCustomRecord(slug: string, formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: mod } = await supabase.from("custom_modules")
+    .select("id, fields").eq("org_id", org.orgId).eq("slug", slug).maybeSingle();
+  if (!mod) redirect("/dashboard/modules");
+  const title = cleanText(formData.get("title"), 200);
+  if (!title) redirect(`/dashboard/modules/${slug}?error=` + encodeURIComponent("Title is required."));
+  const fields = (Array.isArray(mod.fields) ? mod.fields : []) as {
+    key: string; label: string; type: string; required?: boolean;
+  }[];
+  const values: Record<string, string | boolean> = {};
+  for (const f of fields) {
+    if (f.type === "checkbox") { values[f.key] = formData.get(`f_${f.key}`) === "on"; continue; }
+    const v = cleanText(formData.get(`f_${f.key}`), 1000);
+    if (f.required && !v) {
+      redirect(`/dashboard/modules/${slug}?error=` +
+        encodeURIComponent(`“${f.label}” is required.`));
+    }
+    if (v) values[f.key] = v;
+  }
+  const { error } = await supabase.from("custom_records").insert({
+    org_id: org.orgId, module_id: mod.id, owner_id: org.userId, title, values,
+    contact_id: cleanText(formData.get("contact_id"), 60) || null,
+    account_id: cleanText(formData.get("account_id"), 60) || null,
+  });
+  if (error) throw new Error(error.message);
+  revalidatePath(`/dashboard/modules/${slug}`);
+  redirect(`/dashboard/modules/${slug}?done=` + encodeURIComponent("Record added."));
+}
+
+export async function deleteCustomRecord(slug: string, formData: FormData) {
+  const org = await ctx();
+  if (!canDelete(org.role)) throw new Error("No permission.");
+  const id = cleanText(formData.get("record_id"), 60);
+  const supabase = await createClient();
+  await supabase.from("custom_records").delete().eq("id", id).eq("org_id", org.orgId);
+  revalidatePath(`/dashboard/modules/${slug}`);
+  redirect(`/dashboard/modules/${slug}?done=` + encodeURIComponent("Record deleted."));
+}
+
+/* ---------------- Playbook + deal CRM fields + territories -------- */
+
+export async function togglePlaybookItem(
+  dealId: string, stage: string, item: string, done: boolean,
+) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { data: deal } = await supabase.from("deals")
+    .select("playbook_done").eq("id", dealId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const all = ((deal?.playbook_done ?? {}) as Record<string, Record<string, boolean>>);
+  all[stage] = { ...(all[stage] ?? {}), [item]: done };
+  await supabase.from("deals").update({ playbook_done: all })
+    .eq("id", dealId).eq("org_id", org.orgId)
+    .then(() => undefined, () => undefined);
+  revalidatePath(`/dashboard/deals/${dealId}`);
+}
+
+export async function updateDealCrmFields(dealId: string, formData: FormData) {
+  const org = await ctx();
+  const supabase = await createClient();
+  const { error } = await supabase.from("deals").update({
+    next_step: cleanText(formData.get("next_step"), 300) || null,
+    decision_maker: cleanText(formData.get("decision_maker"), 120) || null,
+    competitors: cleanText(formData.get("competitors"), 300) || null,
+    territory: cleanText(formData.get("territory"), 80) || null,
+  }).eq("id", dealId).eq("org_id", org.orgId);
+  if (error) throw new Error(MIGRATION_HINT);
+  revalidatePath(`/dashboard/deals/${dealId}`);
+  redirect(`/dashboard/deals/${dealId}?done=` + encodeURIComponent("Deal details saved."));
+}
+
+export async function createTerritory(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("No permission.");
+  const name = cleanText(formData.get("name"), 80);
+  if (!name) redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent("Territory needs a name."));
+  const supabase = await createClient();
+  const { error } = await supabase.from("territories").insert({
+    org_id: org.orgId, name,
+    region: cleanText(formData.get("region"), 120) || null,
+    owner_id: cleanText(formData.get("owner_id"), 60) || null,
+  });
+  if (error) {
+    redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent(
+      error.message.includes("duplicate") ? "Territory already exists." : MIGRATION_HINT));
+  }
+  revalidatePath("/dashboard/deals/pipelines");
+  redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent(`Territory “${name}” created.`));
+}
+
+export async function deleteTerritory(formData: FormData) {
+  const org = await ctx();
+  if (!canDelete(org.role)) throw new Error("No permission.");
+  const id = cleanText(formData.get("territory_id"), 60);
+  const supabase = await createClient();
+  await supabase.from("territories").delete().eq("id", id).eq("org_id", org.orgId);
+  revalidatePath("/dashboard/deals/pipelines");
+  redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Territory deleted."));
+}

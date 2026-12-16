@@ -240,10 +240,27 @@ export async function createCustomField(formData: FormData) {
   const key = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 40);
   const options = cleanText(formData.get("options"), 500)
     .split(",").map((o) => o.trim()).filter(Boolean).slice(0, 30);
+  const validation: Record<string, string | number> = {};
+  const regex = cleanText(formData.get("validation_regex"), 200);
+  if (regex) {
+    try { new RegExp(regex); validation.regex = regex; }
+    catch { redirect("/dashboard/settings?error=" + encodeURIComponent("Validation pattern is not a valid regex.")); }
+  }
+  const min = Number(formData.get("validation_min"));
+  const max = Number(formData.get("validation_max"));
+  if (formData.get("validation_min") && Number.isFinite(min)) validation.min = min;
+  if (formData.get("validation_max") && Number.isFinite(max)) validation.max = max;
   const supabase = await createClient();
   const { error } = await supabase.from("custom_fields").insert({
     org_id: org.orgId, entity, key, label, field_type: fieldType, options,
-  });
+    is_required: formData.get("is_required") === "on", validation,
+  }).then((r) => r, () => ({ error: { message: "pre-migration" } }));
+  if (error && error.message === "pre-migration") {
+    const retry = await supabase.from("custom_fields").insert({
+      org_id: org.orgId, entity, key, label, field_type: fieldType, options,
+    });
+    if (!retry.error) { revalidatePath("/dashboard/settings"); redirect("/dashboard/settings"); }
+  }
   if (error) {
     redirect("/dashboard/settings?error=" + encodeURIComponent(
       /duplicate|unique/i.test(error.message)
@@ -267,11 +284,30 @@ export async function saveCustomValues(entity: string, recordId: string, formDat
   const table = { lead: "leads", contact: "contacts", account: "accounts", deal: "deals" }[entity];
   if (!table) throw new Error("Unknown record type.");
   const supabase = await createClient();
-  const { data: fields } = await supabase.from("custom_fields")
-    .select("key, field_type").eq("org_id", org.orgId).eq("entity", entity);
+  const { data: fieldsRaw } = await supabase.from("custom_fields")
+    .select("key, label, field_type, is_required, validation")
+    .eq("org_id", org.orgId).eq("entity", entity)
+    .then((r) => r, () => ({ data: null }));
+  const fields = fieldsRaw ?? (await supabase.from("custom_fields")
+    .select("key, field_type").eq("org_id", org.orgId).eq("entity", entity)).data;
   const values: Record<string, string | number | boolean> = {};
   for (const f of fields ?? []) {
     const raw = formData.get(`cf_${f.key}`);
+    const rule = (f as { validation?: { regex?: string; min?: number; max?: number } }).validation ?? {};
+    const label = (f as { label?: string }).label ?? f.key;
+    if ((f as { is_required?: boolean }).is_required &&
+        f.field_type !== "checkbox" && !cleanText(raw, 300)) {
+      throw new Error(`“${label}” is required.`);
+    }
+    if (rule.regex && cleanText(raw, 300) &&
+        !new RegExp(rule.regex).test(cleanText(raw, 300))) {
+      throw new Error(`“${label}” does not match the required format.`);
+    }
+    if (f.field_type === "number" && raw !== "" && raw !== null) {
+      const n = Number(raw);
+      if (rule.min !== undefined && n < rule.min) throw new Error(`“${label}” must be at least ${rule.min}.`);
+      if (rule.max !== undefined && n > rule.max) throw new Error(`“${label}” must be at most ${rule.max}.`);
+    }
     if (f.field_type === "checkbox") values[f.key] = raw === "on";
     else if (f.field_type === "number") {
       const n = Number(raw);
@@ -488,25 +524,36 @@ export async function createSequence(formData: FormData) {
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can create sequences.");
   const name = cleanText(formData.get("name"), 120);
   if (!name) throw new Error("Sequence name is required.");
-  const steps: { delay_days: number; subject: string; body: string }[] = [];
+  const steps: { delay_days: number; subject: string; body: string; step_kind: string }[] = [];
   for (let i = 0; i < 5; i++) {
     const subject = cleanText(formData.get(`subject_${i}`), 200);
     const body = cleanText(formData.get(`body_${i}`), 5000);
     if (!subject || !body) continue;
     const delay = Math.trunc(Number(formData.get(`delay_${i}`)));
+    const kind = String(formData.get(`kind_${i}`) ?? "email");
     steps.push({
       delay_days: Number.isFinite(delay) ? Math.min(365, Math.max(0, delay)) : 0,
       subject, body,
+      step_kind: ["email", "call", "whatsapp", "task"].includes(kind) ? kind : "email",
     });
   }
-  if (steps.length === 0) throw new Error("Add at least one email step.");
+  if (steps.length === 0) throw new Error("Add at least one cadence step.");
   const supabase = await createClient();
   const { data: sequence, error } = await supabase.from("sequences")
     .insert({ org_id: org.orgId, name }).select("id").single();
   if (error) throw new Error(error.message);
   const { error: stepError } = await supabase.from("sequence_steps").insert(
-    steps.map((s, i) => ({ sequence_id: sequence.id, position: i, ...s })));
-  if (stepError) throw new Error(stepError.message);
+    steps.map((s, i) => ({ sequence_id: sequence.id, position: i, ...s })))
+    .then((r) => r, () => ({ error: { message: "pre-migration" } }));
+  if (stepError) {
+    // Pre-migration fallback: store as email steps without step_kind.
+    const retry = await supabase.from("sequence_steps").insert(
+      steps.map((s, i) => ({
+        sequence_id: sequence.id, position: i,
+        delay_days: s.delay_days, subject: s.subject, body: s.body,
+      })));
+    if (retry.error) throw new Error(retry.error.message);
+  }
   revalidatePath("/dashboard/sequences");
   redirect("/dashboard/sequences");
 }

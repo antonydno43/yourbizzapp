@@ -248,12 +248,13 @@ export async function createDeal(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
   const stage = String(formData.get("stage") ?? "Qualification");
-  const { data: stageRow } = await supabase
-    .from("deal_stages")
-    .select("probability_default")
-    .eq("org_id", org.orgId)
-    .eq("name", stage)
-    .maybeSingle();
+  const pipelineId = String(formData.get("pipeline_id") ?? "") || null;
+  let stageLookup = supabase.from("deal_stages")
+    .select("probability_default, pipeline_id, forecast_category")
+    .eq("org_id", org.orgId).eq("name", stage);
+  if (pipelineId) stageLookup = stageLookup.eq("pipeline_id", pipelineId);
+  const { data: stageRow } = await stageLookup.maybeSingle()
+    .then((r) => r, () => ({ data: null }));
   const { data, error } = await supabase
     .from("deals")
     .insert({
@@ -262,13 +263,37 @@ export async function createDeal(formData: FormData) {
       account_id: String(formData.get("account_id") ?? "") || null,
       contact_id: String(formData.get("contact_id") ?? "") || null,
       stage,
+      pipeline_id: pipelineId ?? stageRow?.pipeline_id ?? null,
+      next_step: String(formData.get("next_step") ?? "").trim() || null,
+      territory: String(formData.get("territory") ?? "").trim() || null,
       amount_paise: Math.round(num(formData.get("amount_rupees")) * 100),
       probability: stageRow?.probability_default ?? 10,
       expected_close_date: String(formData.get("expected_close_date") ?? "") || null,
     })
     .select("id, title, stage, amount_paise, owner_id")
-    .single();
-  if (error) throw new Error(error.message);
+    .single()
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (error && error.message === "pre-migration") {
+    const retry = await supabase.from("deals").insert({
+      org_id: org.orgId, owner_id: org.userId,
+      title: String(formData.get("title") ?? "").trim(),
+      account_id: String(formData.get("account_id") ?? "") || null,
+      contact_id: String(formData.get("contact_id") ?? "") || null,
+      stage,
+      amount_paise: Math.round(num(formData.get("amount_rupees")) * 100),
+      probability: stageRow?.probability_default ?? 10,
+      expected_close_date: String(formData.get("expected_close_date") ?? "") || null,
+    }).select("id, title, stage, amount_paise, owner_id").single();
+    if (retry.error || !retry.data) throw new Error(retry.error?.message ?? "Could not create deal.");
+    await afterMutationSafe({
+      orgId: org.orgId, actorId: org.userId, action: "deal.created", targetType: "deal",
+      targetId: retry.data.id, event: "deal.created",
+      record: retry.data as unknown as Record<string, unknown>,
+    });
+    revalidatePath("/dashboard/deals");
+    redirect("/dashboard/deals");
+  }
+  if (error || !data) throw new Error(error?.message ?? "Could not create deal.");
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "deal.created", targetType: "deal",
     targetId: data.id, event: "deal.created", record: data as unknown as Record<string, unknown>,
@@ -277,37 +302,94 @@ export async function createDeal(formData: FormData) {
   redirect("/dashboard/deals");
 }
 
-/** Move a deal to another stage (kanban drag or detail action). */
-export async function moveDealStage(id: string, stage: string) {
+/** Move a deal to another stage (kanban drag or detail action).
+ *  Blueprint-lite gating: the target stage may require fields / a note
+ *  before a deal can enter it (Zoho Blueprint, HubSpot required
+ *  properties). Returns a result instead of throwing so the board can
+ *  show the exact reason and roll the card back. */
+export async function moveDealStage(
+  id: string, stage: string,
+): Promise<{ ok: boolean; error?: string }> {
   const org = await ctx();
   const supabase = await createClient();
   const { data: deal } = await supabase
     .from("deals")
-    .select("id, title, stage, amount_paise, probability, created_at, expected_close_date, contact_id, account_id, owner_id")
+    .select("id, title, stage, amount_paise, probability, created_at, expected_close_date, contact_id, account_id, owner_id, source, pipeline_id, next_step, decision_maker")
     .eq("id", id)
     .eq("org_id", org.orgId)
-    .single();
-  if (!deal) throw new Error("Deal not found.");
-  const { data: stageRow } = await supabase
-    .from("deal_stages")
-    .select("probability_default, is_closed_won, is_closed_lost")
-    .eq("org_id", org.orgId)
-    .eq("name", stage)
-    .maybeSingle();
-  const probability = stageRow?.probability_default ?? deal.probability;
-  await supabase.from("deals").update({ stage, probability }).eq("id", id).eq("org_id", org.orgId);
+    .single()
+    .then((r) => r, () => ({ data: null }));
+  const dealRow = deal ?? (await supabase.from("deals")
+    .select("id, title, stage, amount_paise, probability, created_at, expected_close_date, contact_id, account_id, owner_id, source")
+    .eq("id", id).eq("org_id", org.orgId).single()).data as
+    (Record<string, unknown> & { id: string; stage: string; probability: number }) | null;
+  if (!dealRow) return { ok: false, error: "Deal not found." };
 
-  const event = stageRow?.is_closed_won
+  let stageQuery = supabase.from("deal_stages")
+    .select("probability_default, is_closed_won, is_closed_lost, required_fields, requires_note, forecast_category")
+    .eq("org_id", org.orgId).eq("name", stage);
+  if (dealRow.pipeline_id) stageQuery = stageQuery.eq("pipeline_id", dealRow.pipeline_id as string);
+  const { data: stageRow } = await stageQuery.maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const stageInfo = stageRow ?? (await supabase.from("deal_stages")
+    .select("probability_default, is_closed_won, is_closed_lost")
+    .eq("org_id", org.orgId).eq("name", stage).maybeSingle()).data as
+    { probability_default?: number; is_closed_won?: boolean; is_closed_lost?: boolean;
+      required_fields?: string[]; requires_note?: boolean; forecast_category?: string } | null;
+
+  // --- Stage gate -----------------------------------------------------
+  const required = Array.isArray(stageInfo?.required_fields)
+    ? stageInfo.required_fields : [];
+  const checks: Record<string, [boolean, string]> = {
+    amount: [Number(dealRow.amount_paise) > 0, "deal amount"],
+    expected_close_date: [!!dealRow.expected_close_date, "expected close date"],
+    account: [!!dealRow.account_id, "account"],
+    contact: [!!dealRow.contact_id, "contact"],
+    next_step: [!!dealRow.next_step, "next step"],
+    decision_maker: [!!dealRow.decision_maker, "decision maker"],
+    source: [!!dealRow.source, "source"],
+  };
+  const missing = required.filter((k) => checks[k] && !checks[k][0])
+    .map((k) => checks[k][1]);
+  if (stageInfo?.requires_note) {
+    const { count } = await supabase.from("notes")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", org.orgId).eq("related_type", "deal").eq("related_id", id);
+    if (!count) missing.push("a note on the deal");
+  }
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `“${stage}” requires ${missing.join(", ")} first. Open the deal and fill it in.`,
+    };
+  }
+
+  const probability = stageInfo?.probability_default ?? dealRow.probability;
+  const update: Record<string, unknown> = { stage, probability };
+  if (stageInfo?.forecast_category &&
+      ["commit", "best_case", "pipeline", "omitted"].includes(stageInfo.forecast_category)) {
+    update.forecast_category = stageInfo.forecast_category;
+  }
+  const { error: updateError } = await supabase.from("deals")
+    .update(update).eq("id", id).eq("org_id", org.orgId);
+  if (updateError) {
+    // Pre-migration fallback (forecast_category column may not exist yet).
+    await supabase.from("deals").update({ stage, probability })
+      .eq("id", id).eq("org_id", org.orgId);
+  }
+
+  const event = stageInfo?.is_closed_won
     ? "deal.won"
-    : stageRow?.is_closed_lost
+    : stageInfo?.is_closed_lost
       ? "deal.lost"
       : "deal.stage_changed";
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: `deal.${event.split(".")[1]}`,
     targetType: "deal", targetId: id, event,
-    record: { ...deal, stage, probability },
+    record: { ...dealRow, stage, probability },
   });
   revalidatePath("/dashboard/deals");
+  return { ok: true };
 }
 
 export async function deleteDeal(id: string) {

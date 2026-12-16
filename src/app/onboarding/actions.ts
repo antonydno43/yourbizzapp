@@ -133,9 +133,22 @@ export async function createWorkspace(formData: FormData) {
       .select("id", { count: "exact", head: true })
       .eq("org_id", orgId as string);
     if (!stageCount) {
+      let pipelineId: string | null = null;
+      try {
+        const { data: pipeline } = await supabase.from("pipelines")
+          .insert({ org_id: orgId as string, name: "Sales pipeline", is_default: true, position: 0 })
+          .select("id").single();
+        pipelineId = pipeline?.id ?? null;
+      } catch { /* CRM-depth migration not applied yet */ }
       await supabase.from("deal_stages").insert(
-        DEFAULT_STAGES.map((s) => ({ org_id: orgId as string, ...s }))
-      );
+        DEFAULT_STAGES.map((s) => ({
+          org_id: orgId as string, ...s,
+          ...(pipelineId ? { pipeline_id: pipelineId } : {}),
+        }))
+      ).then((r) => r, async () => {
+        await supabase.from("deal_stages").insert(
+          DEFAULT_STAGES.map((s) => ({ org_id: orgId as string, ...s })));
+      });
       await supabase.from("workflows").insert({
         org_id: orgId as string,
         name: "Welcome new leads",

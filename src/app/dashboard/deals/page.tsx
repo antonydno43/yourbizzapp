@@ -1,54 +1,167 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Btn, Card, EmptyState } from "@/components/ui";
+import { Btn, Card, EmptyState } from "@/components/ui";
 import { DealsBoard } from "./board";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { inrShort } from "@/lib/utils";
+import { FORECAST_CATEGORIES, forecastMeta, type PipelineRow, type StageRow } from "@/lib/crm";
 
-export default async function DealsPage() {
+export default async function DealsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ pipeline?: string }>;
+}) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
+  const query = await searchParams;
   const supabase = await createClient();
-  const [{ data: stages }, { data: deals }] = await Promise.all([
-    supabase.from("deal_stages").select("name, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
-    supabase
-      .from("deals")
-      .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, accounts(name), contacts(first_name, last_name)")
-      .eq("org_id", org.orgId)
-      .order("created_at", { ascending: false })
-      .limit(500),
-  ]);
 
-  const wonStage = (stages ?? []).find((s) => s.is_closed_won)?.name;
-  const lostStage = (stages ?? []).find((s) => s.is_closed_lost)?.name;
-  const openDeals = (deals ?? []).filter((d) => d.stage !== wonStage && d.stage !== lostStage);
+  const { data: pipelines } = await supabase.from("pipelines")
+    .select("id, name, color, is_default, position")
+    .eq("org_id", org.orgId).order("position")
+    .then((r) => r, () => ({ data: null }));
+  const pipelineList = (pipelines ?? []) as PipelineRow[];
+  const activePipeline =
+    pipelineList.find((p) => p.id === query.pipeline) ??
+    pipelineList.find((p) => p.is_default) ?? pipelineList[0] ?? null;
+
+  let stageQuery = supabase.from("deal_stages")
+    .select("id, name, position, probability_default, is_closed_won, is_closed_lost, pipeline_id, required_fields, requires_note, forecast_category, playbook")
+    .eq("org_id", org.orgId).order("position");
+  if (activePipeline) stageQuery = stageQuery.eq("pipeline_id", activePipeline.id);
+  const { data: stagesRaw } = await stageQuery.then((r) => r, () => ({ data: null }));
+  const stages = (stagesRaw ?? (await supabase.from("deal_stages")
+    .select("name, is_closed_won, is_closed_lost")
+    .eq("org_id", org.orgId).order("position")).data ?? []) as StageRow[];
+
+  let dealQuery = supabase.from("deals")
+    .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, pipeline_id, next_step, territory, forecast_category, accounts(name), contacts(first_name, last_name)")
+    .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(500);
+  if (activePipeline) dealQuery = dealQuery.eq("pipeline_id", activePipeline.id);
+  const { data: dealsRaw } = await dealQuery.then((r) => r, () => ({ data: null }));
+  const deals = (dealsRaw ?? (await supabase.from("deals")
+    .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, accounts(name), contacts(first_name, last_name)")
+    .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(500)).data ?? []) as unknown as
+    Parameters<typeof DealsBoard>[0]["deals"];
+
+  const wonStage = stages.find((s) => s.is_closed_won)?.name;
+  const lostStage = stages.find((s) => s.is_closed_lost)?.name;
+  const openDeals = deals.filter((d) => d.stage !== wonStage && d.stage !== lostStage);
   const forecast = forecastPipeline(openDeals);
+  const stageForecast = new Map(stages.map((s) => [s.name, s.forecast_category ?? "pipeline"]));
+  const rollup = FORECAST_CATEGORIES
+    .filter((c) => c.key !== "closed")
+    .map((c) => {
+      const inCat = openDeals.filter(
+        (d) => (d.forecast_category ?? stageForecast.get(d.stage) ?? "pipeline") === c.key);
+      return { ...c, count: inCat.length,
+        total: inCat.reduce((sum, d) => sum + d.amount_paise, 0) };
+    });
+  const maxRollup = Math.max(1, ...rollup.map((r) => r.total));
+  const wonTotal = deals.filter((d) => d.stage === wonStage)
+    .reduce((sum, d) => sum + d.amount_paise, 0);
 
   return (
-    <div className="mx-auto max-w-[1400px] space-y-6">
-      <PageHeader
-        title="Deals"
-        sub={`${(deals ?? []).length} deals · ${inrShort(forecast.total)} open · ${inrShort(forecast.weighted)} weighted forecast`}
-        action={<Btn href="/dashboard/deals/new">+ New deal</Btn>}
-      />
-      {(stages ?? []).length === 0 ? (
+    <div className="mx-auto max-w-[1400px] space-y-5">
+      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-indigo-700 via-indigo-600 to-cyan-500 p-6 text-white shadow-lg shadow-indigo-600/20 sm:p-8">
+        <div aria-hidden className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-white/10 blur-2xl" />
+        <div aria-hidden className="pointer-events-none absolute -bottom-24 right-40 h-56 w-56 rounded-full bg-cyan-300/20 blur-2xl" />
+        <div className="relative flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-[0.2em] text-indigo-200">
+              CRM · {activePipeline?.name ?? "Sales pipeline"}
+            </p>
+            <h1 className="mt-1 text-3xl font-extrabold tracking-tight">Deals</h1>
+            <p className="mt-1 text-sm text-indigo-100">
+              {deals.length} deals · drag cards to move stages — required fields are enforced per stage.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Link href="/dashboard/modules"
+              className="rounded-xl bg-white/15 px-4 py-2.5 text-sm font-semibold text-white ring-1 ring-white/30 backdrop-blur transition hover:bg-white/25">
+              🧩 Custom modules
+            </Link>
+            <Link href="/dashboard/deals/pipelines"
+              className="rounded-xl bg-white/15 px-4 py-2.5 text-sm font-semibold text-white ring-1 ring-white/30 backdrop-blur transition hover:bg-white/25">
+              ⚙ Pipelines &amp; rules
+            </Link>
+            <Btn href="/dashboard/deals/new">+ New deal</Btn>
+          </div>
+        </div>
+        <div className="relative mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[
+            { label: "Open pipeline", value: inrShort(forecast.total), sub: `${openDeals.length} open deals` },
+            { label: "Weighted forecast", value: inrShort(forecast.weighted), sub: "probability-adjusted" },
+            { label: "Commit", value: inrShort(rollup.find((r) => r.key === "commit")?.total ?? 0), sub: "rep-committed to close" },
+            { label: "Closed won", value: inrShort(wonTotal), sub: "in this pipeline" },
+          ].map((stat) => (
+            <div key={stat.label} className="rounded-2xl bg-white/10 p-4 ring-1 ring-white/20 backdrop-blur">
+              <p className="text-[11px] font-bold uppercase tracking-widest text-indigo-200">{stat.label}</p>
+              <p className="mt-1 text-2xl font-extrabold">{stat.value}</p>
+              <p className="text-xs text-indigo-100">{stat.sub}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {pipelineList.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          {pipelineList.map((p) => (
+            <Link key={p.id} href={`/dashboard/deals?pipeline=${p.id}`}
+              className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
+                activePipeline?.id === p.id
+                  ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/25"
+                  : "border border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700"}`}>
+              {p.name}{p.is_default ? " · default" : ""}
+            </Link>
+          ))}
+          <Link href="/dashboard/deals/pipelines"
+            className="rounded-full border border-dashed border-slate-300 px-4 py-2 text-sm font-semibold text-slate-500 transition hover:border-indigo-400 hover:text-indigo-700">
+            + New pipeline
+          </Link>
+        </div>
+      )}
+
+      <Card className="p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="font-semibold text-slate-900">Forecast by category</h2>
+          <p className="text-xs text-slate-400">Pipeline → Best case → Most likely → Commit, like HubSpot</p>
+        </div>
+        <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          {rollup.map((r) => (
+            <div key={r.key}>
+              <div className="flex items-center justify-between text-sm">
+                <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${r.tone}`}>{r.label}</span>
+                <span className="text-xs text-slate-400">{r.count} deals</span>
+              </div>
+              <p className="mt-1.5 text-lg font-extrabold text-slate-900">{inrShort(r.total)}</p>
+              <div className="mt-1 h-2 overflow-hidden rounded-full bg-slate-100">
+                <div className={`h-full rounded-full bg-gradient-to-r ${r.bar} transition-all`}
+                  style={{ width: `${Math.round((r.total / maxRollup) * 100)}%` }} />
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      {stages.length === 0 ? (
         <Card>
           <EmptyState
             icon="deals"
             title="No pipeline stages yet"
-            sub="Your workspace seeds a default pipeline on creation. If this is empty, add stages in Settings."
-            action={<Btn href="/dashboard/deals/new">+ New deal</Btn>}
+            sub="Create a pipeline with stages, required-field rules and playbooks."
+            action={<Btn href="/dashboard/deals/pipelines">Set up pipelines</Btn>}
           />
         </Card>
       ) : (
-        <DealsBoard
-          stages={(stages ?? []) as { name: string; is_closed_won: boolean; is_closed_lost: boolean }[]}
-          deals={(deals ?? []) as unknown as Parameters<typeof DealsBoard>[0]["deals"]}
-        />
+        <DealsBoard stages={stages} deals={deals} />
       )}
       <p className="text-xs text-slate-400">
-        Tip: drag a card between columns to change its stage — probability updates automatically, and won/lost workflows fire.
+        🔒 = stage has required fields (Blueprint rule). Forecast category follows the stage:{" "}
+        {stages.filter((s) => !s.is_closed_won && !s.is_closed_lost)
+          .map((s) => `${s.name} → ${forecastMeta(s.forecast_category).label}`).join(" · ")}
       </p>
     </div>
   );

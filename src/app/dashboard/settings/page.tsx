@@ -99,7 +99,15 @@ export default async function SettingsPage({
 
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Sales pipeline stages</h2>
-        <p className="mt-1 text-xs text-slate-500">Stages are set at workspace creation — the kanban reads these rows live.</p>
+        <p className="mt-1 text-xs text-slate-500">
+          Multiple pipelines, required-field rules, forecast categories and playbooks live in{" "}
+          <a href="/dashboard/deals/pipelines" className="font-semibold text-indigo-600 hover:underline">
+            Deals → Pipelines &amp; rules
+          </a>. Custom record types:{" "}
+          <a href="/dashboard/modules" className="font-semibold text-indigo-600 hover:underline">
+            Custom modules
+          </a>.
+        </p>
         {(stages ?? []).length === 0 && (
           <form action={seedDefaultPipeline} className="mt-3">
             <SubmitButton
@@ -161,6 +169,21 @@ export default async function SettingsPage({
           <Field label="Dropdown options (comma separated)">
             <input name="options" placeholder="North, South, East, West" className={inputCls} />
           </Field>
+          <Field label="Validation pattern (regex, optional)">
+            <input name="validation_regex" placeholder="^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]  (GSTIN)" className={inputCls} />
+          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Min (numbers)">
+              <input name="validation_min" type="number" className={inputCls} />
+            </Field>
+            <Field label="Max (numbers)">
+              <input name="validation_max" type="number" className={inputCls} />
+            </Field>
+          </div>
+          <label className="flex items-center gap-2 text-sm text-slate-700">
+            <input type="checkbox" name="is_required" className="h-4 w-4 rounded" />
+            Required on every record
+          </label>
           <div className="sm:col-span-2">
             <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Add custom field

@@ -40,8 +40,8 @@ export default async function SequencesPage({
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader
-        title="Email sequences"
-        sub="Timed follow-up emails that send themselves — unsubscribes are always honoured."
+        title="Cadences & sequences"
+        sub="Multi-channel follow-up: email steps send themselves, call / WhatsApp / task steps land in Tasks on the day — like Zoho Cadences."
       />
       {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
@@ -56,15 +56,23 @@ export default async function SequencesPage({
             {[0, 1, 2].map((i) => (
               <fieldset key={i} className="rounded-2xl border border-slate-200 p-4">
                 <legend className="px-1 text-xs font-bold uppercase tracking-widest text-slate-400">
-                  Email {i + 1}
+                  Step {i + 1}
                 </legend>
                 <div className="grid gap-3 sm:grid-cols-3">
-                  <Field label="Send after (days)">
+                  <Field label="Channel">
+                    <select name={`kind_${i}`} className={inputCls} defaultValue="email">
+                      <option value="email">✉️ Email (auto-send)</option>
+                      <option value="call">📞 Call task</option>
+                      <option value="whatsapp">💬 WhatsApp task</option>
+                      <option value="task">✅ General task</option>
+                    </select>
+                  </Field>
+                  <Field label="After (days)">
                     <input name={`delay_${i}`} type="number" min={0} max={365} defaultValue={i === 0 ? 0 : i * 3} className={inputCls} />
                   </Field>
                   <div className="sm:col-span-2">
                     <Field label="Subject">
-                      <input name={`subject_${i}`} placeholder={i === 0 ? "Welcome to {{company}}!" : "Following up"} className={inputCls} />
+                      <input name={`subject_${i}`} placeholder={i === 0 ? "Welcome to {{company}}! / Call to qualify" : "Following up"} className={inputCls} />
                     </Field>
                   </div>
                 </div>
@@ -148,7 +156,7 @@ export default async function SequencesPage({
                   <Badge tone={s.status === "active" ? "green" : "slate"}>{s.status}</Badge>
                 </div>
                 <p className="mt-1 text-sm text-slate-500">
-                  {steps} emails · {enrolled.filter((e) => e.status === "active").length} active ·{" "}
+                  {steps} steps · {enrolled.filter((e) => e.status === "active").length} active ·{" "}
                   {enrolled.filter((e) => e.status === "completed").length} completed
                 </p>
                 <form action={toggleSequence.bind(null, s.id, s.status)} className="mt-3">

@@ -1,0 +1,136 @@
+import Link from "next/link";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext, canManage } from "@/lib/org";
+import { PageHeader, Card, Field, inputCls, EmptyState } from "@/components/ui";
+import { SubmitButton } from "@/components/submit-button";
+import { createCustomModule, deleteCustomModule } from "../crm-actions";
+import type { ModuleField } from "@/lib/crm";
+
+const TEMPLATES = [
+  { icon: "🏠", name: "Properties", fields: "City|text\nPrice (₹)|number\nStatus|select|Available, Booked, Sold\nBHK|select|1, 2, 3, 4+\nVisit date|date" },
+  { icon: "🛡", name: "Policies", fields: "Policy number|text\nPremium (₹)|number\nRenewal date|date\nPlan|select|Term, Health, Motor, Life" },
+  { icon: "🎓", name: "Applications", fields: "Course|text\nStage|select|Enquiry, Applied, Interview, Enrolled\nFee (₹)|number\nStart date|date" },
+  { icon: "🚗", name: "Vehicles", fields: "Model|text\nReg number|text\nService due|date\nStatus|select|In service, Ready, Delivered" },
+];
+
+export default async function ModulesPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ done?: string; error?: string }>;
+}) {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  const query = await searchParams;
+  const supabase = await createClient();
+  const manager = canManage(org.role);
+  const { data: modules } = await supabase.from("custom_modules")
+    .select("id, name, slug, icon, fields, created_at")
+    .eq("org_id", org.orgId).order("created_at")
+    .then((r) => r, () => ({ data: null }));
+  const list = modules ?? [];
+  const counts = new Map<string, number>();
+  if (list.length > 0) {
+    const { data: records } = await supabase.from("custom_records")
+      .select("module_id").eq("org_id", org.orgId).limit(5000)
+      .then((r) => r, () => ({ data: null }));
+    for (const r of records ?? []) counts.set(r.module_id, (counts.get(r.module_id) ?? 0) + 1);
+  }
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6">
+      <PageHeader
+        title="🧩 Custom modules"
+        sub="Your own record types — Properties, Policies, Applications, anything — like Zoho custom modules / HubSpot custom objects."
+        action={
+          <Link href="/dashboard/deals"
+            className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+            ← CRM
+          </Link>
+        }
+      />
+      {query.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{query.done}</p>}
+      {query.error && <p role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{query.error}</p>}
+      {modules === null && (
+        <p className="rounded-xl bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900">
+          Run migration <b>20261216170000_crm_depth.sql</b> in Supabase to switch on custom modules.
+        </p>
+      )}
+
+      {list.length === 0 ? (
+        <Card>
+          <EmptyState icon="apps" title="No custom modules yet"
+            sub="Create one below — it gets its own list, fields and records, linked to contacts and accounts." />
+        </Card>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {list.map((mod) => {
+            const fields = (Array.isArray(mod.fields) ? mod.fields : []) as ModuleField[];
+            return (
+              <Card key={mod.id} className="group relative overflow-hidden p-5 transition hover:-translate-y-0.5 hover:shadow-lg">
+                <div aria-hidden className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400" />
+                <Link href={`/dashboard/modules/${mod.slug}`} className="block">
+                  <span className="text-3xl">{mod.icon}</span>
+                  <h2 className="mt-2 text-lg font-bold text-slate-900 group-hover:text-indigo-700">
+                    {mod.name}
+                  </h2>
+                  <p className="mt-1 text-sm text-slate-500">
+                    {counts.get(mod.id) ?? 0} records · {fields.length} fields
+                  </p>
+                  <p className="mt-2 truncate text-xs text-slate-400">
+                    {fields.map((f) => f.label).join(" · ") || "Title only"}
+                  </p>
+                </Link>
+                {manager && (
+                  <form action={deleteCustomModule} className="mt-3">
+                    <input type="hidden" name="module_id" value={mod.id} />
+                    <button className="text-xs font-semibold text-red-500 hover:underline">
+                      Delete module
+                    </button>
+                  </form>
+                )}
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {manager && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">+ Create a module</h2>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {TEMPLATES.map((t) => (
+              <span key={t.name} className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-600">
+                {t.icon} {t.name} idea
+              </span>
+            ))}
+          </div>
+          <form action={createCustomModule} className="mt-4 grid gap-4 lg:grid-cols-3">
+            <div className="space-y-3">
+              <Field label="Module name">
+                <input name="name" required placeholder="Properties" className={inputCls} />
+              </Field>
+              <Field label="Icon (emoji)">
+                <input name="icon" placeholder="🏠" maxLength={8} className={inputCls} />
+              </Field>
+              <SubmitButton pendingText="Creating…"
+                className="w-full rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                Create module
+              </SubmitButton>
+            </div>
+            <div className="lg:col-span-2">
+              <Field label="Fields — one per line: Label | type | options">
+                <textarea name="fields" rows={7} className={`${inputCls} font-mono text-sm`}
+                  placeholder={"City|text\nPrice (₹)|number\nStatus|select|Available, Booked, Sold\nVisit date|date\nNotes|textarea"} />
+              </Field>
+              <p className="mt-2 text-xs text-slate-400">
+                Types: text, number, date, select (comma options), checkbox, textarea.
+                End a label with * to make it required, e.g. <code>Policy number*|text</code>.
+              </p>
+            </div>
+          </form>
+        </Card>
+      )}
+    </div>
+  );
+}

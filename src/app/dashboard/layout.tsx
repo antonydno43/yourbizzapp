@@ -100,6 +100,8 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/contacts", label: "Contacts", icon: "contacts" },
       { href: "/dashboard/accounts", label: "Accounts", icon: "accounts" },
       { href: "/dashboard/deals", label: "Deals", icon: "deals" },
+      { href: "/dashboard/deals/pipelines", label: "Pipelines & rules", icon: "kanban" },
+      { href: "/dashboard/modules", label: "Custom modules", icon: "grid" },
       { href: "/dashboard/activities", label: "Activities", icon: "activities" },
       { href: "/dashboard/tasks", label: "Tasks", icon: "tasks" },
       { href: "/dashboard/calendar", label: "Calendar", icon: "activities" },
@@ -125,7 +127,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/cases", label: "Desk", icon: "cases" },
       { href: "/dashboard/whatsapp", label: "WhatsApp", icon: "whatsapp" },
       { href: "/dashboard/campaigns", label: "Campaigns", icon: "campaigns" },
-      { href: "/dashboard/sequences", label: "Email sequences", icon: "email" },
+      { href: "/dashboard/sequences", label: "Cadences", icon: "email" },
     ],
   },
   {

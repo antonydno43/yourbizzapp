@@ -116,8 +116,12 @@ export default async function LeadsPage({
             <option value="qualified">Mark qualified</option>
             <option value="unqualified">Mark unqualified</option>
             <option value="assign_me">Assign to me</option>
+            <option value="set_territory">Set territory…</option>
+            <option value="set_source">Set source…</option>
             <option value="delete">Delete selected</option>
           </select>
+          <input name="bulk_value" placeholder="Territory / source value"
+            className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" />
           <SubmitButton pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
             Apply to selected
           </SubmitButton>
