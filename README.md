@@ -287,3 +287,22 @@ tags/assignee in one click; canned replies kept as text-only), saved views
 type/channel/category, custom fields on tickets, and a public help center
 at `/kb/<workspace-slug>` from published KB articles. Public replies email
 the customer via Resend when configured.
+
+## Depth batch 2 (migration `20261216210000_depth_batch2.sql`)
+
+- **Books** (vs Zoho Books/Tally): vendor bills & payables with GST input
+  credit + TDS, part/full payments, balance-sheet snapshot, GSTR-3B-style
+  monthly summary (output − input GST).
+- **Inventory** (vs Zoho Inventory): warehouses (Main seeded) + stock by
+  location (product total = sum), purchase receives against POs,
+  auto-reorder draft PO, printable barcode/SKU labels, picklist.
+- **Campaigns** (vs Mailchimp/Zoho Campaigns): block email builder with
+  live preview at `/dashboard/campaigns/[id]`, lead segments
+  (source/status/min score), real A/B subject split send with
+  suppression checks, per-variant open/CTR report.
+- **WhatsApp** (vs Interakt/Wati): shared team inbox grouped by phone
+  (assign/label/resolve), quick replies, keyword auto-replies fired from
+  the webhook, delivery/read report.
+- **Projects** (vs Zoho Projects/Asana): project templates → dated tasks,
+  kanban board with dependency gates, Gantt timeline, progress,
+  timesheet approvals.
