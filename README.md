@@ -258,3 +258,18 @@ settings, conditional logic (show when), quiz scoring, lead field mapping,
 6 templates, classic + card (one-at-a-time) modes, live preview.
 Responses inbox with per-question charts, averages, conversion, CSV export.
 Legacy fixed-field forms keep working when no builder fields are saved.
+
+## CRM depth (migration `20261216170000_crm_depth.sql`)
+
+Zoho CRM + HubSpot Sales Hub depth: multiple pipelines with per-pipeline
+stages (Sales/Renewals/Partners templates), Blueprint-style stage gating
+(required fields + required note enforced server-side on board drag and
+detail move, with the exact missing fields shown), forecast categories
+(pipeline/best case/most likely/commit) with rollup on Deals, per-stage
+playbook checklists with progress on the deal, custom modules/records
+(user-defined record types linked to contacts/accounts), territories,
+mass-update territory/source on Leads, cadences (sequence steps can be
+email/call/WhatsApp/task — non-email steps create tasks via daily cron),
+and validation rules on custom fields (required, regex, min/max).
+Legacy deals/stages are backfilled into a default pipeline by the
+migration; gating defaults off so nothing breaks.
