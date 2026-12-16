@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { AutomationDepth } from "@/components/depth3/automation-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
@@ -50,6 +51,7 @@ export default async function AutomationPage({
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Automation" sub="Trigger → action workflows. Every run is logged, successes and failures." />
+      <AutomationDepth orgId={org.orgId} />
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
       <div className="grid gap-4 sm:grid-cols-3">
         {PRESETS.map((preset) => (

@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { VerticalsDepth } from "@/components/depth3/verticals-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
@@ -34,6 +35,7 @@ export default async function VerticalsPage({
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Industry verticals"
         sub="Education, real estate, manufacturing, logistics, retail and services records — one flexible register per industry." />
+      <VerticalsDepth orgId={org.orgId} />
       {params.done && (
         <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>
       )}

@@ -306,3 +306,18 @@ the customer via Resend when configured.
 - **Projects** (vs Zoho Projects/Asana): project templates → dated tasks,
   kanban board with dependency gates, Gantt timeline, progress,
   timesheet approvals.
+
+## Depth batch 3 (migration `20261216230000_depth_batch3.sql`)
+
+- **People** (vs Zoho People/Keka): India payroll run — PF 12% (₹15k
+  cap), ESI 0.75% ≤₹21k, PT, new-regime TDS estimate, LOP from
+  attendance; payslips + printable payslip page; shift roster.
+- **Automation** (vs Zoho Flow/Zapier): multi-step builder with filter,
+  delays (cron-executed), notify-team / create-ticket / webhook-POST /
+  move-deal actions, test runs, webhook trigger endpoint with
+  hashed token (`/api/hooks/workflow/[id]`).
+- **Analytics** (vs Zoho Analytics): saved KPI dashboards, monthly KPI
+  targets with progress, sales funnel, leads pivot (source × status).
+- **POS/Verticals** (vs Vyapar/Petpooja): floor tables (6 seeded), KOT
+  orders, split bills, discount + 5% GST, khata mode, day-end Z report
+  by payment mode; industry playbook cards with live counts.

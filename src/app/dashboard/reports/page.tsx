@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { ReportsDepth } from "@/components/depth3/reports-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Field, inputCls } from "@/components/ui";
 import { inrShort, fmtDate } from "@/lib/utils";
@@ -51,6 +52,7 @@ export default async function ReportsPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-8">
       <PageHeader title="Reports" sub="Your business, measured. All figures computed live from your records." />
+      <ReportsDepth orgId={org.orgId} />
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card className="p-5">

@@ -64,7 +64,20 @@ export async function fireWorkflows(
       continue;
     }
     const results: string[] = [];
-    for (const action of wf.actions) {
+    for (let i = 0; i < wf.actions.length; i++) {
+      const action = wf.actions[i];
+      if (action.type === "delay") {
+        const hours = Math.min(24 * 30, Math.max(0.01, Number(action.hours) || 1));
+        const remaining = wf.actions.slice(i + 1);
+        if (remaining.length > 0) {
+          await svc.from("workflow_delayed_runs").insert({
+            org_id: orgId, workflow_id: wf.id, actions: remaining,
+            record, run_at: new Date(Date.now() + hours * 3600000).toISOString(),
+          }).then(() => undefined, () => undefined);
+          results.push(`delayed ${remaining.length} step(s) by ${hours}h`);
+        }
+        break;
+      }
       try {
         results.push(await runAction(svc, orgId, action, record));
       } catch (e) {
@@ -164,6 +177,56 @@ async function runAction(
       });
       return "activity logged";
     }
+    case "notify_team": {
+      const { data: members } = await svc.from("org_members")
+        .select("user_id").eq("org_id", orgId).limit(100);
+      if (!members?.length) return "skipped: no members";
+      await svc.from("notifications").insert(members.map((m) => ({
+        org_id: orgId, profile_id: m.user_id,
+        title: String(action.title ?? "Workflow alert"),
+        body: String(action.body ?? ""),
+        link: String(action.link ?? "/dashboard"),
+      })));
+      return `notified ${members.length} teammate(s)`;
+    }
+    case "create_case": {
+      const { error } = await svc.from("cases").insert({
+        org_id: orgId,
+        subject: String(action.subject ?? "Follow-up needed"),
+        description: String(action.description ?? ""),
+        priority: String(action.priority ?? "medium"),
+        customer_email: (record.email as string) ?? null,
+      }).then((r) => r, () => ({ error: { message: "pre-migration" } }));
+      if (error) {
+        const retry = await svc.from("cases").insert({
+          org_id: orgId,
+          subject: String(action.subject ?? "Follow-up needed"),
+          description: String(action.description ?? ""),
+          priority: String(action.priority ?? "medium"),
+        });
+        if (retry.error) throw new Error(retry.error.message);
+      }
+      return "ticket created";
+    }
+    case "webhook_post": {
+      const url = String(action.url ?? "");
+      if (!/^https:\/\//.test(url)) return "skipped: webhook URL must be https";
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ event: "yourbizz.workflow", record }),
+        signal: AbortSignal.timeout(10000),
+      });
+      return res.ok ? `webhook posted (${res.status})` : `webhook failed: ${res.status}`;
+    }
+    case "update_deal_stage": {
+      if (!record.id) return "skipped: no record";
+      const { error } = await svc.from("deals")
+        .update({ stage: String(action.stage ?? "") })
+        .eq("id", record.id as string).eq("org_id", orgId);
+      if (error) throw new Error(error.message);
+      return `deal stage → ${action.stage}`;
+    }
     default:
       return `unknown action: ${action.type}`;
   }
@@ -194,4 +257,22 @@ export async function afterMutation(
   if (input.event && input.record) {
     await fireWorkflows(svc, input.orgId, input.event, input.record);
   }
+}
+
+/** Run a stored action list (delayed runs, webhook triggers, test runs). */
+export async function runWorkflowActions(
+  svc: SupabaseClient, orgId: string,
+  actions: { type: string; [k: string]: unknown }[],
+  record: Record<string, unknown>,
+): Promise<string[]> {
+  const results: string[] = [];
+  for (const action of actions) {
+    if (action.type === "delay") { results.push("delay skipped in direct run"); continue; }
+    try {
+      results.push(await runAction(svc, orgId, action, record));
+    } catch (e) {
+      results.push(`failed: ${(e as Error).message}`);
+    }
+  }
+  return results;
 }

@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { PeopleDepth } from "@/components/depth3/people-depth";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Avatar, inputCls } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
@@ -56,6 +57,7 @@ export default async function PeoplePage() {
         sub="Employees, departments and leave — HR-lite for small teams."
         action={<Badge tone="indigo">{staff.length} employees</Badge>}
       />
+      <PeopleDepth orgId={org.orgId} />
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">

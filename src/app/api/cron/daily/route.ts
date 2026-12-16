@@ -31,6 +31,30 @@ export async function GET(request: Request) {
     .then(() => undefined, () => undefined);
   const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0 };
 
+  /* 0) Delayed workflow steps that are due */
+  {
+    const { data: delayed } = await svc.from("workflow_delayed_runs")
+      .select("*").eq("status", "pending")
+      .lte("run_at", now.toISOString()).limit(100)
+      .then((r) => r, () => ({ data: null }));
+    if (delayed?.length) {
+      const { runWorkflowActions } = await import("@/lib/workflows");
+      for (const run of delayed) {
+        const results = await runWorkflowActions(
+          svc, run.org_id,
+          (Array.isArray(run.actions) ? run.actions : []) as { type: string }[],
+          (run.record ?? {}) as Record<string, unknown>);
+        await svc.from("workflow_delayed_runs")
+          .update({ status: results.some((r) => r.startsWith("failed")) ? "failed" : "done" })
+          .eq("id", run.id);
+        await svc.from("workflow_runs").insert({
+          workflow_id: run.workflow_id, status: "done",
+          detail: { delayed: true, results },
+        }).then(() => undefined, () => undefined);
+      }
+    }
+  }
+
   /* 1) Cadences: email steps auto-send; call/WhatsApp/task steps create tasks */
   {
     const { data: due } = await svc
