@@ -128,3 +128,33 @@ test("formatMoney handles INR and other currencies", () => {
   assert.match(formatMoney(100000, "USD"), /\$1,000/);
   assert.match(formatMoney(500, "XXX"), /XXX|5/);
 });
+
+import { parsePrompt, extractAmount, extractDate } from "../src/lib/urbis/parser.ts";
+
+test("Urbis parses Indian-English lead creation", () => {
+  const p = parsePrompt("Add lead Ramesh Kumar phone 9876543210 from Chennai");
+  assert.equal(p.kind, "create"); assert.equal(p.entity, "lead");
+  assert.equal(p.fields.phone, "9876543210"); assert.equal(p.fields.city, "Chennai");
+  assert.match(String(p.fields.name), /Ramesh/);
+});
+test("Urbis amounts: lakh, k, rupees", () => {
+  assert.equal(extractAmount("deal 1.5 lakh"), 150000);
+  assert.equal(extractAmount("price 50k"), 50000);
+  assert.equal(extractAmount("invoice ₹75,000 plus GST"), 75000);
+});
+test("Urbis invoice with GST and deal stage", () => {
+  const inv = parsePrompt("Create invoice for Sri Corp 50000 plus GST");
+  assert.equal(inv.entity, "invoice"); assert.equal(inv.fields.amount, 50000); assert.equal(inv.fields.gst, 18);
+  const deal = parsePrompt("Move Sri Corp deal to Negotiation");
+  assert.equal(deal.kind, "update"); assert.equal(deal.fields.stage, "Negotiation");
+});
+test("Urbis dates and delete/report/generate intents", () => {
+  const now = new Date("2026-12-18T10:00:00+05:30");
+  assert.equal(extractDate("tomorrow", now), "2026-12-19");
+  assert.equal(parsePrompt("Delete lead Ramesh").kind, "delete");
+  assert.equal(parsePrompt("Show overdue invoices").kind, "report");
+  const page = parsePrompt("Create a page for my salon with services and prices");
+  assert.equal(page.kind, "generate"); assert.equal(page.entity, "page");
+  const wf = parsePrompt("When lead created send whatsapp and create task");
+  assert.equal(wf.entity, "workflow");
+});

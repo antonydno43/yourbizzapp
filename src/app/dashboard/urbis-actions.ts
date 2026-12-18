@@ -1,0 +1,401 @@
+"use server";
+
+/**
+ * Urbis AI execution layer. Preview never writes (except the proposed
+ * log row, best-effort); execute only runs after the user's Confirm tap,
+ * re-parses server-side, checks role permissions, and records undo data.
+ */
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext, canDelete } from "@/lib/org";
+import { parsePrompt, type ParsedAction } from "@/lib/urbis/parser";
+import { generatePageDraft, inferFormFields, inferModuleFields, inferWorkflow } from "@/lib/urbis/generate";
+import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
+
+export interface UrbisPreview {
+  parsed: ParsedAction;
+  matches?: { id: string; label: string; href: string }[];
+  answer?: string;
+  answerLinks?: { label: string; href: string }[];
+  plan?: string[];
+  error?: string;
+}
+export interface UrbisResult { ok: boolean; message: string; href?: string; actionId?: string }
+
+const TABLES: Record<string, { table: string; nameCol: string; href: string }> = {
+  lead: { table: "leads", nameCol: "first_name", href: "/dashboard/leads" },
+  deal: { table: "deals", nameCol: "title", href: "/dashboard/deals" },
+  contact: { table: "contacts", nameCol: "first_name", href: "/dashboard/contacts" },
+  account: { table: "accounts", nameCol: "name", href: "/dashboard/accounts" },
+  task: { table: "tasks", nameCol: "title", href: "/dashboard/tasks" },
+  invoice: { table: "invoices", nameCol: "customer_name", href: "/dashboard/books" },
+  ticket: { table: "cases", nameCol: "subject", href: "/dashboard/cases" },
+  product: { table: "products", nameCol: "name", href: "/dashboard/inventory" },
+  employee: { table: "employees", nameCol: "full_name", href: "/dashboard/people" },
+  appointment: { table: "appointments", nameCol: "customer_name", href: "/dashboard/calendar" },
+};
+const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
+const splitName = (n: string) => { const p = n.trim().split(/\s+/); return { first: p[0] ?? n, last: p.slice(1).join(" ") || "-" }; };
+
+async function logAction(orgId: string, userId: string, parsed: ParsedAction, status: string,
+  result: Record<string, unknown> = {}, undo: Record<string, unknown> | null = null) {
+  try {
+    const supabase = await createClient();
+    const { data } = await supabase.from("ai_actions").insert({
+      org_id: orgId, user_id: userId, prompt: parsed.prompt, intent: parsed.kind,
+      entity: parsed.entity, payload: parsed.fields, status, result, undo_payload: undo,
+    }).select("id").single();
+    return data?.id as string | undefined;
+  } catch { return undefined; }
+}
+
+export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
+  const org = await getOrgContext();
+  if (!org) return { parsed: parsePrompt(prompt), error: "No workspace selected." };
+  const supabase = await createClient();
+  const parsed = parsePrompt(prompt);
+  // Learning: apply stored patterns (e.g. preferred city/stage) when missing.
+  try {
+    const { data: patterns } = await supabase.from("ai_patterns")
+      .select("pattern_key, pattern_value").eq("org_id", org.orgId).limit(50);
+    for (const p of patterns ?? []) {
+      const v = p.pattern_value as Record<string, string>;
+      if (p.pattern_key === `default:${parsed.entity}`) {
+        for (const [k, val] of Object.entries(v)) if (parsed.fields[k] == null) parsed.fields[k] = val;
+      }
+    }
+  } catch { /* pre-migration */ }
+
+  if (parsed.kind === "report" || parsed.kind === "search") {
+    const answer = await answerQuery(org.orgId, parsed);
+    await logAction(org.orgId, org.userId, parsed, "done", { answer: answer.answer });
+    return { parsed, ...answer };
+  }
+  if (parsed.kind === "generate" && parsed.entity) {
+    const name = String(parsed.fields.name ?? org.orgName);
+    const plan = parsed.entity === "page"
+      ? [`Create page "${name}" (draft, not published)`, "Hero, about, services, pricing, testimonials, FAQ, enquiry form, contact, WhatsApp blocks", "You review in the Pages builder, then publish"]
+      : parsed.entity === "form"
+      ? [`Create form "${name}"`, `Fields: ${inferFormFields(prompt).map((f) => f.label).join(", ")}`, "Submissions become CRM leads"]
+      : parsed.entity === "module"
+      ? [`Create custom module "${name}"`, `Fields: ${inferModuleFields(prompt).map((f) => f.label).join(", ")}`, "Appears under Custom modules"]
+      : (() => { const w = inferWorkflow(prompt); return [`Create workflow on "${w.trigger}"`, `Actions: ${w.actions.map((a) => String(a.type).replace(/_/g, " ")).join(", ")}`, "Manage it in Automation"]; })();
+    return { parsed, plan };
+  }
+  if ((parsed.kind === "update" || parsed.kind === "delete") && parsed.entity && TABLES[parsed.entity]) {
+    const meta = TABLES[parsed.entity];
+    const q = (parsed.targetQuery ?? "").replace(/[,()]/g, " ").trim();
+    const { data } = await supabase.from(meta.table).select(`id, ${meta.nameCol}`)
+      .eq("org_id", org.orgId).ilike(meta.nameCol, `%${q.split(/\s+/)[0] ?? q}%`).limit(6);
+    const matches = ((data ?? []) as unknown as Record<string, unknown>[]).map((r) => ({
+      id: String(r.id), label: String(r[meta.nameCol] ?? "Record"),
+      href: parsed.entity === "deal" ? `/dashboard/deals/${r.id}` : meta.href,
+    }));
+    if (!matches.length) return { parsed, matches, error: `I could not find a ${parsed.entity} matching "${q}". Check the name and try again.` };
+    return { parsed, matches };
+  }
+  return { parsed };
+}
+
+async function answerQuery(orgId: string, parsed: ParsedAction) {
+  const supabase = await createClient();
+  const t = parsed.prompt.toLowerCase();
+  const links: { label: string; href: string }[] = [];
+  if (/overdue|outstanding|pending.*invoice|invoice/.test(t)) {
+    const { data } = await supabase.from("invoices")
+      .select("id, number, customer_name, total_paise, amount_paid_paise, due_date, status")
+      .eq("org_id", orgId).in("status", ["sent", "partially_paid", "overdue"]).limit(200);
+    const rows = data ?? [];
+    const owed = rows.reduce((s, r) => s + Math.max(0, r.total_paise - (r.amount_paid_paise ?? 0)), 0);
+    rows.slice(0, 5).forEach((r) => links.push({ label: `${r.number} · ${r.customer_name}`, href: "/dashboard/books" }));
+    return { answer: `${rows.length} open invoice(s), ₹${Math.round(owed / 100).toLocaleString("en-IN")} outstanding.`, answerLinks: links };
+  }
+  if (/hot lead|lead/.test(t)) {
+    const { count } = await supabase.from("leads").select("id", { count: "exact", head: true })
+      .eq("org_id", orgId).eq("rating", "hot").neq("status", "converted");
+    const { count: total } = await supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", orgId);
+    return { answer: `${count ?? 0} hot lead(s) out of ${total ?? 0} total.`, answerLinks: [{ label: "Open Leads", href: "/dashboard/leads" }] };
+  }
+  if (/deal|pipeline|sales|revenue/.test(t)) {
+    const { data } = await supabase.from("deals").select("id, title, stage, amount_paise")
+      .eq("org_id", orgId).order("amount_paise", { ascending: false }).limit(100);
+    const rows = data ?? [];
+    const open = rows.filter((r) => !/closed/i.test(r.stage));
+    const value = open.reduce((s, r) => s + r.amount_paise, 0);
+    open.slice(0, 5).forEach((r) => links.push({ label: `${r.title} · ${r.stage}`, href: `/dashboard/deals/${r.id}` }));
+    return { answer: `${open.length} open deal(s) worth ₹${Math.round(value / 100).toLocaleString("en-IN")}.`, answerLinks: links };
+  }
+  if (/task/.test(t)) {
+    const { count } = await supabase.from("tasks").select("id", { count: "exact", head: true })
+      .eq("org_id", orgId).in("status", ["open", "in_progress"]);
+    return { answer: `${count ?? 0} open task(s).`, answerLinks: [{ label: "Open Tasks", href: "/dashboard/tasks" }] };
+  }
+  if (/ticket|case|complaint/.test(t)) {
+    const { count } = await supabase.from("cases").select("id", { count: "exact", head: true })
+      .eq("org_id", orgId).neq("status", "closed");
+    return { answer: `${count ?? 0} open ticket(s).`, answerLinks: [{ label: "Open Desk", href: "/dashboard/cases" }] };
+  }
+  // Generic search across leads/deals/contacts.
+  const q = (parsed.targetQuery ?? parsed.prompt).replace(/[,()]/g, " ").trim().split(/\s+/).slice(-2).join(" ");
+  for (const e of ["lead", "deal", "contact", "account"]) {
+    const meta = TABLES[e];
+    const { data } = await supabase.from(meta.table).select(`id, ${meta.nameCol}`)
+      .eq("org_id", orgId).ilike(meta.nameCol, `%${q.split(/\s+/)[0]}%`).limit(3);
+    ((data ?? []) as unknown as Record<string, unknown>[]).forEach((r) =>
+      links.push({ label: `${e}: ${String(r[meta.nameCol])}`, href: e === "deal" ? `/dashboard/deals/${r.id}` : meta.href }));
+  }
+  return { answer: links.length ? `Found ${links.length} matching record(s):` : `No records matching "${q}".`, answerLinks: links };
+}
+
+export async function executeUrbis(prompt: string, edited: Record<string, string>, targetId?: string): Promise<UrbisResult> {
+  const org = await getOrgContext();
+  if (!org) return { ok: false, message: "No workspace selected." };
+  if (org.role === "viewer") return { ok: false, message: "Viewers cannot make changes. Ask an admin for edit access." };
+  const supabase = await createClient();
+  const parsed = parsePrompt(prompt);
+  for (const [k, v] of Object.entries(edited)) if (v.trim()) parsed.fields[k] = isNaN(Number(v)) || k === "phone" ? v.trim() : Number(v);
+  const f = parsed.fields;
+  const name = String(f.name ?? "").trim();
+  const fail = async (message: string) => { await logAction(org.orgId, org.userId, parsed, "failed", { message }); return { ok: false, message }; };
+  const done = async (message: string, href: string, undo: Record<string, unknown> | null) => {
+    const actionId = await logAction(org.orgId, org.userId, parsed, "done", { message, href }, undo);
+    // Learning: remember edited defaults for this entity.
+    try {
+      const learned: Record<string, string> = {};
+      if (f.city) learned.city = String(f.city);
+      if (f.stage) learned.stage = String(f.stage);
+      if (Object.keys(learned).length && parsed.entity) {
+        await supabase.from("ai_patterns").upsert(
+          { org_id: org.orgId, pattern_key: `default:${parsed.entity}`, pattern_value: learned, updated_at: new Date().toISOString() },
+          { onConflict: "org_id,pattern_key" });
+      }
+    } catch { /* pre-migration */ }
+    return { ok: true, message, href, actionId };
+  };
+
+  try {
+    if (parsed.kind === "delete") {
+      if (!canDelete(org.role)) return fail("Your role cannot delete records.");
+      if (!parsed.entity || !TABLES[parsed.entity] || !targetId) return fail("Pick the exact record to delete first.");
+      const meta = TABLES[parsed.entity];
+      const { data: before } = await supabase.from(meta.table).select("*").eq("id", targetId).eq("org_id", org.orgId).maybeSingle();
+      const { error } = await supabase.from(meta.table).delete().eq("id", targetId).eq("org_id", org.orgId);
+      if (error) return fail(error.message);
+      return done(`Deleted ${parsed.entity} "${String((before as Record<string, unknown>)?.[meta.nameCol] ?? "")}".`, meta.href,
+        before ? { type: "restore", table: meta.table, row: before } : null);
+    }
+    if (parsed.kind === "update") {
+      if (!parsed.entity || !TABLES[parsed.entity] || !targetId) return fail("Pick the exact record to update first.");
+      const meta = TABLES[parsed.entity];
+      const { data: before } = await supabase.from(meta.table).select("*").eq("id", targetId).eq("org_id", org.orgId).maybeSingle();
+      const patch: Record<string, unknown> = {};
+      if (parsed.entity === "deal" && f.stage) { patch.stage = f.stage; }
+      if (f.amount && parsed.entity === "deal") patch.amount_paise = Number(f.amount) * 100;
+      if (f.amount && parsed.entity === "product") patch.price_paise = Number(f.amount) * 100;
+      if (f.phone && ["lead", "contact", "account", "employee"].includes(parsed.entity)) patch.phone = f.phone;
+      if (f.email && ["lead", "contact", "employee"].includes(parsed.entity)) patch.email = f.email;
+      if (parsed.entity === "task" && /complete|finish|done|close/i.test(prompt)) patch.status = "done";
+      if (parsed.entity === "invoice" && /paid/i.test(prompt)) { patch.status = "paid"; patch.paid_at = new Date().toISOString(); }
+      if (parsed.entity === "ticket" && /close|resolve/i.test(prompt)) patch.status = "resolved";
+      if (f.priority && ["task", "ticket"].includes(parsed.entity)) patch.priority = f.priority;
+      if (f.date && parsed.entity === "task") patch.due_at = `${f.date}T10:00:00+05:30`;
+      if (f.date && parsed.entity === "deal") patch.expected_close_date = f.date;
+      if (!Object.keys(patch).length) return fail("I could not tell what to change. Try: move <deal> to Proposal, or mark <task> complete.");
+      const { error } = await supabase.from(meta.table).update(patch).eq("id", targetId).eq("org_id", org.orgId);
+      if (error) return fail(error.message);
+      const prior: Record<string, unknown> = {};
+      for (const k of Object.keys(patch)) prior[k] = (before as Record<string, unknown> | null)?.[k] ?? null;
+      return done(`Updated ${parsed.entity}.`, parsed.entity === "deal" ? `/dashboard/deals/${targetId}` : meta.href,
+        { type: "update", table: meta.table, id: targetId, prior });
+    }
+    if (parsed.kind === "generate") {
+      if (parsed.entity === "page") {
+        const draft = generatePageDraft(prompt, name || org.orgName);
+        const slug = slugify(name || org.orgName);
+        const { data, error } = await supabase.from("pages").insert({
+          org_id: org.orgId, title: draft.title, slug, blocks: draft.blocks,
+          seo_title: draft.title, seo_description: `${draft.title} — services, pricing and enquiries.`,
+        }).select("id").single();
+        if (error) return fail(error.message.includes("pages") ? "Pages need the Urbis migration applied first (20261218180000)." : error.message);
+        return done(`Page draft "${draft.title}" created — review and publish it.`, `/dashboard/pages/${data.id}`,
+          { type: "delete", table: "pages", id: data.id });
+      }
+      if (parsed.entity === "form") {
+        const slug = `${slugify(name || "enquiry")}-${Math.random().toString(36).slice(2, 6)}`;
+        const { data, error } = await supabase.from("web_forms").insert({
+          org_id: org.orgId, name: name || "Enquiry form", slug, headline: name || "Send an enquiry",
+          fields: inferFormFields(prompt),
+        }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "fields" } }));
+        if (error || !data) {
+          const retry = await supabase.from("web_forms").insert({
+            org_id: org.orgId, name: name || "Enquiry form", slug, headline: name || "Send an enquiry",
+          }).select("id").single();
+          if (retry.error) return fail(retry.error.message);
+          return done(`Form "${name}" created.`, "/dashboard/forms", { type: "delete", table: "web_forms", id: retry.data.id });
+        }
+        return done(`Form "${name}" created with smart fields.`, "/dashboard/forms", { type: "delete", table: "web_forms", id: data.id });
+      }
+      if (parsed.entity === "module") {
+        const { data, error } = await supabase.from("custom_modules").insert({
+          org_id: org.orgId, name: name || "Tracker", slug: slugify(name || "tracker"), fields: inferModuleFields(prompt),
+        }).select("id").single();
+        if (error) return fail(error.message);
+        return done(`Module "${name}" created.`, "/dashboard/modules", { type: "delete", table: "custom_modules", id: data.id });
+      }
+      if (parsed.entity === "workflow") {
+        const w = inferWorkflow(prompt);
+        const { data, error } = await supabase.from("workflows").insert({
+          org_id: org.orgId, name: `Urbis: ${prompt.slice(0, 60)}`, trigger_event: w.trigger, actions: w.actions,
+        }).select("id").single();
+        if (error) return fail(error.message);
+        return done("Workflow created — review it in Automation.", "/dashboard/automation", { type: "delete", table: "workflows", id: data.id });
+      }
+    }
+    if (parsed.kind === "create" && parsed.entity) {
+      const amountPaise = f.amount ? Number(f.amount) * 100 : 0;
+      switch (parsed.entity) {
+        case "lead": {
+          const { first, last } = splitName(name);
+          const { data, error } = await supabase.from("leads").insert({
+            org_id: org.orgId, owner_id: org.userId, first_name: first, last_name: last,
+            phone: f.phone ?? null, email: f.email ?? null, company: f.city ? String(f.city) : null,
+            source: (f.source as string) ?? "other", rating: "warm",
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Lead ${name} created.`, "/dashboard/leads", { type: "delete", table: "leads", id: data.id });
+        }
+        case "contact": {
+          const { first, last } = splitName(name);
+          const { data, error } = await supabase.from("contacts").insert({
+            org_id: org.orgId, owner_id: org.userId, first_name: first, last_name: last,
+            phone: f.phone ?? null, email: f.email ?? null,
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Contact ${name} created.`, "/dashboard/contacts", { type: "delete", table: "contacts", id: data.id });
+        }
+        case "account": {
+          const { data, error } = await supabase.from("accounts").insert({
+            org_id: org.orgId, owner_id: org.userId, name, phone: f.phone ?? null, billing_city: f.city ?? null,
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Account ${name} created.`, "/dashboard/accounts", { type: "delete", table: "accounts", id: data.id });
+        }
+        case "deal": {
+          await ensureDefaultPipeline(org.orgId);
+          const { data: pipe } = await supabase.from("pipelines").select("id").eq("org_id", org.orgId)
+            .order("is_default", { ascending: false }).limit(1).maybeSingle()
+            .then((r) => r, () => ({ data: null }));
+          const { data, error } = await supabase.from("deals").insert({
+            org_id: org.orgId, owner_id: org.userId, title: name, amount_paise: amountPaise,
+            stage: (f.stage as string) ?? "Qualification", expected_close_date: f.date ?? null,
+            ...(pipe?.id ? { pipeline_id: pipe.id } : {}),
+          }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "pipeline" } }));
+          if (error || !data) {
+            const retry = await supabase.from("deals").insert({
+              org_id: org.orgId, owner_id: org.userId, title: name, amount_paise: amountPaise,
+              stage: (f.stage as string) ?? "Qualification", expected_close_date: f.date ?? null,
+            }).select("id").single();
+            if (retry.error) return fail(retry.error.message);
+            return done(`Deal ${name} created.`, `/dashboard/deals/${retry.data.id}`, { type: "delete", table: "deals", id: retry.data.id });
+          }
+          return done(`Deal ${name} created in ${String(f.stage ?? "Qualification")}.`, `/dashboard/deals/${data.id}`, { type: "delete", table: "deals", id: data.id });
+        }
+        case "task": {
+          const title = name || prompt.replace(/remind me to/i, "").trim();
+          const { data, error } = await supabase.from("tasks").insert({
+            org_id: org.orgId, owner_id: org.userId, title: title.slice(0, 200),
+            priority: (f.priority as string) ?? "medium",
+            due_at: f.date ? `${f.date}T10:00:00+05:30` : null,
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Task "${title}" created.`, "/dashboard/tasks", { type: "delete", table: "tasks", id: data.id });
+        }
+        case "invoice": {
+          const gst = Number(f.gst ?? 18);
+          const subtotal = amountPaise;
+          const tax = Math.round(subtotal * gst / 100);
+          const number = `INV-${Date.now().toString().slice(-6)}`;
+          const { data, error } = await supabase.from("invoices").insert({
+            org_id: org.orgId, owner_id: org.userId, number, customer_name: name,
+            customer_email: f.email ?? null, status: "draft", subtotal_paise: subtotal,
+            tax_percent: gst, tax_paise: tax, total_paise: subtotal + tax,
+            due_date: f.date ?? null,
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Draft invoice ${number} for ${name}: ₹${Math.round((subtotal + tax) / 100).toLocaleString("en-IN")} incl. ${gst}% GST. Review in Books before sending.`,
+            "/dashboard/books", { type: "delete", table: "invoices", id: data.id });
+        }
+        case "ticket": {
+          const { data, error } = await supabase.from("cases").insert({
+            org_id: org.orgId, owner_id: org.userId, subject: name,
+            priority: (f.priority as string) ?? "medium",
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Ticket "${name}" created.`, "/dashboard/cases", { type: "delete", table: "cases", id: data.id });
+        }
+        case "product": {
+          const { data, error } = await supabase.from("products").insert({
+            org_id: org.orgId, name, price_paise: amountPaise,
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Product ${name} created.`, "/dashboard/inventory", { type: "delete", table: "products", id: data.id });
+        }
+        case "employee": {
+          const { data, error } = await supabase.from("employees").insert({
+            org_id: org.orgId, full_name: name, phone: f.phone ?? null, email: f.email ?? null,
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Employee ${name} added.`, "/dashboard/people", { type: "delete", table: "employees", id: data.id });
+        }
+        case "appointment": {
+          const { data, error } = await supabase.from("appointments").insert({
+            org_id: org.orgId, customer_name: name, phone: f.phone ?? null, email: f.email ?? null,
+            starts_at: f.date ? `${f.date}T10:00:00+05:30` : new Date(Date.now() + 86400000).toISOString(),
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(`Appointment for ${name} booked.`, "/dashboard/calendar", { type: "delete", table: "appointments", id: data.id });
+        }
+        default:
+          return fail(`Creating ${parsed.entity} by prompt is not supported yet — open the module instead.`);
+      }
+    }
+    return fail("I could not turn that into an action. Try an example below.");
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : "Something went wrong.");
+  }
+}
+
+export async function undoUrbis(actionId: string): Promise<UrbisResult> {
+  const org = await getOrgContext();
+  if (!org) return { ok: false, message: "No workspace selected." };
+  const supabase = await createClient();
+  const { data: action } = await supabase.from("ai_actions").select("*")
+    .eq("id", actionId).eq("org_id", org.orgId).maybeSingle();
+  if (!action?.undo_payload) return { ok: false, message: "Nothing to undo (or migration not applied)." };
+  const undo = action.undo_payload as Record<string, unknown>;
+  let error: { message: string } | null = null;
+  if (undo.type === "delete") ({ error } = await supabase.from(String(undo.table)).delete().eq("id", String(undo.id)).eq("org_id", org.orgId));
+  else if (undo.type === "update") ({ error } = await supabase.from(String(undo.table)).update(undo.prior as object).eq("id", String(undo.id)).eq("org_id", org.orgId));
+  else if (undo.type === "restore") ({ error } = await supabase.from(String(undo.table)).insert(undo.row as object));
+  if (error) return { ok: false, message: error.message };
+  await supabase.from("ai_actions").update({ status: "undone" }).eq("id", actionId);
+  return { ok: true, message: "Undone." };
+}
+
+export async function urbisSuggestions(): Promise<{ label: string; prompt: string }[]> {
+  const org = await getOrgContext();
+  if (!org) return [];
+  const supabase = await createClient();
+  const out: { label: string; prompt: string }[] = [];
+  const [{ count: overdue }, { count: hot }, { count: stale }] = await Promise.all([
+    supabase.from("invoices").select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
+      .in("status", ["sent", "partially_paid", "overdue"]).lt("due_date", new Date().toISOString().slice(0, 10)),
+    supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
+      .eq("rating", "hot").eq("status", "new"),
+    supabase.from("deals").select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
+      .lt("updated_at", new Date(Date.now() - 14 * 86400000).toISOString()).not("stage", "ilike", "%closed%"),
+  ]);
+  if (overdue) out.push({ label: `${overdue} overdue invoice(s) — review collections`, prompt: "Show overdue invoices" });
+  if (hot) out.push({ label: `${hot} new hot lead(s) waiting`, prompt: "How many hot leads?" });
+  if (stale) out.push({ label: `${stale} deal(s) untouched 14+ days`, prompt: "Show deals summary" });
+  return out;
+}

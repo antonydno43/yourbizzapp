@@ -62,7 +62,7 @@ export function CommandPalette() {
       const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
       const json = (await res.json()) as { results?: Result[] };
       const actions = ACTIONS.filter((a) => a.label.toLowerCase().includes(q.toLowerCase()));
-      setResults([...(json.results ?? []), ...actions]);
+      setResults([{ label: `✦ Ask Urbis AI: “${q}”`, kind: "Urbis", href: `urbis:${q}` }, ...(json.results ?? []), ...actions]);
     } catch {
       setResults(ACTIONS);
     }
@@ -76,6 +76,11 @@ export function CommandPalette() {
       localStorage.setItem("yourbizz_recents", JSON.stringify(next));
     } catch { /* recents are best-effort */ }
     setOpen(false);
+    if (result.href.startsWith("urbis:")) {
+      window.dispatchEvent(new CustomEvent("urbis:open"));
+      router.push(`/dashboard/ai?q=${encodeURIComponent(result.href.slice(6))}`);
+      return;
+    }
     router.push(result.href);
   }
 

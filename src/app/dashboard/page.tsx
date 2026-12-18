@@ -2,6 +2,8 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
+import { UrbisPanel } from "@/components/urbis";
+import { urbisSuggestions } from "./urbis-actions";
 import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { Card, Stat, Badge, DoneErrorBanner } from "@/components/ui";
 import { inrShort, fmtDateTime, daysAgo, istHour } from "@/lib/utils";
@@ -127,6 +129,8 @@ export default async function DashboardOverview({ searchParams }: { searchParams
         </div>
       </div>
 
+      <UrbisPanel />
+      <UrbisSuggestions />
       <DoneErrorBanner
         done={params.feedback === "thanks" ? "Thanks for the feedback — read by the team." : params.done === "nps" ? "Thanks for rating YourBizz!" : params.done}
         error={params.error}
@@ -359,6 +363,21 @@ export default async function DashboardOverview({ searchParams }: { searchParams
         </form>
       </Card>
 
+    </div>
+  );
+}
+async function UrbisSuggestions() {
+  const suggestions = await urbisSuggestions();
+  if (!suggestions.length) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">Urbis noticed</span>
+      {suggestions.map((s) => (
+        <a key={s.label} href={`/dashboard/ai?q=${encodeURIComponent(s.prompt)}`}
+          className="rounded-full border border-yellow-300 bg-yellow-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:border-emerald-700">
+          ✦ {s.label}
+        </a>
+      ))}
     </div>
   );
 }

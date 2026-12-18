@@ -3,6 +3,8 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge } from "@/components/ui";
+import { UrbisPanel } from "@/components/urbis";
+import { urbisSuggestions } from "../urbis-actions";
 import { fmtDateTime, inrShort, daysAgo } from "@/lib/utils";
 import {
   scoreLead,
@@ -12,7 +14,8 @@ import {
   forecastPipeline,
 } from "@/lib/ai-engine";
 
-export default async function AIPage() {
+export default async function AIPage({ searchParams }: { searchParams: Promise<{ q?: string }> }) {
+  const sp = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -116,9 +119,11 @@ export default async function AIPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-8">
       <PageHeader
-        title="✦ AI Insights"
-        sub="YourBizz Intelligence — computed in your own backend from your data. Zero external AI calls, every result explainable."
+        title="✦ Urbis AI Studio"
+        sub="Your own AI, trained on your business — zero external AI calls, every action confirmed by you first."
       />
+      <UrbisPanel initial={sp.q ?? ""} />
+      <UrbisStudioExtras orgId={org.orgId} />
 
       <div className="grid gap-4 sm:grid-cols-3">
         <Card className="p-5">
@@ -259,6 +264,55 @@ export default async function AIPage() {
           and linked records. All formulas live in <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">src/lib/ai-engine.ts</code> —
           read them, audit them, tune them.
         </p>
+      </Card>
+    </div>
+  );
+}
+
+async function UrbisStudioExtras({ orgId }: { orgId: string }) {
+  const supabase = await createClient();
+  const [suggestions, history] = await Promise.all([
+    urbisSuggestions(),
+    supabase.from("ai_actions").select("id, prompt, intent, entity, status, created_at")
+      .eq("org_id", orgId).order("created_at", { ascending: false }).limit(12)
+      .then((r) => r.data ?? [], () => []),
+  ]);
+  const caps = [
+    ["Create", "leads, deals, contacts, accounts, tasks, invoices, tickets, products, employees, appointments"],
+    ["Update", "move deal stage, mark task complete, invoice paid, change phone/priority/dates"],
+    ["Delete", "any record — with warning card and undo"],
+    ["Ask", "overdue invoices, hot leads, pipeline value, open tasks/tickets, search records"],
+    ["Generate", "pages (salon/clinic/agency/trader/restaurant), forms, custom modules/apps, workflows"],
+    ["Learn", "edit a field before confirming and Urbis remembers it for next time; voice input supported"],
+  ];
+  return (
+    <div className="grid gap-6 lg:grid-cols-2">
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">What Urbis can do</h2>
+        <ul className="mt-3 space-y-2 text-sm text-slate-600">
+          {caps.map(([k, v]) => <li key={k}><b className="text-emerald-900">{k}:</b> {v}</li>)}
+        </ul>
+        {suggestions.length > 0 && <>
+          <h3 className="mt-5 font-semibold text-slate-900">Urbis noticed</h3>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {suggestions.map((s) => (
+              <a key={s.label} href={`/dashboard/ai?q=${encodeURIComponent(s.prompt)}`}
+                className="rounded-full border border-yellow-300 bg-yellow-50 px-3 py-1.5 text-xs font-medium">✦ {s.label}</a>
+            ))}
+          </div></>}
+      </Card>
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Recent Urbis actions</h2>
+        {history.length === 0
+          ? <p className="mt-3 text-sm text-slate-500">Nothing yet — try a prompt above. (History needs migration 20261218180000.)</p>
+          : <ul className="mt-3 space-y-2 text-sm">
+              {history.map((h: { id: string; prompt: string; intent: string; entity: string | null; status: string; created_at: string }) => (
+                <li key={h.id} className="flex items-start justify-between gap-3 rounded-xl bg-[#faf6ec] px-3 py-2">
+                  <span className="min-w-0"><span className="block truncate font-medium text-slate-800">{h.prompt}</span>
+                    <span className="text-xs text-slate-500">{h.intent}{h.entity ? ` · ${h.entity}` : ""} · {fmtDateTime(h.created_at)}</span></span>
+                  <Badge tone={h.status === "done" ? "green" : h.status === "failed" ? "red" : "amber"}>{h.status}</Badge>
+                </li>))}
+            </ul>}
       </Card>
     </div>
   );

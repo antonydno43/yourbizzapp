@@ -10,6 +10,7 @@ import { OrgSwitcher } from "@/components/org-switcher";
 import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
 import { ErrorReporter } from "@/components/error-reporter";
 import { CommandPalette } from "@/components/command-palette";
+import { UrbisFloating } from "@/components/urbis";
 import { LoginPing } from "@/components/login-ping";
 import { QuickAdd } from "@/components/quick-add";
 import { cookies } from "next/headers";
@@ -137,7 +138,8 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/projects", label: "Projects", icon: "kanban" },
       { href: "/dashboard/people", label: "People", icon: "team" },
       { href: "/dashboard/automation", label: "Automation", icon: "automation" },
-      { href: "/dashboard/ai", label: "Intelligence", icon: "ai" },
+      { href: "/dashboard/ai", label: "Urbis AI", icon: "ai" },
+      { href: "/dashboard/pages", label: "Pages", icon: "edit" },
       { href: "/dashboard/reports", label: "Analytics", icon: "reports" },
       { href: "/dashboard/verticals", label: "Verticals", icon: "grid" },
       { href: "/dashboard/help-internal", label: "Team Wiki", icon: "edit" },
@@ -216,6 +218,7 @@ export default async function DashboardLayout({
       </a>
       <KeyboardShortcuts />
       <CommandPalette />
+      <UrbisFloating />
       <LoginPing />
       <QuickAdd />
       <ErrorReporter />
