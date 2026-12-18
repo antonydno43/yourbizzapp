@@ -131,22 +131,30 @@ export async function applyTemplate(formData: FormData) {
   const template = TEMPLATES[key];
   if (!template) throw new Error("Unknown template.");
   const supabase = await createClient();
-  await supabase.from("canned_replies").insert(
-    template.canned.map((c) => ({ org_id: org.orgId, title: c.title, body: c.body }))
-  ).then(() => undefined, () => undefined);
-  const { data: seq } = await supabase.from("sequences")
+  const { data: existing } = await supabase.from("sequences").select("id")
+    .eq("org_id", org.orgId).eq("name", template.sequence.name).limit(1).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (existing) {
+    redirect("/dashboard/templates?done=" + encodeURIComponent(
+      `${key} pack was already applied to this workspace — find its replies in Desk and its sequence in Cadences. Nothing duplicated.`));
+  }
+  const { error: cannedError } = await supabase.from("canned_replies").insert(
+    template.canned.map((c) => ({ org_id: org.orgId, title: c.title, body: c.body })));
+  const { data: seq, error: seqError } = await supabase.from("sequences")
     .insert({ org_id: org.orgId, name: template.sequence.name })
     .select("id").maybeSingle();
-  if (seq) {
-    await supabase.from("sequence_steps").insert(
-      template.sequence.steps.map((s, i) => ({
-        sequence_id: seq.id, position: i + 1,
-        subject: s.subject, body: s.body, delay_days: s.delay_days,
-      }))
-    ).then(() => undefined, () => undefined);
+  if (cannedError || seqError || !seq) {
+    redirect("/dashboard/templates?done=" + encodeURIComponent(
+      "Could not apply the pack — the database tables are not ready yet. Run the pending migrations (one-paste file), then try again."));
   }
+  await supabase.from("sequence_steps").insert(
+    template.sequence.steps.map((s, i) => ({
+      sequence_id: seq.id, position: i + 1,
+      subject: s.subject, body: s.body, delay_days: s.delay_days,
+    })));
   revalidatePath("/dashboard/templates");
-  redirect("/dashboard/templates?done=" + encodeURIComponent(`${key} template applied — canned replies + email sequence created.`));
+  redirect("/dashboard/templates?done=" + encodeURIComponent(
+    `${key} pack applied ✓ ${template.canned.length} canned replies added to Desk, "${template.sequence.name}" sequence (${template.sequence.steps.length} emails) added to Cadences.`));
 }
 
 /* Phase 15: retention — archive stale unqualified leads + closed cases */

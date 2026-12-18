@@ -1,4 +1,6 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge } from "@/components/ui";
 import { applyTemplate } from "../phase3-actions";
@@ -35,6 +37,14 @@ export default async function TemplatesPage({
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const params = await searchParams;
+  const supabase = await createClient();
+  const { data: seqs } = await supabase.from("sequences").select("name")
+    .eq("org_id", org.orgId).then((r) => r, () => ({ data: null }));
+  const appliedNames = new Set((seqs ?? []).map((s) => s.name));
+  const SEQ_NAME: Record<string, string> = {
+    salon: "Salon win-back", clinic: "Clinic follow-up",
+    agency: "Agency nurture", trader: "Trader re-order",
+  };
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader
@@ -52,17 +62,24 @@ export default async function TemplatesPage({
               <Badge tone="indigo">starter pack</Badge>
             </div>
             <p className="mt-2 text-sm leading-relaxed text-slate-600">{t.detail}</p>
-            <form action={applyTemplate} className="mt-4">
-              <input type="hidden" name="template" value={t.key} />
-              <SubmitButton pendingText="Applying…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
-                Apply {t.name} pack
-              </SubmitButton>
-            </form>
+            {appliedNames.has(SEQ_NAME[t.key]) ? (
+              <p className="mt-4 text-sm font-semibold text-emerald-700">
+                Applied ✓ — replies in <Link href="/dashboard/cases" className="underline">Desk</Link>,
+                sequence in <Link href="/dashboard/sequences" className="underline">Cadences</Link>
+              </p>
+            ) : (
+              <form action={applyTemplate} className="mt-4">
+                <input type="hidden" name="template" value={t.key} />
+                <SubmitButton pendingText="Applying…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                  Apply {t.name} pack
+                </SubmitButton>
+              </form>
+            )}
           </Card>
         ))}
       </div>
       <p className="text-xs text-slate-400">
-        Applying a pack twice creates duplicates you can delete — apply once per workspace.
+        Each pack applies once per workspace — applying again does nothing and never duplicates.
       </p>
     </div>
   );
