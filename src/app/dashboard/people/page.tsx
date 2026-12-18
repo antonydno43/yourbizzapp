@@ -9,6 +9,7 @@ import { markAttendance } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { RecordFiles } from "@/components/record-files";
 import { addAsset, addAnnouncement, addHoliday, submitExpenseClaim, decideExpenseClaim } from "../batch3-actions";
+import { toggleChecklistState } from "../checklist-actions";
 
 export default async function PeoplePage() {
   const org = await getOrgContext();
@@ -26,6 +27,10 @@ export default async function PeoplePage() {
     .from("attendance").select("employee_id, status")
     .eq("org_id", org.orgId).eq("work_date", today);
   const attendanceMap = new Map((attendanceToday ?? []).map((a) => [a.employee_id, a.status]));
+  const { data: checklistRows } = await supabase.from("checklist_state")
+    .select("scope, item_key, done").eq("org_id", org.orgId)
+    .then((r) => r, () => ({ data: null }));
+  const checklistDone = new Set((checklistRows ?? []).filter((r) => r.done).map((r) => `${r.scope}:${r.item_key}`));
   const staff = employees ?? [];
   const leaveList = (leaves ?? []) as unknown as Array<{
     id: string; leave_type: string; start_date: string; end_date: string;
@@ -361,22 +366,33 @@ export default async function PeoplePage() {
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Onboarding &amp; exit checklists</h2>
           <div className="mt-3 grid gap-4 text-sm text-slate-600 sm:grid-cols-2">
-            <div>
-              <p className="font-semibold text-slate-800">New joiner</p>
-              <ul className="mt-1.5 space-y-1">
-                {["Offer letter filed", "ID proof collected", "Laptop/asset issued", "Workspace invite sent", "Buddy assigned", "First-week goals set"].map((x) => (
-                  <li key={x}>☐ {x}</li>
-                ))}
-              </ul>
-            </div>
-            <div>
-              <p className="font-semibold text-slate-800">Exit</p>
-              <ul className="mt-1.5 space-y-1">
-                {["Assets returned", "Workspace access revoked", "Records reassigned", "Final settlement", "Experience letter"].map((x) => (
-                  <li key={x}>☐ {x}</li>
-                ))}
-              </ul>
-            </div>
+            {([
+              { scope: "people_onboarding", title: "New joiner", items: ["Offer letter filed", "ID proof collected", "Laptop/asset issued", "Workspace invite sent", "Buddy assigned", "First-week goals set"] },
+              { scope: "people_exit", title: "Exit", items: ["Assets returned", "Workspace access revoked", "Records reassigned", "Final settlement", "Experience letter"] },
+            ] as const).map((group) => (
+              <div key={group.scope}>
+                <p className="font-semibold text-slate-800">{group.title}</p>
+                <ul className="mt-1.5 space-y-1">
+                  {group.items.map((x) => {
+                    const done = checklistDone.has(`${group.scope}:${x}`);
+                    return (
+                      <li key={x}>
+                        <form action={toggleChecklistState}>
+                          <input type="hidden" name="scope" value={group.scope} />
+                          <input type="hidden" name="item_key" value={x} />
+                          <input type="hidden" name="done" value={done ? "false" : "true"} />
+                          <button type="submit" aria-pressed={done}
+                            className="flex items-center gap-2 rounded-lg px-1 py-0.5 text-left transition hover:bg-slate-100">
+                            <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border-2 text-[11px] font-bold ${done ? "border-emerald-600 bg-emerald-600 text-white" : "border-slate-300 bg-white text-transparent"}`}>✓</span>
+                            <span className={done ? "text-slate-400 line-through" : ""}>{x}</span>
+                          </button>
+                        </form>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
           </div>
           <p className="mt-3 text-xs text-slate-400">
             Shift roster: set each employee&apos;s shift in their record; overtime is

@@ -68,7 +68,7 @@ export default async function DashboardOverview() {
     { label: "Create your first deal or invoice", done: (dealCount ?? 0) > 0 || (invoiceCount ?? 0) > 0, href: "/dashboard/deals/new" },
     { label: "Publish a web-to-lead form", done: (formCount ?? 0) > 0, href: "/dashboard/forms" },
     { label: "Invite your team", done: (memberCount ?? 0) > 1, href: "/dashboard/team" },
-    { label: "Set up your sales pipeline", done: (stages ?? []).length > 0, href: "/dashboard/settings" },
+    { label: "Set up your sales pipeline", done: (stages ?? []).length > 0, href: "/dashboard/deals/pipelines" },
   ];
   const checklistDone = checklist.filter((c) => c.done).length;
 

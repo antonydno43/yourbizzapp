@@ -118,7 +118,6 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     items: [
       { href: "/dashboard/books", label: "Books", icon: "billing" },
       { href: "/dashboard/inventory", label: "Inventory", icon: "products" },
-      { href: "/dashboard/products", label: "Products", icon: "products" },
     ],
   },
   {
@@ -164,20 +163,12 @@ export default async function DashboardLayout({
 
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
-  const orgs = await getUserOrgs();
-
-  const { count: unreadCount } = await supabase
-    .from("notifications")
-    .select("id", { count: "exact", head: true })
-    .eq("org_id", org.orgId)
-    .eq("profile_id", user.id)
-    .eq("is_read", false);
-
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("full_name")
-    .eq("id", user.id)
-    .maybeSingle();
+  const [orgs, { count: unreadCount }, { data: profile }] = await Promise.all([
+    getUserOrgs(),
+    supabase.from("notifications").select("id", { count: "exact", head: true })
+      .eq("org_id", org.orgId).eq("profile_id", user.id).eq("is_read", false),
+    supabase.from("profiles").select("full_name").eq("id", user.id).maybeSingle(),
+  ]);
 
   const locale = (await cookies()).get("yourbizz_locale")?.value;
   const visibleSections = NAV_SECTIONS.map((section) => ({
@@ -199,7 +190,7 @@ export default async function DashboardLayout({
   const trialLeft = org.plan === "free" ? trialDaysLeft(org.trialEndsAt) : 0;
 
   return (
-    <div className="flex min-h-full">
+    <div className="flex min-h-dvh md:h-dvh md:overflow-hidden">
       <a href="#main-content"
         className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-indigo-600 focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white">
         Skip to content
@@ -209,7 +200,7 @@ export default async function DashboardLayout({
       <LoginPing />
       <QuickAdd />
       <ErrorReporter />
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
+      <aside className="hidden h-full w-64 shrink-0 flex-col border-r border-[#e7dfd0] bg-[#fffdf7] md:flex">
         <div className="flex h-16 items-center border-b border-slate-200 px-5">
           <Logo />
         </div>
@@ -276,7 +267,7 @@ export default async function DashboardLayout({
         </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col md:h-full md:overflow-y-auto">
         <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-4 md:hidden">
           <Logo />
           <div className="flex items-center gap-2">
@@ -319,7 +310,7 @@ export default async function DashboardLayout({
             to keep every app unlocked.
           </div>
         )}
-        <main id="main-content" className="min-w-0 flex-1 bg-slate-50 p-4 sm:p-6 lg:p-8">{children}</main>
+        <main id="main-content" className="min-w-0 flex-1 bg-[#faf6ec] p-4 sm:p-6 lg:p-8">{children}</main>
       </div>
     </div>
   );

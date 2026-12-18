@@ -1,4 +1,5 @@
 import { cookies } from "next/headers";
+import { cache } from "react";
 import { createClient } from "@/lib/supabase/server";
 import { effectivePlanId, type PlanId } from "@/lib/plans";
 
@@ -30,7 +31,7 @@ interface MembershipRow {
   organizations: { id: string; name: string; slug: string; plan: string; trial_ends_at: string | null };
 }
 
-async function listMemberships(): Promise<{ userId: string; rows: MembershipRow[] } | null> {
+const listMemberships = cache(async function listMemberships(): Promise<{ userId: string; rows: MembershipRow[] } | null> {
   const supabase = await createClient();
   const {
     data: { user },
@@ -43,7 +44,7 @@ async function listMemberships(): Promise<{ userId: string; rows: MembershipRow[
     .order("created_at", { ascending: false });
   const rows = ((data ?? []) as unknown as MembershipRow[]).filter((m) => !!m.organizations);
   return { userId: user.id, rows };
-}
+});
 
 /**
  * Resolve the user's active organization. A member of several workspaces
@@ -51,7 +52,7 @@ async function listMemberships(): Promise<{ userId: string; rows: MembershipRow[
  * cookie is only honored when it names an org they actually belong to,
  * so it can never be used to access another tenant.
  */
-export async function getOrgContext(): Promise<OrgContext | null> {
+export const getOrgContext = cache(async function getOrgContext(): Promise<OrgContext | null> {
   const memberships = await listMemberships();
   if (!memberships || memberships.rows.length === 0) return null;
 
@@ -77,10 +78,10 @@ export async function getOrgContext(): Promise<OrgContext | null> {
     role: picked.role,
     userId: memberships.userId,
   };
-}
+});
 
 /** Every workspace the user belongs to, for the switcher. */
-export async function getUserOrgs(): Promise<UserOrg[]> {
+export const getUserOrgs = cache(async function getUserOrgs(): Promise<UserOrg[]> {
   const memberships = await listMemberships();
   if (!memberships) return [];
   return memberships.rows.map((m) => ({
@@ -89,7 +90,7 @@ export async function getUserOrgs(): Promise<UserOrg[]> {
     plan: m.organizations.plan,
     role: m.role,
   }));
-}
+});
 
 /** Roles allowed to edit shared configuration. */
 export function canManage(role: OrgRole): boolean {
