@@ -29,6 +29,29 @@ export async function GET(request: Request) {
   const now = new Date();
   await svc.from("status_checks").insert({ ok: true })
     .then(() => undefined, () => undefined);
+
+  /* Send-once guard: cron may run every few minutes (cron-job.org), so
+     date-based emails must never repeat. email_logs is the sent-marker. */
+  async function sendOnce(input: {
+    orgId: string; to: string; subject: string; html: string;
+    relatedType: string; relatedId?: string; windowDays: number;
+  }): Promise<boolean> {
+    const since = new Date(now.getTime() - input.windowDays * 86400000).toISOString();
+    const { data: already } = await svc.from("email_logs").select("id")
+      .eq("org_id", input.orgId).eq("to_email", input.to)
+      .eq("related_type", input.relatedType).eq("subject", input.subject)
+      .eq("status", "sent").gte("created_at", since).limit(1).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (already) return false;
+    const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html });
+    await svc.from("email_logs").insert({
+      org_id: input.orgId, to_email: input.to, subject: input.subject,
+      status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
+      related_type: input.relatedType, related_id: input.relatedId ?? null,
+    }).then(() => undefined, () => undefined);
+    return res.ok;
+  }
+
   const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0 };
 
   /* 0) Delayed workflow steps that are due */
@@ -396,10 +419,7 @@ export async function GET(request: Request) {
             <p>Open Analytics in YourBizz for the full picture.</p>
             <p><b>Weekly backup:</b> download your full workspace export anytime from
             Settings → Export everything. Your data is never locked in.</p>`;
-          const res = await sendEmail({
-            to: profile.email, subject, html: emailShell(subject, body),
-          });
-          if (res.ok) summary.weeklyReports++;
+          if (await sendOnce({ orgId: orgRow.id, to: profile.email, subject, html: emailShell(subject, body), relatedType: "weekly_report", windowDays: 6 })) summary.weeklyReports++;
         }
       } catch { /* one workspace never blocks the rest */ }
     }
@@ -418,10 +438,16 @@ export async function GET(request: Request) {
       const { data: owners } = await svc.from("organization_members")
         .select("profile_id").eq("org_id", c.org_id).eq("role", "owner").limit(3);
       for (const owner of owners ?? []) {
+        const title = isBirthday ? "Customer birthday today" : "Customer anniversary today";
+        const body = `Wish ${c.first_name} ${c.last_name} — a small greeting builds big loyalty.`;
+        const { data: dup } = await svc.from("notifications").select("id")
+          .eq("org_id", c.org_id).eq("profile_id", owner.profile_id)
+          .eq("title", title).eq("body", body)
+          .gte("created_at", new Date(now.getTime() - 20 * 3600000).toISOString())
+          .limit(1).maybeSingle().then((r) => r, () => ({ data: null }));
+        if (dup) continue;
         await svc.from("notifications").insert({
-          org_id: c.org_id, profile_id: owner.profile_id,
-          title: isBirthday ? "Customer birthday today" : "Customer anniversary today",
-          body: `Wish ${c.first_name} ${c.last_name} — a small greeting builds big loyalty.`,
+          org_id: c.org_id, profile_id: owner.profile_id, title, body,
           link: "/dashboard/contacts",
         }).then(() => undefined, () => undefined);
         summary.greetings++;
@@ -452,6 +478,12 @@ export async function GET(request: Request) {
         const { data: owners } = await svc.from("organization_members")
           .select("profile_id").eq("org_id", orgId).eq("role", "owner").limit(3);
         for (const owner of owners ?? []) {
+          const { data: dup } = await svc.from("notifications").select("id")
+            .eq("org_id", orgId).eq("profile_id", owner.profile_id)
+            .eq("title", "Possible duplicates found")
+            .gte("created_at", new Date(now.getTime() - 6 * 86400000).toISOString())
+            .limit(1).maybeSingle().then((r) => r, () => ({ data: null }));
+          if (dup) continue;
           await svc.from("notifications").insert({
             org_id: orgId, profile_id: owner.profile_id,
             title: "Possible duplicates found",
@@ -480,10 +512,7 @@ export async function GET(request: Request) {
           <p>Hello ${escapeHtml(quote.customer_name ?? "there")},</p>
           <p>Your quote of <b>${inr(quote.total_paise ?? 0)}</b> is valid until
           <b>${escapeHtml(quote.valid_until)}</b>. Accept it before then to lock this price.</p>`;
-        const res = await sendEmail({
-          to: quote.customer_email, subject, html: emailShell(subject, body),
-        });
-        if (res.ok) summary.quoteReminders++;
+        if (await sendOnce({ orgId: quote.org_id, to: quote.customer_email, subject, html: emailShell(subject, body), relatedType: "quote_reminder", relatedId: quote.id, windowDays: 7 })) summary.quoteReminders++;
       }
     } catch { /* quote columns need migration 8 */ }
   }
@@ -518,13 +547,7 @@ export async function GET(request: Request) {
           const { data: profile } = await svc.from("profiles")
             .select("email").eq("id", owner.profile_id).maybeSingle();
           if (!profile?.email) continue;
-          const res = await sendEmail({
-            to: profile.email,
-            subject: tip.subject,
-            html: emailShell(tip.subject,
-              `<p>Hello from YourBizz — a quick tip for <b>${escapeHtml(orgRow.name)}</b>:</p>${tip.body}`),
-          });
-          if (res.ok) summary.onboardingEmails++;
+          if (await sendOnce({ orgId: orgRow.id, to: profile.email, subject: tip.subject, html: emailShell(tip.subject, `<p>Hello from YourBizz — a quick tip for <b>${escapeHtml(orgRow.name)}</b>:</p>${tip.body}`), relatedType: "onboarding_drip", windowDays: 3650 })) summary.onboardingEmails++;
         }
       }
     } catch { /* drip is best-effort */ }
@@ -535,7 +558,7 @@ export async function GET(request: Request) {
     try {
       const yesterday = new Date(now.getTime() - 86400000).toISOString();
       const { data: paidInvoices } = await svc.from("invoices")
-        .select("org_id, customer_name, customer_email, number")
+        .select("id, org_id, customer_name, customer_email, number")
         .eq("status", "paid").gte("paid_at", yesterday)
         .not("customer_email", "is", null).limit(50);
       for (const inv of paidInvoices ?? []) {
@@ -548,10 +571,7 @@ export async function GET(request: Request) {
           If you were happy with our service, a short Google review helps other
           customers find us. Search <b>${escapeHtml(orgRow?.name ?? "")}</b> on Google
           and tap "Write a review".</p>`;
-        const res = await sendEmail({
-          to: inv.customer_email, subject, html: emailShell(subject, body),
-        });
-        if (res.ok) summary.reviewRequests++;
+        if (await sendOnce({ orgId: inv.org_id, to: inv.customer_email, subject, html: emailShell(subject, body), relatedType: "review_request", relatedId: inv.id, windowDays: 3650 })) summary.reviewRequests++;
       }
     } catch { /* best-effort */ }
   }

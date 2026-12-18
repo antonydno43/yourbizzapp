@@ -26,9 +26,9 @@ export async function sendEmail(input: {
 
 /** Branded wrapper. Title is escaped; bodyHtml must be built from escaped parts. */
 export function emailShell(title: string, bodyHtml: string): string {
-  return `<!doctype html><html><body style="font-family:Inter,Arial,sans-serif;background:#f1f5f9;padding:24px">
-<div style="max-width:560px;margin:0 auto;background:#fff;border-radius:16px;padding:28px;border:1px solid #e2e8f0">
-<div style="font-size:20px;font-weight:800;color:#4f46e5">YourBizz</div>
+  return `<!doctype html><html><body style="font-family:Inter,Arial,sans-serif;background:#faf6ec;padding:24px">
+<div style="max-width:560px;margin:0 auto;background:#fff;border-radius:16px;padding:28px;border:1px solid #e7dfd0">
+<div style="font-size:20px;font-weight:800;color:#176b3a">YourBizz</div>
 <h2 style="color:#0f172a;margin:16px 0 8px">${escapeHtml(title)}</h2>
 <div style="color:#334155;line-height:1.6">${bodyHtml}</div>
 <p style="color:#94a3b8;font-size:12px;margin-top:24px">Sent from YourBizz. Please do not reply to this automated message.</p>
