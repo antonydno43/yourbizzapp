@@ -236,23 +236,63 @@ export async function createEmployee(formData: FormData) {
   if (!fullName) throw new Error("Employee name is required.");
   if (email && !isValidEmail(email)) throw new Error("Employee email is not valid.");
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("employees")
-    .insert({
-      org_id: org.orgId,
-      full_name: fullName,
-      email,
-      phone: cleanText(formData.get("phone"), 20) || null,
-      department: cleanText(formData.get("department"), 60) || null,
-      job_title: cleanText(formData.get("job_title"), 80) || null,
-      joined_on: cleanText(formData.get("joined_on"), 10) || null,
-    })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
+  const base = {
+    org_id: org.orgId,
+    full_name: fullName,
+    email,
+    phone: cleanText(formData.get("phone"), 20) || null,
+    department: cleanText(formData.get("department"), 60) || null,
+    job_title: cleanText(formData.get("job_title"), 80) || null,
+    joined_on: cleanText(formData.get("joined_on"), 10) || null,
+    salary_paise: rupeesToPaise(formData.get("salary_rupees")),
+    basic_paise: rupeesToPaise(formData.get("basic_rupees")),
+  };
+  let { data, error } = await supabase.from("employees").insert({
+    ...base,
+    pf_enabled: formData.get("pf_enabled") === "on",
+    esi_enabled: formData.get("esi_enabled") === "on",
+  }).select("id").single();
+  if (error) {
+    // pf_enabled/esi_enabled arrive with the depth-batch-3 migration.
+    ({ data, error } = await supabase.from("employees").insert(base).select("id").single());
+  }
+  if (error || !data) throw new Error(error?.message ?? "Could not add employee.");
   await auditSafe(org.orgId, org.userId, "employee.created", "employee", data.id);
   revalidatePath("/dashboard/people");
   redirect("/dashboard/people");
+}
+
+export async function updateEmployee(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can edit employees.");
+  const employeeId = cleanText(formData.get("employee_id"), 60);
+  const fullName = cleanText(formData.get("full_name"), 120);
+  const email = cleanText(formData.get("email"), 254) || null;
+  if (!employeeId || !fullName) throw new Error("Employee name is required.");
+  if (email && !isValidEmail(email)) throw new Error("Employee email is not valid.");
+  const supabase = await createClient();
+  const base = {
+    full_name: fullName,
+    email,
+    phone: cleanText(formData.get("phone"), 20) || null,
+    department: cleanText(formData.get("department"), 60) || null,
+    job_title: cleanText(formData.get("job_title"), 80) || null,
+    salary_paise: rupeesToPaise(formData.get("salary_rupees")),
+    basic_paise: rupeesToPaise(formData.get("basic_rupees")),
+  };
+  let { error } = await supabase.from("employees").update({
+    ...base,
+    pf_enabled: formData.get("pf_enabled") === "on",
+    esi_enabled: formData.get("esi_enabled") === "on",
+  }).eq("id", employeeId).eq("org_id", org.orgId);
+  if (error) {
+    ({ error } = await supabase.from("employees").update(base)
+      .eq("id", employeeId).eq("org_id", org.orgId));
+  }
+  if (error) throw new Error(error.message);
+  await auditSafe(org.orgId, org.userId, "employee.updated", "employee", employeeId);
+  revalidatePath("/dashboard/people");
+  redirect("/dashboard/people?done=" + encodeURIComponent(`Saved ${fullName} — salary updated for payroll.`));
 }
 
 export async function createLeaveRequest(formData: FormData) {
@@ -411,7 +451,7 @@ export async function convertQuoteToInvoice(quoteId: string) {
 
   const { data: quote } = await supabase
     .from("quotes")
-    .select("id, account_id, contact_id, accounts(name), contacts(first_name, last_name, email), quote_items(description, qty, unit_price_paise, product_id)")
+    .select("id, account_id, contact_id, discount_percent, accounts(name), contacts(first_name, last_name, email), quote_items(description, qty, unit_price_paise, product_id)")
     .eq("id", quoteId)
     .eq("org_id", org.orgId)
     .maybeSingle();
@@ -429,7 +469,10 @@ export async function convertQuoteToInvoice(quoteId: string) {
     account?.name ??
     (contact ? `${contact.first_name} ${contact.last_name}`.trim() : "Customer");
 
-  const subtotal = items.reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
+  const grossSubtotal = items.reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
+  const discountPercent = Math.min(90, Math.max(0,
+    Number((quote as { discount_percent?: number }).discount_percent ?? 0) || 0));
+  const subtotal = Math.round(grossSubtotal * (1 - discountPercent / 100));
   const taxPercent = 18;
   const tax = Math.round((subtotal * taxPercent) / 100);
   const { count } = await supabase

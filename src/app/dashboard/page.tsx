@@ -2,7 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Card, Stat, Badge } from "@/components/ui";
+import { Card, Stat, Badge, DoneErrorBanner } from "@/components/ui";
 import { inrShort, fmtDateTime, daysAgo } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { SUITE_APPS } from "@/lib/apps";
@@ -12,7 +12,8 @@ import { SubmitButton } from "@/components/submit-button";
 import { submitFeedback } from "./phase3-actions";
 import { submitNps } from "./batch3-actions";
 
-export default async function DashboardOverview() {
+export default async function DashboardOverview({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; feedback?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -43,7 +44,7 @@ export default async function DashboardOverview() {
   const [openInvoices, openTickets, products, pendingLeave, activeProjects] =
     await Promise.all([
       supabase.from("invoices").select("total_paise, amount_paid_paise")
-        .eq("org_id", org.orgId).in("status", ["sent", "overdue"]),
+        .eq("org_id", org.orgId).in("status", ["sent", "overdue", "partially_paid"]),
       supabase.from("cases").select("id", { count: "exact", head: true })
         .eq("org_id", org.orgId).in("status", ["open", "in_progress", "waiting"]),
       supabase.from("products").select("stock_quantity, reorder_level")
@@ -110,6 +111,10 @@ export default async function DashboardOverview() {
         </div>
       </div>
 
+      <DoneErrorBanner
+        done={params.feedback === "thanks" ? "Thanks for the feedback — read by the team." : params.done === "nps" ? "Thanks for rating YourBizz!" : params.done}
+        error={params.error}
+      />
       {(() => {
         const hot = (hotLeads ?? [])[0] as { id: string; first_name: string; last_name: string; score: number } | undefined;
         const overdueTask = (tasks ?? []).find(

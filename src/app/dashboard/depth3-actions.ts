@@ -52,6 +52,11 @@ export async function runPayroll(formData: FormData) {
   if (!employees?.length) {
     redirect("/dashboard/people?error=" + encodeURIComponent("Add active employees with salary first."));
   }
+  const zeroSalary = employees.filter((e) => !(e.salary_paise > 0));
+  if (zeroSalary.length === employees.length) {
+    redirect("/dashboard/people?error=" + encodeURIComponent(
+      "Payroll not run: every active employee has ₹0 salary. Edit each employee in the Team directory and set Monthly salary (₹) first."));
+  }
   const [year, mon] = month.split("-").map(Number);
   const daysInMonth = new Date(year, mon, 0).getDate();
   const { data: attendance } = await supabase.from("attendance")

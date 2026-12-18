@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createTask, toggleTask } from "../actions";
 import { bulkTaskAction } from "../batch-actions";
@@ -9,7 +9,8 @@ import { setTaskBlocker } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { addVisitLog } from "../batch4-actions";
 
-export default async function TasksPage() {
+export default async function TasksPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -25,6 +26,7 @@ export default async function TasksPage() {
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <PageHeader title="Tasks" sub="Follow-ups that keep deals moving." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New task</h2>
         <form action={createTask} className="mt-4 space-y-4">

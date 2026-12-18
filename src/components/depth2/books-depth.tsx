@@ -24,7 +24,7 @@ export async function BooksDepth({ orgId }: { orgId: string }) {
   const outputGst = monthInvoices.reduce((s, i) => s + i.tax_paise, 0);
   const inputGst = (bills ?? []).filter((b) => b.bill_date?.startsWith(month))
     .reduce((s, b) => s + b.tax_paise, 0);
-  const receivables = (invoices ?? []).filter((i) => ["sent", "overdue"].includes(i.status))
+  const receivables = (invoices ?? []).filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
     .reduce((s, i) => s + Math.max(0, i.total_paise - i.amount_paid_paise), 0);
   const collected = (invoices ?? []).reduce((s, i) => s + i.amount_paid_paise, 0);
   const spent = (expenses ?? []).reduce((s, e) => s + e.amount_paise, 0);

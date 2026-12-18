@@ -178,11 +178,11 @@ async function runAction(
       return "activity logged";
     }
     case "notify_team": {
-      const { data: members } = await svc.from("org_members")
-        .select("user_id").eq("org_id", orgId).limit(100);
+      const { data: members } = await svc.from("organization_members")
+        .select("profile_id").eq("org_id", orgId).limit(100);
       if (!members?.length) return "skipped: no members";
       await svc.from("notifications").insert(members.map((m) => ({
-        org_id: orgId, profile_id: m.user_id,
+        org_id: orgId, profile_id: m.profile_id,
         title: String(action.title ?? "Workflow alert"),
         body: String(action.body ?? ""),
         link: String(action.link ?? "/dashboard"),

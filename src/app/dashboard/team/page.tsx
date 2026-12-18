@@ -14,7 +14,7 @@ export default async function TeamPage() {
   const supabase = await createClient();
   const membersRes = await supabase
     .from("organization_members")
-    .select("id, role, created_at, profiles(id, full_name, email)")
+    .select("id, role, custom_role_id, created_at, profiles(id, full_name, email), custom_roles(name)")
     .eq("org_id", org.orgId)
     .order("created_at");
   const invitesRes = await supabase
@@ -137,6 +137,9 @@ export default async function TeamPage() {
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={m.role === "owner" ? "violet" : m.role === "admin" ? "indigo" : "slate"}>{m.role}</Badge>
+                  {(m as unknown as { custom_roles?: { name: string } | null }).custom_roles?.name && (
+                    <Badge tone="cyan">{(m as unknown as { custom_roles?: { name: string } | null }).custom_roles!.name}</Badge>
+                  )}
                   {canInvite && m.role !== "owner" && (
                     <form action={changeMemberRole.bind(null, m.id)} className="flex items-center gap-1">
                       <select name="role" defaultValue={m.role} className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs outline-none">
@@ -181,7 +184,10 @@ export default async function TeamPage() {
           <h2 className="font-semibold text-slate-900">Custom roles</h2>
           <p className="mt-1 text-xs text-slate-500">
             Per-app permissions on top of the standard roles — e.g. a support
-            agent who edits Desk but only views Books.
+            agent who edits Desk but only views Books. Apps set to
+            &quot;No access&quot; are hidden from that member&apos;s navigation
+            (owners/admins always keep full access). Record-level rules still
+            come from the standard role + Postgres RLS.
           </p>
           {(customRoles ?? []).length > 0 && (
             <ul className="mt-3 space-y-2 text-sm">

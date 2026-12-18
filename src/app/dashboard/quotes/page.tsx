@@ -2,7 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, Btn, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { createQuoteAcceptLink } from "../batch-actions";
 import { createSalesOrder } from "../batch2-actions";
 import { reviseQuote, requestDiscountApproval } from "../batch3-actions";
@@ -10,17 +10,26 @@ import { updateOrderDelivery } from "../batch4-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { fmtDate } from "@/lib/utils";
 
-export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string; done?: string }> }) {
+export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string; done?: string; error?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
-  const { data: quotes } = await supabase
+  let { data: quotes } = await supabase
     .from("quotes")
-    .select("id, status, valid_until, created_at, deals(title), accounts(name), contacts(first_name, last_name), quote_items(qty, unit_price_paise)")
+    .select("id, status, valid_until, created_at, discount_percent, deals(title), accounts(name), contacts(first_name, last_name), quote_items(qty, unit_price_paise)")
     .eq("org_id", org.orgId)
     .order("created_at", { ascending: false })
     .limit(100);
+  if (!quotes) {
+    // discount_percent arrives with a later migration; degrade gracefully.
+    ({ data: quotes } = await supabase
+      .from("quotes")
+      .select("id, status, valid_until, created_at, deals(title), accounts(name), contacts(first_name, last_name), quote_items(qty, unit_price_paise)")
+      .eq("org_id", org.orgId)
+      .order("created_at", { ascending: false })
+      .limit(100) as typeof quotes extends never ? never : { data: typeof quotes });
+  }
   const { data: salesOrders } = await supabase.from("sales_orders")
     .select("*").eq("org_id", org.orgId)
     .order("created_at", { ascending: false }).limit(50)
@@ -29,7 +38,7 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Quotes" sub="Proposals with line items and totals. Send an acceptance link — accepted quotes become invoices automatically." action={<Btn href="/dashboard/quotes/new">+ New quote</Btn>} />
-      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>}
+      <DoneErrorBanner done={params.done} error={params.error} />
       {params.accept_token && (
         <div className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <b>Quote acceptance link — shown only once:</b>
@@ -43,9 +52,11 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
       ) : (
         <Card className="divide-y divide-slate-100">
           {(quotes ?? []).map((q) => {
-            const total = (q.quote_items as unknown as { qty: number; unit_price_paise: number }[]).reduce(
+            const gross = (q.quote_items as unknown as { qty: number; unit_price_paise: number }[]).reduce(
               (s, i) => s + i.qty * i.unit_price_paise, 0
             );
+            const discount = Math.min(90, Math.max(0, Number((q as { discount_percent?: number }).discount_percent ?? 0) || 0));
+            const total = Math.round(gross * (1 - discount / 100));
             return (
               <Link key={q.id} href={`/dashboard/quotes/${q.id}`} className="flex items-center justify-between gap-4 px-5 py-4 transition hover:bg-indigo-50/40">
                 <div className="min-w-0">
@@ -60,7 +71,10 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
-                  <span className="text-sm font-bold text-slate-900">₹{(total / 100).toLocaleString("en-IN")}</span>
+                  <span className="text-sm font-bold text-slate-900">
+                    ₹{(total / 100).toLocaleString("en-IN")}
+                    {discount > 0 && <span className="ml-1 text-xs font-semibold text-emerald-600">−{discount}%</span>}
+                  </span>
                   <Badge tone={q.status === "accepted" ? "green" : q.status === "sent" ? "indigo" : q.status === "rejected" ? "red" : "slate"}>{q.status}</Badge>
                 </div>
               </Link>

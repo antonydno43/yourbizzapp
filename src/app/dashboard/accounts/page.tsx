@@ -2,7 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
+import { PageHeader, Card, Badge, Btn, EmptyState, DoneErrorBanner } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
 import { Pagination, pageParams } from "@/components/pagination";
 import { SavedViewsBar } from "@/components/saved-views-bar";
@@ -10,7 +10,7 @@ import { SavedViewsBar } from "@/components/saved-views-bar";
 export default async function AccountsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; type?: string; page?: string }>;
+  searchParams: Promise<{ q?: string; type?: string; page?: string; done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -30,6 +30,7 @@ export default async function AccountsPage({
   return (
     <div className="mx-auto max-w-7xl space-y-6">
       <PageHeader title="Accounts" sub="Companies you sell to and partner with." action={<Btn href="/dashboard/accounts/new">+ New account</Btn>} />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <form className="flex flex-wrap gap-3">
         <input name="q" defaultValue={params.q ?? ""} placeholder="Search company…" className="min-w-52 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20" />
         <select name="type" defaultValue={params.type ?? ""} className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none">

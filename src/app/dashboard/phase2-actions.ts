@@ -99,8 +99,14 @@ export async function recordInvoicePayment(formData: FormData) {
     .select("amount_paise").eq("invoice_id", invoiceId).eq("org_id", org.orgId);
   const paid = (payments ?? []).reduce((s, p) => s + p.amount_paise, 0);
   const status = paid >= invoice.total_paise ? "paid" : "partially_paid";
-  await supabase.from("invoices").update({ status })
-    .eq("id", invoiceId).eq("org_id", org.orgId);
+  await supabase.from("invoices").update({
+    status,
+    amount_paid_paise: Math.min(paid, invoice.total_paise),
+    paid_at: status === "paid" ? new Date().toISOString() : null,
+    // A payment link created for the old balance would over-collect after a
+    // part-payment; clear it so the next link is for the amount still due.
+    ...(status === "partially_paid" ? { payment_link_id: null, payment_link_url: null } : {}),
+  }).eq("id", invoiceId).eq("org_id", org.orgId);
   revalidatePath(`/dashboard/books/${invoiceId}`);
   revalidatePath("/dashboard/books");
   redirect(`/dashboard/books/${invoiceId}`);
@@ -246,6 +252,18 @@ export async function decideApproval(id: string, decision: "approved" | "rejecte
       amount_paise: approval.amount_paise,
     }).then(() => undefined, () => undefined);
     revalidatePath("/dashboard/books");
+  }
+  if (approval?.kind === "discount" && approval.detail) {
+    const quoteId = /quote_id=([0-9a-f-]{36})/i.exec(approval.detail)?.[1];
+    const percent = Number(/discount_percent=([0-9.]+)/.exec(approval.detail)?.[1]);
+    if (quoteId && Number.isFinite(percent)) {
+      await supabase.from("quotes")
+        .update({ discount_percent: decision === "approved" ? percent : 0 })
+        .eq("id", quoteId).eq("org_id", org.orgId)
+        .then(() => undefined, () => undefined);
+      revalidatePath("/dashboard/quotes");
+      revalidatePath(`/dashboard/quotes/${quoteId}`);
+    }
   }
   revalidatePath("/dashboard/approvals");
 }

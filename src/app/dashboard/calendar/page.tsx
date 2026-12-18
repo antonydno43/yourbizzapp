@@ -2,14 +2,14 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { createAppointment } from "../batch5-actions";
 
 /** Month calendar of tasks due + activities, from existing records. */
 export default async function CalendarPage({
   searchParams,
 }: {
-  searchParams: Promise<{ month?: string }>;
+  searchParams: Promise<{ month?: string; done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -72,6 +72,7 @@ export default async function CalendarPage({
           </div>
         }
       />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <Card className="p-4 sm:p-5">
         <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-bold uppercase tracking-wide text-slate-400">
           {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => <div key={d} className="py-1">{d}</div>)}

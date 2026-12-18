@@ -171,6 +171,20 @@ export default async function DashboardLayout({
   ]);
 
   const locale = (await cookies()).get("yourbizz_locale")?.value;
+  // Custom-role module access: hide nav for apps set to "none".
+  // Owners/admins always keep full access (no lockout).
+  const APP_BY_HREF: Record<string, string> = {
+    "/dashboard/leads": "crm", "/dashboard/contacts": "crm", "/dashboard/accounts": "crm",
+    "/dashboard/deals": "crm", "/dashboard/deals/pipelines": "crm", "/dashboard/modules": "crm",
+    "/dashboard/activities": "crm", "/dashboard/tasks": "crm", "/dashboard/calendar": "crm",
+    "/dashboard/quotes": "crm", "/dashboard/forms": "marketing", "/dashboard/import": "crm",
+    "/dashboard/books": "books", "/dashboard/inventory": "inventory",
+    "/dashboard/cases": "desk", "/dashboard/cases/settings": "desk",
+    "/dashboard/whatsapp": "marketing", "/dashboard/campaigns": "marketing",
+    "/dashboard/sequences": "marketing", "/dashboard/projects": "projects",
+    "/dashboard/people": "people", "/dashboard/reports": "analytics", "/dashboard/ai": "analytics",
+  };
+  const customPerms = ["owner", "admin"].includes(org.role) ? null : org.customPermissions;
   const visibleSections = NAV_SECTIONS.map((section) => ({
     ...section,
     items: section.items
@@ -181,6 +195,8 @@ export default async function DashboardLayout({
       .filter((item) => {
       if (item.href === "/dashboard/billing" && !["owner", "admin"].includes(org.role)) return false;
       if (item.href === "/dashboard/team" && org.role === "viewer") return false;
+      const app = APP_BY_HREF[item.href];
+      if (customPerms && app && customPerms[app] === "none") return false;
         return true;
       }),
   })).filter((section) => section.items.length > 0);

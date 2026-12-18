@@ -15,7 +15,7 @@ import { addInstalment, updateInvoiceCollection } from "../batch4-actions";
 import { addJournalEntry, addFixedAsset, addLoan } from "../batch5-actions";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
-  draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate",
+  draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate", partially_paid: "amber",
 };
 
 export default async function BooksPage({
@@ -40,8 +40,8 @@ export default async function BooksPage({
 
   const inv = invoices ?? [];
   const exp = expenses ?? [];
-  const paidTotal = inv.filter((i) => i.status === "paid").reduce((s, i) => s + i.total_paise, 0);
-  const outstanding = inv.filter((i) => i.status === "sent" || i.status === "overdue")
+  const paidTotal = inv.reduce((s, i) => s + (i.amount_paid_paise ?? 0), 0);
+  const outstanding = inv.filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
     .reduce((s, i) => s + (i.total_paise - i.amount_paid_paise), 0);
   const expenseTotal = exp.reduce((s, e) => s + e.amount_paise, 0);
   const today = new Date().toISOString().slice(0, 10);
@@ -117,7 +117,7 @@ export default async function BooksPage({
               <ul className="mt-3 divide-y divide-slate-100 text-sm">
                 {buckets.map(([label, min, max]) => {
                   const amount = inv
-                    .filter((i) => ["sent", "overdue"].includes(i.status))
+                    .filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
                     .filter((i) => {
                       const ref = i.due_date ?? i.created_at;
                       const days = Math.floor((Date.now() - new Date(ref).getTime()) / 86400000);
@@ -487,7 +487,7 @@ export default async function BooksPage({
           record promise-to-pay below. Disputed invoices pause reminders.
         </p>
         <ul className="mt-3 divide-y divide-slate-100 text-sm">
-          {inv.filter((i) => ["sent", "overdue"].includes(i.status))
+          {inv.filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
             .sort((a, b) => a.issue_date.localeCompare(b.issue_date))
             .slice(0, 8)
             .map((i) => (

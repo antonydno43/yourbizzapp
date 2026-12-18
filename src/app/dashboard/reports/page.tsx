@@ -2,12 +2,13 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { ReportsDepth } from "@/components/depth3/reports-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { inrShort, fmtDate } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { addOkr, addContract } from "../batch5-actions";
 
-export default async function ReportsPage() {
+export default async function ReportsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -52,6 +53,7 @@ export default async function ReportsPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-8">
       <PageHeader title="Reports" sub="Your business, measured. All figures computed live from your records." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <ReportsDepth orgId={org.orgId} />
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">

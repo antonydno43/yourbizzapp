@@ -123,6 +123,7 @@ export async function deleteLead(id: string) {
   const { error } = await supabase.from("leads").delete().eq("id", id).eq("org_id", org.orgId);
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/leads");
+  redirect("/dashboard/leads?done=" + encodeURIComponent("Lead deleted."));
 }
 
 /** Convert a lead into contact + account (+ optional deal). */
@@ -212,6 +213,7 @@ export async function deleteContact(id: string) {
   const supabase = await createClient();
   await supabase.from("contacts").delete().eq("id", id).eq("org_id", org.orgId);
   revalidatePath("/dashboard/contacts");
+  redirect("/dashboard/contacts?done=" + encodeURIComponent("Contact deleted."));
 }
 
 /* ============================== ACCOUNTS =============================== */
@@ -240,6 +242,7 @@ export async function deleteAccount(id: string) {
   const supabase = await createClient();
   await supabase.from("accounts").delete().eq("id", id).eq("org_id", org.orgId);
   revalidatePath("/dashboard/accounts");
+  redirect("/dashboard/accounts?done=" + encodeURIComponent("Account deleted."));
 }
 
 /* ================================ DEALS ================================ */
@@ -398,6 +401,7 @@ export async function deleteDeal(id: string) {
   const supabase = await createClient();
   await supabase.from("deals").delete().eq("id", id).eq("org_id", org.orgId);
   revalidatePath("/dashboard/deals");
+  redirect("/dashboard/deals?done=" + encodeURIComponent("Deal deleted."));
 }
 
 /* ========================== TASKS & ACTIVITIES ========================= */

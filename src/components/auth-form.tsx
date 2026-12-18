@@ -24,13 +24,13 @@ import {
  * Supabase Auth additionally rate-limits and can enforce CAPTCHA
  * (Authentication → Bot and Abuse Protection in the dashboard).
  */
-export function AuthForm({ mode, next }: { mode: "login" | "signup"; next?: string }) {
+export function AuthForm({ mode, next, initialError }: { mode: "login" | "signup"; next?: string; initialError?: string }) {
   const safeNext = next ? safeRedirectPath(next) : undefined;
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
   const [magic, setMagic] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError ? "That sign-in link did not work or has expired. Please sign in again." : null);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);

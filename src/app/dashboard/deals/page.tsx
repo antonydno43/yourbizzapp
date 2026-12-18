@@ -2,7 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Btn, Card, EmptyState } from "@/components/ui";
+import { Btn, Card, EmptyState, DoneErrorBanner } from "@/components/ui";
 import { DealsBoard } from "./board";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { inrShort } from "@/lib/utils";
@@ -11,7 +11,7 @@ import { FORECAST_CATEGORIES, forecastMeta, pipelineColor, type PipelineRow, typ
 export default async function DealsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ pipeline?: string }>;
+  searchParams: Promise<{ pipeline?: string; done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -69,6 +69,7 @@ export default async function DealsPage({
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-5">
+      <DoneErrorBanner done={query.done} error={query.error} />
       <div className={`relative overflow-hidden rounded-3xl bg-gradient-to-br ${pipelineColor(activePipeline?.color).hero} p-6 text-white shadow-lg shadow-indigo-600/20 sm:p-8`}>
         <div aria-hidden className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-white/10 blur-2xl" />
         <div aria-hidden className="pointer-events-none absolute -bottom-24 right-40 h-56 w-56 rounded-full bg-cyan-300/20 blur-2xl" />

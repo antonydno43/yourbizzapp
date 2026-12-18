@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { PosDepth } from "@/components/depth3/pos-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { createPosSale } from "../batch5-actions";
 import { inr } from "@/lib/utils";
@@ -32,10 +32,8 @@ export default async function PosPage({
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="POS billing"
         sub="Fast counter billing for retail — cash, UPI, card or khata (credit). Day-end tally below." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <PosDepth orgId={org.orgId} selectedOrderId={params.order} />
-      {params.done && (
-        <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>
-      )}
       <div className="grid gap-4 sm:grid-cols-3">
         <Card className="p-5">
           <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Today&apos;s sales</p>

@@ -36,7 +36,11 @@ export default async function CasesPage({
     supabase.from("case_views").select("id, name, filter").eq("org_id", org.orgId).order("name")
       .then((r) => r, () => ({ data: null })),
   ]);
-  const all = cases ?? [];
+  const allCases = cases ?? [];
+  const archivedCount = allCases.filter((c) => c.archived_at).length;
+  const all = query.view === "archived"
+    ? allCases.filter((c) => c.archived_at)
+    : allCases.filter((c) => !c.archived_at);
   const open = all.filter((c) => !["resolved", "closed"].includes(c.status));
   const breaching = open.filter((c) =>
     c.sla_due_at && new Date(c.sla_due_at).getTime() < Date.now());
@@ -59,6 +63,7 @@ export default async function CasesPage({
     { key: "urgent", label: `Urgent (${open.filter((c) => c.priority === "urgent").length})` },
     { key: "breaching", label: `SLA breaching (${breaching.length})` },
     { key: "waiting", label: `Waiting (${all.filter((c) => c.status === "waiting").length})` },
+    { key: "archived", label: `Archived (${archivedCount})` },
   ];
   const activeView = query.view ?? "all";
   const customView = (views ?? []).find((v) => v.id === activeView);
@@ -100,10 +105,16 @@ export default async function CasesPage({
               Departments, SLA clocks, macros and a full conversation thread on every ticket.
             </p>
           </div>
-          <Link href="/dashboard/cases/settings"
-            className="rounded-xl bg-white/15 px-4 py-2.5 text-sm font-semibold text-white ring-1 ring-white/30 backdrop-blur transition hover:bg-white/25">
-            ⚙ Desk settings
-          </Link>
+          <div className="flex flex-wrap gap-2">
+            <Link href={`/kb/${org.orgSlug}`} target="_blank"
+              className="rounded-xl bg-white/15 px-4 py-2.5 text-sm font-semibold text-white ring-1 ring-white/30 backdrop-blur transition hover:bg-white/25">
+              🌐 Public help center: /kb/{org.orgSlug}
+            </Link>
+            <Link href="/dashboard/cases/settings"
+              className="rounded-xl bg-white/15 px-4 py-2.5 text-sm font-semibold text-white ring-1 ring-white/30 backdrop-blur transition hover:bg-white/25">
+              ⚙ Desk settings
+            </Link>
+          </div>
         </div>
         <div className="relative mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
           {[

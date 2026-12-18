@@ -25,7 +25,10 @@ export default async function QuoteDetailPage({
     .single();
   if (!quote) notFound();
   const items = (quote.quote_items as unknown as { id: string; description: string; qty: number; unit_price_paise: number; products: { name: string } | null }[]);
-  const total = items.reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
+  const gross = items.reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
+  const discountPercent = Math.min(90, Math.max(0,
+    Number((quote as { discount_percent?: number }).discount_percent ?? 0) || 0));
+  const total = Math.round(gross * (1 - discountPercent / 100));
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
@@ -78,6 +81,16 @@ export default async function QuoteDetailPage({
           </tbody>
         </table>
         </div>
+        {discountPercent > 0 && (
+          <div className="flex items-center justify-between px-5 py-2 text-sm text-slate-600">
+            <span>Subtotal</span><span>{inr(gross)}</span>
+          </div>
+        )}
+        {discountPercent > 0 && (
+          <div className="flex items-center justify-between px-5 py-2 text-sm font-medium text-emerald-700">
+            <span>Discount ({discountPercent}%)</span><span>−{inr(gross - total)}</span>
+          </div>
+        )}
         <div className="flex items-center justify-between bg-slate-50 px-5 py-4">
           <span className="text-sm font-medium text-slate-600">Total</span>
           <span className="text-xl font-extrabold text-slate-900">{inr(total)}</span>

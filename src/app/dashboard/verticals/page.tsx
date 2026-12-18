@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { VerticalsDepth } from "@/components/depth3/verticals-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { addVerticalRecord } from "../batch5-actions";
 import { inr } from "@/lib/utils";
@@ -20,7 +20,7 @@ const VERTICALS: Record<string, string[]> = {
 export default async function VerticalsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -35,10 +35,8 @@ export default async function VerticalsPage({
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Industry verticals"
         sub="Education, real estate, manufacturing, logistics, retail and services records — one flexible register per industry." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <VerticalsDepth orgId={org.orgId} />
-      {params.done && (
-        <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>
-      )}
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Add record</h2>
         <form action={addVerticalRecord} className="mt-4 grid gap-3 sm:grid-cols-2">

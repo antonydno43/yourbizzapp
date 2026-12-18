@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { AutomationDepth } from "@/components/depth3/automation-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createWorkflow, toggleWorkflow, deleteWorkflow } from "../actions";
 import { WorkflowForm } from "./form";
@@ -30,7 +30,7 @@ const PRESETS = [
 export default async function AutomationPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -51,8 +51,8 @@ export default async function AutomationPage({
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Automation" sub="Trigger → action workflows. Every run is logged, successes and failures." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <AutomationDepth orgId={org.orgId} />
-      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
       <div className="grid gap-4 sm:grid-cols-3">
         {PRESETS.map((preset) => (
           <Card key={preset.key} className="p-5">

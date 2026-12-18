@@ -39,21 +39,25 @@ export async function requestDiscountApproval(formData: FormData) {
   const org = await ctx();
   const discount = Number(formData.get("discount_percent"));
   const quoteId = cleanText(formData.get("quote_id"), 60);
-  if (!Number.isFinite(discount) || discount <= 0) throw new Error("Enter a discount %.");
+  if (!Number.isFinite(discount) || discount <= 0 || discount > 90) throw new Error("Enter a discount % between 1 and 90.");
   const supabase = await createClient();
-  await supabase.from("quotes").update({ discount_percent: discount })
-    .eq("id", quoteId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
   if (discount > 10) {
-    await supabase.from("approvals").insert({
+    // Not applied to the quote until a manager approves — decideApproval
+    // applies it on approval and clears it on rejection.
+    const { error } = await supabase.from("approvals").insert({
       org_id: org.orgId, requested_by: org.userId, kind: "discount",
       title: `Discount ${discount}% on quote`,
-      detail: `Quote ${quoteId.slice(0, 8)}… exceeds 10% — manager approval required.`,
+      detail: `quote_id=${quoteId};discount_percent=${discount}; exceeds 10% — manager approval required.`,
       status: "pending",
-    }).then(() => undefined, () => undefined);
+    });
+    if (error) throw new Error(error.message);
     redirect("/dashboard/quotes?done=" + encodeURIComponent(
-      "Discount over 10% sent for manager approval (Approvals page)."));
+      `Discount ${discount}% sent for manager approval — it applies only after approval (Approvals page).`));
   }
+  const { error } = await supabase.from("quotes").update({ discount_percent: discount })
+    .eq("id", quoteId).eq("org_id", org.orgId);
+  if (error) throw new Error(error.message);
+  revalidatePath("/dashboard/quotes");
   redirect("/dashboard/quotes?done=" + encodeURIComponent(`Discount ${discount}% applied.`));
 }
 
@@ -424,7 +428,7 @@ export async function reconcileBankCsv(formData: FormData) {
   const supabase = await createClient();
   const { data: invoices } = await supabase.from("invoices")
     .select("id, number, total_paise, amount_paid_paise, status")
-    .eq("org_id", org.orgId).in("status", ["sent", "overdue"]).limit(200);
+    .eq("org_id", org.orgId).in("status", ["sent", "overdue", "partially_paid"]).limit(200);
   let matched = 0;
   for (const inv of invoices ?? []) {
     const due = inv.total_paise - (inv.amount_paid_paise ?? 0);

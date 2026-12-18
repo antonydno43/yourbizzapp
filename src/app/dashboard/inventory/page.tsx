@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { InventoryDepth } from "@/components/depth2/inventory-depth";
 import { getOrgContext, canManage } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls, DoneErrorBanner } from "@/components/ui";
 import { inr } from "@/lib/utils";
 import { adjustStock, createInventoryItem } from "../suite-actions";
 import { createPurchaseOrder, receivePurchaseOrder } from "../phase-actions";
@@ -12,7 +12,7 @@ import { adjustStockWithReason, createSupplier, emailSupplierPO, invoiceSalesOrd
 import { updateProductMeta, createBundle } from "../batch3-actions";
 import { addSerialUnit, addStockTransfer } from "../batch4-actions";
 
-export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string }> }) {
+export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string; error?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -53,8 +53,8 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Inventory" sub="Products and stock levels, shared with Quotes and Books." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <InventoryDepth orgId={org.orgId} />
-      {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>}
       <form method="get" className="flex max-w-md gap-2">
         <input name="q" defaultValue={params.q ?? ""} placeholder="Search name, SKU or barcode…"
           aria-label="Search inventory" className={inputCls} />

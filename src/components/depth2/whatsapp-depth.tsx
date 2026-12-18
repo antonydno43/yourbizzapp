@@ -30,7 +30,7 @@ export async function WhatsAppDepth({
       .order("title").then((r) => r, () => ({ data: null })),
     supabase.from("whatsapp_auto_replies").select("*").eq("org_id", orgId)
       .order("keyword").then((r) => r, () => ({ data: null })),
-    supabase.from("org_members").select("user_id, profiles(full_name, email)")
+    supabase.from("organization_members").select("profile_id, profiles(full_name, email)")
       .eq("org_id", orgId).limit(50).then((r) => r, () => ({ data: null })),
   ]);
   const byPhone = new Map<string, NonNullable<typeof messages>>();
@@ -161,7 +161,7 @@ export async function WhatsAppDepth({
                         const profile = m.profiles as unknown as
                           { full_name: string | null; email: string } | null;
                         return (
-                          <option key={m.user_id} value={m.user_id}>
+                          <option key={m.profile_id} value={m.profile_id}>
                             {profile?.full_name || profile?.email || "Member"}
                           </option>
                         );

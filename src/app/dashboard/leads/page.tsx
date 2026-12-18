@@ -23,18 +23,25 @@ export default async function LeadsPage({
   const supabase = await createClient();
 
   const paging = pageParams(params.page);
-  let query = supabase
-    .from("leads")
-    .select("id, first_name, last_name, company, email, phone, source, status, rating, score, created_at", { count: "exact" })
-    .eq("org_id", org.orgId)
-    .order("created_at", { ascending: false })
-    .range(paging.from, paging.to);
-  if (params.status && STATUSES.includes(params.status)) query = query.eq("status", params.status);
-  if (params.q) {
-    const q = params.q.trim();
-    query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,company.ilike.%${q}%,email.ilike.%${q}%`);
+  const buildQuery = () => {
+    let q = supabase
+      .from("leads")
+      .select("id, first_name, last_name, company, email, phone, source, status, rating, score, created_at", { count: "exact" })
+      .eq("org_id", org.orgId)
+      .order("created_at", { ascending: false })
+      .range(paging.from, paging.to);
+    if (params.status && STATUSES.includes(params.status)) q = q.eq("status", params.status);
+    if (params.q) {
+      const term = params.q.trim();
+      q = q.or(`first_name.ilike.%${term}%,last_name.ilike.%${term}%,company.ilike.%${term}%,email.ilike.%${term}%`);
+    }
+    return q;
+  };
+  let { data: leads, count: leadTotal, error: leadsError } = await buildQuery().is("archived_at", null);
+  if (leadsError) {
+    // archived_at arrives with a later migration; degrade gracefully.
+    ({ data: leads, count: leadTotal } = await buildQuery());
   }
-  const { data: leads, count: leadTotal } = await query;
   const { data: views } = await supabase
     .from("saved_views")
     .select("id, name, query")
@@ -108,10 +115,11 @@ export default async function LeadsPage({
           />
         </Card>
       ) : (
-        <form action={bulkLeadAction}>
+        <>
+        <form id="bulk-leads" action={bulkLeadAction} className="mb-3" />
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Bulk</span>
-          <select name="bulk_action" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" defaultValue="contacted">
+          <select name="bulk_action" form="bulk-leads" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" defaultValue="contacted">
             <option value="contacted">Mark contacted</option>
             <option value="qualified">Mark qualified</option>
             <option value="unqualified">Mark unqualified</option>
@@ -120,9 +128,9 @@ export default async function LeadsPage({
             <option value="set_source">Set source…</option>
             <option value="delete">Delete selected</option>
           </select>
-          <input name="bulk_value" placeholder="Territory / source value"
+          <input name="bulk_value" form="bulk-leads" placeholder="Territory / source value"
             className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" />
-          <SubmitButton pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
+          <SubmitButton form="bulk-leads" pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
             Apply to selected
           </SubmitButton>
         </div>
@@ -144,7 +152,7 @@ export default async function LeadsPage({
                 {(leads ?? []).map((l) => (
                   <tr key={l.id} className="border-b border-slate-100 transition last:border-0 hover:bg-indigo-50/40">
                     <td className="px-4 py-3">
-                      <input type="checkbox" name="lead_ids" value={l.id} aria-label={`Select ${l.first_name} ${l.last_name}`} className="h-4 w-4 rounded" />
+                      <input type="checkbox" name="lead_ids" form="bulk-leads" value={l.id} aria-label={`Select ${l.first_name} ${l.last_name}`} className="h-4 w-4 rounded" />
                     </td>
                     <td className="px-4 py-3">
                       <Link href={`/dashboard/leads/${l.id}`} className="font-medium text-slate-900 hover:text-indigo-700">
@@ -188,7 +196,7 @@ export default async function LeadsPage({
             </table>
           </div>
         </Card>
-        </form>
+        </>
       )}
       <div className="flex justify-end">
         <form action={mergeDuplicateLeads}>

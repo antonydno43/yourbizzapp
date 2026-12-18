@@ -2,16 +2,17 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { PeopleDepth } from "@/components/depth3/people-depth";
 import { getOrgContext, canManage } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState, Field, Avatar, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, Field, Avatar, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
-import { createEmployee, createLeaveRequest, decideLeaveRequest } from "../suite-actions";
+import { createEmployee, updateEmployee, createLeaveRequest, decideLeaveRequest } from "../suite-actions";
 import { markAttendance } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { RecordFiles } from "@/components/record-files";
 import { addAsset, addAnnouncement, addHoliday, submitExpenseClaim, decideExpenseClaim } from "../batch3-actions";
 import { toggleChecklistState } from "../checklist-actions";
 
-export default async function PeoplePage() {
+export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -62,6 +63,7 @@ export default async function PeoplePage() {
         sub="Employees, departments and leave — HR-lite for small teams."
         action={<Badge tone="indigo">{staff.length} employees</Badge>}
       />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <PeopleDepth orgId={org.orgId} />
 
       <div className="grid gap-6 lg:grid-cols-2">
@@ -75,6 +77,14 @@ export default async function PeoplePage() {
               <Field label="Department"><input name="department" placeholder="Sales" className={inputCls} /></Field>
               <Field label="Job title"><input name="job_title" placeholder="Sales Executive" className={inputCls} /></Field>
               <Field label="Joined on"><input name="joined_on" type="date" className={inputCls} /></Field>
+              <Field label="Monthly salary (₹)"><input name="salary_rupees" type="number" min={0} step="0.01" placeholder="40000" className={inputCls} /></Field>
+              <Field label="Basic pay (₹, optional)"><input name="basic_rupees" type="number" min={0} step="0.01" placeholder="50% of salary" className={inputCls} /></Field>
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input type="checkbox" name="pf_enabled" defaultChecked className="h-4 w-4 rounded" /> PF enabled
+              </label>
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input type="checkbox" name="esi_enabled" className="h-4 w-4 rounded" /> ESI enabled
+              </label>
               <div className="sm:col-span-2">
                 <button className="w-full rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 sm:w-auto">
                   Add employee
@@ -158,21 +168,54 @@ export default async function PeoplePage() {
           <EmptyState icon="team" title="No employees yet" sub="Add your team to track departments, joining dates and leave in one place." />
         ) : (
           <div className="divide-y divide-slate-100">
-            {staff.map((e) => (
-              <div key={e.id} className="flex flex-wrap items-center gap-3 px-5 py-4">
-                <Avatar name={e.full_name} />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-semibold text-slate-900">{e.full_name}</p>
-                  <p className="truncate text-xs text-slate-500">
-                    {[e.job_title, e.department, e.email].filter(Boolean).join(" · ") || "—"}
-                  </p>
+            {staff.map((e) => {
+              const salary = (e as { salary_paise?: number }).salary_paise ?? 0;
+              const basic = (e as { basic_paise?: number }).basic_paise ?? 0;
+              return (
+              <div key={e.id} className="px-5 py-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <Avatar name={e.full_name} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-slate-900">{e.full_name}</p>
+                    <p className="truncate text-xs text-slate-500">
+                      {[e.job_title, e.department, e.email].filter(Boolean).join(" · ") || "—"}
+                      {salary > 0 ? ` · ₹${(salary / 100).toLocaleString("en-IN")}/month` : " · salary not set"}
+                    </p>
+                  </div>
+                  {e.joined_on && <span className="hidden text-xs text-slate-400 sm:block">Joined {fmtDate(e.joined_on)}</span>}
+                  <Badge tone={e.status === "active" ? "green" : e.status === "on_leave" ? "amber" : "slate"}>
+                    {e.status.replace("_", " ")}
+                  </Badge>
                 </div>
-                {e.joined_on && <span className="hidden text-xs text-slate-400 sm:block">Joined {fmtDate(e.joined_on)}</span>}
-                <Badge tone={e.status === "active" ? "green" : e.status === "on_leave" ? "amber" : "slate"}>
-                  {e.status.replace("_", " ")}
-                </Badge>
+                {manager && (
+                  <details className="mt-2">
+                    <summary className="cursor-pointer text-xs font-semibold text-indigo-700">Edit employee &amp; salary</summary>
+                    <form action={updateEmployee} className="mt-3 grid gap-3 sm:grid-cols-3">
+                      <input type="hidden" name="employee_id" value={e.id} />
+                      <Field label="Full name"><input name="full_name" required defaultValue={e.full_name} className={inputCls} /></Field>
+                      <Field label="Email"><input name="email" type="email" defaultValue={e.email ?? ""} className={inputCls} /></Field>
+                      <Field label="Phone"><input name="phone" defaultValue={e.phone ?? ""} className={inputCls} /></Field>
+                      <Field label="Department"><input name="department" defaultValue={e.department ?? ""} className={inputCls} /></Field>
+                      <Field label="Job title"><input name="job_title" defaultValue={e.job_title ?? ""} className={inputCls} /></Field>
+                      <Field label="Monthly salary (₹)"><input name="salary_rupees" type="number" min={0} step="0.01" defaultValue={salary ? salary / 100 : ""} placeholder="40000" className={inputCls} /></Field>
+                      <Field label="Basic pay (₹, optional)"><input name="basic_rupees" type="number" min={0} step="0.01" defaultValue={basic ? basic / 100 : ""} placeholder="50% of salary" className={inputCls} /></Field>
+                      <label className="flex items-center gap-2 text-sm text-slate-700">
+                        <input type="checkbox" name="pf_enabled" defaultChecked={(e as { pf_enabled?: boolean }).pf_enabled ?? true} className="h-4 w-4 rounded" /> PF enabled
+                      </label>
+                      <label className="flex items-center gap-2 text-sm text-slate-700">
+                        <input type="checkbox" name="esi_enabled" defaultChecked={!!(e as { esi_enabled?: boolean }).esi_enabled} className="h-4 w-4 rounded" /> ESI enabled
+                      </label>
+                      <div className="sm:col-span-3">
+                        <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+                          Save employee
+                        </SubmitButton>
+                      </div>
+                    </form>
+                  </details>
+                )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>

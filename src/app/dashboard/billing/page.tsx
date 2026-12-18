@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PLANS, planById, trialDaysLeft } from "@/lib/plans";
-import { PageHeader, Card, Badge } from "@/components/ui";
+import { PageHeader, Card, Badge, DoneErrorBanner } from "@/components/ui";
 import { Icon } from "@/components/icons";
 import { fmtDate, inr } from "@/lib/utils";
 import { CheckoutButton, SubscribeButton } from "./checkout";
@@ -16,7 +16,7 @@ import { Field, inputCls } from "@/components/ui";
 export default async function BillingPage({
   searchParams,
 }: {
-  searchParams: Promise<{ upgraded?: string; done?: string }>;
+  searchParams: Promise<{ upgraded?: string; done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -52,6 +52,7 @@ export default async function BillingPage({
           sub?.current_period_end ? ` · Renews ${fmtDate(sub.current_period_end)}` : ""
         }`}
       />
+      <DoneErrorBanner done={params.done} error={params.error} />
       {params.upgraded && (
         <Card className="border-emerald-200 bg-emerald-50 p-5">
           <p className="font-semibold text-emerald-800">Welcome to your new plan!</p>
@@ -188,11 +189,6 @@ export default async function BillingPage({
         </Card>
       )}
 
-      {params.done && (
-        <Card className="border-emerald-200 bg-emerald-50 p-5">
-          <p className="text-sm font-medium text-emerald-800">{params.done}</p>
-        </Card>
-      )}
 
       {sub?.razorpay_subscription_id && sub.status === "active" && !sub.cancel_at_period_end && (
         <Card className="p-5">

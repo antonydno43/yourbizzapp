@@ -15,6 +15,9 @@ export interface OrgContext {
   trialEndsAt: string | null;
   role: OrgRole;
   userId: string;
+  /** Assigned custom role (per-app none/view/edit), if any. */
+  customRoleName: string | null;
+  customPermissions: Record<string, string> | null;
 }
 
 export interface UserOrg {
@@ -28,6 +31,8 @@ const ACTIVE_ORG_COOKIE = "yourbizz_org_id";
 
 interface MembershipRow {
   role: OrgRole;
+  custom_role_id?: string | null;
+  custom_roles?: { name: string; permissions: Record<string, string> } | null;
   organizations: { id: string; name: string; slug: string; plan: string; trial_ends_at: string | null };
 }
 
@@ -37,11 +42,19 @@ const listMemberships = cache(async function listMemberships(): Promise<{ userId
     data: { user },
   } = await supabase.auth.getUser();
   if (!user) return null;
-  const { data } = await supabase
+  let { data } = await supabase
     .from("organization_members")
-    .select("role, organizations!inner(id, name, slug, plan, trial_ends_at)")
+    .select("role, custom_role_id, custom_roles(name, permissions), organizations!inner(id, name, slug, plan, trial_ends_at)")
     .eq("profile_id", user.id)
     .order("created_at", { ascending: false });
+  if (!data) {
+    // custom_role_id arrives with the phases6-10 migration; degrade.
+    ({ data } = await supabase
+      .from("organization_members")
+      .select("role, organizations!inner(id, name, slug, plan, trial_ends_at)")
+      .eq("profile_id", user.id)
+      .order("created_at", { ascending: false }) as { data: typeof data });
+  }
   const rows = ((data ?? []) as unknown as MembershipRow[]).filter((m) => !!m.organizations);
   return { userId: user.id, rows };
 });
@@ -77,6 +90,8 @@ export const getOrgContext = cache(async function getOrgContext(): Promise<OrgCo
     trialEndsAt: org.trial_ends_at ?? null,
     role: picked.role,
     userId: memberships.userId,
+    customRoleName: picked.custom_roles?.name ?? null,
+    customPermissions: picked.custom_roles?.permissions ?? null,
   };
 });
 

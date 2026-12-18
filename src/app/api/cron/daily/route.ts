@@ -183,7 +183,7 @@ export async function GET(request: Request) {
     const { data: invoices } = await svc
       .from("invoices")
       .select("*")
-      .in("status", ["sent", "overdue"])
+      .in("status", ["sent", "overdue", "partially_paid"])
       .not("customer_email", "is", null)
       .not("due_date", "is", null)
       .lte("due_date", in3Days)

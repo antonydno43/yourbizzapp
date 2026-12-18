@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { ProjectsDepth } from "@/components/depth2/projects-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { inr, fmtDate } from "@/lib/utils";
 import { createProject, createProjectTask, updateProjectStatus } from "../suite-actions";
 import { addMilestone, toggleMilestone, logTime } from "../phase-actions";
@@ -16,7 +16,8 @@ const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"
   planned: "slate", active: "indigo", on_hold: "amber", completed: "green", cancelled: "red",
 };
 
-export default async function ProjectsPage() {
+export default async function ProjectsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -44,6 +45,7 @@ export default async function ProjectsPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Projects" sub="Deliver client work on time — projects with their own tasks and budgets." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <ProjectsDepth orgId={org.orgId} />
 
       <Card className="p-5">

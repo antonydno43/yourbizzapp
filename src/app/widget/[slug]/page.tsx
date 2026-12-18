@@ -1,6 +1,8 @@
 import { createServiceClient } from "@/lib/supabase/server";
 import { HoneypotFields } from "@/components/honeypot";
 import { inputCls } from "@/components/ui";
+import { DynamicFormFields } from "@/components/dynamic-form-fields";
+import type { FormField } from "@/lib/form-fields";
 import { submitWebForm } from "@/app/f/actions";
 
 export const dynamic = "force-dynamic";
@@ -21,14 +23,18 @@ export default async function WidgetPage({
   const { slug } = await params;
   const query = await searchParams;
 
-  let form: { name: string; headline: string | null; is_active: boolean } | null = null;
+  let form: { name: string; headline: string | null; is_active: boolean; fields?: unknown; display_mode?: string; submit_label?: string | null } | null = null;
   try {
     const svc = await createServiceClient();
-    const { data } = await svc
+    let { data } = await svc
       .from("web_forms")
-      .select("name, headline, is_active")
+      .select("name, headline, is_active, fields, display_mode, submit_label")
       .eq("slug", slug)
       .maybeSingle();
+    if (!data) {
+      ({ data } = await svc.from("web_forms")
+        .select("name, headline, is_active").eq("slug", slug).maybeSingle() as { data: typeof data });
+    }
     form = data;
   } catch {
     form = null;
@@ -59,13 +65,23 @@ export default async function WidgetPage({
                   Please add your name and a valid email or phone number.
                 </p>
               )}
-              <input name="name" required maxLength={120} placeholder="Your name *" autoComplete="name" className={inputCls} />
-              <input name="phone" type="tel" maxLength={20} placeholder="Phone / WhatsApp" autoComplete="tel" className={inputCls} />
-              <input name="email" type="email" maxLength={254} placeholder="Email" autoComplete="email" className={inputCls} />
-              <textarea name="message" rows={3} maxLength={1000} placeholder="How can we help?" className={inputCls} />
-              <button type="submit" className="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
-                Send message
-              </button>
+              {Array.isArray(form.fields) && form.fields.length > 0 ? (
+                <DynamicFormFields
+                  fields={form.fields as FormField[]}
+                  mode={form.display_mode ?? "classic"}
+                  submitLabel={form.submit_label ?? "Send message"}
+                />
+              ) : (
+                <>
+                  <input name="name" required maxLength={120} placeholder="Your name *" autoComplete="name" className={inputCls} />
+                  <input name="phone" type="tel" maxLength={20} placeholder="Phone / WhatsApp" autoComplete="tel" className={inputCls} />
+                  <input name="email" type="email" maxLength={254} placeholder="Email" autoComplete="email" className={inputCls} />
+                  <textarea name="message" rows={3} maxLength={1000} placeholder="How can we help?" className={inputCls} />
+                  <button type="submit" className="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                    Send message
+                  </button>
+                </>
+              )}
             </form>
           )}
           <p className="mt-3 text-center text-[11px] text-slate-400">Powered by YourBizz</p>
