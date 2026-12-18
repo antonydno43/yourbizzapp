@@ -2,15 +2,20 @@
 
 ## Go-live checklist
 
-1. Supabase project created; single migration applied (safe to re-run).
+1. Supabase project created; core migration applied, then every later
+   migration in filename order (all idempotent, safe to re-run).
 2. Supabase Auth: Site URL + `/auth/callback` redirect URLs set;
    Resend SMTP configured; password policy 10+; CAPTCHA enabled.
 3. Resend domain verified (SPF/DKIM); API key created.
 4. Vercel: repo imported, env vars added (see README table), deployed.
 5. `GET /api/health` shows `supabase`, `supabaseSecretKey`, `resend`,
    `appUrl` true (and `razorpay` once billing is configured).
-6. Razorpay: keys added, webhook `payment.captured` pointing at
-   `/api/webhooks/razorpay`, KYC completed with /privacy /terms /refund.
+6. Razorpay: keys added, webhook pointing at `/api/webhooks/razorpay`
+   subscribed to `payment.captured`, `subscription.activated`,
+   `subscription.charged`, `subscription.cancelled`,
+   `subscription.halted` and `payment_link.paid` (subscriptions will
+   not activate without the `subscription.*` events); KYC completed
+   with /privacy /terms /refund.
 7. Smoke test: sign up → confirm email → create workspace → invite a
    teammate → create a form and submit it logged-out → upgrade with a
    Razorpay test payment → plan flips and appears in payment history.
