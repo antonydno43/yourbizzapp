@@ -132,13 +132,15 @@ export function UrbisPanel({ compact = false, initial = "" }: { compact?: boolea
               {preview.plan && <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-700">
                 {preview.plan.map((s) => <li key={s}>{s}</li>)}</ul>}
               {preview.error && <p className="mt-2 text-sm text-red-700">{preview.error}</p>}
+              {preview.warning && <p className="mt-2 rounded-xl bg-amber-100 px-3 py-2 text-sm font-medium text-amber-900">⚠ {preview.warning}</p>}
               {preview.matches && preview.matches.length > 0 && (
                 <div className="mt-3 space-y-1">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Which record?</p>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{preview.matches.length > 1 ? `Which ${p?.entity ?? "record"} exactly?` : "Matching record"}</p>
                   {preview.matches.map((m) => (
                     <label key={m.id} className="flex cursor-pointer items-center gap-2 rounded-xl bg-white px-3 py-2 text-sm ring-1 ring-slate-200">
                       <input type="radio" name="urbis-target" checked={targetId === m.id} onChange={() => setTargetId(m.id)} />
-                      {m.label}
+                      <span className="min-w-0"><span className="font-medium">{m.label}</span>
+                        {m.detail && <span className="block truncate text-xs text-slate-500">{m.detail}</span>}</span>
                     </label>
                   ))}
                 </div>

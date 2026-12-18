@@ -30,9 +30,10 @@ const ENTITY_WORDS: [UrbisEntity, RegExp][] = [
   ["module", /\b(modules?|apps?|trackers?)\b/i],
   ["workflow", /\b(workflows?|automations?|rules?)\b/i],
 ];
-const CREATE = /\b(add|create|new|make|insert|register|ser|seru|jodo|banao|create pannu|add pannu)\b/i;
+const CREATE = /\b(add|create|new|make|insert|register|raise|book|schedule|bill|ser|seru|jodo|banao|naya|create pannu|add pannu|remind me)\b/i;
 const DELETE = /\b(delete|remove|erase|hatao|delete pannu|remove pannu)\b/i;
-const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|paid|maathu|badlo)\b/i;
+const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|resolve|paid|maathu|badlo)\b/i;
+const NEGATION = /\b(don't|do not|never|dont|no need to|stop)\b[^.]*\b(delete|remove|erase|create|add|update|change)\b/i;
 const SEARCH = /\b(find|search|show|list|who|where|get|display|kaattu|dikhao)\b/i;
 const REPORT = /\b(how many|how much|total|report|summary|overdue|pending|revenue|sales|collection|outstanding)\b/i;
 const STAGES = ["Qualification","Discovery","Needs Analysis","Proposal","Negotiation","Closed Won","Closed Lost"];
@@ -63,10 +64,10 @@ export function extractEmail(text: string): string | null {
 }
 export function extractDate(text: string, now = new Date()): string | null {
   const t = text.toLowerCase(); const d = new Date(now); d.setHours(10,0,0,0);
-  const iso = (x: Date) => x.toISOString().slice(0,10);
-  if (/\btoday\b|innikku|aaj/.test(t)) return iso(d);
-  if (/\btomorrow\b|naalaikku|kal\b/.test(t)) { d.setDate(d.getDate()+1); return iso(d); }
+  const iso = (x: Date) => `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,"0")}-${String(x.getDate()).padStart(2,"0")}`;
   if (/day after tomorrow/.test(t)) { d.setDate(d.getDate()+2); return iso(d); }
+  if (/\btoday\b|innikku|aaj/.test(t)) return iso(d);
+  if (/\btomorrow\b|naalaikku|\bkal\b/.test(t)) { d.setDate(d.getDate()+1); return iso(d); }
   const inDays = t.match(/in (\d+) days?/); if (inDays) { d.setDate(d.getDate()+ +inDays[1]); return iso(d); }
   const days = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"];
   for (let i=0;i<7;i++) if (new RegExp(`\\b(next )?${days[i]}\\b`).test(t)) {
@@ -74,7 +75,7 @@ export function extractDate(text: string, now = new Date()): string | null {
     d.setDate(d.getDate()+add); return iso(d);
   }
   const months: Record<string,number> = {jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
-  const dm = t.match(/\b(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*/);
+  const dm = t.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*/);
   if (dm) { const x=new Date(d.getFullYear(),months[dm[2]],+dm[1]); if (x<d) x.setFullYear(x.getFullYear()+1); return iso(x); }
   const md = t.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})\b/);
   if (md) { const x=new Date(d.getFullYear(),months[md[1]],+md[2]); if (x<d) x.setFullYear(x.getFullYear()+1); return iso(x); }
@@ -82,7 +83,7 @@ export function extractDate(text: string, now = new Date()): string | null {
 }
 function cleanName(raw: string): string {
   return raw.replace(/\b(phone|mobile|email|from|in|at|for|with|amount|value|price|stage|priority|tomorrow|today|next|due|on|by|gst|plus|and)\b.*$/i,"")
-    .replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,c=>c.toUpperCase());
+    .replace(/\b(lead|contact|deal|ticket|task|invoice|bill|appointment|page|form|module|workflow|automation|pannu|banao|hatao)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,c=>c.toUpperCase());
 }
 export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const prompt = promptRaw.trim().slice(0, 500);
@@ -103,20 +104,62 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const source = prompt.match(/\b(referral|website|social|advertisement|event|cold call)\b/i);
   if (source) fields.source = source[1].toLowerCase().replace(" ","_");
 
-  let entity: UrbisEntity | null = null;
-  for (const [e, re] of ENTITY_WORDS) if (re.test(prompt)) { entity = e; break; }
-  // "when lead created send..." is a workflow, not a lead
+  // Entity = earliest entity word in the sentence (so "form for appointment"
+  // is a form, "bill customer Meena" is an invoice), with strong overrides.
+  let entity: UrbisEntity | null = null; let bestPos = Infinity;
+  for (const [e, re] of ENTITY_WORDS) {
+    const m = prompt.match(re);
+    if (m && m.index !== undefined && m.index < bestPos) { bestPos = m.index; entity = e; }
+  }
+  if (/\b(workflow|automation)\b/i.test(prompt)) entity = "workflow";
   if (/^\s*(when|whenever|if)\b/i.test(prompt) && /\b(send|create task|notify|whatsapp|email)\b/i.test(prompt)) entity = "workflow";
-  if (/\bpage for\b|\bwebsite for\b/i.test(prompt)) entity = "page";
+  if (/\b(page|website|landing page|site)\b/i.test(prompt) && CREATE.test(prompt)) entity = "page";
+  if (/\bremind me\b/i.test(prompt)) entity = "task";
+  // "customer" context: a person (phone / single name) is a contact;
+  // a company-ish name stays an account.
+  if (entity === "account" && /\bcustomers?\b/i.test(prompt) &&
+      (phone || !/\b(corp|ltd|limited|traders|hospital|industries|enterprises|solutions|labs|retail|stores?)\b/i.test(prompt))) {
+    if (phone) entity = "contact";
+  }
+  if (NEGATION.test(prompt)) {
+    return { kind: "clarify", entity, prompt, fields, targetQuery: null, confidence: 0.9,
+      summary: "Understood — I will not do that. Nothing was changed.",
+      clarify: { question: "Understood — I will not do that. Nothing was changed. What would you like instead?",
+        options: ["Show overdue invoices", "How many hot leads?"] } };
+  }
+  // Two different record types in one create = ask to split (never half-do).
+  const entityHits = ENTITY_WORDS.filter(([, re]) => re.test(prompt)).map(([e]) => e);
+  if (CREATE.test(prompt) && !DELETE.test(prompt) && entityHits.length > 1 &&
+      /\band\b/i.test(prompt) && !["page","form","module","workflow"].includes(entity ?? "")) {
+    return { kind: "clarify", entity: null, prompt, fields, targetQuery: null, confidence: 0.6,
+      summary: "One record at a time, please.",
+      clarify: { question: `I found ${entityHits.slice(0,2).join(" and ")} in one command. I do one record at a time so nothing is half-created — which first?`,
+        options: entityHits.slice(0,2).map((e) => `Create ${e}`) } };
+  }
 
   let kind: UrbisKind = "unknown";
   if (DELETE.test(prompt)) kind = "delete";
   else if (entity && ["page","form","module","workflow"].includes(entity) && (CREATE.test(prompt) || entity==="workflow")) kind = "generate";
+  else if (/\b(how many|how much|total)\b/i.test(prompt)) kind = "report";
+  else if (/^\s*open\s+(a\s+)?(ticket|case|complaint)\b/i.test(prompt)) kind = "create";
   else if (REPORT.test(prompt) && !CREATE.test(prompt)) kind = "report";
   else if (CREATE.test(prompt)) kind = "create";
   else if (UPDATE.test(prompt)) kind = "update";
   else if (SEARCH.test(prompt)) kind = "search";
   if (kind === "create" && /\bremind me\b/i.test(prompt)) { entity = "task"; }
+  if (!entity && (kind === "delete" || kind === "update")) {
+    const who = prompt.replace(DELETE, "").replace(UPDATE, "").replace(/\b(the|a|an|please)\b/gi, "").trim();
+    return { kind: "clarify", entity: null, prompt, fields, targetQuery: who || null, confidence: 0.5,
+      summary: `Which type of record is "${who}"?`,
+      clarify: { question: `Which type of record is "${who}"? I never guess before ${kind === "delete" ? "deleting" : "changing"} — pick one:`,
+        options: ["lead","contact","deal","task","ticket"].map((e) => `${kind === "delete" ? "Delete" : "Update"} ${e} ${who}`) } };
+  }
+  if (entity === "note") {
+    return { kind: "clarify", entity, prompt, fields, targetQuery: null, confidence: 0.6,
+      summary: "Notes attach to a record.",
+      clarify: { question: "Notes attach to a lead/deal/contact — open that record and add the note there, or ask me to create a task instead.",
+        options: ["Create task follow up tomorrow"] } };
+  }
   if (!entity && kind === "create") {
     return { kind:"clarify", entity:null, prompt, fields, targetQuery:null, confidence:0.4,
       summary:"What should I create?",
@@ -129,15 +172,16 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   }
   // Name / title extraction
   const namePatterns = [
-    new RegExp(`\\b(?:lead|contact|deal|account|company|client|customer|employee|product|ticket|task|invoice|appointment|booking|page|form|module|app)\\s+(?:named?\\s+|called\\s+|for\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
+    new RegExp(`\\b(?:lead|enquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|staff(?: member)?|product|item|ticket|case|complaint|task|invoice|bill|appointment|booking|meeting|page|form|module|app)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
     /\bfor\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
-    /\b(?:add|create|new)\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
+    /\bfrom\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
+    /\b(?:add|create|new|make|raise|book|schedule)\s+(?:a\s+|an\s+)?["']?([A-Z][A-Za-z .&'-]{1,60})/,
   ];
   let name = "";
   for (const re of namePatterns) { const m = prompt.match(re); if (m) { name = cleanName(m[1]); if (name) break; } }
   if (name && !/^(a|an|the|my|new)$/i.test(name)) fields.name = name;
   const targetQuery = (kind==="update"||kind==="delete"||kind==="search") ? (fields.name as string ?? prompt.replace(DELETE,"").replace(UPDATE,"").replace(SEARCH,"").trim()) : null;
-  if ((kind==="create"||kind==="generate") && !fields.name && entity!=="task" && entity!=="note" && entity!=="workflow") {
+  if ((kind==="create"||kind==="generate") && !fields.name && entity!=="task" && entity!=="workflow") {
     return { kind:"clarify", entity, prompt, fields, targetQuery:null, confidence:0.5,
       summary:`What name should the ${entity} have?`,
       clarify:{ question:`What name should the ${entity} have? Reply like: create ${entity} <name>`, options:[] } };

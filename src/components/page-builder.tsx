@@ -34,6 +34,19 @@ export function PageBuilder({ page, publicUrl }: {
   const [blocks, setBlocks] = useState<PageBlock[]>(page.blocks ?? []);
   const [msg, setMsg] = useState("");
   const [saving, setSaving] = useState(false);
+  const [preview, setPreview] = useState<"off" | "desktop" | "mobile">("off");
+  const themeObj = PAGE_THEMES[(theme in PAGE_THEMES ? theme : "cream") as keyof typeof PAGE_THEMES];
+  const badImages = blocks.flatMap((b) => b.type === "gallery"
+    ? ((b.images as string[]) ?? []).filter((u) => !/^https:\/\/[^\s]+\.(png|jpe?g|webp|gif|svg)(\?[^\s]*)?$/i.test(u)) : []);
+  const checklist = [
+    { ok: title.trim().length >= 3, label: "Page title set" },
+    { ok: /^[a-z0-9][a-z0-9-]{1,79}$/.test(slug), label: "Clean URL slug" },
+    { ok: blocks.length >= 3, label: "At least 3 blocks" },
+    { ok: blocks.some((b) => b.type === "form" || b.type === "whatsapp" || b.type === "contact"), label: "Enquiry / contact block" },
+    { ok: seoDesc.trim().length >= 40, label: "SEO description (40+ chars)" },
+    { ok: badImages.length === 0, label: "Gallery image URLs valid" },
+  ];
+  const ready = checklist.every((c) => c.ok);
 
   const patch = (i: number, p: Record<string, unknown>) =>
     setBlocks(blocks.map((b, j) => (j === i ? { ...b, ...p } : b)));
@@ -63,6 +76,51 @@ export function PageBuilder({ page, publicUrl }: {
           <input className={input} value={seoTitle} onChange={(e) => setSeoTitle(e.target.value)} /></label>
         <label className="text-xs font-semibold text-slate-600 sm:col-span-2">SEO description
           <input className={input} value={seoDesc} onChange={(e) => setSeoDesc(e.target.value)} /></label>
+        <div className="rounded-2xl bg-white p-4 ring-1 ring-slate-200 sm:col-span-2">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Google preview</p>
+          <p className="mt-1 truncate text-lg text-blue-800">{seoTitle || title || "Page title"}</p>
+          <p className="truncate text-sm text-emerald-800">yourbizzapp.vercel.app{publicUrl}</p>
+          <p className="mt-1 line-clamp-2 text-sm text-slate-600">{seoDesc || "Add an SEO description so customers find this page on Google."}</p>
+        </div>
+        <div className="rounded-2xl bg-[#faf6ec] p-4 ring-1 ring-[#e7dfd0] sm:col-span-2">
+          <p className="text-sm font-semibold text-slate-900">Publish checklist {ready ? "— ready ✓" : ""}</p>
+          <ul className="mt-2 grid gap-1 text-sm sm:grid-cols-2">
+            {checklist.map((c) => <li key={c.label} className={c.ok ? "text-emerald-800" : "text-slate-500"}>{c.ok ? "✓" : "○"} {c.label}</li>)}
+          </ul>
+          {badImages.length > 0 && <p className="mt-2 text-xs text-red-700">Invalid image URL(s): {badImages.join(", ")} — use direct https://… .jpg/.png/.webp links.</p>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+          {(["off", "desktop", "mobile"] as const).map((m) => (
+            <button key={m} onClick={() => setPreview(m)}
+              className={`rounded-full px-3 py-1.5 text-xs font-semibold ${preview === m ? "bg-emerald-900 text-yellow-200" : "border border-slate-300 bg-white"}`}>
+              {m === "off" ? "Hide preview" : m === "desktop" ? "🖥 Desktop preview" : "📱 Mobile preview"}</button>
+          ))}
+        </div>
+        {preview !== "off" && (
+          <div className="sm:col-span-2">
+            <div className={`mx-auto overflow-hidden rounded-3xl ring-1 ring-slate-300 ${preview === "mobile" ? "max-w-[390px]" : "max-w-full"}`}
+              style={{ background: themeObj.bg, color: themeObj.text }}>
+              <div className="space-y-6 px-5 py-8">
+                {blocks.map((b) => (
+                  <section key={b.id} className={b.align === "center" ? "text-center" : b.align === "right" ? "text-right" : ""}>
+                    {"heading" in b && <h3 className="text-xl font-bold">{String(b.heading ?? "")}</h3>}
+                    {"sub" in b && b.sub ? <p className="mt-1 text-sm" style={{ color: themeObj.muted }}>{String(b.sub)}</p> : null}
+                    {"text" in b && b.text ? <p className="mt-1 text-sm" style={{ color: themeObj.muted }}>{String(b.text)}</p> : null}
+                    {Array.isArray(b.items) && (
+                      <div className={`mt-3 grid gap-2 ${preview === "mobile" ? "" : "sm:grid-cols-2"}`}>
+                        {(b.items as Record<string, unknown>[]).slice(0, 6).map((it, j) => (
+                          <div key={j} className="rounded-xl p-3 text-sm" style={{ background: themeObj.surface }}>
+                            {String(it.name ?? it.q ?? "")}
+                            {Number(it.price) > 0 && <span className="float-right font-bold">₹{Number(it.price).toLocaleString("en-IN")}</span>}
+                          </div>))}
+                      </div>)}
+                  </section>
+                ))}
+                {!blocks.length && <p className="text-center text-sm">No blocks yet.</p>}
+              </div>
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
           <button onClick={() => void save()} disabled={saving}
             className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200 disabled:opacity-50">
@@ -86,7 +144,19 @@ export function PageBuilder({ page, publicUrl }: {
           <div key={b.id} className="rounded-2xl border border-[#e7dfd0] bg-[#fffdf7] p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <span className="rounded-full bg-yellow-200 px-3 py-1 text-xs font-bold text-emerald-950">{LABELS[b.type] ?? b.type}</span>
-              <div className="flex gap-1 text-sm">
+              <div className="flex flex-wrap items-center gap-1 text-sm">
+                <select aria-label="Block alignment" value={String(b.align ?? "left")}
+                  onChange={(e) => patch(i, { align: e.target.value })}
+                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs">
+                  <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+                </select>
+                <select aria-label="Block background" value={String(b.bg ?? "none")}
+                  onChange={(e) => patch(i, { bg: e.target.value })}
+                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs">
+                  <option value="none">No background</option><option value="surface">Card</option><option value="accent">Accent</option>
+                </select>
+                <button aria-label="Duplicate block" onClick={() => setBlocks([...blocks.slice(0, i + 1), { ...b, id: blockId() }, ...blocks.slice(i + 1)])}
+                  className="rounded-lg border px-2 py-1" title="Duplicate block">⧉</button>
                 <button aria-label="Move up" onClick={() => move(i, -1)} className="rounded-lg border px-2 py-1">↑</button>
                 <button aria-label="Move down" onClick={() => move(i, 1)} className="rounded-lg border px-2 py-1">↓</button>
                 <button aria-label="Remove block" onClick={() => setBlocks(blocks.filter((_, j) => j !== i))}

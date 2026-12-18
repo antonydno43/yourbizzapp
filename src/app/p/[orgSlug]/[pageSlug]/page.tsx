@@ -12,8 +12,14 @@ async function loadPage(orgSlug: string, pageSlug: string) {
   try { supabase = await createServiceClient(); } catch { supabase = await createClient(); }
   const { data: org } = await supabase.from("organizations").select("id, name, slug").eq("slug", orgSlug).maybeSingle();
   if (!org) return null;
-  const { data: page } = await supabase.from("pages").select("*")
-    .eq("org_id", org.id).eq("slug", pageSlug).eq("is_published", true).maybeSingle();
+  let { data: page } = await supabase.from("pages").select("*")
+    .eq("org_id", org.id).eq("slug", pageSlug).eq("is_published", true).is("deleted_at", null).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!page) {
+    // Pre Pages-pro migration fallback (no deleted_at column).
+    ({ data: page } = await supabase.from("pages").select("*")
+      .eq("org_id", org.id).eq("slug", pageSlug).eq("is_published", true).maybeSingle());
+  }
   if (!page) return null;
   const [{ data: testimonials }, { data: products }] = await Promise.all([
     supabase.from("testimonials").select("customer_name, quote").eq("org_id", org.id).eq("approved", true).limit(6)
@@ -69,6 +75,11 @@ export default async function PublicPage({ params, searchParams }: {
   const { org, page, testimonials, products } = data;
   const theme = PAGE_THEMES[(page.theme as PageTheme) in PAGE_THEMES ? (page.theme as PageTheme) : "cream"];
   const blocks = (page.blocks ?? []) as PageBlock[];
+  // Best-effort view count (Pages-pro migration); never blocks rendering.
+  try {
+    const svc = await createServiceClient();
+    await svc.rpc("increment_page_view", { p_org_id: org.id, p_slug: pageSlug });
+  } catch { /* pre-migration */ }
   const back = `/p/${orgSlug}/${pageSlug}`;
   const inr = (n: number) => `₹${Number(n).toLocaleString("en-IN")}`;
   return (
@@ -79,6 +90,9 @@ export default async function PublicPage({ params, searchParams }: {
         <div className="space-y-14">
           {blocks.map((b) => {
             const items = (b.items as Record<string, unknown>[]) ?? [];
+            const wrapCls = `${b.align === "center" ? "text-center [&_h2]:text-center" : b.align === "right" ? "text-right" : ""} ${b.bg && b.bg !== "none" ? "rounded-3xl p-6 sm:p-8" : ""}`;
+            const wrapStyle = b.bg === "surface" ? { background: theme.surface } : b.bg === "accent" ? { background: theme.accent } : undefined;
+            const inner = (() => {
             switch (b.type) {
               case "hero": return (
                 <section key={b.id} className="text-center">
@@ -182,6 +196,8 @@ export default async function PublicPage({ params, searchParams }: {
                   {String(b.text ?? `© ${org.name}`)} · Powered by YourBizz</footer>);
               default: return null;
             }
+            })();
+            return inner ? <div key={b.id} className={wrapCls} style={wrapStyle}>{inner}</div> : null;
           })}
         </div>
       </div>

@@ -13,7 +13,8 @@ import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 
 export interface UrbisPreview {
   parsed: ParsedAction;
-  matches?: { id: string; label: string; href: string }[];
+  matches?: { id: string; label: string; detail?: string; href: string }[];
+  warning?: string;
   answer?: string;
   answerLinks?: { label: string; href: string }[];
   plan?: string[];
@@ -33,6 +34,61 @@ const TABLES: Record<string, { table: string; nameCol: string; href: string }> =
   employee: { table: "employees", nameCol: "full_name", href: "/dashboard/people" },
   appointment: { table: "appointments", nameCol: "customer_name", href: "/dashboard/calendar" },
 };
+/** Distinguishing detail shown in the duplicate picker, per entity. */
+const DETAIL_COLS: Record<string, string[]> = {
+  lead: ["last_name", "phone", "company", "status", "created_at"],
+  contact: ["last_name", "phone", "email", "created_at"],
+  account: ["phone", "billing_city", "created_at"],
+  deal: ["stage", "amount_paise", "expected_close_date", "created_at"],
+  task: ["status", "priority", "due_at", "created_at"],
+  invoice: ["number", "total_paise", "status", "due_date"],
+  ticket: ["status", "priority", "created_at"],
+  product: ["price_paise", "created_at"],
+  employee: ["phone", "department", "status", "created_at"],
+  appointment: ["phone", "starts_at", "created_at"],
+};
+function detailText(entity: string, r: Record<string, unknown>): string {
+  const bits: string[] = [];
+  const money = (v: unknown) => v != null ? `₹${Math.round(Number(v) / 100).toLocaleString("en-IN")}` : null;
+  const day = (v: unknown) => v ? String(v).slice(0, 10) : null;
+  if (r.last_name && r.last_name !== "-") bits.push(String(r.last_name));
+  if (r.phone) bits.push(String(r.phone));
+  if (r.email) bits.push(String(r.email));
+  if (r.company) bits.push(String(r.company));
+  if (r.billing_city) bits.push(String(r.billing_city));
+  if (r.department) bits.push(String(r.department));
+  if (r.stage) bits.push(`stage ${r.stage}`);
+  if (r.amount_paise != null) bits.push(money(r.amount_paise)!);
+  if (r.total_paise != null) bits.push(money(r.total_paise)!);
+  if (r.price_paise != null) bits.push(money(r.price_paise)!);
+  if (r.number) bits.push(String(r.number));
+  if (r.status) bits.push(String(r.status).replace(/_/g, " "));
+  if (r.priority) bits.push(`${r.priority} priority`);
+  const when = day(r.expected_close_date ?? r.due_date ?? r.due_at ?? r.starts_at);
+  if (when) bits.push(when);
+  if (r.created_at) bits.push(`added ${day(r.created_at)}`);
+  return bits.filter(Boolean).join(" · ");
+}
+/** Levenshtein distance for typo tolerance (Sneha vs Snehha). */
+function editDistance(a: string, b: string): number {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    dp[i][j] = Math.min(dp[i-1][j] + 1, dp[i][j-1] + 1, dp[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+  return dp[a.length][b.length];
+}
+/** Rank: exact > starts-with > contains > fuzzy(<=2). Lower is better. */
+function matchScore(name: string, q: string): number {
+  const n = name.toLowerCase(), s = q.toLowerCase().trim();
+  if (!s) return 9;
+  if (n === s) return 0;
+  if (n.startsWith(s)) return 1;
+  if (n.includes(s)) return 2;
+  const first = n.split(/\s+/)[0], qFirst = s.split(/\s+/)[0];
+  if (first.startsWith(qFirst) || qFirst.startsWith(first)) return 3;
+  const d = editDistance(first, qFirst);
+  return d <= 2 ? 4 + d : 9;
+}
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 const splitName = (n: string) => { const p = n.trim().split(/\s+/); return { first: p[0] ?? n, last: p.slice(1).join(" ") || "-" }; };
 
@@ -82,16 +138,47 @@ export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
     return { parsed, plan };
   }
   if ((parsed.kind === "update" || parsed.kind === "delete") && parsed.entity && TABLES[parsed.entity]) {
-    const meta = TABLES[parsed.entity];
-    const q = (parsed.targetQuery ?? "").replace(/[,()]/g, " ").trim();
-    const { data } = await supabase.from(meta.table).select(`id, ${meta.nameCol}`)
-      .eq("org_id", org.orgId).ilike(meta.nameCol, `%${q.split(/\s+/)[0] ?? q}%`).limit(6);
-    const matches = ((data ?? []) as unknown as Record<string, unknown>[]).map((r) => ({
-      id: String(r.id), label: String(r[meta.nameCol] ?? "Record"),
-      href: parsed.entity === "deal" ? `/dashboard/deals/${r.id}` : meta.href,
+    const entity = parsed.entity;
+    const meta = TABLES[entity];
+    const q = (parsed.targetQuery ?? String(parsed.fields.name ?? "")).replace(/[,()]/g, " ").trim();
+    const cols = ["id", meta.nameCol, ...(DETAIL_COLS[entity] ?? [])].join(", ");
+    // Broad fetch then rank locally: catches duplicates, similar names
+    // (Sneha vs Sneha R) and typos. Never auto-pick when >1 plausible.
+    const { data } = await supabase.from(meta.table).select(cols)
+      .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(300);
+    const rows = ((data ?? []) as unknown as Record<string, unknown>[])
+      .map((r) => {
+        const full = [r[meta.nameCol], r.last_name && r.last_name !== "-" ? r.last_name : ""]
+          .filter(Boolean).join(" ");
+        return { r, full, score: Math.min(matchScore(full, q), matchScore(String(r[meta.nameCol] ?? ""), q)) };
+      })
+      .filter((x) => x.score < 9)
+      .sort((a, b) => a.score - b.score)
+      .slice(0, 8);
+    const matches = rows.map(({ r, full }) => ({
+      id: String(r.id), label: full || "Record", detail: detailText(entity, r),
+      href: entity === "deal" ? `/dashboard/deals/${r.id}` : meta.href,
     }));
-    if (!matches.length) return { parsed, matches, error: `I could not find a ${parsed.entity} matching "${q}". Check the name and try again.` };
-    return { parsed, matches };
+    if (!matches.length) return { parsed, matches, error: `I could not find a ${entity} matching "${q}". Check the name and try again.` };
+    const warning = matches.length > 1
+      ? `${matches.length} ${entity}s look like "${q}" — pick the exact one below. I will not ${parsed.kind} anything until you choose.`
+      : undefined;
+    return { parsed, matches, warning };
+  }
+  // Duplicate-create guard: warn (still confirmable) if same phone/name exists.
+  if (parsed.kind === "create" && parsed.entity && ["lead", "contact"].includes(parsed.entity)) {
+    const meta = TABLES[parsed.entity];
+    const phone = parsed.fields.phone ? String(parsed.fields.phone) : null;
+    const name = String(parsed.fields.name ?? "").split(/\s+/)[0];
+    let query = supabase.from(meta.table).select(`id, ${meta.nameCol}, last_name, phone, created_at`)
+      .eq("org_id", org.orgId).limit(5);
+    query = phone ? query.eq("phone", phone) : query.ilike(meta.nameCol, name);
+    const { data } = await query;
+    const dupes = (data ?? []) as unknown as Record<string, unknown>[];
+    if (dupes.length) {
+      const who = dupes.map((r) => `${r[meta.nameCol]}${r.last_name && r.last_name !== "-" ? " " + r.last_name : ""}${r.phone ? " · " + r.phone : ""}`).join("; ");
+      return { parsed, warning: `Possible duplicate: ${dupes.length} existing ${parsed.entity}(s) match (${who}). Confirm only if this is a different person.` };
+    }
   }
   return { parsed };
 }

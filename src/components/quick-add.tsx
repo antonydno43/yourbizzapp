@@ -16,7 +16,7 @@ const ITEMS = [
 export function QuickAdd() {
   const [open, setOpen] = useState(false);
   return (
-    <div className="fixed bottom-20 right-4 z-40 sm:bottom-6 sm:right-6">
+    <div className="fixed bottom-[5.75rem] right-5 z-40 flex flex-col items-end">
       {open && (
         <div className="mb-2 w-56 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
           {ITEMS.map((item) => (
@@ -35,7 +35,7 @@ export function QuickAdd() {
         onClick={() => setOpen((v) => !v)}
         aria-label="Quick add"
         aria-expanded={open}
-        className="ml-auto flex h-12 w-12 items-center justify-center rounded-full bg-indigo-600 text-2xl font-light text-white shadow-lg shadow-indigo-600/30 transition hover:bg-indigo-700"
+        className="flex h-12 w-12 items-center justify-center rounded-full bg-yellow-300 text-2xl font-light text-emerald-950 shadow-lg ring-1 ring-emerald-900/20 transition hover:bg-yellow-200"
       >
         {open ? "×" : "+"}
       </button>

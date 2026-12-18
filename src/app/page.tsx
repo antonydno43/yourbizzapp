@@ -96,7 +96,7 @@ export default async function LandingPage() {
           <div>
             <p className="anim-rise inline-flex items-center gap-2 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              12 apps · one login · 14-day Growth trial
+              Now with Urbis AI + Pages · one login · 14-day Growth trial
             </p>
             <h1 className="anim-rise-1 mt-5 text-4xl font-extrabold leading-[1.08] tracking-tight text-slate-900 sm:text-5xl lg:text-6xl">
               Run your whole business{" "}

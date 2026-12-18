@@ -187,7 +187,7 @@ export default async function DashboardLayout({
     "/dashboard/cases": "desk", "/dashboard/cases/settings": "desk",
     "/dashboard/whatsapp": "marketing", "/dashboard/campaigns": "marketing",
     "/dashboard/sequences": "marketing", "/dashboard/projects": "projects",
-    "/dashboard/people": "people", "/dashboard/reports": "analytics", "/dashboard/ai": "analytics",
+    "/dashboard/people": "people", "/dashboard/reports": "analytics", "/dashboard/ai": "analytics", "/dashboard/pages": "marketing",
   };
   const customPerms = ["owner", "admin"].includes(org.role) ? null : org.customPermissions;
   const visibleSections = NAV_SECTIONS.map((section) => ({

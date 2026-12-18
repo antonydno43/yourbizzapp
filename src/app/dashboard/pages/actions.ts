@@ -49,6 +49,34 @@ export async function duplicatePage(formData: FormData) {
 }
 export async function deletePage(formData: FormData) {
   const { org, supabase } = await ctx();
-  const { error } = await supabase.from("pages").delete().eq("id", String(formData.get("id"))).eq("org_id", org.orgId);
-  redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : "done=Page deleted"}`);
+  const id = String(formData.get("id"));
+  // Soft delete (undo-able) when the Pages-pro migration is applied;
+  // hard delete as pre-migration fallback.
+  const soft = await supabase.from("pages")
+    .update({ deleted_at: new Date().toISOString(), is_published: false })
+    .eq("id", id).eq("org_id", org.orgId);
+  if (soft.error) {
+    const { error } = await supabase.from("pages").delete().eq("id", id).eq("org_id", org.orgId);
+    redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : "done=Page deleted"}`);
+  }
+  redirect("/dashboard/pages?done=Page deleted — restore it from Recently deleted below if needed");
+}
+export async function restorePage(formData: FormData) {
+  const { org, supabase } = await ctx();
+  const { error } = await supabase.from("pages").update({ deleted_at: null })
+    .eq("id", String(formData.get("id"))).eq("org_id", org.orgId);
+  redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : "done=Page restored (as draft)"}`);
+}
+export async function createFromTemplate(formData: FormData) {
+  const { org, supabase } = await ctx();
+  const industry = String(formData.get("industry") ?? "generic");
+  const title = String(formData.get("title") ?? "").trim().slice(0, 120) || org.orgName;
+  const draft = generatePageDraft(`${industry} page for ${title}`, title);
+  const { data, error } = await supabase.from("pages").insert({
+    org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
+    blocks: draft.blocks, seo_title: title,
+    seo_description: `${title} — services, pricing and enquiries.`,
+  }).select("id").single();
+  if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message)}`);
+  redirect(`/dashboard/pages/${data.id}`);
 }

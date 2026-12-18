@@ -30,6 +30,7 @@ export default async function SetupPage() {
     ["20261216210000_depth_batch2.sql", "vendor_bills", "Depth batch 2: Books/Inventory/Campaigns/WhatsApp/Projects"],
     ["20261216230000_depth_batch3.sql", "payroll_runs", "Depth batch 3: payroll, POS tables, workflow delays"],
     ["20261218150000_checklist_state.sql", "checklist_state", "People onboarding/exit checklist state"],
+    ["20261218180000_urbis_ai_pages.sql", "pages", "Urbis AI history/patterns + Pages app"],
   ];
   const [growth, phases, phases610, phases1115, ...probeResults] = await Promise.all([
     tableExists("sequences"),
