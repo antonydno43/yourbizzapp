@@ -3,7 +3,7 @@ import { createClient } from "@/lib/supabase/server";
 import { BooksDepth } from "@/components/depth2/books-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/components/ui";
-import { inr, fmtDate } from "@/lib/utils";
+import { inr, fmtDate, istToday } from "@/lib/utils";
 import { createInvoice, createExpense, markInvoicePaid } from "../suite-actions";
 import { createInvoicePaymentLink, emailInvoice } from "../growth-actions";
 import { emailInvoiceWithPaymentLink } from "../batch-actions";
@@ -44,7 +44,7 @@ export default async function BooksPage({
   const outstanding = inv.filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
     .reduce((s, i) => s + (i.total_paise - i.amount_paid_paise), 0);
   const expenseTotal = exp.reduce((s, e) => s + e.amount_paise, 0);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = istToday();
   const [{ data: cashBook }, { data: cheques }, { data: budgets }, { data: recurringExp }] =
     await Promise.all([
       supabase.from("cash_book").select("*").eq("org_id", org.orgId)
@@ -58,6 +58,25 @@ export default async function BooksPage({
         .then((r) => r, () => ({ data: null })),
       supabase.from("recurring_expenses").select("*").eq("org_id", org.orgId)
         .eq("active", true).limit(20)
+        .then((r) => r, () => ({ data: null })),
+    ]);
+  const [{ data: instalments }, { data: journal }, { data: fixedAssets }, { data: loans }] =
+    await Promise.all([
+      supabase.from("instalments")
+        .select("id, amount_paise, due_date, paid, invoices(number, customer_name)")
+        .eq("org_id", org.orgId).order("due_date").limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("journal_entries")
+        .select("id, account, debit_paise, credit_paise, note, entry_date")
+        .eq("org_id", org.orgId).order("entry_date", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("fixed_assets")
+        .select("id, name, cost_paise, depreciation_percent, purchased_on")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("loans")
+        .select("id, lender, principal_paise, emi_paise, due_day")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
         .then((r) => r, () => ({ data: null })),
     ]);
 
@@ -288,7 +307,7 @@ export default async function BooksPage({
             <ul className="mt-3 space-y-2 text-sm">
               {(recurring ?? []).map((r) => (
                 <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-4 py-2.5">
-                  <span><b>{r.customer_name}</b> · {inr(r.subtotal_paise)} · {r.frequency} · next {fmtDate(r.next_run)}</span>
+                  <span><b>{r.customer_name}</b> · {inr(r.subtotal_paise)} + GST {r.tax_percent ?? 18}% · {r.frequency} · next {fmtDate(r.next_run)}</span>
                   <form action={toggleRecurringInvoice.bind(null, r.id, r.active)}>
                     <button className="text-xs font-semibold text-indigo-700">{r.active ? "Pause" : "Resume"}</button>
                   </form>
@@ -301,6 +320,11 @@ export default async function BooksPage({
             <Field label="Customer email"><input name="customer_email" type="email" className={inputCls} /></Field>
             <Field label="Description"><input name="description" placeholder="Monthly retainer" className={inputCls} /></Field>
             <Field label="Amount before GST (₹)"><input name="amount_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
+            <Field label="GST %">
+              <select name="gst_percent" className={inputCls} defaultValue="18">
+                {[0, 5, 12, 18, 28].map((rate) => <option key={rate} value={rate}>{rate}%</option>)}
+              </select>
+            </Field>
             <Field label="Frequency">
               <select name="frequency" className={inputCls} defaultValue="monthly">
                 <option value="monthly">Monthly</option>
@@ -544,6 +568,30 @@ export default async function BooksPage({
             </div>
           </form>
         </div>
+        <h3 className="mt-5 font-semibold text-slate-900">Instalment plans ({(instalments ?? []).length})</h3>
+        {(instalments ?? []).length === 0 ? (
+          <p className="mt-2 text-sm text-slate-500">No instalments scheduled yet.</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-slate-100 text-sm">
+            {(instalments ?? []).map((inst) => {
+              const invRef = inst.invoices as unknown as
+                { number: string; customer_name: string } | null;
+              const overdue = !inst.paid && inst.due_date < today;
+              return (
+                <li key={inst.id} className="flex flex-wrap items-center gap-2 py-2.5">
+                  <span className="min-w-0 flex-1 text-slate-700">
+                    {invRef ? `${invRef.number} · ${invRef.customer_name}` : "Invoice"}
+                    {" "}· due {fmtDate(inst.due_date)}
+                  </span>
+                  <b className="text-slate-900">{inr(inst.amount_paise)}</b>
+                  <Badge tone={inst.paid ? "green" : overdue ? "red" : "amber"}>
+                    {inst.paid ? "paid" : overdue ? "overdue" : "due"}
+                  </Badge>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </Card>
 
       <div className="grid gap-6 lg:grid-cols-3">
@@ -557,6 +605,32 @@ export default async function BooksPage({
             <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Post journal</button>
           </form>
           <p className="mt-2 text-xs text-slate-400">Trial balance = sum of debits vs credits across journals + invoices/expenses.</p>
+          {(journal ?? []).length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No journal entries yet.</p>
+          ) : (
+            <>
+              <p className="mt-3 text-sm text-slate-600">
+                Debits <b>{inr((journal ?? []).reduce((s, j) => s + j.debit_paise, 0))}</b>
+                {" "}· Credits <b>{inr((journal ?? []).reduce((s, j) => s + j.credit_paise, 0))}</b>
+              </p>
+              <ul className="mt-2 divide-y divide-slate-100 text-sm">
+                {(journal ?? []).map((j) => (
+                  <li key={j.id} className="py-2.5">
+                    <span className="flex flex-wrap justify-between gap-2">
+                      <b className="text-slate-800">{j.account}</b>
+                      <span className="text-slate-600">
+                        {j.debit_paise > 0 ? `Dr ${inr(j.debit_paise)}` : ""}
+                        {j.credit_paise > 0 ? ` Cr ${inr(j.credit_paise)}` : ""}
+                      </span>
+                    </span>
+                    <span className="text-xs text-slate-400">
+                      {fmtDate(j.entry_date)}{j.note ? ` · ${j.note}` : ""}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Fixed assets</h2>
@@ -567,6 +641,25 @@ export default async function BooksPage({
             <Field label="Purchased on"><input name="purchased_on" type="date" className={inputCls} /></Field>
             <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Add asset</button>
           </form>
+          {(fixedAssets ?? []).length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No fixed assets recorded yet.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-slate-100 text-sm">
+              {(fixedAssets ?? []).map((a) => (
+                <li key={a.id} className="py-2.5">
+                  <span className="flex flex-wrap justify-between gap-2">
+                    <b className="text-slate-800">{a.name}</b>
+                    <span className="font-semibold text-slate-900">{inr(a.cost_paise)}</span>
+                  </span>
+                  <span className="text-xs text-slate-400">
+                    {a.depreciation_percent}%/yr depreciation
+                    {" "}(≈{inr(Math.round(a.cost_paise * Number(a.depreciation_percent) / 100))}/yr)
+                    {a.purchased_on ? ` · bought ${fmtDate(a.purchased_on)}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Loans &amp; EMIs</h2>
@@ -577,6 +670,26 @@ export default async function BooksPage({
             <Field label="Due day"><input name="due_day" type="number" min={1} max={28} defaultValue={5} className={inputCls} /></Field>
             <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Track loan</button>
           </form>
+          {(loans ?? []).length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No loans tracked yet.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-slate-100 text-sm">
+              {(loans ?? []).map((l) => (
+                <li key={l.id} className="py-2.5">
+                  <span className="flex flex-wrap justify-between gap-2">
+                    <b className="text-slate-800">{l.lender}</b>
+                    <span className="font-semibold text-slate-900">{inr(l.principal_paise)}</span>
+                  </span>
+                  <span className="text-xs text-slate-400">
+                    EMI {inr(l.emi_paise)}/month · due day {l.due_day}
+                    {l.emi_paise > 0
+                      ? ` · ≈${Math.ceil(l.principal_paise / l.emi_paise)} EMIs to clear principal`
+                      : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
         </Card>
       </div>
     </div>

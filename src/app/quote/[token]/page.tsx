@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { redirect } from "next/navigation";
 import { createServiceClient } from "@/lib/supabase/server";
-import { inr, fmtDate } from "@/lib/utils";
+import { formatMoney, fmtDate } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Quote — YourBizz" };
@@ -59,6 +59,7 @@ export default async function QuoteAcceptPage({
     total_paise: number; org_id: string;
   } | null = null;
   let orgName = "YourBizz";
+  let currency = "INR";
   try {
     const svc = await createServiceClient();
     const hash = crypto.createHash("sha256").update(token).digest("hex");
@@ -68,8 +69,9 @@ export default async function QuoteAcceptPage({
     quote = data;
     if (quote) {
       const { data: orgRow } = await svc.from("organizations")
-        .select("name, custom_brand_name").eq("id", quote.org_id).maybeSingle();
+        .select("name, custom_brand_name, currency").eq("id", quote.org_id).maybeSingle();
       orgName = orgRow?.custom_brand_name ?? orgRow?.name ?? orgName;
+      currency = orgRow?.currency ?? "INR";
     }
   } catch { /* invalid below */ }
 
@@ -100,7 +102,7 @@ export default async function QuoteAcceptPage({
             <h1 className="mt-1 text-2xl font-extrabold text-slate-900">
               Quote{quote.customer_name ? ` for ${quote.customer_name}` : ""}
             </h1>
-            <p className="mt-4 text-4xl font-extrabold text-slate-900">{inr(quote.total_paise)}</p>
+            <p className="mt-4 text-4xl font-extrabold text-slate-900">{formatMoney(quote.total_paise, currency)}</p>
             <p className="mt-1 text-sm text-slate-500">
               Including GST{quote.valid_until ? ` · valid until ${fmtDate(quote.valid_until)}` : ""}
             </p>

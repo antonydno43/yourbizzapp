@@ -3,7 +3,7 @@ import { createClient } from "@/lib/supabase/server";
 import { PeopleDepth } from "@/components/depth3/people-depth";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Avatar, inputCls, DoneErrorBanner } from "@/components/ui";
-import { fmtDate } from "@/lib/utils";
+import { fmtDate, istToday } from "@/lib/utils";
 import { createEmployee, updateEmployee, createLeaveRequest, decideLeaveRequest } from "../suite-actions";
 import { markAttendance } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
@@ -11,7 +11,7 @@ import { RecordFiles } from "@/components/record-files";
 import { addAsset, addAnnouncement, addHoliday, submitExpenseClaim, decideExpenseClaim } from "../batch3-actions";
 import { toggleChecklistState } from "../checklist-actions";
 
-export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; docs_employee?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -23,7 +23,7 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
       .eq("org_id", org.orgId)
       .order("created_at", { ascending: false }).limit(50),
   ]);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = istToday();
   const { data: attendanceToday } = await supabase
     .from("attendance").select("employee_id, status")
     .eq("org_id", org.orgId).eq("work_date", today);
@@ -294,14 +294,31 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
           </a>
         </div>
       </Card>
-      {staff[0] && (
-        <div>
-          <p className="mb-2 text-xs font-bold uppercase tracking-widest text-slate-400">
-            Employee documents — {staff[0].full_name} (offer letters, ID proofs; private bucket)
-          </p>
-          <RecordFiles orgId={org.orgId} relatedType="employee" relatedId={staff[0].id} back="/dashboard/people" />
-        </div>
-      )}
+      {staff.length > 0 && (() => {
+        const docEmployee = staff.find((e) => e.id === params.docs_employee) ?? staff[0];
+        return (
+          <div>
+            <div className="mb-2 flex flex-wrap items-center gap-3">
+              <p className="text-xs font-bold uppercase tracking-widest text-slate-400">
+                Employee documents (offer letters, ID proofs; private bucket)
+              </p>
+              <form method="get" className="flex items-center gap-2">
+                <select name="docs_employee" defaultValue={docEmployee.id}
+                  aria-label="Employee for documents"
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                  {staff.map((e) => (
+                    <option key={e.id} value={e.id}>{e.full_name}</option>
+                  ))}
+                </select>
+                <button className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white">
+                  View documents
+                </button>
+              </form>
+            </div>
+            <RecordFiles orgId={org.orgId} relatedType="employee" relatedId={docEmployee.id} back={`/dashboard/people?docs_employee=${docEmployee.id}`} />
+          </div>
+        );
+      })()}
 
       {(announcements ?? []).length > 0 && (
         <div className="space-y-2">

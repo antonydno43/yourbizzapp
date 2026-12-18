@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { createServiceClient } from "@/lib/supabase/server";
-import { inr, fmtDate } from "@/lib/utils";
+import { formatMoney, fmtDate } from "@/lib/utils";
 import { redirect } from "next/navigation";
 
 export const dynamic = "force-dynamic";
@@ -114,7 +114,7 @@ export default async function PortalPage({
     if (row && new Date(row.expires_at).getTime() > Date.now()) {
       const [{ data: orgRow }, { data: invoices }, { data: cases }] = await Promise.all([
         svc.from("organizations")
-          .select("name, brand_color, logo_url, custom_brand_name")
+          .select("name, brand_color, logo_url, custom_brand_name, currency")
           .eq("id", row.org_id).maybeSingle(),
         svc.from("invoices")
           .select("number, status, total_paise, due_date, payment_link_url")
@@ -139,6 +139,7 @@ export default async function PortalPage({
         .order("created_at", { ascending: false }).limit(10)
         .then((r) => r, () => ({ data: null }));
       const brand = orgRow?.custom_brand_name ?? orgRow?.name ?? "YourBizz";
+      const money = (paise: number) => formatMoney(paise, orgRow?.currency ?? "INR");
       content = (
         <div>
           <div className="flex items-center gap-3">
@@ -168,7 +169,7 @@ export default async function PortalPage({
                     </span>
                   </span>
                   <span className="flex items-center gap-3">
-                    <b>{inr(inv.total_paise)}</b>
+                    <b>{money(inv.total_paise)}</b>
                     {inv.payment_link_url && inv.status !== "paid" && (
                       <a href={inv.payment_link_url} className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">
                         Pay now
@@ -196,7 +197,7 @@ export default async function PortalPage({
                 {(portalQuotes ?? []).map((q) => (
                   <li key={q.id} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
                     <span>
-                      <b>{inr(q.total_paise)}</b>{" "}
+                      <b>{money(q.total_paise)}</b>{" "}
                       <span className="text-xs capitalize text-slate-500">
                         {q.status}{q.valid_until ? ` · valid until ${fmtDate(q.valid_until)}` : ""}
                       </span>
@@ -238,7 +239,7 @@ export default async function PortalPage({
                         {pay.paid_at ? `paid ${fmtDate(pay.paid_at)}` : pay.status}
                       </span>
                     </span>
-                    <b className="text-emerald-600">{inr(pay.amount_paid_paise)}</b>
+                    <b className="text-emerald-600">{money(pay.amount_paid_paise)}</b>
                   </li>
                 ))}
               </ul>

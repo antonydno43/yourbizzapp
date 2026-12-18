@@ -13,6 +13,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText, isValidEmail } from "@/lib/security";
+import { istToday } from "@/lib/utils";
 import { cookies } from "next/headers";
 
 async function ctx() {
@@ -34,13 +35,14 @@ export async function bulkLeadAction(formData: FormData) {
   const ids = formData.getAll("lead_ids").map(String).filter(Boolean).slice(0, 200);
   if (ids.length === 0) redirect("/dashboard/leads?error=" + encodeURIComponent("Select at least one lead."));
   const supabase = await createClient();
+  let bulkError: { message: string } | null = null;
   if (action === "delete") {
     if (!canDelete(org.role)) throw new Error("Your role cannot delete leads.");
-    await supabase.from("leads").delete().eq("org_id", org.orgId).in("id", ids);
+    ({ error: bulkError } = await supabase.from("leads").delete().eq("org_id", org.orgId).in("id", ids));
   } else if (["new", "contacted", "qualified", "unqualified"].includes(action)) {
-    await supabase.from("leads").update({ status: action }).eq("org_id", org.orgId).in("id", ids);
+    ({ error: bulkError } = await supabase.from("leads").update({ status: action }).eq("org_id", org.orgId).in("id", ids));
   } else if (action === "assign_me") {
-    await supabase.from("leads").update({ owner_id: org.userId }).eq("org_id", org.orgId).in("id", ids);
+    ({ error: bulkError } = await supabase.from("leads").update({ owner_id: org.userId }).eq("org_id", org.orgId).in("id", ids));
   } else if (action === "set_territory") {
     const territory = cleanText(formData.get("bulk_value"), 80);
     if (!territory) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a territory name first."));
@@ -51,10 +53,12 @@ export async function bulkLeadAction(formData: FormData) {
   } else if (action === "set_source") {
     const source = cleanText(formData.get("bulk_value"), 60);
     if (!source) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a source first."));
-    await supabase.from("leads").update({ source }).eq("org_id", org.orgId).in("id", ids);
+    ({ error: bulkError } = await supabase.from("leads").update({ source }).eq("org_id", org.orgId).in("id", ids));
   } else {
     throw new Error("Unknown bulk action.");
   }
+  if (bulkError) redirect("/dashboard/leads?error=" + encodeURIComponent(
+    `Bulk action failed: ${bulkError.message}`));
   revalidatePath("/dashboard/leads");
   redirect("/dashboard/leads?done=" + encodeURIComponent(`${ids.length} leads updated.`));
 }
@@ -97,7 +101,8 @@ export async function createRecurringInvoice(formData: FormData) {
   if (!customerName || subtotal <= 0) throw new Error("Customer and amount are required.");
   if (customerEmail && !isValidEmail(customerEmail)) throw new Error("Customer email is not valid.");
   if (!["monthly", "quarterly", "yearly"].includes(frequency)) throw new Error("Invalid frequency.");
-  const tax = Math.trunc(Number(formData.get("tax_percent")));
+  const taxRaw = formData.get("gst_percent") ?? formData.get("tax_percent");
+  const tax = taxRaw === null ? NaN : Math.trunc(Number(taxRaw));
   const supabase = await createClient();
   const { error } = await supabase.from("recurring_invoices").insert({
     org_id: org.orgId,
@@ -107,7 +112,7 @@ export async function createRecurringInvoice(formData: FormData) {
     subtotal_paise: subtotal,
     tax_percent: Number.isFinite(tax) ? Math.min(100, Math.max(0, tax)) : 18,
     frequency,
-    next_run: cleanText(formData.get("next_run"), 10) || new Date().toISOString().slice(0, 10),
+    next_run: cleanText(formData.get("next_run"), 10) || istToday(),
   });
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/books");
@@ -138,8 +143,26 @@ export async function createCreditNote(formData: FormData) {
     reason: cleanText(formData.get("reason"), 200) || null,
   });
   if (error) throw new Error(error.message);
+  // A credit note reduces what the customer owes: apply it against the
+  // invoice balance (capped at the total) and close the invoice when the
+  // credit covers the remainder.
+  if (invoiceId) {
+    const { data: invoice } = await supabase.from("invoices")
+      .select("total_paise, amount_paid_paise, status")
+      .eq("id", invoiceId).eq("org_id", org.orgId).maybeSingle();
+    if (invoice && invoice.status !== "cancelled") {
+      const paid = Math.min(invoice.total_paise,
+        (invoice.amount_paid_paise ?? 0) + amount);
+      await supabase.from("invoices").update({
+        amount_paid_paise: paid,
+        ...(paid >= invoice.total_paise
+          ? { status: "paid", paid_at: new Date().toISOString() } : {}),
+      }).eq("id", invoiceId).eq("org_id", org.orgId);
+    }
+  }
   revalidatePath("/dashboard/books");
-  redirect("/dashboard/books?done=" + encodeURIComponent("Credit note issued."));
+  redirect("/dashboard/books?done=" + encodeURIComponent(
+    invoiceId ? "Credit note issued — invoice balance reduced." : "Credit note issued."));
 }
 
 /* ---------- Phase 2: Desk canned replies ---------- */
@@ -223,7 +246,7 @@ export async function markAttendance(formData: FormData) {
   const org = await ctx();
   const employeeId = cleanText(formData.get("employee_id"), 60);
   const status = cleanText(formData.get("status"), 20) || "present";
-  const workDate = cleanText(formData.get("work_date"), 10) || new Date().toISOString().slice(0, 10);
+  const workDate = cleanText(formData.get("work_date"), 10) || istToday();
   if (!["present", "absent", "half_day", "leave"].includes(status)) throw new Error("Invalid status.");
   const supabase = await createClient();
   const { error } = await supabase.from("attendance").upsert(
@@ -338,10 +361,12 @@ export async function setLocale(formData: FormData) {
   const rawLocale = cleanText(formData.get("locale"), 10);
   const locale = ["hi", "ta", "te", "mr"].includes(rawLocale) ? rawLocale : "en";
   const supabase = await createClient();
-  await supabase.from("profiles").update({ locale }).eq("id", org.userId);
+  const { error } = await supabase.from("profiles").update({ locale }).eq("id", org.userId);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `Could not save language: ${error.message}`));
   (await cookies()).set("yourbizz_locale", locale, {
     path: "/", maxAge: 60 * 60 * 24 * 365, sameSite: "lax",
   });
   revalidatePath("/dashboard", "layout");
-  redirect("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("Language saved."));
 }

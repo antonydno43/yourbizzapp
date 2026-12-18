@@ -229,18 +229,29 @@ export async function setTaskBlocker(formData: FormData) {
 export async function updateSecuritySettings(formData: FormData) {
   const org = await ctx();
   if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can change security settings.");
-  const hours = Number(formData.get("session_timeout_hours"));
+  const hoursRaw = cleanText(formData.get("session_timeout_hours"), 10);
+  const hours = Number(hoursRaw);
   const allowlist = cleanText(formData.get("ip_allowlist"), 500);
   const supabase = await createClient();
+  // Blank = keep the saved value (form is preloaded, so clearing is
+  // done by typing "none" for the allowlist / 0 for the timeout).
+  const { data: current } = await supabase.from("organizations")
+    .select("session_timeout_hours, ip_allowlist").eq("id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
   const { error } = await supabase.from("organizations").update({
-    session_timeout_hours: Number.isFinite(hours) && hours > 0
-      ? Math.min(720, Math.max(1, Math.round(hours))) : null,
-    ip_allowlist: allowlist || null,
+    session_timeout_hours: hoursRaw === ""
+      ? (current?.session_timeout_hours ?? null)
+      : Number.isFinite(hours) && hours > 0
+        ? Math.min(720, Math.max(1, Math.round(hours))) : null,
+    ip_allowlist: allowlist === ""
+      ? (current?.ip_allowlist ?? null)
+      : allowlist.toLowerCase() === "none" ? null : allowlist,
   }).eq("id", org.orgId);
-  if (error) throw new Error(error.message);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `Could not save security settings: ${error.message}`));
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent(
-    "Security settings saved. Session timeout is enforced at next sign-in check; IP allowlist is recorded for owner review."));
+    "Security settings recorded. Note: session timeout and IP allowlist are recorded for owner review only — they are not enforced yet."));
 }
 
 /* N47: redeem trial coupon */
@@ -360,9 +371,14 @@ export async function sendWhatsAppCatalogue() {
       .not("phone", "is", null).limit(100));
   }
   const { sendWhatsApp, normalizePhone } = await import("@/lib/whatsapp");
+  const { data: dncRows } = await supabase.from("contacts")
+    .select("id").eq("org_id", org.orgId).eq("do_not_contact", true).limit(2000)
+    .then((r) => r, () => ({ data: null }));
+  const dncIds = new Set((dncRows ?? []).map((r) => r.id));
   let sent = 0;
   let queued = 0;
   for (const person of people ?? []) {
+    if (dncIds.has(person.id)) continue;
     const to = normalizePhone(person.phone ?? "");
     if (to.length < 10) continue;
     const res = await sendWhatsApp({ to, body });

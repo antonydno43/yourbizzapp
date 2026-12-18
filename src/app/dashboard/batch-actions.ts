@@ -22,41 +22,51 @@ export async function bulkContactAction(formData: FormData) {
   const org = await ctx();
   const action = cleanText(formData.get("bulk_action"), 30);
   const ids = formData.getAll("contact_ids").map(String).filter(Boolean).slice(0, 200);
-  if (ids.length === 0) redirect("/dashboard/contacts");
+  if (ids.length === 0) redirect("/dashboard/contacts?error=" + encodeURIComponent("Select at least one contact."));
   const supabase = await createClient();
+  let error: { message: string } | null = null;
   if (action === "delete") {
     if (!canDelete(org.role)) throw new Error("Your role cannot delete contacts.");
-    await supabase.from("contacts").delete().eq("org_id", org.orgId).in("id", ids);
+    ({ error } = await supabase.from("contacts").delete().eq("org_id", org.orgId).in("id", ids));
   } else if (["lead", "customer", "churned"].includes(action)) {
-    await supabase.from("contacts").update({ lifecycle_stage: action })
-      .eq("org_id", org.orgId).in("id", ids);
+    ({ error } = await supabase.from("contacts").update({ lifecycle_stage: action })
+      .eq("org_id", org.orgId).in("id", ids));
   } else if (action === "whatsapp_opt_out") {
-    await supabase.from("contacts").update({ whatsapp_opt_in: false })
-      .eq("org_id", org.orgId).in("id", ids);
+    ({ error } = await supabase.from("contacts").update({ whatsapp_opt_in: false })
+      .eq("org_id", org.orgId).in("id", ids));
+  } else {
+    redirect("/dashboard/contacts?error=" + encodeURIComponent("Unknown bulk action."));
   }
+  if (error) redirect("/dashboard/contacts?error=" + encodeURIComponent(
+    `Bulk action failed: ${error.message}`));
   revalidatePath("/dashboard/contacts");
-  redirect("/dashboard/contacts");
+  redirect("/dashboard/contacts?done=" + encodeURIComponent(`${ids.length} contacts updated.`));
 }
 
 export async function bulkTaskAction(formData: FormData) {
   const org = await ctx();
   const action = cleanText(formData.get("bulk_action"), 30);
   const ids = formData.getAll("task_ids").map(String).filter(Boolean).slice(0, 200);
-  if (ids.length === 0) redirect("/dashboard/tasks");
+  if (ids.length === 0) redirect("/dashboard/tasks?error=" + encodeURIComponent("Select at least one task."));
   const supabase = await createClient();
+  let error: { message: string } | null = null;
   if (action === "complete") {
-    await supabase.from("tasks")
+    ({ error } = await supabase.from("tasks")
       .update({ status: "done", completed_at: new Date().toISOString() })
-      .eq("org_id", org.orgId).in("id", ids);
+      .eq("org_id", org.orgId).in("id", ids));
   } else if (action === "delete") {
     if (!canDelete(org.role)) throw new Error("Your role cannot delete tasks.");
-    await supabase.from("tasks").delete().eq("org_id", org.orgId).in("id", ids);
+    ({ error } = await supabase.from("tasks").delete().eq("org_id", org.orgId).in("id", ids));
   } else if (action === "assign_me") {
-    await supabase.from("tasks").update({ owner_id: org.userId })
-      .eq("org_id", org.orgId).in("id", ids);
+    ({ error } = await supabase.from("tasks").update({ owner_id: org.userId })
+      .eq("org_id", org.orgId).in("id", ids));
+  } else {
+    redirect("/dashboard/tasks?error=" + encodeURIComponent("Unknown bulk action."));
   }
+  if (error) redirect("/dashboard/tasks?error=" + encodeURIComponent(
+    `Bulk action failed: ${error.message}`));
   revalidatePath("/dashboard/tasks");
-  redirect("/dashboard/tasks");
+  redirect("/dashboard/tasks?done=" + encodeURIComponent(`${ids.length} tasks updated.`));
 }
 
 /* B6: quote acceptance link */
@@ -120,29 +130,43 @@ export async function updateFormOptions(formData: FormData) {
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can edit forms.");
   const formId = cleanText(formData.get("form_id"), 60);
   const redirectUrl = cleanText(formData.get("redirect_url"), 500);
+  const leadMagnet = cleanText(formData.get("lead_magnet_url"), 500);
+  if ((redirectUrl && !redirectUrl.startsWith("https://")) ||
+      (leadMagnet && !leadMagnet.startsWith("https://"))) {
+    redirect("/dashboard/forms?error=" + encodeURIComponent(
+      "Redirect and lead-magnet URLs must start with https:// — nothing was saved."));
+  }
   const supabase = await createClient();
+  // Blank = keep: this generic form is not prefilled per form, so an
+  // empty field must never wipe the saved success options.
+  const { data: current } = await supabase.from("web_forms")
+    .select("success_message, redirect_url, multi_step, lead_magnet_url, landing_headline, landing_benefits")
+    .eq("id", formId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!current) redirect("/dashboard/forms?error=" + encodeURIComponent("Form not found — nothing was saved."));
   const { error } = await supabase.from("web_forms").update({
-    success_message: cleanText(formData.get("success_message"), 300) || null,
-    redirect_url: redirectUrl.startsWith("https://") ? redirectUrl : null,
-    multi_step: formData.get("multi_step") === "on",
-    lead_magnet_url: cleanText(formData.get("lead_magnet_url"), 500).startsWith("https://")
-      ? cleanText(formData.get("lead_magnet_url"), 500) : null,
-    landing_headline: cleanText(formData.get("landing_headline"), 160) || null,
-    landing_benefits: cleanText(formData.get("landing_benefits"), 500) || null,
-  }).eq("id", formId).eq("org_id", org.orgId)
-    .then((r) => r, () => ({ error: null }));
-  if (error) throw new Error(error.message);
+    success_message: cleanText(formData.get("success_message"), 300) || current.success_message,
+    redirect_url: redirectUrl || current.redirect_url,
+    multi_step: formData.get("multi_step") === "on" ? true : current.multi_step,
+    lead_magnet_url: leadMagnet || current.lead_magnet_url,
+    landing_headline: cleanText(formData.get("landing_headline"), 160) || current.landing_headline,
+    landing_benefits: cleanText(formData.get("landing_benefits"), 500) || current.landing_benefits,
+  }).eq("id", formId).eq("org_id", org.orgId);
+  if (error) redirect("/dashboard/forms?error=" + encodeURIComponent(
+    `Could not save form options: ${error.message}`));
   revalidatePath("/dashboard/forms");
-  redirect("/dashboard/forms");
+  redirect("/dashboard/forms?done=" + encodeURIComponent("Form success options saved (blank fields kept their saved values)."));
 }
 
 /* C13: WhatsApp opt-in toggle */
 export async function toggleWhatsappOptIn(id: string, current: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("contacts")
+  const { error } = await supabase.from("contacts")
     .update({ whatsapp_opt_in: !current })
     .eq("id", id).eq("org_id", org.orgId);
+  if (error) redirect("/dashboard/contacts?error=" + encodeURIComponent(
+    `Could not update WhatsApp opt-in: ${error.message}`));
   revalidatePath("/dashboard/contacts");
 }
 

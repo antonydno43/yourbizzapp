@@ -8,6 +8,7 @@ import { fmtDateTime } from "@/lib/utils";
 import { createWebForm, toggleWebForm } from "../suite-actions";
 import { updateFormOptions } from "../batch-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { appBaseUrl } from "@/lib/app-url";
 
 export default async function FormsPage() {
   const org = await getOrgContext();
@@ -23,7 +24,7 @@ export default async function FormsPage() {
   const subs = submissions ?? [];
   const limit = planById(org.effectivePlan).forms;
   const manager = canManage(org.role);
-  const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "");
+  const appUrl = await appBaseUrl();
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">

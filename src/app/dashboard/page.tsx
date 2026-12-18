@@ -4,14 +4,13 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { Card, Stat, Badge, DoneErrorBanner } from "@/components/ui";
-import { inrShort, fmtDateTime, daysAgo } from "@/lib/utils";
+import { inrShort, fmtDateTime, daysAgo, istHour } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { SUITE_APPS } from "@/lib/apps";
 import { Icon } from "@/components/icons";
 import { loadSampleData } from "./growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { submitFeedback } from "./phase3-actions";
-import { submitNps } from "./batch3-actions";
 
 export default async function DashboardOverview({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; feedback?: string }> }) {
   const params = await searchParams;
@@ -29,23 +28,29 @@ export default async function DashboardOverview({ searchParams }: { searchParams
     { data: activities },
     { data: tasks },
     { data: hotLeads },
+    { count: hotLeadCount },
     { data: allDeals },
+    { data: userPrefs },
   ] = await Promise.all([
     supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
     supabase.from("deals").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
     supabase.from("contacts").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
-    supabase.from("deals").select("id, title, amount_paise, stage, probability, expected_close_date").eq("org_id", org.orgId).order("amount_paise", { ascending: false }).limit(5),
-    supabase.from("deal_stages").select("name, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
+    supabase.from("deals").select("id, title, amount_paise, stage, probability, expected_close_date, pipeline_id").eq("org_id", org.orgId).order("amount_paise", { ascending: false }).limit(50),
+    supabase.from("deal_stages").select("name, is_closed_won, is_closed_lost, pipeline_id").eq("org_id", org.orgId).order("position")
+      .then((r) => r, () => ({ data: null })),
     supabase.from("activities").select("id, kind, subject, created_at").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(8),
     supabase.from("tasks").select("id, title, due_at, priority").eq("org_id", org.orgId).eq("status", "open").order("due_at").limit(6),
-    supabase.from("leads").select("id, first_name, last_name, company, score").eq("org_id", org.orgId).gte("score", 70).order("score", { ascending: false }).limit(5),
-    supabase.from("deals").select("amount_paise, probability, stage").eq("org_id", org.orgId),
+    supabase.from("leads").select("id, first_name, last_name, company, score").eq("org_id", org.orgId).gte("score", 70).not("status", "in", "(converted,unqualified)").order("score", { ascending: false }).limit(5),
+    supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId).gte("score", 70).not("status", "in", "(converted,unqualified)"),
+    supabase.from("deals").select("amount_paise, probability, stage, pipeline_id").eq("org_id", org.orgId).limit(5000),
+    supabase.from("user_prefs").select("prefs").eq("profile_id", org.userId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
   ]);
 
   // Cross-app pulse: Books, Desk, Inventory, People, Projects at a glance.
   const [openInvoices, openTickets, products, pendingLeave, activeProjects] =
     await Promise.all([
-      supabase.from("invoices").select("total_paise, amount_paid_paise")
+      supabase.from("invoices").select("id, total_paise, amount_paid_paise")
         .eq("org_id", org.orgId).in("status", ["sent", "overdue", "partially_paid"]),
       supabase.from("cases").select("id", { count: "exact", head: true })
         .eq("org_id", org.orgId).in("status", ["open", "in_progress", "waiting"]),
@@ -76,17 +81,26 @@ export default async function DashboardOverview({ searchParams }: { searchParams
   const checklistDone = checklist.filter((c) => c.done).length;
 
   const pulse = [
-    { label: "Outstanding invoices", value: inrShort(outstanding), href: "/dashboard/books", sub: `${(openInvoices.data ?? []).length} unpaid · Books` },
-    { label: "Open tickets", value: String(openTickets.count ?? 0), href: "/dashboard/cases", sub: "Desk" },
-    { label: "Low-stock items", value: String(lowStock), href: "/dashboard/inventory", sub: "Inventory" },
-    { label: "Leave approvals", value: String(pendingLeave.count ?? 0), href: "/dashboard/people", sub: "People" },
-    { label: "Active projects", value: String(activeProjects.count ?? 0), href: "/dashboard/projects", sub: "Projects" },
+    { label: "Outstanding invoices", value: inrShort(outstanding), href: "/dashboard/books?status=unpaid", sub: `${(openInvoices.data ?? []).length} unpaid · Books` },
+    { label: "Open tickets", value: String(openTickets.count ?? 0), href: "/dashboard/cases?view=open", sub: "Desk" },
+    { label: "Low-stock items", value: String(lowStock), href: "/dashboard/inventory?filter=low-stock", sub: "Inventory" },
+    { label: "Leave approvals", value: String(pendingLeave.count ?? 0), href: "/dashboard/people?filter=pending-leave", sub: "People" },
+    { label: "Active projects", value: String(activeProjects.count ?? 0), href: "/dashboard/projects?status=active", sub: "Projects" },
   ];
 
-  const closedWon = (stages ?? []).find((s) => s.is_closed_won)?.name;
-  const closedLost = (stages ?? []).find((s) => s.is_closed_lost)?.name;
-  const openDeals = (allDeals ?? []).filter((d) => d.stage !== closedWon && d.stage !== closedLost);
-  const wonDeals = (allDeals ?? []).filter((d) => d.stage === closedWon);
+  // Closed stage names differ per pipeline — match within the deal's own
+  // pipeline (name-only fallback for deals/stages without a pipeline_id).
+  const stageRows = (stages ?? []) as { name: string; is_closed_won: boolean; is_closed_lost: boolean; pipeline_id?: string | null }[];
+  const closedKind = (d: { stage: string; pipeline_id?: string | null }) => {
+    const row = stageRows.find((s) => s.name === d.stage &&
+      (d.pipeline_id ? s.pipeline_id === d.pipeline_id : true)) ??
+      stageRows.find((s) => s.name === d.stage);
+    return row?.is_closed_won ? "won" : row?.is_closed_lost ? "lost" : null;
+  };
+  const openDeals = (allDeals ?? []).filter((d) => closedKind(d) === null);
+  const wonDeals = (allDeals ?? []).filter((d) => closedKind(d) === "won");
+  const topDeals = (deals ?? []).filter((d) => closedKind(d) === null).slice(0, 5);
+  const prefs = ((userPrefs as { prefs?: { hidePulse?: boolean; hideChecklist?: boolean } } | null)?.prefs) ?? {};
   const forecast = forecastPipeline(openDeals);
   const wonValue = wonDeals.reduce((s, d) => s + d.amount_paise, 0);
 
@@ -103,7 +117,7 @@ export default async function DashboardOverview({ searchParams }: { searchParams
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Good {new Date().getHours() < 12 ? "morning" : new Date().getHours() < 17 ? "afternoon" : "evening"}, {org.orgName}
+            Good {istHour() < 12 ? "morning" : istHour() < 17 ? "afternoon" : "evening"}, {org.orgName}
           </h1>
           <p className="mt-1 text-sm text-slate-500">Here&apos;s your pipeline at a glance.</p>
         </div>
@@ -143,7 +157,7 @@ export default async function DashboardOverview({ searchParams }: { searchParams
         );
       })()}
 
-      {checklistDone < checklist.length && (
+      {!prefs.hideChecklist && checklistDone < checklist.length && (
         <Card className="border-indigo-100 bg-gradient-to-br from-indigo-50 to-white p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -204,13 +218,13 @@ export default async function DashboardOverview({ searchParams }: { searchParams
       </section>
 
       <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <Stat label="Total leads" value={String(leadCount ?? 0)} icon="leads" tone="indigo" sub={`${(hotLeads ?? []).length} hot right now`} />
+        <Stat label="Total leads" value={String(leadCount ?? 0)} icon="leads" tone="indigo" sub={`${hotLeadCount ?? (hotLeads ?? []).length} hot right now`} />
         <Stat label="Open deals" value={String(openDeals.length)} icon="deals" tone="cyan" sub={`${inrShort(forecast.total)} pipeline`} />
         <Stat label="Weighted forecast" value={inrShort(forecast.weighted)} icon="trend" tone="emerald" sub="Probability-adjusted" />
         <Stat label="Won value" value={inrShort(wonValue)} icon="target" tone="amber" sub={`${wonDeals.length} deals closed won`} />
       </section>
 
-      <section aria-label="Across your apps" className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+      {!prefs.hidePulse && (<section aria-label="Across your apps" className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
         {pulse.map((item) => (
           <Link key={item.label} href={item.href}>
             <Card className="p-4 transition hover:border-indigo-200 hover:shadow-md">
@@ -220,7 +234,7 @@ export default async function DashboardOverview({ searchParams }: { searchParams
             </Card>
           </Link>
         ))}
-      </section>
+      </section>)}
 
       <div className="grid gap-6 lg:grid-cols-5">
         <Card className="p-5 lg:col-span-3">
@@ -270,14 +284,14 @@ export default async function DashboardOverview({ searchParams }: { searchParams
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <div className="flex items-center justify-between">
-            <h2 className="font-semibold text-slate-900">Top deals</h2>
+            <h2 className="font-semibold text-slate-900">Top open deals</h2>
             <Link href="/dashboard/deals" className="text-xs font-medium text-indigo-600 hover:text-indigo-800">View all →</Link>
           </div>
-          {(deals ?? []).length === 0 ? (
-            <p className="mt-4 text-sm text-slate-500">No deals yet. <Link href="/dashboard/deals/new" className="text-indigo-600 hover:underline">Create your first deal</Link>.</p>
+          {topDeals.length === 0 ? (
+            <p className="mt-4 text-sm text-slate-500">No open deals. <Link href="/dashboard/deals/new" className="text-indigo-600 hover:underline">Create a deal</Link>.</p>
           ) : (
             <ul className="mt-3 space-y-2">
-              {(deals ?? []).map((d) => (
+              {topDeals.map((d) => (
                 <li key={d.id}>
                   <Link href={`/dashboard/deals/${d.id}`} className="flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2.5 transition hover:bg-indigo-50">
                     <span className="min-w-0">
@@ -345,21 +359,6 @@ export default async function DashboardOverview({ searchParams }: { searchParams
         </form>
       </Card>
 
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 className="font-semibold text-slate-900">
-          How likely are you to recommend YourBizz? (0–10)
-        </h2>
-        <form action={submitNps} className="mt-3 flex flex-wrap items-center gap-1.5">
-          {Array.from({ length: 11 }, (_, n) => (
-            <button key={n} name="score" value={n} aria-label={`Score ${n}`}
-              className="h-9 w-9 rounded-full border border-slate-300 bg-white text-sm font-bold text-slate-700 transition hover:border-indigo-500 hover:bg-indigo-50 hover:text-indigo-700">
-              {n}
-            </button>
-          ))}
-          <input name="comment" placeholder="One line why (optional)"
-            className="ml-2 min-w-48 flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-indigo-500" />
-        </form>
-      </div>
     </div>
   );
 }

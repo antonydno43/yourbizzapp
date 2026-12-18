@@ -37,14 +37,44 @@ export default async function SettingsPage({
     supabase.from("organization_members").select("profile_id, profiles(full_name, email)").eq("org_id", org.orgId),
   ]);
 
-  const [{ data: loginEvents }, { data: domainRow }] = await Promise.all([
+  const [
+    { data: loginEvents }, { data: domainRow }, { data: prefsRow },
+    { data: localeRow }, { data: signatureRow }, { data: securityRow },
+    { data: platformRow }, { data: testimonialRows },
+  ] = await Promise.all([
     supabase.from("login_events").select("email, created_at")
       .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(20)
       .then((r) => r, () => ({ data: null })),
     supabase.from("organizations").select("custom_domain")
       .eq("id", org.orgId).maybeSingle()
       .then((r) => r, () => ({ data: null })),
+    supabase.from("user_prefs").select("prefs")
+      .eq("profile_id", org.userId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("profiles").select("locale")
+      .eq("id", org.userId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("profiles").select("signature")
+      .eq("id", org.userId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("organizations").select("session_timeout_hours, ip_allowlist")
+      .eq("id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("organizations").select("support_hours, retention_months, feature_flags")
+      .eq("id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("testimonials").select("id, customer_name, quote, approved, created_at")
+      .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(20)
+      .then((r) => r, () => ({ data: null })),
   ]);
+  const prefs = (prefsRow?.prefs ?? {}) as {
+    hidePulse?: boolean; hideChecklist?: boolean; compactLists?: boolean;
+  };
+  const savedLocale = (localeRow as { locale?: string } | null)?.locale ?? "en";
+  const savedSignature = (signatureRow as { signature?: string | null } | null)?.signature ?? "";
+  const featureFlagsText = platformRow?.feature_flags &&
+    Object.keys(platformRow.feature_flags as object).length > 0
+    ? JSON.stringify(platformRow.feature_flags) : "";
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
@@ -320,7 +350,7 @@ export default async function SettingsPage({
           <h2 className="font-semibold text-slate-900">Language & data</h2>
           <form action={setLocale} className="mt-4 flex flex-wrap items-end gap-3">
             <Field label="Interface language">
-              <select name="locale" className={inputCls} defaultValue="en">
+              <select name="locale" className={inputCls} defaultValue={savedLocale}>
                 <option value="en">English</option>
                 <option value="hi">हिन्दी (Hindi navigation)</option>
                 <option value="ta">தமிழ் (Tamil navigation)</option>
@@ -351,7 +381,7 @@ export default async function SettingsPage({
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Branding & currency</h2>
-          <p className="mt-1 text-xs text-slate-500">Shown on invoices and the customer portal. White-label name replaces YourBizz there.</p>
+          <p className="mt-1 text-xs text-slate-500">Brand colour, logo and white-label name show on the customer portal and quote pages. Currency formats amounts on those customer-facing pages; dashboard and GST invoice amounts stay in ₹ (INR).</p>
           <form action={updateBranding} className="mt-4 grid gap-3 sm:grid-cols-2">
             <Field label="Brand colour">
               <input name="brand_color" type="color" defaultValue={orgRow?.brand_color ?? "#4f46e5"} className="h-11 w-full rounded-xl border border-slate-300 bg-white px-2" />
@@ -438,9 +468,10 @@ export default async function SettingsPage({
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">My preferences</h2>
           <form action={saveUserPrefs} className="mt-4 space-y-3 text-sm">
-            <label className="flex items-center gap-2.5"><input type="checkbox" name="hide_pulse" className="h-4 w-4 rounded" /> Hide cross-app pulse on dashboard</label>
-            <label className="flex items-center gap-2.5"><input type="checkbox" name="hide_checklist" className="h-4 w-4 rounded" /> Hide setup checklist</label>
-            <label className="flex items-center gap-2.5"><input type="checkbox" name="compact_lists" className="h-4 w-4 rounded" /> Compact lists</label>
+            <label className="flex items-center gap-2.5"><input type="checkbox" name="hide_pulse" defaultChecked={prefs.hidePulse === true} className="h-4 w-4 rounded" /> Hide cross-app pulse on dashboard</label>
+            <label className="flex items-center gap-2.5"><input type="checkbox" name="hide_checklist" defaultChecked={prefs.hideChecklist === true} className="h-4 w-4 rounded" /> Hide setup checklist</label>
+            <label className="flex items-center gap-2.5"><input type="checkbox" name="compact_lists" defaultChecked={prefs.compactLists === true} className="h-4 w-4 rounded" /> Compact lists</label>
+            <p className="text-xs text-slate-400">Saved per user in your preferences (user_prefs) for the dashboard overview.</p>
             <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Save preferences
             </SubmitButton>
@@ -534,12 +565,18 @@ export default async function SettingsPage({
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Session &amp; IP security</h2>
+          <p className="mt-1 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800">
+            Recorded only — <b>not enforced yet</b>. Saving these does not sign anyone
+            out or block any IP today; they are kept for owner review until enforcement ships.
+          </p>
           <form action={updateSecuritySettings} className="mt-4 grid gap-3">
-            <Field label="Session timeout (hours, blank = default)">
-              <input name="session_timeout_hours" type="number" min={1} max={720} placeholder="24" className={inputCls} />
+            <Field label="Session timeout (hours, 0 = clear)">
+              <input name="session_timeout_hours" type="number" min={0} max={720} placeholder="24"
+                defaultValue={securityRow?.session_timeout_hours ?? ""} className={inputCls} />
             </Field>
-            <Field label="IP allowlist for admins (comma-separated, optional)">
-              <input name="ip_allowlist" placeholder="103.21.44.10, 49.37.12.8" className={inputCls} />
+            <Field label="IP allowlist for admins (comma-separated; type none to clear)">
+              <input name="ip_allowlist" placeholder="103.21.44.10, 49.37.12.8"
+                defaultValue={securityRow?.ip_allowlist ?? ""} className={inputCls} />
             </Field>
             <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Save security settings
@@ -551,15 +588,24 @@ export default async function SettingsPage({
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Platform controls</h2>
+          <p className="mt-1 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800">
+            Recorded only — <b>not applied automatically yet</b>. Support hours are not
+            shown to customers, retention does not delete or archive anything on its
+            own (use Data retention archiving above), and feature flags do not switch
+            features on or off today.
+          </p>
           <form action={updatePlatformSettings} className="mt-4 grid gap-3">
-            <Field label="Support hours (SLA window)">
-              <input name="support_hours" placeholder="Mon–Sat, 9 AM – 7 PM IST" className={inputCls} />
+            <Field label="Support hours (type none to clear)">
+              <input name="support_hours" placeholder="Mon–Sat, 9 AM – 7 PM IST"
+                defaultValue={platformRow?.support_hours ?? ""} className={inputCls} />
             </Field>
-            <Field label="Data retention (months, blank = keep all)">
-              <input name="retention_months" type="number" min={1} max={120} className={inputCls} />
+            <Field label="Data retention (months, 0 = keep all)">
+              <input name="retention_months" type="number" min={0} max={120}
+                defaultValue={platformRow?.retention_months ?? ""} className={inputCls} />
             </Field>
-            <Field label="Feature flags (JSON, beta rollout)">
-              <input name="feature_flags" placeholder='{"new_dashboard": true}' className={inputCls} />
+            <Field label="Feature flags (JSON object)">
+              <input name="feature_flags" placeholder='{"new_dashboard": true}'
+                defaultValue={featureFlagsText} className={inputCls} />
             </Field>
             <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Save platform settings
@@ -573,6 +619,23 @@ export default async function SettingsPage({
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Customer testimonials</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Approved testimonials appear on the public YourBizz landing page.
+            Unapproved ones stay private to this workspace.
+          </p>
+          {(testimonialRows ?? []).length > 0 && (
+            <ul className="mt-3 space-y-2 text-sm">
+              {(testimonialRows ?? []).map((t) => (
+                <li key={t.id} className="rounded-xl bg-slate-50 px-4 py-2.5">
+                  <span className="text-slate-700">“{t.quote}”</span>{" "}
+                  <span className="text-xs text-slate-400">— {t.customer_name}</span>{" "}
+                  {t.approved
+                    ? <Badge tone="green">live on landing</Badge>
+                    : <Badge tone="slate">not approved</Badge>}
+                </li>
+              ))}
+            </ul>
+          )}
           <form action={addTestimonial} className="mt-4 grid gap-3">
             <Field label="Customer name"><input name="customer_name" required placeholder="Priya — Acme Traders" className={inputCls} /></Field>
             <Field label="Quote"><input name="quote" required placeholder="Invoices and WhatsApp in one place. Brilliant." className={inputCls} /></Field>
@@ -590,9 +653,12 @@ export default async function SettingsPage({
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Email signature</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Appended automatically to emails you send from lead and contact records.
+          </p>
           <form action={saveSignature} className="mt-4 grid gap-3">
             <Field label="Your signature">
-              <textarea name="signature" rows={3} placeholder={"Best regards,\nYour name\nYour company · +91 …"} className={inputCls} />
+              <textarea name="signature" rows={3} defaultValue={savedSignature} placeholder={"Best regards,\nYour name\nYour company · +91 …"} className={inputCls} />
             </Field>
             <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Save signature

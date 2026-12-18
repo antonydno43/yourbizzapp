@@ -21,6 +21,7 @@ import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
 import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
 import { logAudit } from "@/lib/audit";
 import { inr } from "@/lib/utils";
+import { isDoNotContact } from "@/lib/do-not-contact";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -495,9 +496,14 @@ export async function broadcastWhatsAppTemplate(formData: FormData) {
       .select("id, first_name, phone").eq("org_id", org.orgId)
       .not("phone", "is", null).limit(200));
   }
+  const { data: dncRows } = await supabase.from(table)
+    .select("id").eq("org_id", org.orgId).eq("do_not_contact", true).limit(2000)
+    .then((r) => r, () => ({ data: null }));
+  const dncIds = new Set((dncRows ?? []).map((r) => r.id));
   let sent = 0;
   let queued = 0;
   for (const person of people ?? []) {
+    if (dncIds.has(person.id)) continue;
     const to = normalizePhone(person.phone ?? "");
     if (to.length < 10) continue;
     const res = await sendWhatsApp({ to, body: template.body, templateName: template.name });
@@ -513,6 +519,11 @@ export async function broadcastWhatsAppTemplate(formData: FormData) {
   }
   await auditSafe(org.orgId, org.userId, "whatsapp.broadcast", "whatsapp_template", template.id);
   revalidatePath("/dashboard/whatsapp");
+  if (sent === 0 && queued === 0) {
+    redirect("/dashboard/whatsapp?error=" + encodeURIComponent(
+      `Broadcast "${template.name}" sent to nobody: no ${table} have WhatsApp opt-in with a phone number. ` +
+      `Broadcasts only go to people who opted in — tick WhatsApp opt-in on the lead/contact first.`));
+  }
   redirect("/dashboard/whatsapp?done=" + encodeURIComponent(
     `Broadcast "${template.name}": ${sent} sent${queued ? `, ${queued} queued (WhatsApp not connected)` : ""}.`));
 }
@@ -528,7 +539,11 @@ export async function createSequence(formData: FormData) {
   for (let i = 0; i < 5; i++) {
     const subject = cleanText(formData.get(`subject_${i}`), 200);
     const body = cleanText(formData.get(`body_${i}`), 5000);
-    if (!subject || !body) continue;
+    if (!subject && !body) continue;
+    if (!subject || !body) {
+      redirect("/dashboard/sequences?error=" + encodeURIComponent(
+        `Step ${i + 1} is incomplete — add both a subject and a body, or clear the step. Nothing was saved.`));
+    }
     const delay = Math.trunc(Number(formData.get(`delay_${i}`)));
     const kind = String(formData.get(`kind_${i}`) ?? "email");
     steps.push({
@@ -570,6 +585,10 @@ export async function enrollInSequence(formData: FormData) {
   if (suppressed) {
     redirect("/dashboard/sequences?error=" + encodeURIComponent(
       `${email} has unsubscribed and cannot be enrolled.`));
+  }
+  if (await isDoNotContact(supabase, org.orgId, { email })) {
+    redirect("/dashboard/sequences?error=" + encodeURIComponent(
+      `${email} is marked Do not contact and cannot be enrolled in a sequence.`));
   }
   const { data: firstStep } = await supabase.from("sequence_steps")
     .select("delay_days").eq("sequence_id", sequenceId).eq("position", 0).maybeSingle();

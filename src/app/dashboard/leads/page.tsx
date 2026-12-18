@@ -32,8 +32,8 @@ export default async function LeadsPage({
       .range(paging.from, paging.to);
     if (params.status && STATUSES.includes(params.status)) q = q.eq("status", params.status);
     if (params.q) {
-      const term = params.q.trim();
-      q = q.or(`first_name.ilike.%${term}%,last_name.ilike.%${term}%,company.ilike.%${term}%,email.ilike.%${term}%`);
+      const term = params.q.replace(/[%_,()]/g, " ").trim();
+      if (term) q = q.or(`first_name.ilike.%${term}%,last_name.ilike.%${term}%,company.ilike.%${term}%,email.ilike.%${term}%`);
     }
     return q;
   };

@@ -21,12 +21,13 @@ export default async function PublicFormPage({
   let form: {
     name: string; headline: string | null; is_active: boolean;
     success_message?: string | null; redirect_url?: string | null; multi_step?: boolean;
+    closes_at?: string | null;
   } | null = null;
   try {
     const svc = await createServiceClient();
     const { data, error } = await svc
       .from("web_forms")
-      .select("name, headline, is_active, success_message, redirect_url, multi_step, landing_headline, landing_benefits, fields, display_mode, submit_label")
+      .select("name, headline, is_active, success_message, redirect_url, multi_step, landing_headline, landing_benefits, fields, display_mode, submit_label, closes_at")
       .eq("slug", slug)
       .maybeSingle();
     if (error) {
@@ -61,11 +62,20 @@ export default async function PublicFormPage({
         ((form as { fields?: unknown[] }).fields?.length ?? 0) > 0 ? "max-w-2xl" : "max-w-md"}`}>
         <div className="mb-8 flex justify-center"><Logo /></div>
         <div className="anim-pop relative rounded-3xl border border-slate-200 bg-white p-6 shadow-xl shadow-slate-900/5 sm:p-8">
-          {!form || !form.is_active ? (
+          {!form || !form.is_active || query.error === "closed" ||
+            (form.closes_at && new Date(form.closes_at).getTime() < Date.now()) ? (
             <div className="text-center">
               <h1 className="text-xl font-bold text-slate-900">This form is closed</h1>
               <p className="mt-2 text-sm text-slate-500">
                 The link may be wrong, or the business has paused this form.
+                Please contact the business directly.
+              </p>
+            </div>
+          ) : query.error === "unavailable" ? (
+            <div className="text-center">
+              <h1 className="text-xl font-bold text-slate-900">Temporarily unavailable</h1>
+              <p className="mt-2 text-sm text-slate-500">
+                We could not load this form just now. Please try again in a few minutes.
               </p>
             </div>
           ) : query.sent ? (
@@ -92,6 +102,11 @@ export default async function PublicFormPage({
               <p className="mt-1 text-sm text-slate-500">
                 Share your details and we will reach out shortly.
               </p>
+              {query.error && query.error !== "invalid" && (
+                <p role="alert" className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">
+                  Something went wrong sending your details — please check them and try again.
+                </p>
+              )}
               {query.error === "invalid" && (
                 <p role="alert" className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">
                   Please add your name and a valid email or phone number.

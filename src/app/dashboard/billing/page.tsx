@@ -36,6 +36,10 @@ export default async function BillingPage({
     supabase.from("organizations").select("referral_code").eq("id", org.orgId).maybeSingle(),
     supabase.from("referrals").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
   ]);
+  const { data: affiliatePayouts } = await supabase.from("affiliate_payouts")
+    .select("id, amount_paise, status, note, created_at")
+    .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+    .then((r) => r, () => ({ data: null }));
   const referralCode = orgRow?.referral_code ?? null;
   const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "");
 
@@ -250,6 +254,31 @@ export default async function BillingPage({
               </button>
             </div>
           </form>
+          {(affiliatePayouts ?? []).length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No referral payouts recorded yet.</p>
+          ) : (
+            <>
+              <p className="mt-3 text-sm text-slate-600">
+                Pending{" "}
+                <b>{inr((affiliatePayouts ?? []).filter((p) => p.status === "pending")
+                  .reduce((s, p) => s + p.amount_paise, 0))}</b>
+                {" "}· Paid{" "}
+                <b>{inr((affiliatePayouts ?? []).filter((p) => p.status === "paid")
+                  .reduce((s, p) => s + p.amount_paise, 0))}</b>
+              </p>
+              <ul className="mt-2 divide-y divide-slate-100 text-sm">
+                {(affiliatePayouts ?? []).map((p) => (
+                  <li key={p.id} className="flex flex-wrap items-center gap-2 py-2.5">
+                    <span className="min-w-0 flex-1 text-slate-700">
+                      {p.note ?? "Referral payout"} · {fmtDate(p.created_at)}
+                    </span>
+                    <b className="text-slate-900">{inr(p.amount_paise)}</b>
+                    <Badge tone={p.status === "paid" ? "green" : "amber"}>{p.status}</Badge>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </Card>
       </div>
 

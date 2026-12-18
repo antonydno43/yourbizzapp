@@ -9,7 +9,7 @@ const ITEMS = [
   { href: "/dashboard/cases", label: "New ticket" },
   { href: "/dashboard/books", label: "New invoice / expense" },
   { href: "/dashboard/contacts/new", label: "New contact" },
-  { href: "/dashboard/deals", label: "New deal" },
+  { href: "/dashboard/deals/new", label: "New deal" },
 ];
 
 /** Floating quick-add available on every dashboard page. */

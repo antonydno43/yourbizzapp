@@ -121,6 +121,14 @@ export async function InventoryDepth({ orgId }: { orgId: string }) {
             <Field label="Quantity">
               <input name="quantity" type="number" min="1" required className={inputCls} />
             </Field>
+            <Field label="Item name (if not in catalogue)">
+              <input name="product_name" placeholder="e.g. Cotton yarn 40s"
+                maxLength={120} className={inputCls} />
+            </Field>
+            <p className="text-xs text-slate-400 sm:self-end sm:pb-2.5">
+              Picking a catalogue item updates its stock; a typed name only
+              records the receipt.
+            </p>
             <Field label="Against PO">
               <select name="purchase_order_id" className={inputCls} defaultValue="">
                 <option value="">No PO</option>

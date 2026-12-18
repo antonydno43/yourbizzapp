@@ -7,6 +7,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText, isValidEmail } from "@/lib/security";
+import { istToday } from "@/lib/utils";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -175,7 +176,7 @@ export async function setExpenseBudget(formData: FormData) {
   const { error } = await supabase.from("expense_budgets").upsert({
     org_id: org.orgId,
     category: cleanText(formData.get("category"), 30) || "other",
-    month: cleanText(formData.get("month"), 7) || new Date().toISOString().slice(0, 7),
+    month: cleanText(formData.get("month"), 7) || istToday().slice(0, 7),
     budget_paise: rupees(formData, "budget_rupees"),
   }, { onConflict: "org_id,category,month" });
   if (error) throw new Error(error.message);
@@ -204,12 +205,14 @@ export async function updateProductMeta(formData: FormData) {
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can edit products.");
   const productId = cleanText(formData.get("product_id"), 60);
   const supabase = await createClient();
-  const { error } = await supabase.from("products").update({
-    batch_no: cleanText(formData.get("batch_no"), 60) || null,
-    expiry_date: cleanText(formData.get("expiry_date"), 10) || null,
-    bin_location: cleanText(formData.get("bin_location"), 60) || null,
-    barcode: cleanText(formData.get("barcode"), 60) || null,
-  }).eq("id", productId).eq("org_id", org.orgId);
+  const patch: Record<string, string> = {};
+  for (const f of ["batch_no", "expiry_date", "bin_location", "barcode"] as const) {
+    const v = cleanText(formData.get(f), f === "expiry_date" ? 10 : 60);
+    if (v) patch[f] = v; // blank = keep existing
+  }
+  if (Object.keys(patch).length === 0) redirect("/dashboard/inventory?done=" + encodeURIComponent("Nothing changed — blank fields keep existing values."));
+  const { error } = await supabase.from("products").update(patch)
+    .eq("id", productId).eq("org_id", org.orgId);
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/inventory");
   redirect("/dashboard/inventory?done=" + encodeURIComponent("Product details saved."));
@@ -333,8 +336,10 @@ export async function addChecklistItem(formData: FormData) {
 export async function toggleChecklistItem(itemId: string, done: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("project_checklist").update({ done })
+  const { error } = await supabase.from("project_checklist").update({ done })
     .eq("id", itemId).eq("org_id", org.orgId);
+  if (error) redirect("/dashboard/projects?error=" + encodeURIComponent(
+    `Could not update checklist item: ${error.message}`));
   revalidatePath("/dashboard/projects");
   redirect("/dashboard/projects");
 }
@@ -342,11 +347,15 @@ export async function toggleChecklistItem(itemId: string, done: boolean) {
 export async function updateProjectRisks(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const retainer = Number(formData.get("retainer_hours"));
-  const { error } = await supabase.from("projects").update({
-    risks: cleanText(formData.get("risks"), 1000) || null,
-    retainer_hours: Number.isFinite(retainer) && retainer > 0 ? retainer : 0,
-  }).eq("id", cleanText(formData.get("project_id"), 60)).eq("org_id", org.orgId);
+  const patch: Record<string, string | number> = {};
+  const risks = cleanText(formData.get("risks"), 1000);
+  if (risks) patch.risks = risks; // blank = keep existing
+  const retainerRaw = cleanText(formData.get("retainer_hours"), 10);
+  if (retainerRaw) patch.retainer_hours = Math.max(0, Number(retainerRaw) || 0);
+  const { error } = Object.keys(patch).length
+    ? await supabase.from("projects").update(patch)
+        .eq("id", cleanText(formData.get("project_id"), 60)).eq("org_id", org.orgId)
+    : { error: null };
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/projects");
   redirect("/dashboard/projects");
@@ -356,20 +365,42 @@ export async function updateProjectRisks(formData: FormData) {
 export async function updatePlatformSettings(formData: FormData) {
   const org = await ctx();
   if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can change platform settings.");
-  const retention = Number(formData.get("retention_months"));
+  const retentionRaw = cleanText(formData.get("retention_months"), 10);
+  const retention = Number(retentionRaw);
   const flagsRaw = cleanText(formData.get("feature_flags"), 500);
-  let flags: Record<string, boolean> = {};
-  try { flags = JSON.parse(flagsRaw || "{}"); } catch { flags = {}; }
+  const supportHours = cleanText(formData.get("support_hours"), 120);
   const supabase = await createClient();
+  const { data: current } = await supabase.from("organizations")
+    .select("retention_months, feature_flags, support_hours").eq("id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  // Blank = keep saved value; invalid JSON is an error, never a wipe.
+  let flags: Record<string, boolean> =
+    (current?.feature_flags ?? {}) as Record<string, boolean>;
+  if (flagsRaw) {
+    try {
+      const parsed = JSON.parse(flagsRaw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+      flags = parsed as Record<string, boolean>;
+    } catch {
+      redirect("/dashboard/settings?error=" + encodeURIComponent(
+        'Feature flags must be a JSON object like {"new_dashboard": true} — nothing was saved.'));
+    }
+  }
   const { error } = await supabase.from("organizations").update({
-    retention_months: Number.isFinite(retention) && retention > 0
-      ? Math.min(120, Math.round(retention)) : null,
+    retention_months: retentionRaw === ""
+      ? (current?.retention_months ?? null)
+      : Number.isFinite(retention) && retention > 0
+        ? Math.min(120, Math.round(retention)) : null,
     feature_flags: flags,
-    support_hours: cleanText(formData.get("support_hours"), 120) || null,
+    support_hours: supportHours === ""
+      ? (current?.support_hours ?? null)
+      : supportHours.toLowerCase() === "none" ? null : supportHours,
   }).eq("id", org.orgId);
-  if (error) throw new Error(error.message);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `Could not save platform settings: ${error.message}`));
   revalidatePath("/dashboard/settings");
-  redirect("/dashboard/settings?done=" + encodeURIComponent("Platform settings saved."));
+  redirect("/dashboard/settings?done=" + encodeURIComponent(
+    "Platform settings recorded (support hours, retention and feature flags are recorded only — not applied automatically yet)."));
 }
 
 /* G10: company */
@@ -388,16 +419,25 @@ export async function submitNps(formData: FormData) {
 export async function addTestimonial(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can add testimonials.");
+  const customerName = cleanText(formData.get("customer_name"), 120);
+  const quote = cleanText(formData.get("quote"), 500);
+  if (!customerName || !quote) {
+    redirect("/dashboard/settings?error=" + encodeURIComponent(
+      "Testimonial needs both a customer name and a quote — nothing was saved."));
+  }
+  const approved = formData.get("approved") === "on";
   const supabase = await createClient();
   const { error } = await supabase.from("testimonials").insert({
-    org_id: org.orgId,
-    customer_name: cleanText(formData.get("customer_name"), 120),
-    quote: cleanText(formData.get("quote"), 500),
-    approved: formData.get("approved") === "on",
+    org_id: org.orgId, customer_name: customerName, quote, approved,
   });
-  if (error) throw new Error(error.message);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `Could not save testimonial: ${error.message}`));
   revalidatePath("/dashboard/settings");
-  redirect("/dashboard/settings?done=" + encodeURIComponent("Testimonial saved."));
+  revalidatePath("/");
+  redirect("/dashboard/settings?done=" + encodeURIComponent(
+    approved
+      ? "Testimonial saved and approved — it now shows on the public landing page."
+      : "Testimonial saved (not approved, so it stays off the public landing page)."));
 }
 
 export async function submitExitSurvey(formData: FormData) {

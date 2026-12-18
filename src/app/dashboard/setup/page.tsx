@@ -18,12 +18,29 @@ export default async function SetupPage() {
     return !error;
   }
 
-  const [growth, phases, phases610, phases1115] = await Promise.all([
+  const MIGRATION_PROBES: [string, string, string][] = [
+    // [migration file, probe table, what it unlocks]
+    ["20261215190000_batches_a_d.sql", "login_events", "Login events, batches A–D"],
+    ["20261215200000_batches_e_n.sql", "suppliers", "Suppliers, stock adjustments, status checks"],
+    ["20261215210000_groups_1_10.sql", "cash_book", "Cash book, budgets, recurring expenses"],
+    ["20261215220000_groups_200.sql", "scheduled_messages", "Scheduled messages, instalments"],
+    ["20261215230000_groups_500.sql", "pos_sales", "POS sales, appointments, loyalty"],
+    ["20261216170000_crm_depth.sql", "pipelines", "CRM depth: pipelines, custom modules, territories"],
+    ["20261216190000_desk_depth.sql", "departments", "Desk depth: departments, SLA policies, macros"],
+    ["20261216210000_depth_batch2.sql", "vendor_bills", "Depth batch 2: Books/Inventory/Campaigns/WhatsApp/Projects"],
+    ["20261216230000_depth_batch3.sql", "payroll_runs", "Depth batch 3: payroll, POS tables, workflow delays"],
+    ["20261218150000_checklist_state.sql", "checklist_state", "People onboarding/exit checklist state"],
+  ];
+  const [growth, phases, phases610, phases1115, ...probeResults] = await Promise.all([
     tableExists("sequences"),
     tableExists("api_keys"),
     tableExists("approvals"),
     tableExists("feedback"),
+    ...MIGRATION_PROBES.map(([, table]) => tableExists(table)),
   ]);
+  // Forms depth adds columns, not tables — probe a column instead.
+  const formsDepth = !(await supabase.from("web_forms")
+    .select("closes_at", { head: true }).limit(1)).error;
 
   const steps = [
     {
@@ -58,6 +75,20 @@ export default async function SetupPage() {
       detail: phases1115
         ? "Preferences, feedback, retention present."
         : "Run supabase/migrations/20261215180000_phases11_15.sql in the Supabase SQL Editor.",
+    },
+    ...MIGRATION_PROBES.map(([file, , unlocks], i) => ({
+      title: `Migration ${file.slice(0, 14)}`,
+      ok: probeResults[i],
+      detail: probeResults[i]
+        ? `${unlocks} — present.`
+        : `Run supabase/migrations/${file} in the Supabase SQL Editor.`,
+    })),
+    {
+      title: "Forms depth migration (20261215240000)",
+      ok: formsDepth,
+      detail: formsDepth
+        ? "Form closes_at / submission limits present."
+        : "Run supabase/migrations/20261215240000_forms_depth.sql in the Supabase SQL Editor.",
     },
     {
       title: "Email via Resend",

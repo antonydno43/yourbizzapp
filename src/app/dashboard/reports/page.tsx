@@ -2,8 +2,8 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { ReportsDepth } from "@/components/depth3/reports-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Field, inputCls, DoneErrorBanner } from "@/components/ui";
-import { inrShort, fmtDate } from "@/lib/utils";
+import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
+import { inr, inrShort, fmtDate } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { addOkr, addContract } from "../batch5-actions";
 
@@ -18,6 +18,16 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
     supabase.from("leads").select("source, status, created_at, first_name, last_name, score").eq("org_id", org.orgId),
     supabase.from("activities").select("kind, created_at").eq("org_id", org.orgId).limit(1000),
     supabase.from("cases").select("status").eq("org_id", org.orgId),
+  ]);
+  const [{ data: okrs }, { data: contracts }] = await Promise.all([
+    supabase.from("okrs")
+      .select("id, objective, key_result, progress_percent, quarter, created_at")
+      .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("contracts")
+      .select("id, title, counterparty, value_paise, renewal_date, status, created_at")
+      .eq("org_id", org.orgId).order("renewal_date", { ascending: true, nullsFirst: false }).limit(30)
+      .then((r) => r, () => ({ data: null })),
   ]);
 
   const wonStage = (stages ?? []).find((s) => s.is_closed_won)?.name;
@@ -337,6 +347,31 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
               <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save OKR</button>
             </div>
           </form>
+          {(okrs ?? []).length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No OKRs saved yet.</p>
+          ) : (
+            <ul className="mt-3 space-y-3 text-sm">
+              {(okrs ?? []).map((o) => (
+                <li key={o.id}>
+                  <span className="flex flex-wrap justify-between gap-2">
+                    <b className="text-slate-800">{o.objective}</b>
+                    <span className="text-slate-500">
+                      {o.quarter ? `${o.quarter} · ` : ""}{o.progress_percent}%
+                    </span>
+                  </span>
+                  {o.key_result ? (
+                    <span className="block text-xs text-slate-400">KR: {o.key_result}</span>
+                  ) : null}
+                  <span className="mt-1 block h-2 overflow-hidden rounded-full bg-slate-100">
+                    <span
+                      className="block h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400"
+                      style={{ width: `${Math.min(100, Math.max(0, o.progress_percent))}%` }}
+                    />
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Contracts &amp; renewals</h2>
@@ -349,6 +384,39 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
               <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Track contract</button>
             </div>
           </form>
+          {(contracts ?? []).length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500">No contracts tracked yet.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-slate-100 text-sm">
+              {(contracts ?? []).map((c) => {
+                const renewsIn = c.renewal_date
+                  ? Math.ceil((new Date(c.renewal_date).getTime() - Date.now()) / 86400000)
+                  : null;
+                return (
+                  <li key={c.id} className="flex flex-wrap items-center gap-2 py-2.5">
+                    <span className="min-w-0 flex-1">
+                      <b className="text-slate-800">{c.title}</b>
+                      <span className="text-slate-500">
+                        {c.counterparty ? ` · ${c.counterparty}` : ""}
+                        {c.renewal_date ? ` · renews ${fmtDate(c.renewal_date)}` : ""}
+                        {renewsIn !== null && renewsIn < 0 ? " (overdue)" : ""}
+                        {renewsIn !== null && renewsIn >= 0 && renewsIn <= 30
+                          ? ` (in ${renewsIn}d)` : ""}
+                      </span>
+                    </span>
+                    {c.value_paise > 0 && <b className="text-slate-900">{inr(c.value_paise)}</b>}
+                    <Badge tone={
+                      c.status === "active" ? "green"
+                      : c.status === "expired" || (renewsIn !== null && renewsIn < 0) ? "red"
+                      : "amber"
+                    }>
+                      {c.status}
+                    </Badge>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </Card>
       </div>
     </div>

@@ -39,6 +39,10 @@ export default async function ProjectsPage({ searchParams }: { searchParams: Pro
   const { data: checklist } = await supabase.from("project_checklist")
     .select("*").eq("org_id", org.orgId).order("created_at").limit(100)
     .then((r) => r, () => ({ data: null }));
+  const { data: changeRequests } = await supabase.from("change_requests")
+    .select("id, project_id, title, cost_paise, status, created_at")
+    .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+    .then((r) => r, () => ({ data: null }));
   const list = projects ?? [];
   const taskList = tasks ?? [];
 
@@ -261,7 +265,7 @@ export default async function ProjectsPage({ searchParams }: { searchParams: Pro
               </select>
             </Field>
             <Field label="Retainer hours / month"><input name="retainer_hours" type="number" min={0} step="0.5" className={inputCls} /></Field>
-            <Field label="Risks"><input name="risks" placeholder="Client feedback delays, scope creep…" className={inputCls} /></Field>
+            <Field label="Risks (blank keeps existing)"><input name="risks" placeholder="Client feedback delays, scope creep…" className={inputCls} /></Field>
             <div className="flex items-end">
               <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">
                 Save
@@ -339,6 +343,30 @@ export default async function ProjectsPage({ searchParams }: { searchParams: Pro
             </div>
           </form>
         </div>
+        <h3 className="mt-5 font-semibold text-slate-900">
+          Logged change requests ({(changeRequests ?? []).length})
+        </h3>
+        {(changeRequests ?? []).length === 0 ? (
+          <p className="mt-2 text-sm text-slate-500">No change requests logged yet.</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-slate-100 text-sm">
+            {(changeRequests ?? []).map((cr) => (
+              <li key={cr.id} className="flex flex-wrap items-center gap-2 py-2.5">
+                <span className="min-w-0 flex-1">
+                  <b className="text-slate-800">{cr.title}</b>
+                  <span className="text-slate-500">
+                    {" "}· {list.find((p) => p.id === cr.project_id)?.name ?? "Project"}
+                    {" "}· {fmtDate(cr.created_at)}
+                  </span>
+                </span>
+                {cr.cost_paise > 0 && <b className="text-slate-900">+{inr(cr.cost_paise)}</b>}
+                <Badge tone={cr.status === "approved" ? "green" : cr.status === "rejected" ? "red" : "amber"}>
+                  {cr.status}
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        )}
       </Card>
     </div>
   );

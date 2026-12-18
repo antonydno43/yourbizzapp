@@ -7,6 +7,7 @@ import { createClient } from "@/lib/supabase/client";
 import { Logo } from "@/components/brand";
 import { inputCls } from "@/components/ui";
 import { validatePassword } from "@/lib/security";
+import { safeRedirectPath } from "@/lib/redirect";
 
 export default function ResetPasswordPage() {
   const [password, setPassword] = useState("");
@@ -42,7 +43,7 @@ export default function ResetPasswordPage() {
     try {
       const { error } = await createClient().auth.updateUser({ password });
       if (error) throw error;
-      router.push("/dashboard");
+      router.push(safeRedirectPath(new URLSearchParams(window.location.search).get("next")));
       router.refresh();
     } catch {
       setError("We could not update the password. Request a fresh reset link and try again.");

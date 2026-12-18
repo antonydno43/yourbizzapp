@@ -118,6 +118,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     items: [
       { href: "/dashboard/books", label: "Books", icon: "billing" },
       { href: "/dashboard/inventory", label: "Inventory", icon: "products" },
+      { href: "/dashboard/pos", label: "POS", icon: "billing" },
     ],
   },
   {
@@ -138,6 +139,8 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/automation", label: "Automation", icon: "automation" },
       { href: "/dashboard/ai", label: "Intelligence", icon: "ai" },
       { href: "/dashboard/reports", label: "Analytics", icon: "reports" },
+      { href: "/dashboard/verticals", label: "Verticals", icon: "grid" },
+      { href: "/dashboard/help-internal", label: "Team Wiki", icon: "edit" },
     ],
   },
   {
@@ -266,13 +269,19 @@ export default async function DashboardLayout({
           ))}
         </nav>
         <div className="border-t border-slate-200 p-3">
-          <Link
-            href="/dashboard/billing"
-            className="mb-2 flex items-center justify-between rounded-xl bg-indigo-50 px-3 py-2.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
-          >
-            <span>{plan.name} plan{trialLeft > 0 ? ` · trial ${trialLeft}d` : ""}</span>
-            <span aria-hidden="true">→</span>
-          </Link>
+          {["owner", "admin"].includes(org.role) ? (
+            <Link
+              href="/dashboard/billing"
+              className="mb-2 flex items-center justify-between rounded-xl bg-indigo-50 px-3 py-2.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+            >
+              <span>{plan.name} plan{trialLeft > 0 ? ` · trial ${trialLeft}d` : ""}</span>
+              <span aria-hidden="true">→</span>
+            </Link>
+          ) : (
+            <div className="mb-2 flex items-center justify-between rounded-xl bg-indigo-50 px-3 py-2.5 text-xs font-semibold text-indigo-700">
+              <span>{plan.name} plan{trialLeft > 0 ? ` · trial ${trialLeft}d` : ""}</span>
+            </div>
+          )}
           <div className="mb-2 px-3 py-1">
             <p className="truncate text-sm font-semibold text-slate-900">
               {profile?.full_name ?? "Teammate"}
@@ -320,10 +329,13 @@ export default async function DashboardLayout({
         {trialLeft > 0 && (
           <div className="border-b border-emerald-100 bg-emerald-50 px-4 py-2.5 text-center text-xs font-medium text-emerald-800 sm:text-sm">
             You are on the free Growth trial — {trialLeft} day{trialLeft === 1 ? "" : "s"} left.{" "}
-            <Link href="/dashboard/billing" className="font-bold underline">
-              Choose a plan
-            </Link>{" "}
-            to keep every app unlocked.
+            {["owner", "admin"].includes(org.role) ? (
+              <><Link href="/dashboard/billing" className="font-bold underline">
+                Choose a plan
+              </Link>{" "}to keep every app unlocked.</>
+            ) : (
+              <>Ask your workspace owner to choose a plan to keep every app unlocked.</>
+            )}
           </div>
         )}
         <main id="main-content" className="min-w-0 flex-1 bg-[#faf6ec] p-4 sm:p-6 lg:p-8">{children}</main>

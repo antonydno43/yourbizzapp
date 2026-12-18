@@ -143,7 +143,8 @@ async function syncDealAmount(orgId: string, dealId: string) {
   const supabase = await createClient();
   const { data: items } = await supabase.from("deal_items")
     .select("qty, unit_price_paise").eq("deal_id", dealId).eq("org_id", orgId);
-  if (items && items.length > 0) {
+  if (items) {
+    // Removing the last item zeroes the amount instead of leaving a stale total.
     const total = items.reduce((s, i) => s + Math.round(Number(i.qty) * i.unit_price_paise), 0);
     await supabase.from("deals").update({ amount_paise: total })
       .eq("id", dealId).eq("org_id", orgId);

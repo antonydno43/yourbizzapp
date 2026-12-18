@@ -5,7 +5,7 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { createPosSale } from "../batch5-actions";
-import { inr } from "@/lib/utils";
+import { inr, istDayStartIso } from "@/lib/utils";
 
 export default async function PosPage({
   searchParams,
@@ -16,12 +16,12 @@ export default async function PosPage({
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
-  const today = new Date().toISOString().slice(0, 10);
+  const todayStart = istDayStartIso();
   const { data: sales } = await supabase.from("pos_sales")
     .select("*").eq("org_id", org.orgId)
     .order("created_at", { ascending: false }).limit(50)
     .then((r) => r, () => ({ data: null }));
-  const todays = (sales ?? []).filter((s) => s.created_at.startsWith(today));
+  const todays = (sales ?? []).filter((s) => s.created_at >= todayStart);
   const dayTotal = todays.reduce((sum, s) => sum + s.total_paise, 0);
   const byMode = new Map<string, number>();
   for (const s of todays) byMode.set(s.payment_mode, (byMode.get(s.payment_mode) ?? 0) + s.total_paise);

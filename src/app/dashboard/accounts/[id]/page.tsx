@@ -5,6 +5,7 @@ import { getOrgContext } from "@/lib/org";
 import { Card, Badge, Field, inputCls } from "@/components/ui";
 import { fmtDateTime, inrShort } from "@/lib/utils";
 import { addNote, deleteAccount } from "../../actions";
+import { CustomFieldsCard } from "@/components/custom-fields-card";
 
 export default async function AccountDetailPage({
   params,
@@ -75,6 +76,8 @@ export default async function AccountDetailPage({
             </ul>
           )}
         </Card>
+        <div className="space-y-6">
+          <CustomFieldsCard orgId={org.orgId} entity="account" recordId={account.id} values={account.custom_values as Record<string, unknown> | null} />
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Notes</h2>
           {(notes ?? []).length === 0 ? (
@@ -96,6 +99,7 @@ export default async function AccountDetailPage({
             <button className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700">Delete account</button>
           </form>
         </Card>
+        </div>
       </div>
     </div>
   );

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { Card, Badge, Field, inputCls } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
-import { inr } from "@/lib/utils";
+import { inr, istDayStartIso } from "@/lib/utils";
 import {
   createPosTable, createPosOrder, addPosItem, sendKot, settlePosOrder,
 } from "@/app/dashboard/depth3-actions";
@@ -14,7 +14,7 @@ export async function PosDepth({
   orgId: string; selectedOrderId?: string;
 }) {
   const supabase = await createClient();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = istDayStartIso(); // IST midnight, not UTC
   const [{ data: tables }, { data: orders }, { data: products }, { data: todaySales }] =
     await Promise.all([
       supabase.from("pos_tables").select("*").eq("org_id", orgId).order("name")
@@ -76,7 +76,7 @@ export async function PosDepth({
                 <span className="block text-xl">{table.status === "occupied" ? "🔴" : "🟢"}</span>
                 <span className="block text-sm font-bold text-slate-900">{table.name}</span>
                 <span className="block text-xs text-slate-500">
-                  {table.seats} seats · {table.status}
+                  {table.seats} seats · {table.status === "occupied" ? "occupied — tap to open order" : table.status}
                 </span>
               </button>
             </form>

@@ -11,6 +11,7 @@ import { addDealItem, deleteDealItem } from "../../phase2-actions";
 import { togglePlaybookItem, updateDealCrmFields } from "../../crm-actions";
 import { forecastMeta } from "@/lib/crm";
 import { SubmitButton } from "@/components/submit-button";
+import { CustomFieldsCard } from "@/components/custom-fields-card";
 
 export default async function DealDetailPage({
   params, searchParams,
@@ -259,6 +260,7 @@ export default async function DealDetailPage({
           </Card>
         </div>
       </div>
+      <CustomFieldsCard orgId={org.orgId} entity="deal" recordId={deal.id} values={deal.custom_values as Record<string, unknown> | null} />
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Line items</h2>
         <p className="mt-1 text-xs text-slate-500">Deal amount updates automatically from items.</p>

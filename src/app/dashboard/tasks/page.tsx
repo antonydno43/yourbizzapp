@@ -20,6 +20,10 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
     .eq("org_id", org.orgId)
     .order("due_at", { ascending: true, nullsFirst: false })
     .limit(200);
+  const { data: visitLogs } = await supabase.from("visit_logs")
+    .select("id, customer_name, note, location_note, created_at")
+    .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+    .then((r) => r, () => ({ data: null }));
   const open = (tasks ?? []).filter((t) => t.status !== "done" && t.status !== "cancelled");
   const done = (tasks ?? []).filter((t) => t.status === "done");
 
@@ -153,6 +157,22 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
         <p className="mt-2 text-xs text-slate-400">
           Tip: attach visit photos from the record&apos;s Files section (camera works on mobile web).
         </p>
+        <h3 className="mt-5 font-semibold text-slate-900">Recent visits ({(visitLogs ?? []).length})</h3>
+        {(visitLogs ?? []).length === 0 ? (
+          <p className="mt-2 text-sm text-slate-500">No visits logged yet.</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-slate-100 text-sm">
+            {(visitLogs ?? []).map((v) => (
+              <li key={v.id} className="py-2.5">
+                <b className="text-slate-800">{v.customer_name ?? "Visit"}</b>
+                <span className="text-slate-500">
+                  {v.location_note ? ` · ${v.location_note}` : ""} · {fmtDateTime(v.created_at)}
+                </span>
+                {v.note ? <span className="block text-xs text-slate-400">{v.note}</span> : null}
+              </li>
+            ))}
+          </ul>
+        )}
       </Card>
     </div>
   );

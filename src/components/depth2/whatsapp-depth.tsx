@@ -155,8 +155,9 @@ export async function WhatsAppDepth({
                       <option value="open">Open</option>
                       <option value="resolved">Resolved</option>
                     </select>
-                    <select name="assignee_id" className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold" defaultValue="">
-                      <option value="">Assign to me</option>
+                    <select name="assignee_id" className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold"
+                      defaultValue={convByPhone.get(selected)?.assignee_id ?? ""}>
+                      <option value="">Keep current assignee</option>
                       {(members ?? []).map((m) => {
                         const profile = m.profiles as unknown as
                           { full_name: string | null; email: string } | null;

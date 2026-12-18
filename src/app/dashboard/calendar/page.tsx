@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
+import { fmtDateTime } from "@/lib/utils";
 import { createAppointment } from "../batch5-actions";
 
 /** Month calendar of tasks due + activities, from existing records. */
@@ -21,7 +22,7 @@ export default async function CalendarPage({
   const first = new Date(y, m - 1, 1);
   const last = new Date(y, m, 0);
   const supabase = await createClient();
-  const [{ data: tasks }, { data: activities }] = await Promise.all([
+  const [{ data: tasks }, { data: activities }, { data: appointments }] = await Promise.all([
     supabase.from("tasks").select("id, title, status, due_at")
       .eq("org_id", org.orgId)
       .gte("due_at", first.toISOString())
@@ -32,20 +33,33 @@ export default async function CalendarPage({
       .gte("created_at", first.toISOString())
       .lte("created_at", new Date(last.getTime() + 86400000).toISOString())
       .limit(500),
+    supabase.from("appointments")
+      .select("id, customer_name, phone, email, service, starts_at, status")
+      .eq("org_id", org.orgId)
+      .gte("starts_at", first.toISOString())
+      .lt("starts_at", new Date(y, m, 1).toISOString())
+      .order("starts_at").limit(200)
+      .then((r) => r, () => ({ data: null })),
   ]);
 
-  const byDay = new Map<number, { tasks: number; activities: number }>();
+  const byDay = new Map<number, { tasks: number; activities: number; appointments: number }>();
   for (const t of tasks ?? []) {
     if (!t.due_at) continue;
     const d = new Date(t.due_at).getDate();
-    const entry = byDay.get(d) ?? { tasks: 0, activities: 0 };
+    const entry = byDay.get(d) ?? { tasks: 0, activities: 0, appointments: 0 };
     entry.tasks++;
     byDay.set(d, entry);
   }
   for (const a of activities ?? []) {
     const d = new Date(a.created_at).getDate();
-    const entry = byDay.get(d) ?? { tasks: 0, activities: 0 };
+    const entry = byDay.get(d) ?? { tasks: 0, activities: 0, appointments: 0 };
     entry.activities++;
+    byDay.set(d, entry);
+  }
+  for (const a of appointments ?? []) {
+    const d = new Date(a.starts_at).getDate();
+    const entry = byDay.get(d) ?? { tasks: 0, activities: 0, appointments: 0 };
+    entry.appointments++;
     byDay.set(d, entry);
   }
 
@@ -94,6 +108,9 @@ export default async function CalendarPage({
                     {entry && entry.tasks > 0 && (
                       <p className="mt-1"><Badge tone="amber">{entry.tasks} task{entry.tasks > 1 ? "s" : ""}</Badge></p>
                     )}
+                    {entry && entry.appointments > 0 && (
+                      <p className="mt-1"><Badge tone="green">{entry.appointments} appt{entry.appointments > 1 ? "s" : ""}</Badge></p>
+                    )}
                     {entry && entry.activities > 0 && (
                       <p className="mt-1"><Badge tone="indigo">{entry.activities} activit{entry.activities > 1 ? "ies" : "y"}</Badge></p>
                     )}
@@ -124,6 +141,29 @@ export default async function CalendarPage({
         <p className="mt-2 text-xs text-slate-400">
           Reminders go out via WhatsApp/email when those keys are configured.
         </p>
+        <h3 className="mt-5 font-semibold text-slate-900">
+          Appointments in {monthName} ({(appointments ?? []).length})
+        </h3>
+        {(appointments ?? []).length === 0 ? (
+          <p className="mt-2 text-sm text-slate-500">No appointments booked this month yet.</p>
+        ) : (
+          <ul className="mt-3 divide-y divide-slate-100 text-sm">
+            {(appointments ?? []).map((a) => (
+              <li key={a.id} className="flex flex-wrap items-center gap-2 py-2.5">
+                <span className="min-w-0 flex-1">
+                  <b className="text-slate-800">{a.customer_name}</b>
+                  <span className="text-slate-500">
+                    {a.service ? ` · ${a.service}` : ""} · {fmtDateTime(a.starts_at)}
+                    {a.phone ? ` · ${a.phone}` : ""}{a.email ? ` · ${a.email}` : ""}
+                  </span>
+                </span>
+                <Badge tone={a.status === "booked" ? "green" : a.status === "done" ? "indigo" : "red"}>
+                  {a.status.replace("_", " ")}
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        )}
       </Card>
     </div>
   );

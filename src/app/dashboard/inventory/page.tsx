@@ -3,14 +3,15 @@ import { createClient } from "@/lib/supabase/server";
 import { InventoryDepth } from "@/components/depth2/inventory-depth";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls, DoneErrorBanner } from "@/components/ui";
-import { inr } from "@/lib/utils";
+import { fmtDate, fmtDateTime, inr } from "@/lib/utils";
 import { adjustStock, createInventoryItem } from "../suite-actions";
 import { createPurchaseOrder, receivePurchaseOrder } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { createLowStockPO } from "../batch-actions";
 import { adjustStockWithReason, createSupplier, emailSupplierPO, invoiceSalesOrder } from "../batch2-actions";
 import { updateProductMeta, createBundle } from "../batch3-actions";
-import { addSerialUnit, addStockTransfer } from "../batch4-actions";
+import { addSerialUnit } from "../batch4-actions";
+import { transferStock } from "../depth2-actions";
 
 export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string; error?: string }> }) {
   const params = await searchParams;
@@ -36,6 +37,24 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
         .then((r) => r, () => ({ data: null })),
       supabase.from("sales_orders").select("*").eq("org_id", org.orgId)
         .order("created_at", { ascending: false }).limit(15)
+        .then((r) => r, () => ({ data: null })),
+    ]);
+  const [{ data: serialUnits }, { data: transfers }, { data: bundleItems }, { data: warehouses }] =
+    await Promise.all([
+      supabase.from("serial_units")
+        .select("id, serial_no, warranty_until, status, products(name)")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("stock_transfers")
+        .select("id, from_location, to_location, qty, created_at, products(name)")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("bundle_items")
+        .select("id, qty, bundle:products!bundle_id(name), component:products!component_id(name)")
+        .eq("org_id", org.orgId).limit(50)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("warehouses").select("id, name")
+        .eq("org_id", org.orgId).order("name")
         .then((r) => r, () => ({ data: null })),
     ]);
   const allProducts = products ?? [];
@@ -291,6 +310,9 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Batch, expiry &amp; location</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Leave a field blank to keep its existing value.
+          </p>
           <form action={updateProductMeta} className="mt-4 grid gap-3 sm:grid-cols-2">
             <Field label="Item">
               <select name="product_id" className={inputCls}>
@@ -351,6 +373,26 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
               </SubmitButton>
             </div>
           </form>
+          <h3 className="mt-5 font-semibold text-slate-900">
+            Bundle components ({(bundleItems ?? []).length})
+          </h3>
+          {(bundleItems ?? []).length === 0 ? (
+            <p className="mt-2 text-sm text-slate-500">No bundles created yet.</p>
+          ) : (
+            <ul className="mt-2 divide-y divide-slate-100 text-sm">
+              {(bundleItems ?? []).map((b) => (
+                <li key={b.id} className="flex flex-wrap justify-between gap-2 py-2">
+                  <b className="text-slate-800">
+                    {(b.bundle as unknown as { name: string } | null)?.name ?? "Bundle"}
+                  </b>
+                  <span className="text-slate-500">
+                    {(b.component as unknown as { name: string } | null)?.name ?? "Component"}
+                    {" "}× {b.qty}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
           <h3 className="mt-5 font-semibold text-slate-900">Stock audit count sheet</h3>
           <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-sm text-slate-600">
             {allProducts.map((p) => (
@@ -384,6 +426,29 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
               </SubmitButton>
             </div>
           </form>
+          <h3 className="mt-5 font-semibold text-slate-900">
+            Registered units ({(serialUnits ?? []).length})
+          </h3>
+          {(serialUnits ?? []).length === 0 ? (
+            <p className="mt-2 text-sm text-slate-500">No serial units registered yet.</p>
+          ) : (
+            <ul className="mt-2 divide-y divide-slate-100 text-sm">
+              {(serialUnits ?? []).map((u) => (
+                <li key={u.id} className="flex flex-wrap items-center gap-2 py-2">
+                  <span className="min-w-0 flex-1">
+                    <b className="font-mono text-slate-800">{u.serial_no}</b>
+                    <span className="text-slate-500">
+                      {" "}· {(u.products as unknown as { name: string } | null)?.name ?? "Item"}
+                      {u.warranty_until ? ` · warranty to ${fmtDate(u.warranty_until)}` : ""}
+                    </span>
+                  </span>
+                  <Badge tone={u.status === "in_stock" ? "green" : u.status === "sold" ? "indigo" : "red"}>
+                    {u.status.replace("_", " ")}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          )}
           <h3 className="mt-5 font-semibold text-slate-900">ABC analysis</h3>
           {(() => {
             const sorted = [...allProducts].sort(
@@ -411,21 +476,61 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Stock transfer</h2>
-          <form action={addStockTransfer} className="mt-4 grid gap-3 sm:grid-cols-2">
-            <Field label="Item">
-              <select name="product_id" className={inputCls}>
-                {allProducts.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </select>
-            </Field>
-            <Field label="Qty"><input name="qty" type="number" min={1} defaultValue={1} className={inputCls} /></Field>
-            <Field label="From"><input name="from_location" placeholder="Main godown" className={inputCls} /></Field>
-            <Field label="To"><input name="to_location" placeholder="Branch store" className={inputCls} /></Field>
-            <div className="sm:col-span-2">
-              <SubmitButton pendingText="Recording…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
-                Record transfer
-              </SubmitButton>
-            </div>
-          </form>
+          <p className="mt-1 text-xs text-slate-500">
+            Moves quantity between warehouses — the source goes down, the
+            destination goes up, total stock stays the same.
+          </p>
+          {(warehouses ?? []).length < 2 ? (
+            <p className="mt-3 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-800">
+              Add a second warehouse (Warehouses &amp; stock by location, above)
+              and set stock there before transferring between locations.
+            </p>
+          ) : (
+            <form action={transferStock} className="mt-4 grid gap-3 sm:grid-cols-2">
+              <Field label="Item">
+                <select name="product_id" className={inputCls}>
+                  {allProducts.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </Field>
+              <Field label="Qty"><input name="qty" type="number" min={1} defaultValue={1} className={inputCls} /></Field>
+              <Field label="From warehouse">
+                <select name="from_warehouse_id" required className={inputCls} defaultValue="">
+                  <option value="" disabled>Choose</option>
+                  {(warehouses ?? []).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
+              </Field>
+              <Field label="To warehouse">
+                <select name="to_warehouse_id" required className={inputCls} defaultValue="">
+                  <option value="" disabled>Choose</option>
+                  {(warehouses ?? []).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
+              </Field>
+              <div className="sm:col-span-2">
+                <SubmitButton pendingText="Moving…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                  Move stock
+                </SubmitButton>
+              </div>
+            </form>
+          )}
+          <h3 className="mt-5 font-semibold text-slate-900">
+            Recent transfers ({(transfers ?? []).length})
+          </h3>
+          {(transfers ?? []).length === 0 ? (
+            <p className="mt-2 text-sm text-slate-500">No stock transfers yet.</p>
+          ) : (
+            <ul className="mt-2 divide-y divide-slate-100 text-sm">
+              {(transfers ?? []).map((t) => (
+                <li key={t.id} className="py-2">
+                  <b className="text-slate-800">
+                    {t.qty} × {(t.products as unknown as { name: string } | null)?.name ?? "Item"}
+                  </b>
+                  <span className="block text-xs text-slate-400">
+                    {t.from_location ?? "—"} → {t.to_location ?? "—"} · {fmtDateTime(t.created_at)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
           <p className="mt-3 text-xs text-slate-400">
             Barcode labels: print this page — SKU/barcode shown per item above.
             Damaged stock: use Stock adjustment with reason “damaged”.

@@ -173,7 +173,7 @@ export function AuthForm({ mode, next, initialError }: { mode: "login" | "signup
                 <div className="mb-1.5 flex items-center justify-between">
                   <label htmlFor="auth-password" className="block text-sm font-medium text-slate-700">Password</label>
                   {mode === "login" && (
-                    <Link href="/forgot-password" className="text-xs font-medium text-indigo-600 hover:text-indigo-800">
+                    <Link href={`/forgot-password${safeNext ? `?next=${encodeURIComponent(safeNext)}` : ""}`} className="text-xs font-medium text-indigo-600 hover:text-indigo-800">
                       Forgot password?
                     </Link>
                   )}
@@ -247,9 +247,9 @@ export function AuthForm({ mode, next, initialError }: { mode: "login" | "signup
           </button>
           <p className="mt-6 text-center text-sm text-slate-500">
             {mode === "signup" ? (
-              <>Already have an account? <Link href="/login" className="font-semibold text-indigo-600">Sign in</Link></>
+              <>Already have an account? <Link href={`/login${safeNext ? `?next=${encodeURIComponent(safeNext)}` : ""}`} className="font-semibold text-indigo-600">Sign in</Link></>
             ) : (
-              <>New to YourBizz? <Link href="/signup" className="font-semibold text-indigo-600">Create an account</Link></>
+              <>New to YourBizz? <Link href={`/signup${safeNext ? `?next=${encodeURIComponent(safeNext)}` : ""}`} className="font-semibold text-indigo-600">Create an account</Link></>
             )}
           </p>
         </div>

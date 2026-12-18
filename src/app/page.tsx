@@ -3,6 +3,7 @@ import { Logo, HeroIllustration } from "@/components/brand";
 import { Icon } from "@/components/icons";
 import { SUITE_APPS } from "@/lib/apps";
 import { PLANS } from "@/lib/plans";
+import { createServiceClient } from "@/lib/supabase/server";
 
 const SECURITY_POINTS = [
   {
@@ -54,7 +55,18 @@ const FAQS = [
   },
 ];
 
-export default function LandingPage() {
+export default async function LandingPage() {
+  // Approved customer testimonials saved in Settings. Public read via
+  // the service client (testimonials RLS is member-only); only rows a
+  // workspace explicitly approved to publish are shown.
+  let testimonials: { customer_name: string; quote: string }[] = [];
+  try {
+    const svc = await createServiceClient();
+    const { data } = await svc.from("testimonials")
+      .select("customer_name, quote").eq("approved", true)
+      .order("created_at", { ascending: false }).limit(6);
+    testimonials = data ?? [];
+  } catch { /* pre-migration / no service key: section simply hides */ }
   return (
     <div className="min-h-full bg-white">
       <header className="sticky top-0 z-50 border-b border-slate-100 bg-white/90 backdrop-blur">
@@ -271,6 +283,27 @@ export default function LandingPage() {
         </div>
       </section>
 
+      {/* Testimonials (only workspace-approved quotes from Settings) */}
+      {testimonials.length > 0 && (
+        <section className="mx-auto max-w-7xl px-4 py-20 sm:px-6">
+          <h2 className="text-center text-3xl font-extrabold tracking-tight text-slate-900">
+            Loved by small companies
+          </h2>
+          <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {testimonials.map((t, i) => (
+              <figure key={i} className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+                <blockquote className="text-sm leading-relaxed text-slate-700">
+                  “{t.quote}”
+                </blockquote>
+                <figcaption className="mt-4 text-sm font-semibold text-slate-900">
+                  {t.customer_name}
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* FAQ */}
       <section id="faq" className="mx-auto max-w-3xl px-4 py-20 sm:px-6">
         <h2 className="text-center text-3xl font-extrabold tracking-tight text-slate-900">
@@ -321,6 +354,23 @@ export default function LandingPage() {
             <Link href="/privacy" className="hover:text-slate-900">Privacy</Link>
             <Link href="/terms" className="hover:text-slate-900">Terms</Link>
             <Link href="/refund" className="hover:text-slate-900">Refunds</Link>
+            <Link href="/about" className="hover:text-slate-900">About</Link>
+            <Link href="/blog" className="hover:text-slate-900">Blog</Link>
+            <Link href="/academy" className="hover:text-slate-900">Academy</Link>
+            <Link href="/help" className="hover:text-slate-900">Help centre</Link>
+            <Link href="/compare" className="hover:text-slate-900">Compare</Link>
+            <Link href="/enterprise" className="hover:text-slate-900">Enterprise</Link>
+            <Link href="/migration" className="hover:text-slate-900">Switch to YourBizz</Link>
+            <Link href="/roi" className="hover:text-slate-900">ROI calculator</Link>
+            <Link href="/glossary" className="hover:text-slate-900">Glossary</Link>
+            <Link href="/changelog" className="hover:text-slate-900">Changelog</Link>
+            <Link href="/roadmap" className="hover:text-slate-900">Roadmap</Link>
+            <Link href="/security" className="hover:text-slate-900">Security</Link>
+            <Link href="/trust" className="hover:text-slate-900">Trust</Link>
+            <Link href="/status" className="hover:text-slate-900">Status</Link>
+            <Link href="/partners" className="hover:text-slate-900">Partners</Link>
+            <Link href="/careers" className="hover:text-slate-900">Careers</Link>
+            <Link href="/press" className="hover:text-slate-900">Press</Link>
             <Link href="/login" className="hover:text-slate-900">Sign in</Link>
           </nav>
         </div>

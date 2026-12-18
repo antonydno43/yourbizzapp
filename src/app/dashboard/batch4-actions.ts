@@ -32,9 +32,10 @@ export async function toggleLeadVip(leadId: string, vip: boolean) {
 export async function toggleDoNotContact(leadId: string, dnc: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("leads").update({ do_not_contact: dnc })
-    .eq("id", leadId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  const { error } = await supabase.from("leads").update({ do_not_contact: dnc })
+    .eq("id", leadId).eq("org_id", org.orgId);
+  if (error) redirect(`/dashboard/leads/${leadId}?error=` + encodeURIComponent(
+    `Could not update Do not contact: ${error.message}`));
   revalidatePath(`/dashboard/leads/${leadId}`);
   redirect(`/dashboard/leads/${leadId}`);
 }
@@ -72,12 +73,14 @@ export async function scheduleMessage(formData: FormData) {
 export async function saveSignature(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("profiles")
+  const { error } = await supabase.from("profiles")
     .update({ signature: cleanText(formData.get("signature"), 500) || null })
-    .eq("id", org.userId)
-    .then(() => undefined, () => undefined);
+    .eq("id", org.userId);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `Could not save signature: ${error.message}`));
   revalidatePath("/dashboard/settings");
-  redirect("/dashboard/settings?done=" + encodeURIComponent("Signature saved."));
+  redirect("/dashboard/settings?done=" + encodeURIComponent(
+    "Signature saved — it is appended to emails you send from lead/contact records."));
 }
 
 export async function addInstalment(formData: FormData) {
@@ -98,18 +101,37 @@ export async function updateInvoiceCollection(formData: FormData) {
   const org = await ctx();
   const invoiceId = cleanText(formData.get("invoice_id"), 60);
   const supabase = await createClient();
-  const lateFee = Number(formData.get("late_fee_percent"));
-  await supabase.from("invoices").update({
-    promise_to_pay: cleanText(formData.get("promise_to_pay"), 10) || null,
-    disputed: formData.get("disputed") === "on",
-    late_fee_percent: Number.isFinite(lateFee) && lateFee >= 0 ? lateFee : 0,
-    doc_type: ["invoice", "proforma", "challan", "debit_note"].includes(
-      String(formData.get("doc_type"))) ? String(formData.get("doc_type")) : "invoice",
-    vehicle_no: cleanText(formData.get("vehicle_no"), 30) || null,
-    transporter: cleanText(formData.get("transporter"), 80) || null,
-    reverse_charge: formData.get("reverse_charge") === "on",
-  }).eq("id", invoiceId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  // Blank fields keep their saved values — a half-filled form must
+  // never wipe promise-to-pay / vehicle / transporter / doc type.
+  const { data: current } = await supabase.from("invoices")
+    .select("promise_to_pay, disputed, late_fee_percent, doc_type, vehicle_no, transporter, reverse_charge")
+    .eq("id", invoiceId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!current) {
+    redirect("/dashboard/books?error=" + encodeURIComponent("Invoice not found — nothing was saved."));
+  }
+  const lateFeeRaw = cleanText(formData.get("late_fee_percent"), 10);
+  const lateFee = Number(lateFeeRaw);
+  const docTypeRaw = String(formData.get("doc_type") ?? "");
+  const { error } = await supabase.from("invoices").update({
+    promise_to_pay: cleanText(formData.get("promise_to_pay"), 10) || current.promise_to_pay,
+    disputed: formData.has("disputed") || formData.has("collection_form")
+      ? formData.get("disputed") === "on" : current.disputed,
+    late_fee_percent: lateFeeRaw === ""
+      ? current.late_fee_percent
+      : Number.isFinite(lateFee) && lateFee >= 0 ? lateFee : current.late_fee_percent,
+    // The generic form defaults doc_type to "invoice"; treat that as
+    // "keep" when the invoice is a proforma/challan/debit note so a
+    // blank submit cannot silently retype it.
+    doc_type: ["proforma", "challan", "debit_note"].includes(docTypeRaw)
+      ? docTypeRaw : current.doc_type,
+    vehicle_no: cleanText(formData.get("vehicle_no"), 30) || current.vehicle_no,
+    transporter: cleanText(formData.get("transporter"), 80) || current.transporter,
+    reverse_charge: formData.has("reverse_charge") || formData.has("collection_form")
+      ? formData.get("reverse_charge") === "on" : current.reverse_charge,
+  }).eq("id", invoiceId).eq("org_id", org.orgId);
+  if (error) redirect("/dashboard/books?error=" + encodeURIComponent(
+    `Could not save invoice collection details: ${error.message}`));
   revalidatePath("/dashboard/books");
   redirect("/dashboard/books?done=" + encodeURIComponent("Invoice collection details saved."));
 }
@@ -128,21 +150,6 @@ export async function addSerialUnit(formData: FormData) {
   redirect("/dashboard/inventory");
 }
 
-export async function addStockTransfer(formData: FormData) {
-  const org = await ctx();
-  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can transfer stock.");
-  const supabase = await createClient();
-  const { error } = await supabase.from("stock_transfers").insert({
-    org_id: org.orgId,
-    product_id: cleanText(formData.get("product_id"), 60) || null,
-    from_location: cleanText(formData.get("from_location"), 60) || null,
-    to_location: cleanText(formData.get("to_location"), 60) || null,
-    qty: Math.max(1, Number(formData.get("qty")) || 1),
-  });
-  if (error) throw new Error(error.message);
-  revalidatePath("/dashboard/inventory");
-  redirect("/dashboard/inventory?done=" + encodeURIComponent("Stock transfer recorded."));
-}
 
 export async function updateOrderDelivery(formData: FormData) {
   const org = await ctx();

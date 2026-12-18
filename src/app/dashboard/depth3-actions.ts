@@ -111,8 +111,15 @@ export async function finalizePayroll(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  await supabase.from("payroll_runs").update({ status: "finalized" })
-    .eq("id", cleanText(formData.get("run_id"), 60)).eq("org_id", org.orgId);
+  const { data: updated, error } = await supabase.from("payroll_runs")
+    .update({ status: "finalized" })
+    .eq("id", cleanText(formData.get("run_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  if (error) redirect("/dashboard/people?error=" + encodeURIComponent(
+    `Payroll not finalized: ${error.message}`));
+  if (!updated || updated.length === 0) {
+    redirect("/dashboard/people?error=" + encodeURIComponent("Payroll run not found — nothing was finalized."));
+  }
   revalidatePath("/dashboard/people");
   redirect("/dashboard/people?done=" + encodeURIComponent("Payroll finalized — payslips locked."));
 }
@@ -214,8 +221,14 @@ export async function deleteDashboard(formData: FormData) {
   const org = await ctx();
   if (!canDelete(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  await supabase.from("analytics_dashboards").delete()
-    .eq("id", cleanText(formData.get("dashboard_id"), 60)).eq("org_id", org.orgId);
+  const { data: deleted, error } = await supabase.from("analytics_dashboards").delete()
+    .eq("id", cleanText(formData.get("dashboard_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  if (error) redirect("/dashboard/reports?error=" + encodeURIComponent(
+    `Dashboard not deleted: ${error.message}`));
+  if (!deleted || deleted.length === 0) {
+    redirect("/dashboard/reports?error=" + encodeURIComponent("Dashboard not found — nothing was deleted."));
+  }
   revalidatePath("/dashboard/reports");
   redirect("/dashboard/reports?done=" + encodeURIComponent("Dashboard deleted."));
 }
@@ -258,9 +271,16 @@ export async function createPosOrder(formData: FormData) {
   let tableName = "Counter";
   if (tableId) {
     const { data: table } = await supabase.from("pos_tables")
-      .select("name").eq("id", tableId).eq("org_id", org.orgId).maybeSingle()
+      .select("name, status").eq("id", tableId).eq("org_id", org.orgId).maybeSingle()
       .then((r) => r, () => ({ data: null }));
     tableName = table?.name ?? "Table";
+    // Occupied table: open its existing order instead of starting a second.
+    const { data: existing } = await supabase.from("pos_orders")
+      .select("id").eq("org_id", org.orgId).eq("table_id", tableId)
+      .in("status", ["open", "kot_sent", "billed"])
+      .order("created_at", { ascending: false }).limit(1).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (existing) redirect(`/dashboard/pos?order=${existing.id}`);
     await supabase.from("pos_tables").update({ status: "occupied" })
       .eq("id", tableId).eq("org_id", org.orgId)
       .then(() => undefined, () => undefined);
@@ -329,24 +349,50 @@ export async function settlePosOrder(formData: FormData) {
     .eq("id", orderId).eq("org_id", org.orgId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   if (!order) redirect("/dashboard/pos");
+  if (order.status === "paid") {
+    redirect("/dashboard/pos?error=" + encodeURIComponent("That bill is already settled."));
+  }
+  if (!["cash", "upi", "card", "khata"].includes(mode)) {
+    redirect(`/dashboard/pos?order=${orderId}&error=` +
+      encodeURIComponent("Choose a payment mode to settle."));
+  }
   const tax = Math.round(Math.max(0, order.subtotal_paise - discount) * 0.05);
   const total = Math.max(0, order.subtotal_paise - discount) + tax;
-  await supabase.from("pos_orders").update({
+  const { data: settled, error: settleError } = await supabase.from("pos_orders").update({
     status: "paid", payment_mode: mode, split_count: split,
     discount_paise: discount, tax_paise: tax, total_paise: total,
     updated_at: new Date().toISOString(),
-  }).eq("id", orderId).eq("org_id", org.orgId);
-  // Mirror into pos_sales so existing POS reports keep working.
-  await supabase.from("pos_sales").insert({
+  }).eq("id", orderId).eq("org_id", org.orgId).neq("status", "paid")
+    .select("id").maybeSingle().then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  if (settleError || !settled) {
+    redirect(`/dashboard/pos?order=${orderId}&error=` +
+      encodeURIComponent("Could not settle the bill — nothing was charged. Try again."));
+  }
+  // Mirror into pos_sales so existing POS reports keep working. If the
+  // mirror fails, reopen the order rather than losing the sale silently.
+  const { error: mirrorError } = await supabase.from("pos_sales").insert({
     org_id: org.orgId, customer_name: order.customer_name,
     items_json: order.items, total_paise: total, payment_mode: mode,
     table_name: order.table_name, discount_paise: discount, tax_paise: tax,
     bill_number: `BILL-${Date.now().toString().slice(-6)}`,
-  }).then(() => undefined, () => undefined);
-  if (order.table_id) {
-    await supabase.from("pos_tables").update({ status: "free" })
-      .eq("id", order.table_id).eq("org_id", org.orgId)
+  }).then((r) => r, () => ({ error: { message: "x" } }));
+  if (mirrorError) {
+    await supabase.from("pos_orders").update({ status: order.status })
+      .eq("id", orderId).eq("org_id", org.orgId)
       .then(() => undefined, () => undefined);
+    redirect(`/dashboard/pos?order=${orderId}&error=` +
+      encodeURIComponent("Bill not settled: the sale could not be recorded. The order is still open — try again."));
+  }
+  if (order.table_id) {
+    const { error: tableError } = await supabase.from("pos_tables")
+      .update({ status: "free" })
+      .eq("id", order.table_id).eq("org_id", org.orgId)
+      .then((r) => r, () => ({ error: { message: "x" } }));
+    if (tableError) {
+      revalidatePath("/dashboard/pos");
+      redirect("/dashboard/pos?done=" + encodeURIComponent(
+        `Bill settled ₹${(total / 100).toLocaleString("en-IN")} via ${mode} — but the table still shows occupied; tap it to check.`));
+    }
   }
   revalidatePath("/dashboard/pos");
   redirect("/dashboard/pos?done=" + encodeURIComponent(

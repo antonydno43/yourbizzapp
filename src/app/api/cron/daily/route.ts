@@ -3,7 +3,9 @@ import { createServiceClient } from "@/lib/supabase/server";
 import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
 import { escapeHtml } from "@/lib/security";
 import { unsubscribeUrl } from "@/lib/unsubscribe";
-import { inr } from "@/lib/utils";
+import { isDoNotContact } from "@/lib/do-not-contact";
+import { inr, istToday } from "@/lib/utils";
+import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
 
 /**
  * Daily engine (Vercel Cron, see vercel.json):
@@ -35,24 +37,43 @@ export async function GET(request: Request) {
   async function sendOnce(input: {
     orgId: string; to: string; subject: string; html: string;
     relatedType: string; relatedId?: string; windowDays: number;
+    /* Set false when the subject embeds changing numbers (weekly report):
+       dedupe on related_type alone, or a changed count looks like a new mail. */
+    matchSubject?: boolean;
   }): Promise<boolean> {
     const since = new Date(now.getTime() - input.windowDays * 86400000).toISOString();
-    const { data: already } = await svc.from("email_logs").select("id")
+    let query = svc.from("email_logs").select("id")
       .eq("org_id", input.orgId).eq("to_email", input.to)
-      .eq("related_type", input.relatedType).eq("subject", input.subject)
-      .eq("status", "sent").gte("created_at", since).limit(1).maybeSingle()
+      .eq("related_type", input.relatedType)
+      .gte("created_at", since);
+    /* A specific record (invoice/quote) is the identity when we have one;
+       otherwise the subject is, unless the caller opts out above. */
+    if (input.relatedId) query = query.eq("related_id", input.relatedId);
+    else if (input.matchSubject !== false) query = query.eq("subject", input.subject);
+    const { data: prior } = await query
+      .in("status", ["sent", "queued"])
+      .order("created_at", { ascending: false }).limit(1).maybeSingle()
       .then((r) => r, () => ({ data: null }));
-    if (already) return false;
-    const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html });
-    await svc.from("email_logs").insert({
+    if (prior) return false;
+    /* Claim before sending: the queued row is the marker, so overlapping
+       cron runs cannot both send, and if the marker cannot be written we
+       fail closed (skip this run, retry next) instead of risking repeats
+       every few minutes. A crashed run leaves a queued row that blocks
+       only until it falls out of the window above. */
+    const { data: claim, error: claimError } = await svc.from("email_logs").insert({
       org_id: input.orgId, to_email: input.to, subject: input.subject,
-      status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
-      related_type: input.relatedType, related_id: input.relatedId ?? null,
-    }).then(() => undefined, () => undefined);
+      status: "queued", related_type: input.relatedType,
+      related_id: input.relatedId ?? null,
+    }).select("id").maybeSingle().then((r) => r, () => ({ data: null, error: true }));
+    if (claimError || !claim) return false;
+    const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html });
+    await svc.from("email_logs")
+      .update({ status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null })
+      .eq("id", claim.id).then(() => undefined, () => undefined);
     return res.ok;
   }
 
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0, recurringExpenses: 0 };
 
   /* 0) Delayed workflow steps that are due */
   {
@@ -97,7 +118,7 @@ export async function GET(request: Request) {
         .eq("org_id", enrollment.org_id)
         .eq("email", enrollment.email)
         .maybeSingle();
-      if (suppressed) {
+      if (suppressed || await isDoNotContact(svc as never, enrollment.org_id, { email: enrollment.email })) {
         await svc.from("sequence_enrollments")
           .update({ status: "unsubscribed" }).eq("id", enrollment.id);
         continue;
@@ -204,14 +225,16 @@ export async function GET(request: Request) {
           ? `<p><a href="${escapeHtml(invoice.payment_link_url)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>`
           : "") +
         `<p>Thank you for your business.</p>`;
-      const res = await sendEmail({
-        to: invoice.customer_email, subject, html: emailShell(subject, body),
+      const sent = await sendOnce({
+        orgId: invoice.org_id, to: invoice.customer_email, subject,
+        html: emailShell(subject, body), relatedType: "invoice_reminder",
+        relatedId: invoice.id, windowDays: 7,
       });
-      if (res.ok) {
+      if (sent) {
         summary.invoiceReminders++;
         await svc.from("invoices")
           .update({ reminder_sent_at: now.toISOString() })
-          .eq("id", invoice.id);
+          .eq("id", invoice.id).then(() => undefined, () => undefined);
       }
     }
   }
@@ -251,6 +274,33 @@ export async function GET(request: Request) {
         .eq("id", r.id);
     }
   }
+
+  /* 2c) Recurring expenses due this month (IST calendar) */
+  try {
+    const ist = istToday(now);
+    const [iy, im, iday] = ist.split("-").map(Number);
+    const { data: recExp } = await svc.from("recurring_expenses")
+      .select("*").eq("active", true).lte("day_of_month", iday).limit(200)
+      .then((r) => r, () => ({ data: null }));
+    for (const r of recExp ?? []) {
+      const spentOn = `${iy}-${String(im).padStart(2, "0")}-${String(r.day_of_month).padStart(2, "0")}`;
+      // Dedupe: an expense already booked for the scheduled date (by an
+      // earlier cron run) means this month is done for this template.
+      const { data: existing } = await svc.from("expenses").select("id")
+        .eq("org_id", r.org_id).eq("description", r.description)
+        .eq("amount_paise", r.amount_paise).eq("spent_on", spentOn)
+        .limit(1).maybeSingle().then((x) => x, () => ({ data: null }));
+      if (existing) continue;
+      const category = ["rent", "salary", "marketing", "software", "travel",
+        "utilities", "inventory", "tax", "other"].includes(r.category)
+        ? r.category : "other";
+      const { error } = await svc.from("expenses").insert({
+        org_id: r.org_id, category, description: r.description,
+        amount_paise: r.amount_paise, spent_on: spentOn,
+      });
+      if (!error) summary.recurringExpenses++;
+    }
+  } catch { /* recurring_expenses needs the groups migration */ }
 
   /* 3) SLA-breached Desk tickets -> notify owners/admins */
   const { data: breached } = await svc
@@ -311,23 +361,31 @@ export async function GET(request: Request) {
       .eq("org_id", sub.org_id)
       .in("role", ["owner", "admin"]);
     for (const owner of owners ?? []) {
-      await svc.from("notifications").insert({
-        org_id: sub.org_id,
-        profile_id: owner.profile_id,
-        title: "Payment needs attention",
-        body: `Your ${sub.plan} plan payment did not go through. Update billing to keep your workspace running smoothly.`,
-        link: "/dashboard/billing",
-      });
+      const { data: dup } = await svc.from("notifications").select("id")
+        .eq("org_id", sub.org_id).eq("profile_id", owner.profile_id)
+        .eq("title", "Payment needs attention")
+        .gte("created_at", new Date(now.getTime() - 3 * 86400000).toISOString())
+        .limit(1).maybeSingle().then((r) => r, () => ({ data: null }));
+      if (!dup) {
+        await svc.from("notifications").insert({
+          org_id: sub.org_id,
+          profile_id: owner.profile_id,
+          title: "Payment needs attention",
+          body: `Your ${sub.plan} plan payment did not go through. Update billing to keep your workspace running smoothly.`,
+          link: "/dashboard/billing",
+        }).then(() => undefined, () => undefined);
+      }
       const email = (owner.profiles as unknown as { email?: string } | null)?.email;
       if (email && isEmailConfigured()) {
-        await sendEmail({
-          to: email,
+        await sendOnce({
+          orgId: sub.org_id, to: email,
           subject: "YourBizz payment needs attention",
           html: emailShell(
             "Payment needs attention",
             `<p>Your <b>${escapeHtml(sub.plan)}</b> plan payment did not go through.</p><p>Please update your billing details to avoid interruption. Your data stays safe either way.</p>`
           ),
-        }).catch(() => undefined);
+          relatedType: "dunning", windowDays: 3,
+        });
       }
     }
     await svc.from("subscriptions")
@@ -419,7 +477,7 @@ export async function GET(request: Request) {
             <p>Open Analytics in YourBizz for the full picture.</p>
             <p><b>Weekly backup:</b> download your full workspace export anytime from
             Settings → Export everything. Your data is never locked in.</p>`;
-          if (await sendOnce({ orgId: orgRow.id, to: profile.email, subject, html: emailShell(subject, body), relatedType: "weekly_report", windowDays: 6 })) summary.weeklyReports++;
+          if (await sendOnce({ orgId: orgRow.id, to: profile.email, subject, html: emailShell(subject, body), relatedType: "weekly_report", windowDays: 6, matchSubject: false })) summary.weeklyReports++;
         }
       } catch { /* one workspace never blocks the rest */ }
     }
@@ -576,23 +634,37 @@ export async function GET(request: Request) {
     } catch { /* best-effort */ }
   }
 
-  /* 11) Scheduled messages due now (email channel) */
-  if (isEmailConfigured()) {
+  /* 11) Scheduled messages due now (email + WhatsApp channels;
+         SMS has no provider wired, so it is never offered/sent) */
+  {
     try {
       const { data: due } = await svc.from("scheduled_messages")
-        .select("id, recipient, body")
-        .eq("channel", "email").is("sent_at", null)
+        .select("id, recipient, body, channel")
+        .in("channel", ["email", "whatsapp"]).is("sent_at", null)
         .lte("send_at", now.toISOString()).limit(50);
       for (const msg of due ?? []) {
-        const res = await sendEmail({
-          to: msg.recipient,
-          subject: "Message from your team",
-          html: emailShell("Hello", `<p>${escapeHtml(msg.body)}</p>`),
-        });
+        /* Claim first so an overlapping cron run cannot send it twice;
+           release the claim if the send fails so a later run retries. */
+        const { data: claimed } = await svc.from("scheduled_messages")
+          .update({ sent_at: now.toISOString() })
+          .eq("id", msg.id).is("sent_at", null)
+          .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+        if (!claimed) continue;
+        const res = msg.channel === "whatsapp"
+          ? await sendWhatsApp({ to: normalizePhone(msg.recipient), body: msg.body })
+          : isEmailConfigured()
+            ? await sendEmail({
+                to: msg.recipient,
+                subject: "Message from your team",
+                html: emailShell("Hello", `<p>${escapeHtml(msg.body)}</p>`),
+              })
+            : { ok: false };
         if (res.ok) {
-          await svc.from("scheduled_messages")
-            .update({ sent_at: now.toISOString() }).eq("id", msg.id);
           summary.scheduledSent++;
+        } else {
+          await svc.from("scheduled_messages")
+            .update({ sent_at: null }).eq("id", msg.id)
+            .then(() => undefined, () => undefined);
         }
       }
     } catch { /* best-effort */ }

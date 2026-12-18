@@ -137,6 +137,7 @@ export default async function WhatsAppPage({
 
         <div className="lg:col-span-3">
           <h2 className="mb-3 font-semibold text-slate-900">Broadcast a template</h2>
+          <p className="mb-3 text-xs text-slate-500">Broadcasts only go to leads/contacts who have WhatsApp opt-in ticked and a phone number — if nobody has opted in, 0 messages are sent.</p>
           {(templates ?? []).length === 0 ? (
             <Card><EmptyState icon="whatsapp" title="No templates yet" sub="Create a template, get it approved in Meta, then broadcast to leads or contacts." /></Card>
           ) : (

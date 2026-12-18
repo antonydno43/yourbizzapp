@@ -112,13 +112,18 @@ export async function applyMacro(caseId: string, formData: FormData) {
       .eq("id", caseId).eq("org_id", org.orgId).maybeSingle()
       .then((r) => r, () => ({ data: null })),
   ]);
-  if (!macro || !ticket) redirect(`/dashboard/cases/${caseId}`);
+  if (!macro || !ticket) {
+    redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+      "Macro or ticket not found — nothing was applied."));
+  }
   const now = new Date().toISOString();
   if (macro.body) {
-    await supabase.from("case_messages").insert({
+    const { error: msgError } = await supabase.from("case_messages").insert({
       org_id: org.orgId, case_id: caseId, author_id: org.userId,
       kind: "public", channel: "web", body: macro.body,
-    }).then(() => undefined, () => undefined);
+    });
+    if (msgError) redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+      `Macro reply not posted: ${msgError.message}`));
   }
   const update: Record<string, unknown> = {};
   if (macro.set_status) {
@@ -133,8 +138,10 @@ export async function applyMacro(caseId: string, formData: FormData) {
       ...macro.add_tags.split(",").map((t: string) => t.trim()).filter(Boolean)])].join(", ");
   }
   if (!ticket.first_response_at) update.first_response_at = now;
-  await supabase.from("cases").update(update).eq("id", caseId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  const { error: updateError } = await supabase.from("cases")
+    .update(update).eq("id", caseId).eq("org_id", org.orgId);
+  if (updateError) redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+    `Macro changes not saved: ${updateError.message}`));
   await emailCustomer(org.orgName, ticket.customer_email, ticket.subject, macro.body);
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");

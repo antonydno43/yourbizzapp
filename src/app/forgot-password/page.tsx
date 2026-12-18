@@ -1,12 +1,13 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import { Logo } from "@/components/brand";
 import { HoneypotFields } from "@/components/honeypot";
 import { inputCls } from "@/components/ui";
 import { HONEYPOT_FIELD, STARTED_AT_FIELD, isValidEmail, looksLikeBot } from "@/lib/security";
+import { safeRedirectPath } from "@/lib/redirect";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
@@ -14,6 +15,11 @@ export default function ForgotPasswordPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
+  const [next, setNext] = useState<string | null>(null);
+  useEffect(() => {
+    const raw = new URLSearchParams(window.location.search).get("next");
+    if (raw) setNext(safeRedirectPath(raw));
+  }, []);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -34,7 +40,7 @@ export default function ForgotPasswordPage() {
     try {
       const supabase = createClient();
       await supabase.auth.resetPasswordForEmail(cleanEmail, {
-        redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent("/reset-password")}`,
+        redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next ? `/reset-password?next=${encodeURIComponent(next)}` : "/reset-password")}`,
       });
     } catch {
       // Deliberately ignored: the response is identical whether or
@@ -67,7 +73,7 @@ export default function ForgotPasswordPage() {
             </button>
           </form>
           <p className="mt-6 text-center text-sm text-slate-500">
-            Remembered it? <Link href="/login" className="font-semibold text-indigo-600">Sign in</Link>
+            Remembered it? <Link href={`/login${next ? `?next=${encodeURIComponent(next)}` : ""}`} className="font-semibold text-indigo-600">Sign in</Link>
           </p>
         </div>
       </div>

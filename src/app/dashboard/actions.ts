@@ -12,6 +12,7 @@ import { generateInviteToken, hashInviteToken } from "@/lib/invite-token";
 import { logAudit } from "@/lib/audit";
 import { planById } from "@/lib/plans";
 import { escapeHtml, isValidEmail } from "@/lib/security";
+import { isDoNotContact, DO_NOT_CONTACT_ERROR } from "@/lib/do-not-contact";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -704,6 +705,10 @@ export async function sendWhatsAppMessage(formData: FormData) {
   const relatedType = String(formData.get("related_type") ?? "") || null;
   const relatedId = String(formData.get("related_id") ?? "") || null;
   if (!to || !body) throw new Error("Phone and message are required.");
+  const dncClient = await createClient();
+  if (await isDoNotContact(dncClient, org.orgId, { relatedType, relatedId, phone: to })) {
+    throw new Error(DO_NOT_CONTACT_ERROR);
+  }
   const res = await sendWhatsApp({ to, body });
   // Log via the member's own client, not the service client: whatsapp_messages
   // and activities both have member-insert RLS policies, so a missing
@@ -739,7 +744,18 @@ export async function sendRecordEmail(formData: FormData) {
   const relatedType = String(formData.get("related_type") ?? "") || null;
   const relatedId = String(formData.get("related_id") ?? "") || null;
   if (!to || !subject || !body) throw new Error("To, subject and body are required.");
-  const res = await sendEmail({ to, subject, html: emailShell(subject, escapeHtml(body).replace(/\n/g, "<br/>")) });
+  const preClient = await createClient();
+  if (await isDoNotContact(preClient, org.orgId, { relatedType, relatedId, email: to })) {
+    throw new Error(DO_NOT_CONTACT_ERROR);
+  }
+  // Append the sender's saved signature (Settings → Email signature).
+  const { data: sigRow } = await preClient.from("profiles")
+    .select("signature").eq("id", org.userId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const signature = (sigRow as { signature?: string | null } | null)?.signature?.trim();
+  const fullBody = signature && !body.includes(signature)
+    ? `${body}\n\n--\n${signature}` : body;
+  const res = await sendEmail({ to, subject, html: emailShell(subject, escapeHtml(fullBody).replace(/\n/g, "<br/>")) });
   // Same rule as WhatsApp above: log via the member's own client, never the
   // service client, so a missing SUPABASE_SECRET_KEY cannot fake-fail an
   // email Resend already delivered (email_logs has a member-insert
@@ -758,7 +774,7 @@ export async function sendRecordEmail(formData: FormData) {
   }
   await supabase.from("activities").insert({
     org_id: org.orgId, owner_id: org.userId, kind: "email", subject,
-    body, direction: "outbound", related_type: relatedType, related_id: relatedId,
+    body: fullBody, direction: "outbound", related_type: relatedType, related_id: relatedId,
     completed_at: new Date().toISOString(),
   });
   revalidatePath("/dashboard/activities");
@@ -865,6 +881,15 @@ export async function createInvite(formData: FormData) {
       status: res.ok ? "sent" : "failed",
       provider_id: res.providerId ?? null,
     });
+    if (!res.ok) {
+      revalidatePath("/dashboard/team");
+      throw new Error(
+        `Invite saved for ${email}, but the invite email failed to send (${res.error ?? "unknown error"}). Use Resend on the pending invite to try again.`);
+    }
+  } else {
+    revalidatePath("/dashboard/team");
+    throw new Error(
+      `Invite saved for ${email}, but email is not configured (RESEND_API_KEY / RESEND_FROM_EMAIL), so no invite email was sent. Configure Resend, then use Resend on the pending invite.`);
   }
   revalidatePath("/dashboard/team");
 }
@@ -1072,22 +1097,28 @@ export async function switchWorkspace(orgId: string) {
 export async function updateOrgName(formData: FormData) {
   const org = await ctx();
   if (org.role !== "owner") throw new Error("Only the workspace owner can rename it.");
+  const name = String(formData.get("name") ?? "").trim();
+  if (!name) redirect("/dashboard/settings?error=" + encodeURIComponent("Workspace name cannot be blank."));
   const supabase = await createClient();
-  await supabase
+  const { error } = await supabase
     .from("organizations")
-    .update({ name: String(formData.get("name") ?? "").trim() })
+    .update({ name })
     .eq("id", org.orgId);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(`Could not rename workspace: ${error.message}`));
   revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("Workspace renamed."));
 }
 
 export async function updateProfile(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase
+  const { error } = await supabase
     .from("profiles")
     .update({ full_name: String(formData.get("full_name") ?? "").trim() || null })
     .eq("id", org.userId);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(`Could not save profile: ${error.message}`));
   revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("Profile saved."));
 }
 
 /** Recompute a deal's win probability from live signals (AI engine). */

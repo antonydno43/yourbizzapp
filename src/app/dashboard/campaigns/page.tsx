@@ -3,7 +3,7 @@ import { createClient } from "@/lib/supabase/server";
 import { CampaignsDepth } from "@/components/depth2/campaigns-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
-import { fmtDate, inrShort } from "@/lib/utils";
+import { fmtDate, fmtDateTime, inrShort } from "@/lib/utils";
 import { createCampaign } from "../actions";
 import { createEmailTemplate, scheduleMessage, addSegment, addSocialDraft } from "../batch4-actions";
 import { subjectScore, spamWordsIn } from "@/lib/quality";
@@ -17,6 +17,19 @@ export default async function CampaignsPage() {
     .select("*, campaign_members(count)")
     .eq("org_id", org.orgId)
     .order("created_at", { ascending: false });
+  const [{ data: templates }, { data: segments }, { data: socialDrafts }] =
+    await Promise.all([
+      supabase.from("email_templates").select("id, name, subject, body, created_at")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("audience_segments").select("id, name, filter_json, created_at")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("social_drafts")
+        .select("id, platform, body, scheduled_for, status, created_at")
+        .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
+        .then((r) => r, () => ({ data: null })),
+    ]);
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -118,6 +131,20 @@ export default async function CampaignsPage() {
             <Field label="Body"><textarea name="body" rows={3} className={inputCls} /></Field>
             <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save template</button>
           </form>
+          <h3 className="mt-5 font-semibold text-slate-900">Saved templates ({(templates ?? []).length})</h3>
+          {(templates ?? []).length === 0 ? (
+            <p className="mt-2 text-sm text-slate-500">No templates saved yet.</p>
+          ) : (
+            <ul className="mt-2 divide-y divide-slate-100 text-sm">
+              {(templates ?? []).map((t) => (
+                <li key={t.id} className="py-2.5">
+                  <b className="text-slate-800">{t.name}</b>
+                  {t.subject ? <span className="text-slate-500"> · “{t.subject}”</span> : null}
+                  {t.body ? <span className="block truncate text-xs text-slate-400">{t.body}</span> : null}
+                </li>
+              ))}
+            </ul>
+          )}
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Segments, scheduling &amp; social queue</h2>
@@ -136,7 +163,7 @@ export default async function CampaignsPage() {
           <form action={scheduleMessage} className="mt-4 grid gap-3 sm:grid-cols-2">
             <Field label="Channel">
               <select name="channel" className={inputCls} defaultValue="email">
-                <option value="email">Email</option><option value="whatsapp">WhatsApp</option><option value="sms">SMS</option>
+                <option value="email">Email</option><option value="whatsapp">WhatsApp</option>
               </select>
             </Field>
             <Field label="Send at"><input name="send_at" type="datetime-local" className={inputCls} /></Field>
@@ -158,6 +185,45 @@ export default async function CampaignsPage() {
               <button className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Queue post</button>
             </div>
           </form>
+          <h3 className="mt-5 font-semibold text-slate-900">Saved segments ({(segments ?? []).length})</h3>
+          {(segments ?? []).length === 0 ? (
+            <p className="mt-2 text-sm text-slate-500">No segments saved yet.</p>
+          ) : (
+            <ul className="mt-2 divide-y divide-slate-100 text-sm">
+              {(segments ?? []).map((s) => {
+                const f = (s.filter_json ?? {}) as { lifecycle?: string | null; city?: string | null };
+                return (
+                  <li key={s.id} className="flex flex-wrap justify-between gap-2 py-2.5">
+                    <b className="text-slate-800">{s.name}</b>
+                    <span className="text-slate-500">
+                      {[f.lifecycle, f.city].filter(Boolean).join(" · ") || "all contacts"}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <h3 className="mt-5 font-semibold text-slate-900">Social drafts ({(socialDrafts ?? []).length})</h3>
+          {(socialDrafts ?? []).length === 0 ? (
+            <p className="mt-2 text-sm text-slate-500">No social posts queued yet.</p>
+          ) : (
+            <ul className="mt-2 divide-y divide-slate-100 text-sm">
+              {(socialDrafts ?? []).map((d) => (
+                <li key={d.id} className="flex flex-wrap items-center gap-2 py-2.5">
+                  <span className="min-w-0 flex-1">
+                    <b className="capitalize text-slate-800">{d.platform}</b>
+                    <span className="text-slate-500">
+                      {" "}· {d.body}
+                      {d.scheduled_for ? ` · ${fmtDateTime(d.scheduled_for)}` : ""}
+                    </span>
+                  </span>
+                  <Badge tone={d.status === "posted" ? "green" : d.status === "scheduled" ? "amber" : "slate"}>
+                    {d.status}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          )}
         </Card>
       </div>
     </div>

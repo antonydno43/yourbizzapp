@@ -26,8 +26,8 @@ export default async function ContactsPage({
     .order("created_at", { ascending: false })
     .range(paging.from, paging.to);
   if (params.q) {
-    const q = params.q.trim();
-    query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,email.ilike.%${q}%`);
+    const q = params.q.replace(/[%_,()]/g, " ").trim();
+    if (q) query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,email.ilike.%${q}%`);
   }
   const { data: contacts, count: total } = await query;
 

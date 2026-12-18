@@ -61,3 +61,21 @@ export function formatMoney(minorUnits: number, currency = "INR"): string {
     return `${currency} ${(minorUnits / 100).toLocaleString("en-IN")}`;
   }
 }
+
+/** India-local (Asia/Kolkata) calendar helpers — the server runs in UTC,
+ *  so plain toISOString()/getHours() are a day/hour wrong for IST users
+ *  in the early morning. */
+export function istToday(now = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(now);
+}
+export function istHour(now = new Date()): number {
+  return Number(new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata", hour: "2-digit", hour12: false,
+  }).format(now)) % 24;
+}
+/** UTC instant of IST midnight today (for created_at >= day-start filters). */
+export function istDayStartIso(now = new Date()): string {
+  return new Date(`${istToday(now)}T00:00:00+05:30`).toISOString();
+}

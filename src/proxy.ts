@@ -18,7 +18,7 @@ export async function proxy(request: NextRequest) {
   if (!url || !key) {
     // Fresh deploy before env vars are set: public pages render, app
     // routes bounce to login instead of crashing on a missing client.
-    if (isAppRoute) return NextResponse.redirect(new URL("/login", request.url));
+    if (isAppRoute) { const u = new URL("/login", request.url); u.searchParams.set("next", path + request.nextUrl.search); return NextResponse.redirect(u); }
     return NextResponse.next({ request });
   }
 
@@ -48,7 +48,7 @@ export async function proxy(request: NextRequest) {
 
   if (!user && isAppRoute) {
     const loginUrl = new URL("/login", request.url);
-    loginUrl.searchParams.set("next", path);
+    loginUrl.searchParams.set("next", path + request.nextUrl.search);
     return NextResponse.redirect(loginUrl);
   }
   if (user && isAuthRoute) {

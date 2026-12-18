@@ -17,19 +17,24 @@ async function ctx() {
 /* Phase 12: per-user dashboard preferences */
 export async function saveUserPrefs(formData: FormData) {
   const org = await ctx();
+  const supabase = await createClient();
+  const { data: existing } = await supabase.from("user_prefs")
+    .select("prefs").eq("profile_id", org.userId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
   const prefs = {
+    ...((existing?.prefs ?? {}) as Record<string, unknown>),
     hidePulse: formData.get("hide_pulse") === "on",
     hideChecklist: formData.get("hide_checklist") === "on",
     compactLists: formData.get("compact_lists") === "on",
   };
-  const supabase = await createClient();
   const { error } = await supabase.from("user_prefs").upsert(
     { profile_id: org.userId, prefs, updated_at: new Date().toISOString() },
     { onConflict: "profile_id" }
   );
-  if (error) throw new Error(error.message);
+  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `Could not save preferences: ${error.message}`));
   revalidatePath("/dashboard");
-  redirect("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("Preferences saved."));
 }
 
 /* Phase 12: inline lead status edit */
@@ -164,16 +169,20 @@ export async function archiveOldRecords(formData: FormData) {
   const days = Math.min(3650, Math.max(30, Math.trunc(Number(formData.get("days"))) || 365));
   const cutoff = new Date(Date.now() - days * 86400000).toISOString();
   const supabase = await createClient();
-  const { data: leads } = await supabase.from("leads")
+  const { data: leads, error: leadsError } = await supabase.from("leads")
     .update({ archived_at: new Date().toISOString() })
     .eq("org_id", org.orgId).eq("status", "unqualified")
     .lt("created_at", cutoff).is("archived_at", null)
     .select("id");
-  const { data: cases } = await supabase.from("cases")
+  const { data: cases, error: casesError } = await supabase.from("cases")
     .update({ archived_at: new Date().toISOString() })
     .eq("org_id", org.orgId).eq("status", "closed")
     .lt("created_at", cutoff).is("archived_at", null)
     .select("id");
+  if (leadsError || casesError) {
+    redirect("/dashboard/settings?error=" + encodeURIComponent(
+      `Archive failed: ${(leadsError ?? casesError)?.message}. Nothing was reported as archived.`));
+  }
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent(
     `Archived ${leads?.length ?? 0} old unqualified leads and ${cases?.length ?? 0} closed tickets. Export before deleting anything permanently.`));
