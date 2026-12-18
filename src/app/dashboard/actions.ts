@@ -299,7 +299,7 @@ export async function createDeal(formData: FormData) {
     targetId: data.id, event: "deal.created", record: data as unknown as Record<string, unknown>,
   });
   revalidatePath("/dashboard/deals");
-  redirect("/dashboard/deals");
+  redirect(pipelineId ? `/dashboard/deals?pipeline=${pipelineId}` : "/dashboard/deals");
 }
 
 /** Move a deal to another stage (kanban drag or detail action).

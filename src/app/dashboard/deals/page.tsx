@@ -6,7 +6,7 @@ import { Btn, Card, EmptyState } from "@/components/ui";
 import { DealsBoard } from "./board";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { inrShort } from "@/lib/utils";
-import { FORECAST_CATEGORIES, forecastMeta, type PipelineRow, type StageRow } from "@/lib/crm";
+import { FORECAST_CATEGORIES, forecastMeta, pipelineColor, type PipelineRow, type StageRow } from "@/lib/crm";
 
 export default async function DealsPage({
   searchParams,
@@ -39,7 +39,7 @@ export default async function DealsPage({
   let dealQuery = supabase.from("deals")
     .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, pipeline_id, next_step, territory, forecast_category, accounts(name), contacts(first_name, last_name)")
     .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(500);
-  if (activePipeline) dealQuery = dealQuery.eq("pipeline_id", activePipeline.id);
+  if (activePipeline) dealQuery = dealQuery.or(`pipeline_id.eq.${activePipeline.id},pipeline_id.is.null`);
   const { data: dealsRaw } = await dealQuery.then((r) => r, () => ({ data: null }));
   const deals = (dealsRaw ?? (await supabase.from("deals")
     .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, accounts(name), contacts(first_name, last_name)")
@@ -60,12 +60,16 @@ export default async function DealsPage({
         total: inCat.reduce((sum, d) => sum + d.amount_paise, 0) };
     });
   const maxRollup = Math.max(1, ...rollup.map((r) => r.total));
+  const { count: totalDealCount } = await supabase.from("deals")
+    .select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
+    .then((r) => r, () => ({ count: null }));
+  const otherPipelineDeals = Math.max(0, (totalDealCount ?? deals.length) - deals.length);
   const wonTotal = deals.filter((d) => d.stage === wonStage)
     .reduce((sum, d) => sum + d.amount_paise, 0);
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-5">
-      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-indigo-700 via-indigo-600 to-cyan-500 p-6 text-white shadow-lg shadow-indigo-600/20 sm:p-8">
+      <div className={`relative overflow-hidden rounded-3xl bg-gradient-to-br ${pipelineColor(activePipeline?.color).hero} p-6 text-white shadow-lg shadow-indigo-600/20 sm:p-8`}>
         <div aria-hidden className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-white/10 blur-2xl" />
         <div aria-hidden className="pointer-events-none absolute -bottom-24 right-40 h-56 w-56 rounded-full bg-cyan-300/20 blur-2xl" />
         <div className="relative flex flex-wrap items-end justify-between gap-4">
@@ -87,7 +91,7 @@ export default async function DealsPage({
               className="rounded-xl bg-white/15 px-4 py-2.5 text-sm font-semibold text-white ring-1 ring-white/30 backdrop-blur transition hover:bg-white/25">
               ⚙ Pipelines &amp; rules
             </Link>
-            <Btn href="/dashboard/deals/new">+ New deal</Btn>
+            <Btn href={activePipeline ? `/dashboard/deals/new?pipeline=${activePipeline.id}` : "/dashboard/deals/new"}>+ New deal</Btn>
           </div>
         </div>
         <div className="relative mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -114,6 +118,7 @@ export default async function DealsPage({
                 activePipeline?.id === p.id
                   ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/25"
                   : "border border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700"}`}>
+              <span className={`mr-2 inline-block h-2.5 w-2.5 rounded-full ${pipelineColor(p.color).dot}`} />
               {p.name}{p.is_default ? " · default" : ""}
             </Link>
           ))}
@@ -124,6 +129,11 @@ export default async function DealsPage({
         </div>
       )}
 
+      {otherPipelineDeals > 0 && (
+        <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          {otherPipelineDeals} deal{otherPipelineDeals === 1 ? "" : "s"} in your other pipeline{pipelineList.length > 2 ? "s" : ""} — switch pipeline above to see {otherPipelineDeals === 1 ? "it" : "them"}.
+        </p>
+      )}
       <Card className="p-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-semibold text-slate-900">Forecast by category</h2>

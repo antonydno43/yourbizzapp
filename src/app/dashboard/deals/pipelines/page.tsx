@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Field, inputCls, Badge } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
+import { pipelineColor } from "@/lib/crm";
 import {
   createPipeline, deletePipeline, addStage, updateStageSettings, deleteStage,
   createTerritory, deleteTerritory,
@@ -105,8 +106,9 @@ export default async function PipelinesPage({
         const own = stageList.filter((s) => s.pipeline_id === pipeline.id);
         return (
           <Card key={pipeline.id} className="overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-gradient-to-r from-indigo-50 to-cyan-50 px-5 py-4">
+            <div className={`flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-gradient-to-r ${pipelineColor(pipeline.color).header} px-5 py-4`}>
               <h2 className="font-bold text-slate-900">
+                <span className={`mr-2 inline-block h-3 w-3 rounded-full ${pipelineColor(pipeline.color).dot}`} />
                 {pipeline.name}
                 {pipeline.is_default && <Badge tone="indigo">default</Badge>}
                 <span className="ml-2 text-sm font-normal text-slate-500">{own.length} stages</span>

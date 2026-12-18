@@ -87,7 +87,8 @@ export default async function DashboardOverview() {
   const forecast = forecastPipeline(openDeals);
   const wonValue = wonDeals.reduce((s, d) => s + d.amount_paise, 0);
 
-  const byStage = (stages ?? []).map((s) => ({
+  const uniqueStages = [...new Map((stages ?? []).map((s) => [s.name, s])).values()];
+  const byStage = uniqueStages.map((s) => ({
     name: s.name,
     count: (allDeals ?? []).filter((d) => d.stage === s.name).length,
     value: (allDeals ?? []).filter((d) => d.stage === s.name).reduce((sum, d) => sum + d.amount_paise, 0),

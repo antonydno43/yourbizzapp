@@ -45,3 +45,16 @@ export interface ModuleField {
   key: string; label: string; type: string;
   options?: string[]; required?: boolean;
 }
+
+/** Pipeline colour -> visible classes (pill dot, hero accent, card header). */
+export const PIPELINE_COLOR: Record<string, { dot: string; hero: string; header: string }> = {
+  indigo: { dot: "bg-indigo-500", hero: "from-indigo-700 via-indigo-600 to-cyan-500", header: "from-indigo-50 to-cyan-50" },
+  emerald: { dot: "bg-emerald-500", hero: "from-emerald-800 via-emerald-600 to-teal-500", header: "from-emerald-50 to-teal-50" },
+  cyan: { dot: "bg-cyan-500", hero: "from-cyan-800 via-cyan-600 to-sky-500", header: "from-cyan-50 to-sky-50" },
+  violet: { dot: "bg-violet-500", hero: "from-violet-800 via-violet-600 to-fuchsia-500", header: "from-violet-50 to-fuchsia-50" },
+  amber: { dot: "bg-amber-500", hero: "from-amber-700 via-amber-600 to-yellow-500", header: "from-amber-50 to-yellow-50" },
+  rose: { dot: "bg-rose-500", hero: "from-rose-800 via-rose-600 to-pink-500", header: "from-rose-50 to-pink-50" },
+};
+export function pipelineColor(color?: string | null) {
+  return PIPELINE_COLOR[color ?? "indigo"] ?? PIPELINE_COLOR.indigo;
+}

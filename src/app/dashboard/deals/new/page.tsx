@@ -4,7 +4,8 @@ import { getOrgContext } from "@/lib/org";
 import { createDeal } from "../../actions";
 import { PageHeader, Card, Field, inputCls } from "@/components/ui";
 
-export default async function NewDealPage() {
+export default async function NewDealPage({ searchParams }: { searchParams: Promise<{ pipeline?: string }> }) {
+  const query = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -18,7 +19,7 @@ export default async function NewDealPage() {
   ]);
   const stageList = stages ?? (await supabase.from("deal_stages")
     .select("name").eq("org_id", org.orgId).order("position")).data ?? [];
-  const defaultPipeline = (pipelines ?? []).find((p) => p.is_default) ?? (pipelines ?? [])[0];
+  const defaultPipeline = (pipelines ?? []).find((p) => p.id === query.pipeline) ?? (pipelines ?? []).find((p) => p.is_default) ?? (pipelines ?? [])[0];
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <PageHeader title="New deal" sub="Probability is set from the stage default automatically." />
