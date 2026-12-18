@@ -27,6 +27,21 @@ const INDUSTRIES: Record<string,{match:RegExp;tagline:string;services:[string,nu
   restaurant:{match:/restaurant|cafe|hotel|food|bakery|tiffin/i,tagline:"Fresh, hot and made to order.",
     services:[["Breakfast combo",149],["Lunch thali",199],["Family pack",599]],
     faq:[["Home delivery?","Yes — order on WhatsApp."],["Bulk/party orders?","Book 1 day ahead."]]},
+  gym:{match:/gym|fitness|yoga|workout|trainer/i,tagline:"Stronger every day — plans for every level, trainers who push you kindly.",
+    services:[["Monthly membership",1499],["Personal training",7999],["Yoga batch",999]],
+    faq:[["Is there a trial?","Yes — first session free, book below."],["Timings?","5 AM–10 PM, all days."]]},
+  coaching:{match:/coaching|tuition|academy|classes|school|institute|course/i,tagline:"Small batches, personal attention, results parents can see.",
+    services:[["Foundation batch",4999],["Exam crash course",9999],["1-to-1 mentoring",14999]],
+    faq:[["Batch size?","Maximum 20 students per batch."],["Demo class?","First class free — enquire below."]]},
+  realestate:{match:/real ?estate|property|properties|builder|plots?|flats?|homes?/i,tagline:"Verified properties, clear titles, guided site visits.",
+    services:[["Site visit",0],["Home loan assistance",0],["Registration support",0]],
+    faq:[["Are titles verified?","Yes — legal verification before listing."],["Site visits?","Free guided visits, book below."]]},
+  wedding:{match:/wedding|marriage|event|banquet|photograph|decor/i,tagline:"Your day, beautifully planned — you enjoy, we handle the rest.",
+    services:[["Silver package",49999],["Gold package",99999],["Platinum package",199999]],
+    faq:[["How early to book?","3–6 months ahead for peak dates."],["Advance payment?","30% to block your date."]]},
+  repair:{match:/repair|service cent|mechanic|plumb|electric|appliance|garage/i,tagline:"Fast, honest repairs with upfront pricing and warranty.",
+    services:[["Inspection visit",299],["General service",999],["Repair with warranty",1999]],
+    faq:[["Warranty?","90 days on parts and labour."],["Same-day service?","Book before noon for same-day visit."]]},
   generic:{match:/./,tagline:"Quality service you can trust, at honest prices.",
     services:[["Basic service",999],["Standard service",1999],["Premium service",3999]],
     faq:[["How do I get started?","Send the form below and we will call you back."],["Where are you located?","See contact details below."]]},
@@ -95,4 +110,131 @@ export function inferWorkflow(prompt: string) {
   if (/notify|alert|team/.test(t)) actions.push({type:"notify_team",message:"New activity needs attention"});
   if (!actions.length) actions.push({type:"create_task",title:"Follow up",due_days:1,priority:"high"});
   return { trigger, actions };
+}
+
+/** Detect industry key from a prompt (any business type; generic fallback). */
+export function detectIndustry(prompt: string): string {
+  for (const [key, ind] of Object.entries(INDUSTRIES)) {
+    if (key !== "generic" && ind.match.test(prompt)) return key;
+  }
+  return "generic";
+}
+export const INDUSTRY_KEYS = Object.keys(INDUSTRIES);
+
+/** Guided creation — "A little direction first" (3 quick questions). */
+export interface GuidedQuestion { id: string; question: string; options: { value: string; label: string; recommended?: boolean }[] }
+const VARIANTS: Record<string, [string, string][]> = {
+  salon: [["hair", "Hair salon"], ["beauty", "Beauty salon — multiple services"], ["spa", "Spa & wellness"], ["nails", "Nail studio"]],
+  clinic: [["general", "General clinic"], ["dental", "Dental clinic"], ["physio", "Physiotherapy"], ["ayurveda", "Ayurveda / wellness"]],
+  restaurant: [["dinein", "Dine-in restaurant"], ["cafe", "Café"], ["bakery", "Bakery"], ["cloud", "Cloud kitchen / delivery"]],
+  agency: [["marketing", "Marketing agency"], ["design", "Design studio"], ["software", "Software / IT services"], ["consulting", "Consulting"]],
+  trader: [["retail", "Retail shop"], ["wholesale", "Wholesale / distribution"], ["textile", "Textiles / garments"], ["grocery", "Grocery / provisions"]],
+  gym: [["gym", "Gym"], ["yoga", "Yoga studio"], ["crossfit", "CrossFit / functional"], ["dance", "Dance / Zumba"]],
+  coaching: [["school", "School subjects (6–12)"], ["competitive", "Competitive exams"], ["spoken", "Spoken English / skills"], ["coding", "Coding for kids/adults"]],
+  realestate: [["plots", "Plots & land"], ["flats", "Flats & apartments"], ["rentals", "Rentals"], ["commercial", "Commercial spaces"]],
+  wedding: [["planning", "Wedding planning"], ["photo", "Photography / films"], ["decor", "Décor & flowers"], ["venue", "Venue / banquet hall"]],
+  repair: [["appliance", "Appliance repair"], ["vehicle", "Vehicle service"], ["home", "Plumbing / electrical"], ["electronics", "Mobile / electronics"]],
+  generic: [["services", "Services business"], ["products", "Products / shop"], ["professional", "Professional practice"], ["local", "Local business"]],
+};
+export function guidedQuestions(prompt: string): GuidedQuestion[] {
+  const ind = detectIndustry(prompt);
+  const label = ind === "generic" ? "business" : ind === "realestate" ? "property business" : ind;
+  return [
+    { id: "variant", question: `What kind of ${label} is this website for?`,
+      options: VARIANTS[ind].map(([value, l], i) => ({ value, label: l, recommended: i === 0 })) },
+    { id: "goal", question: "What should visitors primarily do?",
+      options: [
+        { value: "appointment", label: "Request an appointment / booking", recommended: true },
+        { value: "call", label: "Call or WhatsApp us" },
+        { value: "pricing", label: "View services and pricing" },
+        { value: "visit", label: "Visit us in person" },
+      ] },
+    { id: "style", question: "What look should the page have?",
+      options: [
+        { value: "cream", label: "Warm cream & green (YourBizz)", recommended: true },
+        { value: "dark", label: "Dark & premium" },
+        { value: "minimal", label: "Clean minimal white" },
+        { value: "sunshine", label: "Bright sunshine" },
+      ] },
+  ];
+}
+export interface GuidedAnswers { variant?: string; goal?: string; style?: string }
+const GOAL_CTA: Record<string, string> = {
+  appointment: "Request an appointment", call: "Call / WhatsApp us",
+  pricing: "See services & prices", visit: "Plan your visit",
+};
+
+/** Workspace data used to prefill a page instead of generic filler. */
+export interface WorkspaceContext {
+  orgName: string;
+  products?: { name: string; price: number }[];
+  phone?: string; email?: string; address?: string;
+  hasTestimonials?: boolean;
+}
+/**
+ * Page draft shaped by guided answers + workspace data. Services come
+ * from Inventory products when they exist; contact block from workspace
+ * contact info; CTA/theme from answers.
+ */
+export function generateGuidedPage(prompt: string, businessName: string,
+  answers: GuidedAnswers = {}, ctx?: WorkspaceContext) {
+  const draft = generatePageDraft(prompt, businessName);
+  const cta = GOAL_CTA[answers.goal ?? "appointment"] ?? "Book / Enquire";
+  const variantLabel = VARIANTS[detectIndustry(prompt)]
+    .find(([v]) => v === answers.variant)?.[1];
+  for (const b of draft.blocks) {
+    if (b.type === "hero") {
+      b.cta = cta;
+      if (variantLabel) b.sub = `${variantLabel} — ${String(b.sub ?? "")}`.trim();
+    }
+    if (b.type === "cta") b.cta = cta;
+    if ((b.type === "services" || b.type === "pricing") && ctx?.products?.length) {
+      b.items = ctx.products.slice(0, 8).map((p) => ({ name: p.name, price: p.price, desc: "", features: ["Transparent pricing"] }));
+      if (b.type === "services") b.heading = "What we offer";
+    }
+    if (b.type === "contact" && ctx) {
+      if (ctx.phone) b.phone = ctx.phone;
+      if (ctx.email) b.email = ctx.email;
+      if (ctx.address) b.address = ctx.address;
+    }
+    if (b.type === "whatsapp" && ctx?.phone) b.phone = ctx.phone;
+    if (b.type === "form") b.heading = answers.goal === "appointment" ? "Request an appointment" : "Send an enquiry";
+  }
+  // Goal = pricing: move pricing right after hero. Goal = call: WhatsApp early.
+  const order = (type: string) => draft.blocks.findIndex((b) => b.type === type);
+  if (answers.goal === "pricing" && order("pricing") > 1) {
+    const [pricing] = draft.blocks.splice(order("pricing"), 1);
+    draft.blocks.splice(1, 0, pricing);
+  }
+  const theme = (["cream", "dark", "minimal", "sunshine"].includes(answers.style ?? "")
+    ? answers.style : "cream") as PageTheme;
+  return { ...draft, theme };
+}
+
+/** Per-page design overrides (Design tab), stored as jsonb. */
+export interface PageDesign {
+  headingFont?: string; bodyFont?: string;
+  bg?: string; text?: string; brand?: string; button?: string; buttonText?: string;
+  radius?: number; brandName?: string;
+}
+export const FONT_CHOICES = [
+  { key: "instrument", label: "Instrument Sans (modern)", stack: "'Instrument Sans',system-ui,sans-serif" },
+  { key: "serif", label: "Elegant serif", stack: "Georgia,'Times New Roman',serif" },
+  { key: "rounded", label: "Friendly rounded", stack: "'Trebuchet MS','Segoe UI',system-ui,sans-serif" },
+  { key: "classic", label: "Classic sans", stack: "Arial,Helvetica,sans-serif" },
+] as const;
+export function resolveDesign(themeKey: string, design?: PageDesign | null) {
+  const theme = PAGE_THEMES[(themeKey in PAGE_THEMES ? themeKey : "cream") as PageTheme];
+  const font = (k?: string) => FONT_CHOICES.find((f) => f.key === k)?.stack ?? FONT_CHOICES[0].stack;
+  return {
+    bg: design?.bg || theme.bg, surface: theme.surface,
+    text: design?.text || theme.text, muted: theme.muted,
+    primary: design?.brand || theme.primary,
+    accent: theme.accent,
+    button: design?.button || theme.primary,
+    buttonText: design?.buttonText || theme.accent,
+    radius: typeof design?.radius === "number" ? Math.min(40, Math.max(0, design.radius)) : 999,
+    headingFont: font(design?.headingFont), bodyFont: font(design?.bodyFont),
+    brandName: design?.brandName || "",
+  };
 }

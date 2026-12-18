@@ -1,0 +1,190 @@
+/**
+ * Urbis in-editor transforms: deterministic, previewable, undoable.
+ * Every function returns a NEW blocks array + human summary lines;
+ * the editor shows the diff summary and only applies on confirm.
+ */
+import { blockId, type PageBlock } from "./generate.ts";
+
+export interface TransformResult { blocks: PageBlock[]; summary: string[] }
+const clone = (blocks: PageBlock[]): PageBlock[] =>
+  blocks.map((b) => ({ ...b, items: Array.isArray(b.items) ? (b.items as object[]).map((i) => ({ ...i })) : b.items,
+    images: Array.isArray(b.images) ? [...(b.images as string[])] : b.images }));
+
+const HEADING_UPGRADES: Record<string, string> = {
+  "about us": "Why customers choose us",
+  services: "Services & pricing",
+  pricing: "Simple, honest pricing",
+  faqs: "Questions, answered",
+  faq: "Questions, answered",
+  contact: "Visit or talk to us",
+  "send an enquiry": "Get a callback in minutes",
+  "what customers say": "Loved by our customers",
+  gallery: "See our work",
+  products: "Popular right now",
+};
+const CTA_UPGRADES: Record<string, string> = {
+  "enquire now": "Get a free callback",
+  "book / enquire": "Book your slot",
+  enquire: "Get a free callback",
+  choose: "Book this",
+  submit: "Send enquiry",
+};
+
+/** Improve copy: stronger headings/CTAs, benefit-led sub-copy. */
+export function improveCopy(blocks: PageBlock[], selectedId?: string): TransformResult {
+  const next = clone(blocks);
+  const summary: string[] = [];
+  const business = String(next.find((b) => b.type === "hero")?.heading ?? "us");
+  for (const b of next) {
+    if (selectedId && b.id !== selectedId) continue;
+    const heading = String(b.heading ?? "");
+    const upgrade = HEADING_UPGRADES[heading.trim().toLowerCase()];
+    if (upgrade && upgrade !== heading) {
+      summary.push(`Heading “${heading}” → “${upgrade}”`);
+      b.heading = upgrade;
+    }
+    const cta = String(b.cta ?? "");
+    const ctaUpgrade = CTA_UPGRADES[cta.trim().toLowerCase()];
+    if (ctaUpgrade && ctaUpgrade !== cta) {
+      summary.push(`Button “${cta}” → “${ctaUpgrade}”`);
+      b.cta = ctaUpgrade;
+    }
+    if (b.type === "hero" && (!b.sub || String(b.sub).length < 30)) {
+      b.sub = `${business} — honest pricing, friendly service, and easy booking. Walk in or reserve your slot in one tap.`;
+      summary.push("Hero sub-heading rewritten with benefits + booking nudge");
+    }
+    if (b.type === "about" && typeof b.text === "string" && b.text.length < 140) {
+      b.text = `${b.text} Every customer gets transparent pricing before we start, on-time service, and support after — that's why most of our business comes from repeat customers and referrals.`;
+      summary.push("About text expanded with trust points");
+    }
+    if (b.type === "form" && b.heading === "Send an enquiry") {
+      b.heading = "Get a callback in minutes";
+      summary.push("Enquiry heading made benefit-led");
+    }
+  }
+  if (!summary.length) summary.push("Copy already looks strong — no changes needed.");
+  return { blocks: next, summary };
+}
+
+/** Improve layout: alignment rhythm, background contrast, section order. */
+export function improveLayout(blocks: PageBlock[], selectedId?: string): TransformResult {
+  let next = clone(blocks);
+  const summary: string[] = [];
+  const scope = selectedId ? next.filter((b) => b.id === selectedId) : next;
+  for (const b of scope) {
+    if (b.type === "hero" && b.align !== "center") { b.align = "center"; summary.push("Hero centred"); }
+    if (b.type === "cta") {
+      if (b.align !== "center") { b.align = "center"; summary.push("Call-to-action centred"); }
+      if (!b.bg || b.bg === "none") { b.bg = "accent"; summary.push("Call-to-action given accent background"); }
+    }
+    if ((b.type === "pricing" || b.type === "form") && (!b.bg || b.bg === "none")) {
+      b.bg = "surface"; summary.push(`${b.type === "pricing" ? "Pricing" : "Enquiry form"} placed on a card background`);
+    }
+    if (b.type === "testimonials" && b.align !== "center") { b.align = "center"; summary.push("Testimonials centred"); }
+  }
+  if (!selectedId) {
+    // Canonical order: hero first, footer last, form before contact/footer.
+    const rank = (t: string) => t === "hero" ? 0 : t === "footer" ? 99 : t === "whatsapp" ? 98 : 50;
+    const sorted = [...next].sort((a, b) => rank(a.type) - rank(b.type));
+    if (sorted.some((b, i) => b.id !== next[i].id)) { next = sorted; summary.push("Hero moved to top, footer/WhatsApp to bottom"); }
+    const formIdx = next.findIndex((b) => b.type === "form");
+    const contactIdx = next.findIndex((b) => b.type === "contact");
+    if (formIdx > -1 && contactIdx > -1 && contactIdx < formIdx) {
+      const [form] = next.splice(formIdx, 1);
+      next.splice(contactIdx, 0, form);
+      summary.push("Enquiry form moved before Contact (fewer lost leads)");
+    }
+  }
+  if (!summary.length) summary.push("Layout already follows best practice — no changes needed.");
+  return { blocks: next, summary };
+}
+
+const SECTION_TEMPLATES: Record<string, () => PageBlock> = {
+  faq: () => ({ id: blockId(), type: "faq", heading: "Questions, answered",
+    items: [{ q: "How do I book?", a: "Use the form below or WhatsApp us — we confirm within minutes." },
+            { q: "What payment methods do you accept?", a: "UPI, cards and cash." }] }),
+  testimonials: () => ({ id: blockId(), type: "testimonials", heading: "Loved by our customers" }),
+  gallery: () => ({ id: blockId(), type: "gallery", heading: "See our work", images: [] }),
+  pricing: () => ({ id: blockId(), type: "pricing", heading: "Simple, honest pricing",
+    items: [{ name: "Basic", price: 999, features: ["Transparent pricing"] },
+            { name: "Standard", price: 1999, features: ["Most popular"] },
+            { name: "Premium", price: 3999, features: ["Best value"] }] }),
+  services: () => ({ id: blockId(), type: "services", heading: "Services & pricing",
+    items: [{ name: "Service", price: 999, desc: "" }] }),
+  form: () => ({ id: blockId(), type: "form", heading: "Get a callback in minutes", formSlug: "" }),
+  contact: () => ({ id: blockId(), type: "contact", heading: "Visit or talk to us", phone: "", email: "", address: "" }),
+  whatsapp: () => ({ id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone: "" }),
+  cta: () => ({ id: blockId(), type: "cta", heading: "Ready to start?", sub: "Book in one tap — no advance needed.", cta: "Book your slot", align: "center", bg: "accent" }),
+  about: () => ({ id: blockId(), type: "about", heading: "Why customers choose us", text: "" }),
+  products: () => ({ id: blockId(), type: "products", heading: "Popular right now" }),
+  hero: () => ({ id: blockId(), type: "hero", heading: "Welcome", sub: "", cta: "Book your slot", align: "center" }),
+  footer: () => ({ id: blockId(), type: "footer", text: "" }),
+};
+export const SECTION_LABELS: Record<string, string> = {
+  hero: "Hero", about: "About", services: "Services", pricing: "Pricing",
+  gallery: "Gallery", testimonials: "Testimonials", faq: "FAQ", contact: "Contact",
+  form: "Enquiry form", products: "Products", cta: "Call to action",
+  whatsapp: "WhatsApp button", footer: "Footer",
+};
+/** Sections this page is missing, most valuable first. */
+export function suggestSections(blocks: PageBlock[]): string[] {
+  const have = new Set(blocks.map((b) => b.type));
+  return ["form", "pricing", "testimonials", "faq", "gallery", "whatsapp", "cta", "contact", "products", "about"]
+    .filter((t) => !have.has(t));
+}
+export function addSection(blocks: PageBlock[], type: string, afterId?: string): TransformResult {
+  const make = SECTION_TEMPLATES[type];
+  if (!make) return { blocks, summary: [`Unknown section “${type}”.`] };
+  const next = clone(blocks);
+  const block = make();
+  const at = afterId ? next.findIndex((b) => b.id === afterId) : -1;
+  if (at >= 0) next.splice(at + 1, 0, block);
+  else if (type === "footer" || type === "whatsapp") next.push(block);
+  else {
+    const footerIdx = next.findIndex((b) => b.type === "footer");
+    if (footerIdx >= 0) next.splice(footerIdx, 0, block); else next.push(block);
+  }
+  return { blocks: next, summary: [`Added ${SECTION_LABELS[type] ?? type} section`] };
+}
+
+/**
+ * Apply a free-text prompt to the whole page or the selected section.
+ * Deterministic keyword operations; returns null when it cannot tell
+ * what to do (editor then asks for a clearer instruction).
+ */
+export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?: string): TransformResult | null {
+  const t = prompt.toLowerCase();
+  if (/improve (the )?copy|rewrite|better (words|copy|text)/.test(t)) return improveCopy(blocks, selectedId);
+  if (/improve (the )?layout|better layout|rearrange|tidy/.test(t)) return improveLayout(blocks, selectedId);
+  const addMatch = t.match(/add (?:a |an |the )?(faq|pricing|gallery|testimonials?|services?|form|contact|whatsapp|cta|call to action|about|products?|hero|footer)/);
+  if (addMatch) {
+    const type = addMatch[1].replace(/s$/, "").replace("call to action", "cta").replace("testimonial", "testimonials");
+    return addSection(blocks, type === "service" ? "services" : type, selectedId);
+  }
+  const next = clone(blocks);
+  const scope = selectedId ? next.filter((b) => b.id === selectedId) : next;
+  const summary: string[] = [];
+  const headingMatch = prompt.match(/(?:change|set|rename)(?: the)? heading to ["']?(.+?)["']?$/i);
+  if (headingMatch && scope.length) {
+    const target = scope.find((b) => "heading" in b) ?? scope[0];
+    summary.push(`Heading “${String(target.heading ?? "")}” → “${headingMatch[1].trim()}”`);
+    target.heading = headingMatch[1].trim();
+    return { blocks: next, summary };
+  }
+  const ctaMatch = prompt.match(/(?:change|set)(?: the)? button(?: text)? to ["']?(.+?)["']?$/i);
+  if (ctaMatch && scope.length) {
+    const target = scope.find((b) => "cta" in b) ?? scope[0];
+    summary.push(`Button text → “${ctaMatch[1].trim()}”`);
+    target.cta = ctaMatch[1].trim();
+    return { blocks: next, summary };
+  }
+  if (/cent(er|re)/.test(t)) { scope.forEach((b) => { b.align = "center"; }); summary.push(selectedId ? "Section centred" : "All sections centred"); }
+  else if (/left align/.test(t)) { scope.forEach((b) => { b.align = "left"; }); summary.push("Left aligned"); }
+  else if (/accent|highlight|colou?r(ed)? background/.test(t)) { scope.forEach((b) => { b.bg = "accent"; }); summary.push("Accent background applied"); }
+  else if (/remove background|no background|plain/.test(t)) { scope.forEach((b) => { b.bg = "none"; }); summary.push("Background removed"); }
+  else if (/hide|remove this|delete this/.test(t) && selectedId) {
+    return { blocks: next.filter((b) => b.id !== selectedId), summary: ["Section removed (undo available)"] };
+  }
+  if (summary.length) return { blocks: next, summary };
+  return null;
+}

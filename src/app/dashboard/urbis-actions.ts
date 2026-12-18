@@ -8,7 +8,10 @@
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canDelete } from "@/lib/org";
 import { parsePrompt, type ParsedAction } from "@/lib/urbis/parser";
-import { generatePageDraft, inferFormFields, inferModuleFields, inferWorkflow } from "@/lib/urbis/generate";
+import { buildUrbisChips, type UrbisChip, type UrbisChipContext } from "@/lib/urbis/suggestions";
+import { cache } from "react";
+import { generateGuidedPage, inferFormFields, inferModuleFields, inferWorkflow, type GuidedAnswers } from "@/lib/urbis/generate";
+import { workspacePageContext } from "@/app/dashboard/pages/actions";
 import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 
 export interface UrbisPreview {
@@ -233,7 +236,7 @@ async function answerQuery(orgId: string, parsed: ParsedAction) {
   return { answer: links.length ? `Found ${links.length} matching record(s):` : `No records matching "${q}".`, answerLinks: links };
 }
 
-export async function executeUrbis(prompt: string, edited: Record<string, string>, targetId?: string): Promise<UrbisResult> {
+export async function executeUrbis(prompt: string, edited: Record<string, string>, targetId?: string, guided?: GuidedAnswers): Promise<UrbisResult> {
   const org = await getOrgContext();
   if (!org) return { ok: false, message: "No workspace selected." };
   if (org.role === "viewer") return { ok: false, message: "Viewers cannot make changes. Ask an admin for edit access." };
@@ -296,12 +299,23 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
     }
     if (parsed.kind === "generate") {
       if (parsed.entity === "page") {
-        const draft = generatePageDraft(prompt, name || org.orgName);
-        const slug = slugify(name || org.orgName);
+        const context = await workspacePageContext().catch(() => ({ orgName: org.orgName }));
+        const draft = generateGuidedPage(prompt, name || org.orgName, guided ?? {}, context);
+        const slug = `${slugify(name || org.orgName)}-${Math.random().toString(36).slice(2, 5)}`;
         const { data, error } = await supabase.from("pages").insert({
-          org_id: org.orgId, title: draft.title, slug, blocks: draft.blocks,
+          org_id: org.orgId, title: draft.title, slug, theme: draft.theme,
+          blocks: draft.blocks, draft_blocks: draft.blocks,
           seo_title: draft.title, seo_description: `${draft.title} — services, pricing and enquiries.`,
-        }).select("id").single();
+        }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft_blocks" } }));
+        if (error && /draft_blocks/.test(error.message)) {
+          const retry = await supabase.from("pages").insert({
+            org_id: org.orgId, title: draft.title, slug, theme: draft.theme, blocks: draft.blocks,
+            seo_title: draft.title, seo_description: `${draft.title} — services, pricing and enquiries.`,
+          }).select("id").single();
+          if (retry.error) return fail(retry.error.message);
+          return done(`Page draft "${draft.title}" created — review and publish it.`, `/dashboard/pages/${retry.data.id}`,
+            { type: "delete", table: "pages", id: retry.data.id });
+        }
         if (error) return fail(error.message.includes("pages") ? "Pages need the Urbis migration applied first (20261218180000)." : error.message);
         return done(`Page draft "${draft.title}" created — review and publish it.`, `/dashboard/pages/${data.id}`,
           { type: "delete", table: "pages", id: data.id });
@@ -468,21 +482,160 @@ export async function undoUrbis(actionId: string): Promise<UrbisResult> {
   return { ok: true, message: "Undone." };
 }
 
+/**
+ * Real-data context for dynamic Urbis chips/suggestions. Every query is
+ * org-scoped and individually guarded: a missing table (pre-migration),
+ * an empty workspace, or a failed query degrades that one signal to
+ * null/0 instead of breaking the panel. Cached per request so a page
+ * that renders both chips and suggestions queries once.
+ */
+interface UrbisSignalContext extends UrbisChipContext {
+  newHotLeadCount: number;
+  staleDealCount: number;
+  staleDealTitle: string | null;
+}
+
+const fetchUrbisContext = cache(
+  async (orgId: string, orgName: string): Promise<UrbisSignalContext> => {
+    const supabase = await createClient();
+    const today = new Date().toISOString().slice(0, 10);
+    const staleBefore = new Date(Date.now() - 14 * 86400000).toISOString();
+    // Run one query, swallowing both thrown errors and PostgREST errors.
+    const safe = async <T,>(run: () => PromiseLike<{ data: T | null; error: unknown; count?: number | null }>) => {
+      try {
+        const r = await run();
+        return r.error ? { data: null, count: null } : { data: r.data, count: r.count ?? null };
+      } catch {
+        return { data: null, count: null };
+      }
+    };
+
+    const [
+      topDealRes, stagesRes, overdueRes, invoiceCountRes, hotRes, newHotRes,
+      recentLeadRes, productRes, pageRes, dealCountRes, staleRes, staleDealRes,
+    ] = await Promise.all([
+      safe(() => supabase.from("deals").select("title, stage, pipeline_id")
+        .eq("org_id", orgId).not("stage", "ilike", "%closed%")
+        .order("amount_paise", { ascending: false })
+        .order("updated_at", { ascending: false }).limit(1)),
+      safe(() => supabase.from("deal_stages").select("name, position, pipeline_id")
+        .eq("org_id", orgId).order("position", { ascending: true }).limit(100)),
+      safe(() => supabase.from("invoices").select("id", { count: "exact", head: true })
+        .eq("org_id", orgId).in("status", ["sent", "partially_paid", "overdue"]).lt("due_date", today)),
+      safe(() => supabase.from("invoices").select("id", { count: "exact", head: true }).eq("org_id", orgId)),
+      safe(() => supabase.from("leads").select("id", { count: "exact", head: true })
+        .eq("org_id", orgId).eq("rating", "hot").neq("status", "converted")),
+      safe(() => supabase.from("leads").select("id", { count: "exact", head: true })
+        .eq("org_id", orgId).eq("rating", "hot").eq("status", "new")),
+      safe(() => supabase.from("leads").select("first_name, last_name")
+        .eq("org_id", orgId).order("created_at", { ascending: false }).limit(1)),
+      safe(() => supabase.from("products").select("name")
+        .eq("org_id", orgId).order("created_at", { ascending: false }).limit(1)),
+      safe(() => supabase.from("pages").select("title")
+        .eq("org_id", orgId).order("created_at", { ascending: false }).limit(1)),
+      safe(() => supabase.from("deals").select("id", { count: "exact", head: true }).eq("org_id", orgId)),
+      safe(() => supabase.from("deals").select("id", { count: "exact", head: true }).eq("org_id", orgId)
+        .lt("updated_at", staleBefore).not("stage", "ilike", "%closed%")),
+      safe(() => supabase.from("deals").select("title")
+        .eq("org_id", orgId).lt("updated_at", staleBefore).not("stage", "ilike", "%closed%")
+        .order("updated_at", { ascending: true }).limit(1)),
+    ]);
+
+    const topDeal = topDealRes.data?.[0] ?? null;
+    const stageRows = stagesRes.data ?? [];
+    const pipelineStages = topDeal?.pipeline_id
+      ? stageRows.filter((s) => s.pipeline_id === topDeal.pipeline_id)
+      : [];
+    const stageOrder = (pipelineStages.length >= 2 ? pipelineStages : stageRows)
+      .map((s) => s.name)
+      .filter(Boolean);
+    const lead = recentLeadRes.data?.[0] ?? null;
+    const recentLeadName = lead
+      ? [lead.first_name, lead.last_name && lead.last_name !== "-" ? lead.last_name : ""]
+          .filter(Boolean).join(" ") || null
+      : null;
+    const productName = productRes.data?.[0]?.name ?? null;
+    const pageTitle = pageRes.data?.[0]?.title ?? null;
+
+    return {
+      orgName,
+      topDeal: topDeal ? { title: topDeal.title, stage: topDeal.stage } : null,
+      stageOrder: stageOrder.length >= 2 ? stageOrder : undefined,
+      overdueInvoiceCount: overdueRes.count ?? 0,
+      hotLeadCount: hotRes.count ?? 0,
+      recentLeadName,
+      productName,
+      pageTitle,
+      // Counts only distinguish an empty workspace; a found row is proof
+      // of at least one record, so no extra count queries for those.
+      counts: {
+        leads: recentLeadName ? 1 : 0,
+        deals: dealCountRes.count ?? (topDeal ? 1 : 0),
+        invoices: invoiceCountRes.count ?? 0,
+        products: productName ? 1 : 0,
+        pages: pageTitle ? 1 : 0,
+      },
+      newHotLeadCount: newHotRes.count ?? 0,
+      staleDealCount: staleRes.count ?? 0,
+      staleDealTitle: staleDealRes.data?.[0]?.title ?? null,
+    };
+  },
+);
+
+/**
+ * Dynamic suggestion chips for the Urbis panel, generated from this
+ * workspace's real data. Empty workspaces get setup chips; no workspace
+ * selected gets none.
+ */
+export async function urbisChips(): Promise<UrbisChip[]> {
+  const org = await getOrgContext();
+  if (!org) return [];
+  try {
+    return buildUrbisChips(await fetchUrbisContext(org.orgId, org.orgName));
+  } catch {
+    return buildUrbisChips({ orgName: org.orgName });
+  }
+}
+
+/**
+ * Proactive "Urbis noticed" suggestions: only real signals, named where
+ * possible, nothing for a quiet/empty workspace.
+ */
 export async function urbisSuggestions(): Promise<{ label: string; prompt: string }[]> {
   const org = await getOrgContext();
   if (!org) return [];
-  const supabase = await createClient();
+  let ctx: UrbisSignalContext;
+  try {
+    ctx = await fetchUrbisContext(org.orgId, org.orgName);
+  } catch {
+    return [];
+  }
   const out: { label: string; prompt: string }[] = [];
-  const [{ count: overdue }, { count: hot }, { count: stale }] = await Promise.all([
-    supabase.from("invoices").select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
-      .in("status", ["sent", "partially_paid", "overdue"]).lt("due_date", new Date().toISOString().slice(0, 10)),
-    supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
-      .eq("rating", "hot").eq("status", "new"),
-    supabase.from("deals").select("id", { count: "exact", head: true }).eq("org_id", org.orgId)
-      .lt("updated_at", new Date(Date.now() - 14 * 86400000).toISOString()).not("stage", "ilike", "%closed%"),
-  ]);
-  if (overdue) out.push({ label: `${overdue} overdue invoice(s) — review collections`, prompt: "Show overdue invoices" });
-  if (hot) out.push({ label: `${hot} new hot lead(s) waiting`, prompt: "How many hot leads?" });
-  if (stale) out.push({ label: `${stale} deal(s) untouched 14+ days`, prompt: "Show deals summary" });
-  return out;
+  const seen = new Set<string>();
+  const push = (label: string, prompt: string) => {
+    if (!seen.has(prompt.toLowerCase())) {
+      seen.add(prompt.toLowerCase());
+      out.push({ label, prompt });
+    }
+  };
+  const overdue = ctx.overdueInvoiceCount ?? 0;
+  if (overdue) push(`${overdue} overdue invoice(s) — review collections`, "Show overdue invoices");
+  if (ctx.newHotLeadCount) push(`${ctx.newHotLeadCount} new hot lead(s) waiting`, "How many hot leads?");
+  else if (ctx.hotLeadCount) push(`${ctx.hotLeadCount} hot lead(s) to follow up`, "How many hot leads?");
+  if (ctx.staleDealCount) {
+    push(
+      ctx.staleDealTitle
+        ? `${ctx.staleDealCount} deal(s) untouched 14+ days — oldest: ${ctx.staleDealTitle}`
+        : `${ctx.staleDealCount} deal(s) untouched 14+ days`,
+      ctx.staleDealTitle ? `Show deal ${ctx.staleDealTitle}` : "Show deals summary",
+    );
+  }
+  // Named next actions from the same chip builder (deal move/show,
+  // recent-lead follow-up) so the two surfaces never disagree.
+  for (const chip of buildUrbisChips(ctx)) {
+    if (/^(Move deal|Show deal|Remind me to call)/.test(chip.prompt)) {
+      push(chip.label, chip.prompt);
+    }
+  }
+  return out.slice(0, 6);
 }

@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { generatePageDraft, blockId } from "@/lib/urbis/generate";
+import { generatePageDraft, generateGuidedPage, blockId, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 async function ctx() {
@@ -34,7 +34,11 @@ export async function savePage(id: string, payload: { title: string; slug: strin
 export async function togglePublish(formData: FormData) {
   const { org, supabase } = await ctx();
   const id = String(formData.get("id")); const publish = formData.get("publish") === "1";
-  const { error } = await supabase.from("pages").update({ is_published: publish }).eq("id", id).eq("org_id", org.orgId);
+  if (publish) {
+    const r = await publishPageDraft(id);
+    redirect(`/dashboard/pages?${r.ok ? "done=Page published" : `error=${encodeURIComponent(r.message)}`}`);
+  }
+  const { error } = await supabase.from("pages").update({ is_published: false }).eq("id", id).eq("org_id", org.orgId);
   redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : `done=${publish ? "Page published" : "Page unpublished"}`}`);
 }
 export async function duplicatePage(formData: FormData) {
@@ -79,4 +83,103 @@ export async function createFromTemplate(formData: FormData) {
   }).select("id").single();
   if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message)}`);
   redirect(`/dashboard/pages/${data.id}`);
+}
+
+
+/** Workspace data so generated pages use real products/contact, not filler. */
+export async function workspacePageContext(): Promise<WorkspaceContext> {
+  const { org, supabase } = await ctx();
+  const [{ data: products }, { data: orgRow }, { count: testimonials }] = await Promise.all([
+    supabase.from("products").select("name, price_paise").eq("org_id", org.orgId).eq("active", true)
+      .order("created_at", { ascending: false }).limit(8).then((r) => r, () => ({ data: [] })),
+    supabase.from("organizations").select("settings").eq("id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("testimonials").select("id", { count: "exact", head: true })
+      .eq("org_id", org.orgId).eq("approved", true).then((r) => r, () => ({ count: 0 })),
+  ]);
+  const s = ((orgRow as { settings?: Record<string, unknown> } | null)?.settings ?? {}) as Record<string, unknown>;
+  const str = (k: string) => typeof s[k] === "string" && s[k] ? String(s[k]) : undefined;
+  return {
+    orgName: org.orgName,
+    products: ((products ?? []) as { name: string; price_paise: number }[])
+      .map((p) => ({ name: p.name, price: Math.round(p.price_paise / 100) })),
+    phone: str("phone") ?? str("whatsapp") ?? str("contact_phone"),
+    email: str("email") ?? str("contact_email"),
+    address: str("address"),
+    hasTestimonials: (testimonials ?? 0) > 0,
+  };
+}
+
+/** Guided creation: prompt + 3 answers -> draft page shaped by both. */
+export async function createGuidedPage(prompt: string, name: string, answers: GuidedAnswers) {
+  const { org, supabase } = await ctx();
+  const title = name.trim().slice(0, 120) || org.orgName;
+  const context = await workspacePageContext();
+  const draft = generateGuidedPage(prompt, title, answers, context);
+  const { data, error } = await supabase.from("pages").insert({
+    org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
+    theme: draft.theme, blocks: draft.blocks, draft_blocks: draft.blocks,
+    seo_title: title, seo_description: `${title} — services, pricing and enquiries.`,
+  }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft" } }));
+  if (error || !data) {
+    // Pre-canvas-migration fallback: no draft_blocks column yet.
+    const retry = await supabase.from("pages").insert({
+      org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
+      theme: draft.theme, blocks: draft.blocks,
+      seo_title: title, seo_description: `${title} — services, pricing and enquiries.`,
+    }).select("id").single();
+    if (retry.error) return { ok: false, message: retry.error.message };
+    return { ok: true, id: retry.data.id as string };
+  }
+  return { ok: true, id: data.id as string };
+}
+
+export interface PageDraftPayload {
+  title: string; slug: string; theme: string; blocks: unknown[];
+  seo_title: string; seo_description: string;
+  design?: Record<string, unknown>;
+  social_image_url?: string; noindex?: boolean; connected_form_slug?: string;
+}
+/** Autosave editor working copy — never touches the live page. */
+export async function savePageDraft(id: string, payload: PageDraftPayload) {
+  const { org, supabase } = await ctx();
+  const full = {
+    title: payload.title.slice(0, 160), slug: slugify(payload.slug), theme: payload.theme,
+    draft_blocks: payload.blocks, draft_design: payload.design ?? {},
+    seo_title: payload.seo_title.slice(0, 160), seo_description: payload.seo_description.slice(0, 300),
+    social_image_url: payload.social_image_url?.slice(0, 500) || null,
+    noindex: !!payload.noindex,
+    connected_form_slug: payload.connected_form_slug?.slice(0, 120) || null,
+  };
+  const { error } = await supabase.from("pages").update(full).eq("id", id).eq("org_id", org.orgId);
+  if (!error) { revalidatePath("/dashboard/pages"); return { ok: true, message: "Draft saved." }; }
+  if (/draft_blocks|draft_design|social_image|noindex|connected_form/.test(error.message)) {
+    // Pre-canvas migration: save straight to live blocks (old behaviour).
+    const legacy = await savePage(id, payload);
+    return { ok: legacy.ok, message: legacy.ok ? "Saved (apply Pages canvas migration for draft/publish)." : legacy.message };
+  }
+  return { ok: false, message: error.message };
+}
+/** Publish: copy draft -> live and mark published. */
+export async function publishPageDraft(id: string) {
+  const { org, supabase } = await ctx();
+  const { data: page, error: loadError } = await supabase.from("pages").select("*")
+    .eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  if (loadError || !page) return { ok: false, message: loadError?.message ?? "Page not found." };
+  const row = page as Record<string, unknown>;
+  const patch: Record<string, unknown> = {
+    is_published: true,
+    blocks: (row.draft_blocks as unknown[]) ?? row.blocks,
+  };
+  if (row.draft_design) patch.design = row.draft_design;
+  const { error } = await supabase.from("pages")
+    .update({ ...patch, published_at: new Date().toISOString() })
+    .eq("id", id).eq("org_id", org.orgId)
+    .then((r) => r, () => ({ error: { message: "published_at" } }));
+  if (error) {
+    const retry = await supabase.from("pages").update(patch).eq("id", id).eq("org_id", org.orgId);
+    if (retry.error) return { ok: false, message: retry.error.message };
+  }
+  revalidatePath("/dashboard/pages");
+  return { ok: true, message: "Published — your live page is updated." };
 }

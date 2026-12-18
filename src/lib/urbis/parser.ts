@@ -168,7 +168,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   if (kind === "unknown") {
     return { kind:"clarify", entity, prompt, fields, targetQuery:null, confidence:0.3,
       summary:"I can create, update, delete, search and report. Try one of these:",
-      clarify:{ question:"What would you like me to do?", options:["Add lead Ramesh phone 9876543210 from Chennai","Create deal Sri Corp 1.5 lakh","Show overdue invoices","Create a page for my salon"] } };
+      clarify:{ question:"What would you like me to do?", options:["Create lead","Create deal","Show overdue invoices","Create form named Enquiry"] } };
   }
   // Name / title extraction
   const namePatterns = [
@@ -192,13 +192,6 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   return { kind, entity, prompt, fields, targetQuery: targetQuery ? String(targetQuery).slice(0,120) : null,
     summary: `${verb} ${entity ?? ""}${bits?": "+bits:""}`.trim(), confidence: entity?0.85:0.5 };
 }
-export const URBIS_EXAMPLES = [
-  "Add lead Ramesh Kumar phone 9876543210 from Chennai",
-  "Create deal Sri Corp 1.5 lakh stage Proposal",
-  "Create invoice for Sri Corp 50000 plus GST",
-  "Remind me to call Ramesh tomorrow",
-  "Move Sri Corp deal to Negotiation",
-  "Show overdue invoices",
-  "How many hot leads?",
-  "Create a page for my salon with services and prices",
-];
+// Suggestion chips are dynamic per workspace — see buildUrbisChips()
+// in ./suggestions.ts, fed by urbisChips() in urbis-actions.ts. There
+// are deliberately no hardcoded example entities here.

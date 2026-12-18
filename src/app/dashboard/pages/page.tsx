@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, DoneErrorBanner } from "@/components/ui";
 import { UrbisPanel } from "@/components/urbis";
+import { GuidedPageCreator } from "@/components/guided-page";
 import { createPage, togglePublish, duplicatePage, deletePage, restorePage, createFromTemplate } from "./actions";
 
 export default async function PagesPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
@@ -34,6 +35,12 @@ export default async function PagesPage({ searchParams }: { searchParams: Promis
     await new Promise((r) => setTimeout(r, 1200));
     ({ pages: allPages, error } = await load());
   }
+  const { data: enquiryRows } = await supabase.from("leads").select("page_id")
+    .eq("org_id", org.orgId).not("page_id", "is", null).limit(5000)
+    .then((r) => r, () => ({ data: [] }));
+  const enquiriesByPage = new Map<string, number>();
+  for (const r of (enquiryRows ?? []) as { page_id: string }[])
+    enquiriesByPage.set(r.page_id, (enquiriesByPage.get(r.page_id) ?? 0) + 1);
   const pages = allPages.filter((p) => !p.deleted_at);
   const deleted = allPages.filter((p) => p.deleted_at);
   const tableMissing = !!error && /schema cache|PGRST205|42P01|does not exist|relation/i.test(`${error.code ?? ""} ${error.message}`);
@@ -43,6 +50,7 @@ export default async function PagesPage({ searchParams }: { searchParams: Promis
       <DoneErrorBanner done={sp.done} error={sp.error} />
       {error && tableMissing && <Card><p className="text-sm text-amber-800">Pages table not found yet. If you just applied migration <b>20261218180000_urbis_ai_pages.sql</b>, wait ~30 seconds and refresh (Supabase schema cache). If you have not applied it, paste it in the Supabase SQL editor once. Everything else keeps working.</p></Card>}
       {error && !tableMissing && <Card><p className="text-sm text-red-800">Pages could not load: {error.message}{error.code ? ` (${error.code})` : ""}. This is not a missing migration — send this message to support/your admin.</p></Card>}
+      <GuidedPageCreator orgName={org.orgName} />
       <UrbisPanel compact />
       <Card>
         <form action={createPage} className="flex flex-wrap gap-2">
@@ -60,7 +68,7 @@ export default async function PagesPage({ searchParams }: { searchParams: Promis
                 <h3 className="font-semibold text-slate-900">{p.title}</h3>
                 <Badge tone={p.is_published ? "green" : "amber"}>{p.is_published ? "Live" : "Draft"}</Badge>
               </div>
-              <p className="mt-1 truncate text-xs text-slate-500">/p/{org.orgSlug}/{p.slug} · {p.theme}{p.views != null ? ` · ${Number(p.views).toLocaleString("en-IN")} views` : ""}</p>
+              <p className="mt-1 truncate text-xs text-slate-500">/p/{org.orgSlug}/{p.slug} · {p.theme}{p.views != null ? ` · ${Number(p.views).toLocaleString("en-IN")} views · ${(enquiriesByPage.get(p.id) ?? 0).toLocaleString("en-IN")} enquiries` : ""}</p>
               <div className="mt-4 flex flex-wrap gap-2 text-sm">
                 <Link href={`/dashboard/pages/${p.id}`} className="rounded-lg bg-emerald-900 px-3 py-1.5 font-semibold text-yellow-200">Edit</Link>
                 <a href={`/p/${org.orgSlug}/${p.slug}`} target="_blank" rel="noreferrer" className="rounded-lg border px-3 py-1.5 font-medium">View ↗</a>

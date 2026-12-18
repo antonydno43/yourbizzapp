@@ -1,10 +1,19 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { createServiceClient, createClient } from "@/lib/supabase/server";
-import { PAGE_THEMES, type PageBlock, type PageTheme } from "@/lib/urbis/generate";
+import { resolveDesign, type PageBlock, type PageDesign } from "@/lib/urbis/generate";
 import { scoreLead } from "@/lib/ai-engine";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { rateLimitRequest } from "@/lib/rate-limit";
+import {
+  ENQUIRY_RATE_LIMIT,
+  ENQUIRY_RATE_WINDOW_MS,
+  classifyLeadInsertError,
+  enquiryErrorMessage,
+  enquiryRateKey,
+  enquiryRedirectPath,
+  validateEnquiry,
+} from "@/lib/page-enquiry";
 import { redirect } from "next/navigation";
 
 async function loadPage(orgSlug: string, pageSlug: string) {
@@ -34,34 +43,74 @@ export async function generateMetadata({ params }: { params: Promise<{ orgSlug: 
   const { orgSlug, pageSlug } = await params;
   const data = await loadPage(orgSlug, pageSlug);
   if (!data) return { title: "Page not found" };
+  const page = data.page as Record<string, unknown>;
   return {
     title: data.page.seo_title || data.page.title,
     description: data.page.seo_description || undefined,
+    robots: page.noindex ? { index: false, follow: false } : undefined,
+    openGraph: page.social_image_url
+      ? { title: data.page.seo_title || data.page.title,
+          description: data.page.seo_description || undefined,
+          images: [String(page.social_image_url)] }
+      : undefined,
   };
 }
 
-async function submitEnquiry(orgId: string, back: string, formData: FormData) {
+async function submitEnquiry(orgId: string, pageId: string, back: string, formData: FormData) {
   "use server";
-  if (String(formData.get("website") ?? "")) redirect(`${back}?sent=1`); // honeypot
-  const limited = await rateLimitRequest("page-enquiry", 10, 3600000).catch(() => false);
-  if (limited) redirect(`${back}?error=rate`);
+  if (String(formData.get("website") ?? "")) redirect(enquiryRedirectPath(back, "sent")); // honeypot
+  // rateLimitRequest returns true when the request is ALLOWED (count <= limit).
+  // Fail open if the limiter itself errors — never block a real enquiry on it.
+  const allowed = await rateLimitRequest(
+    enquiryRateKey(pageId), ENQUIRY_RATE_LIMIT, ENQUIRY_RATE_WINDOW_MS
+  ).catch(() => true);
+  if (!allowed) redirect(enquiryRedirectPath(back, "rate"));
   const name = cleanText(formData.get("name"), 120);
   const phone = cleanText(formData.get("phone"), 20);
   const email = cleanText(formData.get("email"), 160);
   const message = cleanText(formData.get("message"), 1000);
-  if (!name || (!phone && !isValidEmail(email))) redirect(`${back}?error=fields`);
+  if (validateEnquiry({ name, phone, email })) redirect(enquiryRedirectPath(back, "fields"));
+  const validEmail = isValidEmail(email) ? email : null;
   try {
     const svc = await createServiceClient();
     const parts = name.split(/\s+/);
-    await svc.from("leads").insert({
+    const lead = {
       org_id: orgId, first_name: parts[0], last_name: parts.slice(1).join(" ") || "-",
-      phone: phone || null, email: isValidEmail(email) ? email : null, source: "website",
-      rating: "warm", score: scoreLead({ source: "website", status: "new", hasEmail: !!email, hasPhone: !!phone,
+      phone: phone || null, email: validEmail, source: "website",
+      rating: "warm", score: scoreLead({ source: "website", status: "new", hasEmail: !!validEmail, hasPhone: !!phone,
         hasCompany: false, daysSinceCreated: 0, activityCount: 0, lastActivityDaysAgo: 0 }).score,
       ...(message ? { company: message.slice(0, 120) } : {}),
-    });
-  } catch { redirect(`${back}?error=unavailable`); }
-  redirect(`${back}?sent=1`);
+    };
+    // Attribute the lead to this page; if leads.page_id is not migrated yet,
+    // retry without it rather than losing the enquiry.
+    let { error } = await svc.from("leads").insert({ ...lead, page_id: pageId });
+    if (classifyLeadInsertError(error) === "missing-page-id") {
+      ({ error } = await svc.from("leads").insert(lead));
+    }
+    const kind = classifyLeadInsertError(error);
+    if (kind === "duplicate") {
+      // Same email already a lead for this org (unique index): the enquiry
+      // counts as received. Best-effort refresh of phone/message on the
+      // existing lead so the new enquiry details are not lost.
+      if (validEmail) {
+        const patch: Record<string, string> = { updated_at: new Date().toISOString() };
+        if (phone) patch.phone = phone;
+        if (message) patch.company = message.slice(0, 120);
+        await svc.from("leads").update(patch).eq("org_id", orgId)
+          .ilike("email", validEmail.replace(/[%_\\]/g, "\\$&"))
+          .then(() => undefined, () => undefined);
+      }
+    } else if (kind) {
+      redirect(enquiryRedirectPath(back, "unavailable"));
+    }
+  } catch (err) {
+    // redirect() throws NEXT_REDIRECT — let it through; anything else is a
+    // real failure (e.g. service client unavailable).
+    if (err && typeof err === "object" && "digest" in err &&
+        String((err as { digest?: unknown }).digest).startsWith("NEXT_REDIRECT")) throw err;
+    redirect(enquiryRedirectPath(back, "unavailable"));
+  }
+  redirect(enquiryRedirectPath(back, "sent"));
 }
 
 export default async function PublicPage({ params, searchParams }: {
@@ -73,8 +122,8 @@ export default async function PublicPage({ params, searchParams }: {
   const data = await loadPage(orgSlug, pageSlug);
   if (!data) notFound();
   const { org, page, testimonials, products } = data;
-  const theme = PAGE_THEMES[(page.theme as PageTheme) in PAGE_THEMES ? (page.theme as PageTheme) : "cream"];
-  const blocks = (page.blocks ?? []) as PageBlock[];
+  const theme = resolveDesign(page.theme, (page as Record<string, unknown>).design as PageDesign | null);
+  const blocks = ((page.blocks ?? []) as PageBlock[]).filter((b) => !b.hidden);
   // Best-effort view count (Pages-pro migration); never blocks rendering.
   try {
     const svc = await createServiceClient();
@@ -82,11 +131,25 @@ export default async function PublicPage({ params, searchParams }: {
   } catch { /* pre-migration */ }
   const back = `/p/${orgSlug}/${pageSlug}`;
   const inr = (n: number) => `₹${Number(n).toLocaleString("en-IN")}`;
+  const errorMessage = enquiryErrorMessage(sp.error);
+  const hasEnquiryForm = blocks.some((b) => b.type === "form" && !b.formSlug && !(page as Record<string, unknown>).connected_form_slug);
+  // Shown at the form (the #enquire anchor target); at the top only when the
+  // page has no inline enquiry form to anchor to.
+  const enquiryBanner = sp.sent ? (
+    <p role="status" className="my-6 rounded-2xl bg-emerald-900 px-5 py-3 text-center font-medium text-yellow-200">✓ Thanks! We received your enquiry and will contact you shortly.</p>
+  ) : errorMessage ? (
+    <p role="alert" className="my-6 rounded-2xl bg-red-100 px-5 py-3 text-center font-medium text-red-800">{errorMessage}</p>
+  ) : null;
   return (
-    <main style={{ background: theme.bg, color: theme.text }} className="min-h-dvh">
+    <main style={{ background: theme.bg, color: theme.text, fontFamily: theme.bodyFont }} className="min-h-dvh">
       <div className="mx-auto max-w-5xl px-5 py-10 sm:py-16">
-        {sp.sent && <p className="mb-6 rounded-2xl bg-emerald-900 px-5 py-3 text-center font-medium text-yellow-200">✓ Thanks! We received your enquiry and will contact you shortly.</p>}
-        {sp.error && <p className="mb-6 rounded-2xl bg-red-100 px-5 py-3 text-center font-medium text-red-800">Please add your name and a phone or valid email.</p>}
+        {!hasEnquiryForm && enquiryBanner}
+        {(sp.sent || sp.error) && (
+          // Strip ?sent/?error from the URL once shown, so a refresh or a
+          // shared link does not reshow a stale banner. Keeps #enquire.
+          <script dangerouslySetInnerHTML={{ __html:
+            "history.replaceState(null,'',location.pathname+location.hash)" }} />
+        )}
         <div className="space-y-14">
           {blocks.map((b) => {
             const items = (b.items as Record<string, unknown>[]) ?? [];
@@ -99,7 +162,7 @@ export default async function PublicPage({ params, searchParams }: {
                   <h1 className="text-4xl font-bold tracking-tight sm:text-6xl">{String(b.heading ?? page.title)}</h1>
                   {b.sub ? <p className="mx-auto mt-4 max-w-2xl text-lg" style={{ color: theme.muted }}>{String(b.sub)}</p> : null}
                   <a href="#enquire" className="mt-7 inline-block rounded-full px-7 py-3.5 font-semibold shadow"
-                    style={{ background: theme.accent, color: "#14532D" }}>{String(b.cta ?? "Enquire now")}</a>
+                    style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{String(b.cta ?? "Enquire now")}</a>
                 </section>);
               case "about": return (
                 <section key={b.id}><h2 className="text-2xl font-bold">{String(b.heading ?? "About")}</h2>
@@ -121,7 +184,7 @@ export default async function PublicPage({ params, searchParams }: {
                         <p className="font-semibold">{String(it.name)}</p>
                         <p className="mt-2 text-3xl font-bold">{inr(Number(it.price ?? 0))}</p>
                         <a href="#enquire" className="mt-4 inline-block rounded-full px-5 py-2 text-sm font-semibold"
-                          style={{ background: theme.primary, color: theme.accent }}>Choose</a>
+                          style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>Choose</a>
                       </div>))}
                   </div></section>);
               case "gallery": return (
@@ -161,16 +224,17 @@ export default async function PublicPage({ params, searchParams }: {
               case "form": return (
                 <section key={b.id} id="enquire" className="rounded-3xl p-6 sm:p-8" style={{ background: theme.surface }}>
                   <h2 className="text-2xl font-bold">{String(b.heading ?? "Send an enquiry")}</h2>
-                  {b.formSlug ? (
-                    <p className="mt-3"><a className="font-semibold underline" href={`/f/${String(b.formSlug)}`}>Open the enquiry form →</a></p>
+                  {!b.formSlug && !(page as Record<string, unknown>).connected_form_slug && enquiryBanner}
+                  {(b.formSlug || (page as Record<string, unknown>).connected_form_slug) ? (
+                    <p className="mt-3"><a className="font-semibold underline" href={`/f/${String(b.formSlug || (page as Record<string, unknown>).connected_form_slug)}`}>Open the enquiry form →</a></p>
                   ) : (
-                    <form action={submitEnquiry.bind(null, org.id, back)} className="mt-5 grid gap-3 sm:grid-cols-2">
+                    <form action={submitEnquiry.bind(null, org.id, String(page.id), back)} className="mt-5 grid gap-3 sm:grid-cols-2">
                       <input name="website" tabIndex={-1} autoComplete="off" className="hidden" aria-hidden />
                       <input name="name" required placeholder="Your name" className="rounded-xl border border-black/10 bg-white px-4 py-3 text-slate-900" />
                       <input name="phone" placeholder="Phone / WhatsApp" className="rounded-xl border border-black/10 bg-white px-4 py-3 text-slate-900" />
                       <input name="email" type="email" placeholder="Email" className="rounded-xl border border-black/10 bg-white px-4 py-3 text-slate-900" />
                       <input name="message" placeholder="What do you need?" className="rounded-xl border border-black/10 bg-white px-4 py-3 text-slate-900" />
-                      <button className="rounded-full px-6 py-3 font-semibold sm:col-span-2" style={{ background: theme.primary, color: theme.accent }}>
+                      <button className="rounded-full px-6 py-3 font-semibold sm:col-span-2" style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>
                         Send enquiry</button>
                     </form>)}
                 </section>);

@@ -3,8 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { previewUrbis, executeUrbis, undoUrbis, type UrbisPreview, type UrbisResult } from "@/app/dashboard/urbis-actions";
-import { URBIS_EXAMPLES } from "@/lib/urbis/parser";
+import { previewUrbis, executeUrbis, undoUrbis, urbisChips, type UrbisPreview, type UrbisResult } from "@/app/dashboard/urbis-actions";
+import type { UrbisChip } from "@/lib/urbis/suggestions";
+import { guidedQuestions, type GuidedAnswers } from "@/lib/urbis/generate";
 
 export function UrbisOrb({ size = 40 }: { size?: number }) {
   return (
@@ -24,20 +25,45 @@ export function UrbisOrb({ size = 40 }: { size?: number }) {
 
 type Phase = "idle" | "thinking" | "card" | "done";
 
-export function UrbisPanel({ compact = false, initial = "" }: { compact?: boolean; initial?: string }) {
+export function UrbisPanel({ compact = false, initial = "", examples }: {
+  compact?: boolean;
+  initial?: string;
+  /**
+   * Suggestion chips generated from this workspace's data. When omitted
+   * (e.g. the floating panel), the panel fetches them itself via the
+   * urbisChips() server action. Plain strings are treated as both the
+   * chip label and its prompt.
+   */
+  examples?: (UrbisChip | string)[];
+}) {
   const [prompt, setPrompt] = useState(initial);
+  const [fetchedChips, setFetchedChips] = useState<UrbisChip[] | null>(null);
+  const chips: UrbisChip[] = examples
+    ? examples.map((e) => (typeof e === "string" ? { label: e, prompt: e } : e))
+    : fetchedChips ?? [];
+  const showChips = true;
+
+  useEffect(() => {
+    if (examples !== undefined) return;
+    let cancelled = false;
+    urbisChips()
+      .then((c) => { if (!cancelled) setFetchedChips(c); })
+      .catch(() => { if (!cancelled) setFetchedChips([]); });
+    return () => { cancelled = true; };
+  }, [examples]);
   const [phase, setPhase] = useState<Phase>("idle");
   const [preview, setPreview] = useState<UrbisPreview | null>(null);
   const [edited, setEdited] = useState<Record<string, string>>({});
   const [targetId, setTargetId] = useState<string | undefined>();
   const [result, setResult] = useState<UrbisResult | null>(null);
   const [listening, setListening] = useState(false);
+  const [guided, setGuided] = useState<GuidedAnswers>({});
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
 
   async function ask(p: string) {
     if (!p.trim()) return;
-    setPhase("thinking"); setResult(null); setPreview(null); setTargetId(undefined);
+    setPhase("thinking"); setResult(null); setPreview(null); setTargetId(undefined); setGuided({});
     const pv = await previewUrbis(p);
     setPreview(pv);
     const ed: Record<string, string> = {};
@@ -49,7 +75,7 @@ export function UrbisPanel({ compact = false, initial = "" }: { compact?: boolea
   async function confirm() {
     if (!preview) return;
     setPhase("thinking");
-    const r = await executeUrbis(preview.parsed.prompt, edited, targetId);
+    const r = await executeUrbis(preview.parsed.prompt, edited, targetId, guided);
     setResult(r); setPhase("done");
     if (r.ok) router.refresh();
   }
@@ -79,7 +105,7 @@ export function UrbisPanel({ compact = false, initial = "" }: { compact?: boolea
       <div className="mt-3 flex gap-2">
         <input ref={inputRef} value={prompt} onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") void ask(prompt); }}
-          placeholder="Add lead Ramesh phone 9876543210 from Chennai…"
+          placeholder="Ask Urbis — e.g. show overdue invoices, or create a lead…"
           className="min-w-0 flex-1 rounded-2xl border border-[#e7dfd0] bg-white px-4 py-3 text-sm outline-none focus:border-emerald-700 focus:ring-2 focus:ring-yellow-300" />
         <button onClick={voice} title="Voice input" aria-label="Voice input"
           className={`rounded-2xl border px-3 text-lg ${listening ? "animate-pulse border-red-300 bg-red-50" : "border-[#e7dfd0] bg-white"}`}>🎙</button>
@@ -88,13 +114,16 @@ export function UrbisPanel({ compact = false, initial = "" }: { compact?: boolea
           {phase === "thinking" ? "Thinking…" : "Ask"}
         </button>
       </div>
-      {!compact && phase === "idle" && (
+      {showChips && phase === "idle" && chips.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-2">
-          {URBIS_EXAMPLES.map((ex) => (
-            <button key={ex} onClick={() => { setPrompt(ex); void ask(ex); }}
-              className="rounded-full border border-[#e7dfd0] bg-[#faf6ec] px-3 py-1.5 text-xs text-slate-700 hover:border-emerald-700">{ex}</button>
+          {chips.map((chip) => (
+            <button key={chip.prompt} onClick={() => { setPrompt(chip.prompt); void ask(chip.prompt); }}
+              className="rounded-full border border-[#e7dfd0] bg-[#faf6ec] px-3 py-1.5 text-xs text-slate-700 hover:border-emerald-700">{chip.label}</button>
           ))}
         </div>
+      )}
+      {showChips && phase === "idle" && examples === undefined && fetchedChips === null && (
+        <p className="mt-3 text-xs text-slate-400">Loading suggestions from your workspace…</p>
       )}
       {phase === "thinking" && (
         <div className="mt-4 flex items-center gap-2 text-sm text-slate-500">
@@ -131,6 +160,24 @@ export function UrbisPanel({ compact = false, initial = "" }: { compact?: boolea
               </p>
               {preview.plan && <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-700">
                 {preview.plan.map((s) => <li key={s}>{s}</li>)}</ul>}
+              {p?.kind === "generate" && p?.entity === "page" && !result && (
+                <div className="mt-3 space-y-3 rounded-2xl bg-white/70 p-3 ring-1 ring-emerald-100">
+                  <p className="text-xs font-bold text-slate-700">A little direction first — optional, or just Confirm to skip</p>
+                  {guidedQuestions(p.prompt).map((q) => (
+                    <div key={q.id}>
+                      <p className="text-xs font-semibold text-slate-600">{q.question}</p>
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {q.options.map((o) => (
+                          <button key={o.value}
+                            onClick={() => setGuided({ ...guided, [q.id]: o.value })}
+                            className={`rounded-full px-2.5 py-1 text-xs font-medium ${guided[q.id as keyof GuidedAnswers] === o.value ? "bg-emerald-900 text-yellow-200" : "border border-slate-300 bg-white"}`}>
+                            {o.label}{o.recommended ? " ★" : ""}</button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
               {preview.error && <p className="mt-2 text-sm text-red-700">{preview.error}</p>}
               {preview.warning && <p className="mt-2 rounded-xl bg-amber-100 px-3 py-2 text-sm font-medium text-amber-900">⚠ {preview.warning}</p>}
               {preview.matches && preview.matches.length > 0 && (
