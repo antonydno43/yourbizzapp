@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
+import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { createDeal } from "../../actions";
 import { PageHeader, Card, Field, inputCls } from "@/components/ui";
 
@@ -8,6 +9,7 @@ export default async function NewDealPage({ searchParams }: { searchParams: Prom
   const query = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
+  await ensureDefaultPipeline(org.orgId);
   const supabase = await createClient();
   const [{ data: stages }, { data: accounts }, { data: contacts }, { data: pipelines }] = await Promise.all([
     supabase.from("deal_stages").select("name, pipeline_id").eq("org_id", org.orgId).order("position")

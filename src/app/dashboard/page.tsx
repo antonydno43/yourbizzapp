@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
+import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { Card, Stat, Badge, DoneErrorBanner } from "@/components/ui";
 import { inrShort, fmtDateTime, daysAgo } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
@@ -17,6 +18,7 @@ export default async function DashboardOverview({ searchParams }: { searchParams
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
+  await ensureDefaultPipeline(org.orgId);
 
   const [
     { count: leadCount },
@@ -236,7 +238,7 @@ export default async function DashboardOverview({ searchParams }: { searchParams
                 <span className="w-20 shrink-0 text-right text-xs text-slate-500">{s.count} · {inrShort(s.value)}</span>
               </div>
             ))}
-            {byStage.length === 0 && <p className="text-sm text-slate-500">No stages yet — create your workspace pipeline in Settings.</p>}
+            {byStage.length === 0 && <p className="text-sm text-slate-500">No stages yet — open Pipelines &amp; rules to create your sales pipeline.</p>}
           </div>
         </Card>
 

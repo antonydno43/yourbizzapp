@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
+import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { Btn, Card, EmptyState, DoneErrorBanner } from "@/components/ui";
 import { DealsBoard } from "./board";
 import { forecastPipeline } from "@/lib/ai-engine";
@@ -16,6 +17,7 @@ export default async function DealsPage({
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const query = await searchParams;
+  await ensureDefaultPipeline(org.orgId);
   const supabase = await createClient();
 
   const { data: pipelines } = await supabase.from("pipelines")
