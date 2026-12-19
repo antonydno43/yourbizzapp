@@ -45,6 +45,8 @@ export interface ValidateContext {
   serviceNames?: string[];
   /** Extra valid internal link targets (slugs) beyond `pages`. */
   knownSlugs?: string[];
+  /** Gallery size the brief asked for ("6 to 8 photos"). */
+  galleryCount?: { min: number; max: number } | null;
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -240,6 +242,12 @@ export function validateSite(
 
     const blocks = page.blocks ?? [];
     const visible = blocks.filter((b) => !b.hidden);
+    if (ctx.galleryCount && page === pages[0] &&
+        !visible.some((b) => b.type === "gallery")) {
+      push("warning", "missing-gallery",
+        `Brief asked for a gallery of ${ctx.galleryCount.min}–${ctx.galleryCount.max} photos but no gallery section is placed (verified photos may be missing)`,
+        slug);
+    }
     if (!visible.length) push("error", "empty-page", "Page has no visible sections", slug);
 
     // Primary heading: exactly one hero with a coherent headline.
@@ -351,17 +359,71 @@ export function validateSite(
         if (usable.length && alts.filter(Boolean).length < usable.length) {
           at("warning", "missing-alt", "Gallery images are missing alt text");
         }
+        if (ctx.galleryCount && usable.length &&
+            (usable.length < ctx.galleryCount.min ||
+             usable.length > ctx.galleryCount.max)) {
+          at("warning", "gallery-count",
+            `Gallery has ${usable.length} photos; the brief asked for ` +
+            `${ctx.galleryCount.min}–${ctx.galleryCount.max}`);
+        }
+        const credits = arr(b.credits).map(str);
+        if (credits.length && credits.length !== usable.length) {
+          at("warning", "gallery-credits",
+            "Gallery credits do not align with gallery images");
+        }
       }
       if (b.type === "form") {
         // Bound = linked form, inline fields (renderer posts to CRM),
         // or an explicit binding marker from the integrator.
-        const bound = Boolean(str(b.formSlug)) || arr(b.fields).length > 0 ||
+        const fields = arr(b.fields)
+          .map((f) => (f ?? {}) as Record<string, unknown>);
+        const bound = Boolean(str(b.formSlug)) || fields.length > 0 ||
           b.bound === true || Boolean(str(b.binding));
         if (!bound) at("error", "unbound-form",
           "Form section is not bound to a form or inline fields (submissions would go nowhere)");
+        for (const f of fields) {
+          if (!str(f.key) || !str(f.label) || !str(f.type)) {
+            at("warning", "form-field-shape",
+              "Form field is missing key, label or type");
+            break;
+          }
+        }
+        const purpose = str(b.purpose);
+        if ((purpose === "newsletter" || b.newsletter === true) &&
+            fields.length && !fields.some((f) =>
+              str(f.key) === "email" || str(f.type) === "email")) {
+          at("warning", "newsletter-missing-email",
+            "Newsletter form has no email field (signup cannot work)");
+        }
+        if (purpose && !fields.length && !str(b.formSlug)) {
+          at("warning", "form-missing-fields",
+            `Form purpose "${purpose}" has no inline fields and no linked form`);
+        }
       }
-      if (b.type === "contact" && !str(b.phone) && !str(b.email) && !str(b.address)) {
-        at("warning", "empty-contact", "Contact section has no phone, email or address (renderer hides it)");
+      if (b.type === "contact") {
+        if (!str(b.phone) && !str(b.email) && !str(b.address)) {
+          at("warning", "empty-contact", "Contact section has no phone, email or address (renderer hides it)");
+        }
+        if (!str(b.address)) {
+          at("warning", "contact-missing-address",
+            "Contact section has no address");
+        } else if (b.addressPlaceholder === true) {
+          at("warning", "contact-address-placeholder",
+            "Contact address is still the editable placeholder — replace it with the real address");
+        }
+        if (!str(b.hours)) {
+          at("warning", "contact-missing-hours",
+            "Contact section has no opening hours");
+        }
+        if (!str(b.mapQuery)) {
+          at("warning", "contact-missing-map-query",
+            "Contact section has no mapQuery (map/directions cannot render)");
+        }
+        if (b.newsletter === true && b.showForm !== true &&
+            !visible.some((x) => x.type === "form")) {
+          at("warning", "newsletter-missing-form",
+            "Contact section asks for newsletter signup but no form is shown");
+        }
       }
       if (b.type === "whatsapp" && !str(b.phone)) {
         at("warning", "empty-whatsapp", "WhatsApp section has no phone number (renderer hides it)");

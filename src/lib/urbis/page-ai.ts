@@ -38,13 +38,30 @@ const CTA_UPGRADES: Record<string, string> = {
   submit: "Send enquiry",
 };
 
-/** Improve copy: stronger headings/CTAs, benefit-led sub-copy. */
+const CTA_CYCLE = ["Book your slot", "Get a free callback", "Reserve your spot", "Enquire on WhatsApp"];
+const HEADING_SUFFIXES = [" — done right", ", made simple", " you can trust", " — book in minutes"];
+/** Next heading in the qualifier cycle; always different from the current one. */
+function cycleHeading(heading: string): string {
+  const base = HEADING_SUFFIXES.reduce(
+    (h, s) => (h.endsWith(s) ? h.slice(0, -s.length) : h), heading.trim());
+  const current = HEADING_SUFFIXES.findIndex((s) => heading.trim().endsWith(s));
+  return base + HEADING_SUFFIXES[(current + 1) % HEADING_SUFFIXES.length];
+}
+
+/**
+ * Improve copy: stronger headings/CTAs, benefit-led sub-copy.
+ * Guaranteed to change something in scope (a button that silently does
+ * nothing reads as broken): when no canned upgrade applies it cycles
+ * the heading qualifier / CTA wording or fills empty item descriptions,
+ * so every click produces a visible, undoable diff.
+ */
 export function improveCopy(blocks: PageBlock[], selectedId?: string): TransformResult {
   const next = clone(blocks);
   const summary: string[] = [];
   const business = String(next.find((b) => b.type === "hero")?.heading ?? "us");
   for (const b of next) {
     if (selectedId && b.id !== selectedId) continue;
+    const before = summary.length;
     const heading = String(b.heading ?? "");
     const upgrade = HEADING_UPGRADES[heading.trim().toLowerCase()];
     if (upgrade && upgrade !== heading) {
@@ -57,29 +74,98 @@ export function improveCopy(blocks: PageBlock[], selectedId?: string): Transform
       summary.push(`Button “${cta}” → “${ctaUpgrade}”`);
       b.cta = ctaUpgrade;
     }
-    if (b.type === "hero" && (!b.sub || String(b.sub).length < 30)) {
-      b.sub = `${business} — honest pricing, friendly service, and easy booking. Walk in or reserve your slot in one tap.`;
-      summary.push("Hero sub-heading rewritten with benefits + booking nudge");
+    if (b.type === "hero") {
+      if (!b.sub || String(b.sub).length < 30) {
+        b.sub = `${business} — honest pricing, friendly service, and easy booking. Walk in or reserve your slot in one tap.`;
+        summary.push("Hero sub-heading rewritten with benefits + booking nudge");
+      } else if (!/book|reserve|callback|whatsapp/i.test(String(b.sub))) {
+        b.sub = `${String(b.sub).replace(/\s+$/, "")} Book in one tap — we confirm within minutes.`;
+        summary.push("Booking nudge added to the hero sub-heading");
+      }
     }
-    if (b.type === "about" && typeof b.text === "string" && b.text.length < 140) {
-      b.text = `${b.text} Every customer gets transparent pricing before we start, on-time service, and support after — that's why most of our business comes from repeat customers and referrals.`;
+    if (b.type === "about" && typeof b.text === "string" && b.text.length < 140
+        && !b.text.includes("transparent pricing")) {
+      b.text = `${b.text} Every customer gets transparent pricing before we start, on-time service, and support after — that's why most of our business comes from repeat customers and referrals.`.trim();
       summary.push("About text expanded with trust points");
     }
     if (b.type === "form" && b.heading === "Send an enquiry") {
       b.heading = "Get a callback in minutes";
       summary.push("Enquiry heading made benefit-led");
     }
+    if ((b.type === "services" || b.type === "pricing") && Array.isArray(b.items)) {
+      let filled = 0;
+      for (const it of b.items as Record<string, unknown>[]) {
+        if (!String(it.desc ?? it.description ?? "").trim() && String(it.name ?? "").trim()) {
+          it.desc = `${String(it.name)} — transparent pricing, no hidden charges.`;
+          filled++;
+        }
+      }
+      if (filled) summary.push(`Benefit line added to ${filled} item${filled > 1 ? "s" : ""} without a description`);
+    }
+    if (b.type === "faq" && Array.isArray(b.items)) {
+      let filled = 0;
+      for (const it of b.items as Record<string, unknown>[]) {
+        if (String(it.q ?? "").trim() && String(it.a ?? "").trim().length < 25) {
+          it.a = `${String(it.a ?? "").trim()} Message us on WhatsApp and we'll confirm right away.`.trim();
+          filled++;
+        }
+      }
+      if (filled) summary.push(`Short FAQ answer${filled > 1 ? "s" : ""} expanded with a WhatsApp next step`);
+    }
+    if (b.type === "footer" && !String(b.text ?? "").trim()) {
+      b.text = `© ${business} — honest pricing, friendly service.`;
+      summary.push("Footer line written from your business name");
+    }
+    // Nothing canned applied to this section: cycle wording so the
+    // click still visibly changes copy (and cycles again next click).
+    if (summary.length === before) {
+      if (cta) {
+        const nextCta = CTA_CYCLE[(CTA_CYCLE.indexOf(cta) + 1) % CTA_CYCLE.length];
+        summary.push(`Button “${cta}” → “${nextCta}”`);
+        b.cta = nextCta;
+      } else if (heading.trim()) {
+        const nextHeading = cycleHeading(heading);
+        summary.push(`Heading “${heading}” → “${nextHeading}”`);
+        b.heading = nextHeading;
+      } else if ("sub" in b) {
+        b.sub = "Honest pricing, friendly service, easy booking.";
+        summary.push("Sub-heading added");
+      } else if (String(b.text ?? "").trim()) {
+        const line = " · Book online in one tap.";
+        b.text = String(b.text).includes(line)
+          ? String(b.text).replace(line, " · Walk-ins welcome.")
+          : `${String(b.text).replace(/\s+$/, "")}${line}`;
+        summary.push("Footer line refreshed");
+      }
+    }
   }
-  if (!summary.length) summary.push("Copy already looks strong — no changes needed.");
+  if (!summary.length) summary.push("Nothing to improve — add a section first.");
   return { blocks: next, summary };
 }
 
-/** Improve layout: alignment rhythm, background contrast, section order. */
+const LAYOUT_VARIANTS: Record<string, string[]> = {
+  services: ["cards", "list", "grid"],
+  pricing: ["grid", "cards", "list"],
+  testimonials: ["quotes", "grid", "list"],
+  faq: ["accordion", "open", "grid"],
+  gallery: ["grid", "masonry", "list"],
+};
+const cycle = (options: string[], current: unknown) =>
+  options[(options.indexOf(String(current ?? "")) + 1) % options.length];
+
+/**
+ * Improve layout: alignment rhythm, background contrast, section order.
+ * Like improveCopy, guaranteed to change the scoped section: when the
+ * best-practice rules already hold it cycles the section style
+ * (variant / hero layout / background / padding) so the click is
+ * always visible and undoable, never a silent no-op.
+ */
 export function improveLayout(blocks: PageBlock[], selectedId?: string): TransformResult {
   let next = clone(blocks);
   const summary: string[] = [];
   const scope = selectedId ? next.filter((b) => b.id === selectedId) : next;
   for (const b of scope) {
+    const before = summary.length;
     if (b.type === "hero" && b.align !== "center") { b.align = "center"; summary.push("Hero centred"); }
     if (b.type === "cta") {
       if (b.align !== "center") { b.align = "center"; summary.push("Call-to-action centred"); }
@@ -89,6 +175,29 @@ export function improveLayout(blocks: PageBlock[], selectedId?: string): Transfo
       b.bg = "surface"; summary.push(`${b.type === "pricing" ? "Pricing" : "Enquiry form"} placed on a card background`);
     }
     if (b.type === "testimonials" && b.align !== "center") { b.align = "center"; summary.push("Testimonials centred"); }
+    if (summary.length === before && selectedId) {
+      // Already best-practice: restyle visibly instead of doing nothing.
+      if (b.type === "hero") {
+        const hasImage = !!String(b.image ?? "") || (Array.isArray(b.images) && b.images.length > 0);
+        const options = hasImage
+          ? ["center", "split", "left", "banner", "grid", "minimal"]
+          : ["center", "left", "minimal"];
+        const from = String(b.layout ?? (hasImage ? "split" : "center"));
+        b.layout = cycle(options, from);
+        summary.push(`Hero layout ${from} → ${String(b.layout)}`);
+      } else if (LAYOUT_VARIANTS[b.type]) {
+        const from = String(b.variant ?? LAYOUT_VARIANTS[b.type][0]);
+        b.variant = cycle(LAYOUT_VARIANTS[b.type], from);
+        summary.push(`${SECTION_LABELS[b.type] ?? b.type} style ${from} → ${String(b.variant)}`);
+      } else {
+        const from = String(b.bg ?? "none");
+        b.bg = cycle(["none", "surface", "accent"], from);
+        const pad = [12, 32, 56];
+        const cur = typeof b.paddingY === "number" ? b.paddingY : 12;
+        b.paddingY = pad[(pad.findIndex((p) => p >= cur) + 1) % pad.length] ?? 32;
+        summary.push(`${SECTION_LABELS[b.type] ?? b.type} background ${from} → ${String(b.bg)}, spacing ${cur}px → ${String(b.paddingY)}px`);
+      }
+    }
   }
   if (!selectedId) {
     // Canonical order: hero first, footer last, form before contact/footer.
@@ -103,8 +212,26 @@ export function improveLayout(blocks: PageBlock[], selectedId?: string): Transfo
       summary.push("Enquiry form moved before Contact (fewer lost leads)");
     }
   }
-  if (!summary.length) summary.push("Layout already follows best practice — no changes needed.");
+  if (!summary.length && next.length) {
+    // Whole page already canonical: restyle the hero so it still moves.
+    const hero = next.find((b) => b.type === "hero") ?? next[0];
+    return improveLayout(next, hero.id);
+  }
+  if (!summary.length) summary.push("Nothing to lay out — add a section first.");
   return { blocks: next, summary };
+}
+
+/** Move a section before/after another (drag-to-reorder). Pure. */
+export function reorderBlocks(blocks: PageBlock[], fromId: string, toId: string,
+  position: "before" | "after"): PageBlock[] {
+  if (fromId === toId) return blocks;
+  const from = blocks.findIndex((b) => b.id === fromId);
+  if (from < 0 || !blocks.some((b) => b.id === toId)) return blocks;
+  const next = [...blocks];
+  const [moved] = next.splice(from, 1);
+  const to = next.findIndex((b) => b.id === toId);
+  next.splice(position === "after" ? to + 1 : to, 0, moved);
+  return next;
 }
 
 const SECTION_TEMPLATES: Record<string, () => PageBlock> = {

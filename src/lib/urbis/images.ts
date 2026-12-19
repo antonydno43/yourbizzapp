@@ -75,7 +75,8 @@ function attributionFor(creator: string, licence: string, source: string): strin
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const NEGATIVE_TTL_MS = 5 * 60 * 1000;
-const cache = new Map<string, { at: number; images: LiveImage[] }>();
+const cache = new Map<string,
+  { at: number; images: LiveImage[]; exhausted: boolean }>();
 let searchWindowStart = 0;
 let searchWindowCount = 0;
 /** Process-wide live-search budget; cache hits never count. */
@@ -159,7 +160,7 @@ export function parseWikimedia(json: unknown): LiveImage[] {
 
 function openverseUrl(query: string): string {
   const p = new URLSearchParams({
-    q: query, page_size: "12", license_type: "commercial",
+    q: query, page_size: "20", license_type: "commercial",
     aspect_ratio: "wide", size: "large", filter_dead: "false",
   });
   return `https://api.openverse.org/v1/images/?${p}`;
@@ -167,7 +168,7 @@ function openverseUrl(query: string): string {
 function wikimediaUrl(query: string): string {
   const p = new URLSearchParams({
     action: "query", format: "json", generator: "search",
-    gsrsearch: `${query} filetype:bitmap`, gsrnamespace: "6", gsrlimit: "12",
+    gsrsearch: `${query} filetype:bitmap`, gsrnamespace: "6", gsrlimit: "20",
     prop: "imageinfo", iiprop: "url|size|extmetadata", iiurlwidth: "1600",
   });
   return `https://commons.wikimedia.org/w/api.php?${p}`;
@@ -321,7 +322,10 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
   const fetchImpl = opts.fetchImpl ?? fetch;
   const cached = cache.get(q);
   if (cached && Date.now() - cached.at < (cached.images.length ? CACHE_TTL_MS : NEGATIVE_TTL_MS)) {
-    return cached.images.slice(0, count);
+    // A cached list truncated by an earlier smaller `count` must not
+    // cap a later larger request (gallery 6-8 after a hero search).
+    if (cached.exhausted || cached.images.length >= count)
+      return cached.images.slice(0, count);
   }
   if (!imageSearchBudgetOk()) return []; // curated fallback beats hammering providers
   const budget = opts.timeoutMs ?? 3000;
@@ -352,16 +356,99 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
       // ranked list rather than discarding good candidates.
       else if (checks.every((c) => c.check === "broken")) chosen = [];
     }
-    const result = chosen.slice(0, count);
+    // Cache every verified candidate, not just this call's slice.
     if (cache.size > 100) cache.clear();
-    cache.set(q, { at: Date.now(), images: result });
-    return result;
+    cache.set(q, { at: Date.now(), images: chosen,
+      exhausted: ranked.length <= count * 2 });
+    return chosen.slice(0, count);
   } catch {
-    cache.set(q, { at: Date.now(), images: [] });
+    cache.set(q, { at: Date.now(), images: [], exhausted: true });
     return [];
   } finally {
     clearTimeout(timer);
   }
+}
+
+/* ---------------- expanded (sub-topic) search ---------------- */
+
+/**
+ * Sub-topic queries for a gallery that asks for more photos than one
+ * query reliably yields relevant, verified results for. Topics come
+ * from the brief (menu categories, space/drinks/people mentions);
+ * industry defaults fill the rest. The primary query stays first.
+ */
+export function gallerySubtopicQueries(
+  baseQuery: string,
+  opts: { industry?: string; subject?: string | null;
+          topics?: string[]; menuCategories?: string[] } = {},
+): string[] {
+  const queries: string[] = [];
+  const add = (q: string) => {
+    const clean = q.trim().toLowerCase().replace(/\s+/g, " ");
+    if (clean && imageQueryTerms(clean).length && !queries.includes(clean))
+      queries.push(clean);
+  };
+  add(baseQuery);
+  const subject = (opts.subject ?? "").trim().toLowerCase();
+  for (const topic of opts.topics ?? []) {
+    // A bare category ("pastries") searches better with its subject.
+    add(subject && !topic.toLowerCase().includes(subject.split(" ")[0])
+      ? `${subject} ${topic}` : topic);
+  }
+  for (const cat of opts.menuCategories ?? [])
+    add(subject ? `${subject} ${cat}` : cat);
+  if (opts.industry === "cafe") {
+    add("coffee shop interior");
+    add("barista pouring latte art");
+    add("coffee cup cafe table");
+    add("fresh pastries bakery counter");
+    add("coffee beans roasting");
+    add("cafe seating customers");
+  } else if (subject) {
+    add(`${subject} interior`);
+    add(`${subject} details`);
+    add(`${subject} customers`);
+  }
+  return queries.slice(0, 6);
+}
+
+/**
+ * Search across sub-topic queries until `count` distinct, relevant,
+ * verified images are collected. Each query's results must pass the
+ * same relevance floor + load verification as a single search
+ * (searchLiveImages); merging is round-robin so the gallery shows
+ * the space, the drinks and the people — not eight near-duplicates
+ * from one query. Sequential on purpose: provider courtesy + the
+ * process-wide search budget.
+ */
+export async function searchLiveImagesExpanded(
+  queries: string[], opts: ImageSearchOptions = {},
+): Promise<LiveImage[]> {
+  const count = opts.count ?? 4;
+  const uniqueQueries = [...new Set(
+    queries.map((q) => q.trim().toLowerCase()).filter(Boolean))].slice(0, 6);
+  if (!uniqueQueries.length) return [];
+  const perQuery: LiveImage[][] = [];
+  const seen = new Set<string>();
+  let collected = 0;
+  for (const q of uniqueQueries) {
+    if (collected >= count) break;
+    const results = await searchLiveImages(q,
+      { ...opts, count: Math.max(count, 4) });
+    const fresh = results.filter((i) => !seen.has(i.url));
+    for (const i of fresh) seen.add(i.url);
+    if (fresh.length) { perQuery.push(fresh); collected += fresh.length; }
+  }
+  const merged: LiveImage[] = [];
+  for (let round = 0; merged.length < count; round++) {
+    let progressed = false;
+    for (const list of perQuery) {
+      if (list[round]) { merged.push(list[round]); progressed = true; }
+      if (merged.length >= count) break;
+    }
+    if (!progressed) break;
+  }
+  return merged.slice(0, count);
 }
 
 /* ---------------- draft enrichment (fallback chain) ---------------- */
@@ -391,12 +478,25 @@ export async function pruneDraftImages(
   const checks = await verifyImageUrls(urls, opts);
   const broken = (url: string) => checks.get(url) === "broken";
   if (!urls.some(broken)) return draft;
+  const assumptions = [...(draft.meta.assumptions ?? [])];
   const blocks: PageBlock[] = [];
   for (const b of draft.blocks) {
     if (b.type === "gallery" && Array.isArray(b.images)) {
       const keep = (b.images as string[])
         .map((url, i) => ({ url, i })).filter(({ url }) => url && !broken(url));
-      if (keep.length < 2) continue; // omit gallery, never fake tiles
+      if (keep.length < 2) {
+        const want = draft.meta.brief?.galleryCount;
+        if (want) assumptions.push(
+          `Gallery: brief asked for ${want.min}–${want.max} photos, but fewer ` +
+          `than 2 verified relevant photos were available, so the gallery is ` +
+          `omitted until photos are uploaded or verified.`);
+        continue; // omit gallery, never fake tiles
+      }
+      const want = draft.meta.brief?.galleryCount;
+      if (want && keep.length < want.min) assumptions.push(
+        `Gallery: brief asked for ${want.min}–${want.max} photos; ` +
+        `${keep.length} verified relevant photos are placed. Add or upload ` +
+        `more photos to reach ${want.min}.`);
       const pick = <T,>(v: unknown): T[] | undefined =>
         Array.isArray(v) ? keep.map(({ i }) => (v as T[])[i]).filter(Boolean) : undefined;
       blocks.push({ ...b, images: keep.map(({ url }) => url),
@@ -412,12 +512,17 @@ export async function pruneDraftImages(
     }
     blocks.push(b);
   }
-  return { ...draft, blocks };
+  return { ...draft, blocks,
+    meta: { ...draft.meta,
+      ...(assumptions.length ? { assumptions } : {}) } };
 }
 
 /**
  * Replace a generated page draft's curated images with live-searched
- * ones for its subject. Attribution rides in block data
+ * ones for its subject, expanding sub-topic queries (space / drinks /
+ * baristas / menu categories) until the brief's gallery count is met
+ * with verified relevant photos — or saying so honestly in
+ * meta.assumptions when it cannot be. Attribution rides in block data
  * (`imageCredit`, gallery `credits`) and draft meta; the public page
  * footer renders it. Live images are verified loadable in search;
  * with no live results the curated set is kept but pruned of any
@@ -429,26 +534,59 @@ export async function enrichPageDraftImages(
   draft: PageDraft, opts: ImageSearchOptions = {},
 ): Promise<PageDraft & { imageSource: "live" | "curated" }> {
   const query = draft.meta.imageQuery;
+  const brief = draft.meta.brief;
+  const galleryWant = brief?.galleryCount?.max ?? 4;
+  const galleryMin = brief?.galleryCount?.min ?? 0;
+  const hasGallery = draft.blocks.some((b) => b.type === "gallery");
+  // Hero + about take photos first; the gallery then needs its full
+  // requested count on top — searching for a fixed 5 and slicing the
+  // gallery to 4 is how a "6 to 8 photos" brief shipped 4.
+  const needed = hasGallery ? galleryWant + 2 : 2;
+  const queries = gallerySubtopicQueries(query, {
+    industry: draft.meta.industry, subject: draft.meta.subject,
+    topics: brief?.galleryTopics,
+    menuCategories: brief?.menuCategories.map((c) => c.name),
+  });
   const images = !draft.meta.subject && !draft.meta.knownIndustry
-    ? [] : await searchLiveImages(query, { count: 5, ...opts });
+    ? [] : await searchLiveImagesExpanded(queries, { count: needed, ...opts });
   if (!images.length) {
     const pruned = await pruneDraftImages(draft, opts);
     return { ...pruned, imageSource: "curated" };
   }
+  // Rotate the pool by generation seed so repeated generations do not
+  // lead with the identical hero photo.
+  const offset = images.length ? draft.meta.seed % images.length : 0;
+  const pool = [...images.slice(offset), ...images.slice(0, offset)];
   let cursor = 0;
-  const next = () => images[cursor++ % images.length];
+  const next = () => pool[cursor++ % pool.length];
+  const assumptions = [...(draft.meta.assumptions ?? [])]
+    .filter((a) => !/^Gallery: brief asked/.test(a));
   const blocks: PageBlock[] = [];
   for (const b of draft.blocks) {
     if (b.type === "hero" || b.type === "about") {
       const img = next();
       blocks.push({ ...b, image: img.url, imageCredit: img.attribution,
         imageLicence: img.licence, imageSourceUrl: img.sourceUrl,
-        imageAlt: img.title || b.imageAlt });
+        imageAlt: img.title || b.imageAlt,
+        ...(b.type === "hero" && b.layout === "grid"
+          ? { images: pool.slice(0, 4).map((i) => i.url) } : {}) });
     } else if (b.type === "gallery") {
-      // A gallery needs at least 3 distinct verified photos; fewer
-      // means omit the section instead of repeating one image.
-      if (images.length < 3) continue;
-      const picks = images.slice(0, 4);
+      // Distinct verified photos after hero/about; top up from the
+      // pool only when the search came back short.
+      const distinct = pool.slice(cursor, cursor + galleryWant);
+      const picks = distinct.length >= 3 ? distinct
+        : pool.slice(0, Math.min(galleryWant, pool.length));
+      if (picks.length < 3) {
+        if (galleryMin) assumptions.push(
+          `Gallery: brief asked for ${galleryMin}–${galleryWant} photos, but ` +
+          `only ${picks.length} verified relevant photos were found, so the ` +
+          `gallery is omitted until more photos are uploaded or verified.`);
+        continue;
+      }
+      if (galleryMin && picks.length < galleryMin) assumptions.push(
+        `Gallery: brief asked for ${galleryMin}–${galleryWant} photos; ` +
+        `${picks.length} verified relevant photos were found and placed. ` +
+        `Upload more photos to reach ${galleryMin}.`);
       blocks.push({ ...b, images: picks.map((i) => i.url),
         credits: picks.map((i) => i.attribution),
         alts: picks.map((i) => i.title || String(b.heading ?? "Gallery photo")) });
@@ -458,7 +596,8 @@ export async function enrichPageDraftImages(
     ...draft, blocks, imageSource: "live",
     meta: { ...draft.meta,
       imageAttributions: images.map((i) => i.attribution),
-      imageQuery: query } as PageDraft["meta"],
+      imageQuery: query,
+      ...(assumptions.length ? { assumptions } : {}) } as PageDraft["meta"],
   };
 }
 

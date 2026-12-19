@@ -7,7 +7,51 @@
 export type GoalKey = "booking" | "sales" | "leads" | "calls" | "visit";
 export type ToneKey = "premium" | "budget" | "friendly" | "modern" | "traditional" | "bold" | "neutral";
 
-export interface ServiceItem { name: string; price: number; desc: string; features?: string[] }
+/** Dietary badge values the public renderer knows how to draw. */
+export type DietaryTag = "vegan" | "gluten-free" | "vegetarian";
+export interface ServiceItem {
+  name: string; price: number; desc: string; features?: string[];
+  /** Menu dietary badges, e.g. ["vegan", "gluten-free"]. */
+  dietary?: DietaryTag[];
+}
+
+/**
+ * Deterministic dietary badges for a food/drink item, from its name
+ * and description. Conservative: a badge is only claimed when the
+ * item plainly earns it — baked goods are never guessed gluten-free,
+ * anything with milk/butter/egg/cheese/honey is never vegan, and
+ * meat/seafood/egg items carry no vegetarian badge (Indian "veg"
+ * excludes egg). Explicit `dietary` in the catalogue always wins;
+ * this fills prompt-named and starter items.
+ */
+export function inferDietary(name: string, desc = ""): DietaryTag[] {
+  // "Eggless" is the absence of egg, not its presence.
+  const t = `${name} ${desc}`.toLowerCase().replace(/eggless|egg[-\s]?free/g, "");
+  if (/\b(chicken|mutton|lamb|beef|pork|fish|prawn|shrimp|crab|seafood|meat|bacon|ham|sausage|pepperoni|keema)\b/.test(t))
+    return [];
+  const tags: DietaryTag[] = [];
+  const explicitVegan = /\bvegan\b/.test(t);
+  const explicitGf = /gluten[-\s]?free|\bgf\b/.test(t);
+  const hasDairyOrEgg = /\b(milk|butter|cream|cheese|paneer|curd|yoghurt|yogurt|ghee|egg|eggs|honey|mayo|mayonnaise|custard|ice cream)\b/.test(t);
+  const hasGluten = /\b(wheat|flour|bread|sourdough|croissant|pastry|pastries|cake|muffin|bun|toast|pasta|noodle|pizza|burger|sandwich|biscuit|cookie|tart|pie|roti|paratha|naan|puri|semolina|rava|barley|malt)\b/.test(t);
+  // Drinks brewed from beans/leaves/fruit: coffee, tea, juices.
+  const isDrink = /\b(coffee|espresso|cappuccino|latte|mocha|chai|tea|matcha|brew|juice|smoothie|lemonade|tonic|shake|milkshake|filter coffee)\b/.test(t);
+  const milkyDrink = /\b(cappuccino|latte|mocha|chai|milkshake|shake)\b/.test(t) ||
+    (isDrink && /\b(milk|cream)\b/.test(t));
+  if (explicitVegan || (!hasDairyOrEgg && !/\begg/.test(t) &&
+      (isDrink && !milkyDrink ||
+       /\b(salad|fruit|vegetable|veggie|dal|rice|idli|dosa|poha|upma|quinoa|oats?|nuts?|seeds?)\b/.test(t) && !hasDairyOrEgg))) {
+    tags.push("vegan");
+  } else if (!/\begg/.test(t)) {
+    // Everything left is meat-free and egg-free: vegetarian.
+    tags.push("vegetarian");
+  }
+  if (explicitGf || (isDrink && !hasGluten) ||
+      (!hasGluten && /\b(salad|fruit|rice|idli|dosa|dal|quinoa)\b/.test(t))) {
+    tags.push("gluten-free");
+  }
+  return tags;
+}
 export interface MenuCategory { name: string; items: ServiceItem[] }
 export interface VariantDef { value: string; label: string; match?: RegExp }
 export interface IndustryKB {
@@ -91,49 +135,52 @@ export const INDUSTRIES: IndustryKB[] = [
   variants:[{value:"cafe",label:"Café",match:/caf[eé]|coffee/i},{value:"bakery",label:"Bakery",match:/bakery|bakehouse/i},
     {value:"cakes",label:"Cake studio",match:/cake|patisserie|confection/i},{value:"roastery",label:"Coffee roastery",match:/roaster/i}],
   services:[
-    {name:"Filter coffee / espresso",price:99,desc:"Freshly brewed, single-origin beans roasted in small batches."},
-    {name:"Cappuccino",price:179,desc:"Velvety steamed milk, house blend, latte art on request."},
-    {name:"Café latte",price:199,desc:"Double shot under silky milk — hot or iced."},
-    {name:"Masala chai",price:99,desc:"Slow-brewed with ginger, cardamom and lemongrass."},
-    {name:"Fresh croissant",price:129,desc:"Baked every morning — flaky, buttery, gone by noon."},
-    {name:"Sourdough loaf",price:249,desc:"Slow-fermented 24 hours, crusty outside, soft inside."},
-    {name:"Custom celebration cake",price:899,desc:"Designed to your theme, eggless options, 24-hour notice."},
+    {name:"Filter coffee / espresso",price:99,desc:"Freshly brewed, single-origin beans roasted in small batches.",dietary:["vegan","gluten-free"]},
+    {name:"Cappuccino",price:179,desc:"Velvety steamed milk, house blend, latte art on request.",dietary:["vegetarian","gluten-free"]},
+    {name:"Café latte",price:199,desc:"Double shot under silky milk — hot or iced.",dietary:["vegetarian","gluten-free"]},
+    {name:"Masala chai",price:99,desc:"Slow-brewed with ginger, cardamom and lemongrass.",dietary:["vegetarian","gluten-free"]},
+    {name:"Fresh croissant",price:129,desc:"Baked every morning — flaky, buttery, gone by noon.",dietary:["vegetarian"]},
+    {name:"Sourdough loaf",price:249,desc:"Slow-fermented 24 hours, crusty outside, soft inside.",dietary:["vegan"]},
+    {name:"Custom celebration cake",price:899,desc:"Designed to your theme, eggless options, 24-hour notice.",dietary:["vegetarian"]},
     {name:"All-day breakfast plate",price:299,desc:"Eggs, toast, grilled veggies and coffee — served till close."}],
   menuCategories:[
     {name:"Coffee",items:[
-      {name:"Espresso",price:99,desc:"Double shot of the house blend, rich crema."},
-      {name:"Filter coffee",price:99,desc:"South-Indian style, frothed and served in a davara."},
-      {name:"Cappuccino",price:179,desc:"Velvety steamed milk, cocoa dusting, latte art on request."},
-      {name:"Café latte",price:199,desc:"Double shot under silky milk — hot or iced."},
-      {name:"Cold brew",price:229,desc:"18-hour steep, served over ice with orange peel."}]},
+      {name:"Espresso",price:99,desc:"Double shot of the house blend, rich crema.",dietary:["vegan","gluten-free"]},
+      {name:"Filter coffee",price:99,desc:"South-Indian style, frothed and served in a davara.",dietary:["vegan","gluten-free"]},
+      {name:"Cappuccino",price:179,desc:"Velvety steamed milk, cocoa dusting, latte art on request.",dietary:["vegetarian","gluten-free"]},
+      {name:"Café latte",price:199,desc:"Double shot under silky milk — hot or iced.",dietary:["vegetarian","gluten-free"]},
+      {name:"Cold brew",price:229,desc:"18-hour steep, served over ice with orange peel.",dietary:["vegan","gluten-free"]}]},
     {name:"Tea",items:[
-      {name:"Masala chai",price:99,desc:"Slow-brewed with ginger, cardamom and lemongrass."},
-      {name:"Green tea",price:129,desc:"Light, grassy whole-leaf green tea."},
-      {name:"Hibiscus iced tea",price:149,desc:"Tart, ruby-red and lightly sweetened."},
-      {name:"Matcha latte",price:249,desc:"Ceremonial-grade matcha whisked with steamed milk."}]},
+      {name:"Masala chai",price:99,desc:"Slow-brewed with ginger, cardamom and lemongrass.",dietary:["vegetarian","gluten-free"]},
+      {name:"Green tea",price:129,desc:"Light, grassy whole-leaf green tea.",dietary:["vegan","gluten-free"]},
+      {name:"Hibiscus iced tea",price:149,desc:"Tart, ruby-red and lightly sweetened.",dietary:["vegan","gluten-free"]},
+      {name:"Matcha latte",price:249,desc:"Ceremonial-grade matcha whisked with steamed milk.",dietary:["vegetarian","gluten-free"]}]},
     {name:"Pastries",items:[
-      {name:"Butter croissant",price:129,desc:"Baked every morning — flaky, buttery, gone by noon."},
-      {name:"Almond croissant",price:179,desc:"Twice-baked with almond frangipane."},
-      {name:"Banana bread slice",price:119,desc:"Toasted, with salted butter."},
-      {name:"Blueberry muffin",price:149,desc:"Bursting berries, crumble top."},
-      {name:"Sourdough loaf",price:249,desc:"Slow-fermented 24 hours, crusty outside, soft inside."}]},
+      {name:"Butter croissant",price:129,desc:"Baked every morning — flaky, buttery, gone by noon.",dietary:["vegetarian"]},
+      {name:"Almond croissant",price:179,desc:"Twice-baked with almond frangipane.",dietary:["vegetarian"]},
+      {name:"Banana bread slice",price:119,desc:"Toasted, with salted butter.",dietary:["vegetarian"]},
+      {name:"Blueberry muffin",price:149,desc:"Bursting berries, crumble top.",dietary:["vegetarian"]},
+      {name:"Sourdough loaf",price:249,desc:"Slow-fermented 24 hours, crusty outside, soft inside.",dietary:["vegan"]}]},
     {name:"Seasonal",items:[
-      {name:"Seasonal special brew",price:249,desc:"Single-origin beans from this season's harvest."},
-      {name:"Mango cold brew tonic",price:279,desc:"Cold brew, tonic and Alphonso mango — summer only."},
-      {name:"Spiced pumpkin latte",price:269,desc:"Autumn spices, espresso and steamed milk."},
-      {name:"Seasonal fruit tart",price:199,desc:"Whatever fruit is best this week, on vanilla custard."}]}],
+      {name:"Seasonal special brew",price:249,desc:"Single-origin beans from this season's harvest.",dietary:["vegan","gluten-free"]},
+      {name:"Mango cold brew tonic",price:279,desc:"Cold brew, tonic and Alphonso mango — summer only.",dietary:["vegan","gluten-free"]},
+      {name:"Spiced pumpkin latte",price:269,desc:"Autumn spices, espresso and steamed milk.",dietary:["vegetarian","gluten-free"]},
+      {name:"Seasonal fruit tart",price:199,desc:"Whatever fruit is best this week, on vanilla custard.",dietary:["vegetarian"]}]}],
   faqs:[["Do you take cake orders online?","Yes — share your design and date on WhatsApp, we confirm within an hour."],
     ["Eggless / vegan options?","Plenty. Most cakes can be made eggless and we keep vegan bakes daily."],
     ["Is there Wi-Fi and seating for work?","Yes, fast Wi-Fi, plug points and a quiet corner for laptop work."],
     ["Bulk / office orders?","We supply offices and events with a day's notice and GST billing."]],
   headlines:["Fresh bakes and slow coffee at {name}","{name} — your corner café{location}","Baked at dawn. Gone by noon.","Coffee worth crossing the street for","Cakes that make the occasion"],
-  subs:["Small-batch bakes, honest coffee and a table that's always yours{location}.","Everything is made in-house, every morning. No mixes, no shortcuts.","Custom cakes, fresh breads and brews for {audience}.","Come for the coffee, stay for the croissants."],
-  abouts:["{name} began as a home oven and a stubborn idea: bake fresh or don't bake at all. We still proof, laminate and frost everything in-house.",
-    "We source beans from Indian estates and flour from local mills, so what you taste is {location} at its freshest.",
-    "Whether it's your morning filter coffee or a wedding cake for 300, {name} bakes it like it's for family."],
+  subs:["Small-batch bakes, honest coffee and a table that's always yours{location}.","Everything is made in-house, every morning. No mixes, no shortcuts.","Custom cakes, fresh breads and brews for {audience}.","Come for the coffee, stay for the croissants.","Single-origin beans, roasted in-house, and bakes still warm from the oven{location}.","A calm corner, honest prices and coffee worth slowing down for."],
+  abouts:["{name} began as a home oven and a stubborn idea: bake fresh or don't bake at all. Our beans come from single-origin estates in Chikmagalur and Coorg, roasted in small batches in-house so every cup tastes of where it was grown.",
+    "We source beans from Indian estates in Wayanad and Coorg and flour from local mills, then roast in small batches through the week — so what you taste is {location} at its freshest.",
+    "Whether it's your morning filter coffee or a wedding cake for 300, {name} bakes it like it's for family. The beans are single-origin, estate-grown in the Western Ghats and roasted here in small batches, never warehoused.",
+    "At {name} the day starts with the roaster: beans from Chikmagalur estates, roasted in small batches and rested before brewing, alongside bakes proofed and laminated in-house.",
+    "We buy beans directly from estates in Coorg and Wayanad, roast them in small batches in-house, and bake everything fresh each morning — origin you can taste, from farm to cup.",
+    "{name} is a neighbourhood café built on two crafts: estate-grown beans roasted in small batches, and bakes made from scratch daily. Come for the origin story, stay for the croissants."],
   ctas:{visit:["Visit us today","Find the café"],booking:["Order a cake","Reserve a table"],sales:["See today's bakes","Order online"],calls:["Call to order"],leads:["Enquire for bulk orders"]},
   goalLabels:{visit:"Visit the café — hours & directions",booking:"Order a custom cake / reserve a table",sales:"See menu & order",calls:"Call / WhatsApp an order",leads:"Bulk & office order enquiries"},
-  images:["1554118811-1e0d58224f24","1509042239860-f550ce710b93","1509440159596-0249088772ff","1495474472287-4d71bcdd2085"],
+  images:["1554118811-1e0d58224f24","1509042239860-f550ce710b93","1509440159596-0249088772ff","1495474472287-4d71bcdd2085","1501339847302-ac426a4a7cbb","1442512595331-e89e73853f31","1498804103079-a6351b050096","1453614512568-c4024d13c247"],
   testimonials:[{name:"Sneha Reddy",quote:"Their sourdough ruined supermarket bread for me. I plan my Saturdays around it.",role:"Weekend regular"},
     {name:"Vikram Shah",quote:"Ordered a 3-tier cake for my daughter — design exactly like the photo, tasted even better.",role:"Cake order"},
     {name:"Ananya P.",quote:"My work-from-café spot. Great coffee, kind staff, never rushed.",role:"Daily regular"}],
@@ -142,8 +189,8 @@ export const INDUSTRIES: IndustryKB[] = [
   variants:[{value:"dinein",label:"Dine-in restaurant",match:/dine|restaurant|dhaba/i},{value:"cloud",label:"Cloud kitchen / delivery",match:/cloud kitchen|delivery only/i},
     {value:"catering",label:"Catering",match:/catering/i},{value:"tiffin",label:"Tiffin service",match:/tiffin|mess\b/i}],
   services:[
-    {name:"Breakfast combo",price:149,desc:"Idli/dosa or paratha with filter coffee, served hot till 11 AM."},
-    {name:"Lunch thali",price:199,desc:"Rice, dal, two sabzis, roti, curd and sweet — unlimited refills."},
+    {name:"Breakfast combo",price:149,desc:"Idli/dosa or paratha with filter coffee, served hot till 11 AM.",dietary:["vegetarian"]},
+    {name:"Lunch thali",price:199,desc:"Rice, dal, two sabzis, roti, curd and sweet — unlimited refills.",dietary:["vegetarian"]},
     {name:"Chicken biryani",price:279,desc:"Seeraga samba rice, dum-cooked, raita and salna on the side."},
     {name:"Family pack (serves 4)",price:699,desc:"Biryani, starter, gravy and dessert — weekend favourite."},
     {name:"Party catering (per head)",price:349,desc:"Live counters optional; we handle setup to cleanup."},

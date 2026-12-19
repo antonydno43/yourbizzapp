@@ -79,8 +79,11 @@ test("page creation actions enforce validation before inserting", () => {
   const actions = read("src/app/dashboard/pages/actions.ts");
   // createPage, createFromTemplate, createGuidedPage all guard.
   assert.ok((actions.match(/titleValidationError\(/g) ?? []).length >= 3);
-  const pages = read("src/app/dashboard/pages/page.tsx");
-  assert.match(pages, /name="title" required minLength=\{3\}/);
+  // Title box replaced by + New page menu (blank/template/Urbis); junk-title
+  // validation lives server-side in every create action.
+  const menu = read("src/components/pages-list/new-page-menu.tsx");
+  assert.match(menu, /Blank page/);
+  assert.match(actions, /createBlankPage/);
   // Duplicate lands in the duplicated page's canvas.
   assert.match(actions, /redirect\(`\/dashboard\/pages\/\$\{copy\.id\}`\)/);
 });

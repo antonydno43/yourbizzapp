@@ -12,7 +12,7 @@
  * pricing, testimonials, faq, gallery). All optional — older blocks without
  * them render exactly as before. Unknown values fall back to defaults.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { savePageDraft, publishPageDraft } from "@/app/dashboard/pages/actions";
 import {
   BLOCK_TYPES, PAGE_THEMES, FONT_CHOICES, blockId, resolveDesign,
@@ -20,8 +20,10 @@ import {
 } from "@/lib/urbis/generate";
 import {
   improveCopy, improveLayout, addSection, suggestSections, applyPagePrompt,
-  SECTION_LABELS, type TransformResult,
+  reorderBlocks, SECTION_LABELS, type TransformResult,
 } from "@/lib/urbis/page-ai";
+import { PageBuilderChat, type PageChatTurn } from "@/components/page-builder-chat";
+import { loadPageChat, appendPageChat } from "@/app/dashboard/pages/editor-actions";
 
 export interface PageEditorData {
   id: string; title: string; slug: string; theme: string;
@@ -44,8 +46,9 @@ const VARIANTS: Record<string, string[]> = {
   gallery: ["grid", "masonry", "list"],
 };
 type Device = "desktop" | "tablet" | "mobile";
-// Outer width includes the 10px device frame, so the canvas itself is 768/390.
-const DEVICE_WIDTH: Record<Device, string> = { desktop: "100%", tablet: "788px", mobile: "410px" };
+// Fixed frame widths so switching device visibly resizes the canvas
+// (the 10px device border sits inside the 768/390 frame).
+const DEVICE_WIDTH: Record<Device, string> = { desktop: "100%", tablet: "768px", mobile: "390px" };
 const DEVICE_LABEL: Record<Device, string> = { desktop: "Desktop · full width", tablet: "Tablet · 768px", mobile: "Mobile · 390px" };
 
 function blankBlock(type: string): PageBlock {
@@ -81,8 +84,16 @@ function InlineEdit({ value, onCommit, placeholder, multiline = false, className
   label: string;
 }) {
   const cancelled = useRef(false);
+  const ref = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el && document.activeElement !== el && el.textContent !== value) {
+      el.textContent = value;
+    }
+  }, [value]);
   return (
     <span
+      ref={ref}
       contentEditable
       suppressContentEditableWarning
       role="textbox"
@@ -107,7 +118,7 @@ function InlineEdit({ value, onCommit, placeholder, multiline = false, className
       }}
       onBlur={(e) => {
         if (cancelled.current) { cancelled.current = false; return; }
-        const next = (e.currentTarget.innerText ?? "").trim();
+        const next = (e.currentTarget.innerText ?? "").replace(/\u00a0/g, " ").trim();
         if (next !== value) onCommit(next);
         else e.currentTarget.textContent = value;
       }}
@@ -159,33 +170,72 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
   const [msg, setMsg] = useState("");
   const [dirty, setDirty] = useState(false);
   const [published, setPublished] = useState(page.is_published);
-  const [aiPrompt, setAiPrompt] = useState("");
   const [pendingAi, setPendingAi] = useState<TransformResult | null>(null);
-  const undoStack = useRef<PageBlock[][]>([]);
-  const redoStack = useRef<PageBlock[][]>([]);
+  const [chatTurns, setChatTurns] = useState<PageChatTurn[]>([]);
+  const [chatSync, setChatSync] = useState<"loading" | "server" | "device">("loading");
+  const [toast, setToast] = useState<{ title: string; lines: string[] } | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewDevice, setPreviewDevice] = useState<Device>("desktop");
+  const [previewKey, setPreviewKey] = useState(0);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; pos: "before" | "after" } | null>(null);
+  const gestureRecorded = useRef(false);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const [canvasAvail, setCanvasAvail] = useState(0);
+  useEffect(() => {
+    const el = canvasWrapRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setCanvasAvail(el.clientWidth));
+    ro.observe(el); setCanvasAvail(el.clientWidth);
+    return () => ro.disconnect();
+  }, [tab]);
+  const framePx = device === "tablet" ? 768 : device === "mobile" ? 390 : 0;
+  const fitScale = framePx && canvasAvail > 0 ? Math.min(1, Math.max(280, canvasAvail - 40) / framePx) : 1;
+  type Snapshot = { blocks: PageBlock[]; theme: string; design: PageDesign };
+  const undoStack = useRef<Snapshot[]>([]);
+  const redoStack = useRef<Snapshot[]>([]);
+  const themeRef = useRef(theme); themeRef.current = theme;
+  const designRef = useRef(design); designRef.current = design;
+  const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const [, force] = useState(0);
   const d = useMemo(() => resolveDesign(theme, design), [theme, design]);
   const selected = blocks.find((b) => b.id === selectedId) ?? null;
   const selectedIdx = blocks.findIndex((b) => b.id === selectedId);
 
+  const snapshot = useCallback((b: PageBlock[]): Snapshot =>
+    ({ blocks: b, theme: themeRef.current, design: designRef.current }), []);
   const setBlocks = useCallback((next: PageBlock[], record = true) => {
     setBlocksState((prev) => {
-      if (record) { undoStack.current.push(prev); if (undoStack.current.length > 50) undoStack.current.shift(); redoStack.current = []; }
+      if (record) { undoStack.current.push(snapshot(prev)); if (undoStack.current.length > 50) undoStack.current.shift(); redoStack.current = []; }
       return next;
     });
     setDirty(true); force((n) => n + 1);
-  }, []);
+  }, [snapshot]);
+  const restore = (snap: Snapshot) => {
+    setBlocksState(snap.blocks); setTheme(snap.theme); setDesign(snap.design);
+    setDirty(true); force((n) => n + 1);
+  };
   const undo = () => {
     const prev = undoStack.current.pop(); if (!prev) return;
-    redoStack.current.push(blocks); setBlocksState(prev); setDirty(true); force((n) => n + 1);
+    redoStack.current.push(snapshot(blocks)); restore(prev);
   };
   const redo = () => {
     const next = redoStack.current.pop(); if (!next) return;
-    undoStack.current.push(blocks); setBlocksState(next); setDirty(true); force((n) => n + 1);
+    undoStack.current.push(snapshot(blocks)); restore(next);
   };
-  const patch = (id: string, p: Record<string, unknown>) =>
+  /** Panel typing: record one undo snapshot per typing burst (not per
+   *  keystroke); slider/resize gestures record via beginGesture. */
+  const patch = (id: string, p: Record<string, unknown>) => {
+    if (!gestureRecorded.current && !typingTimer.current) {
+      undoStack.current.push(snapshot(blocks));
+      if (undoStack.current.length > 50) undoStack.current.shift();
+      redoStack.current = [];
+    }
+    if (typingTimer.current) clearTimeout(typingTimer.current);
+    typingTimer.current = setTimeout(() => { typingTimer.current = null; }, 900);
     setBlocks(blocks.map((b) => (b.id === id ? { ...b, ...p } : b)), false);
+  };
   const patchRecord = (id: string, p: Record<string, unknown>) =>
     setBlocks(blocks.map((b) => (b.id === id ? { ...b, ...p } : b)));
   const move = (i: number, dir: number) => {
@@ -233,10 +283,128 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
     setMsg(r.message);
     if (r.ok) { setPublished(true); setDirty(false); }
   }
-  function runAi(result: TransformResult | null) {
-    if (!result) { setMsg("Urbis couldn't tell what to change — try “improve copy”, “add FAQ”, “centre this”, or “change heading to …”."); return; }
+  // ---- Urbis chat: builder_messages on the server (project linked by
+  // page_id), localStorage mirror keyed by page id as instant restore /
+  // pre-migration fallback. Merged by clientId, oldest first.
+  const chatKey = `yourbizz:page-chat:${page.id}`;
+  const persistLocal = useCallback((turns: PageChatTurn[]) => {
+    try { localStorage.setItem(chatKey, JSON.stringify(turns.slice(-100))); } catch { /* full/blocked */ }
+  }, [chatKey]);
+  useEffect(() => {
+    let local: PageChatTurn[] = [];
+    try {
+      const raw = localStorage.getItem(chatKey);
+      if (raw) local = (JSON.parse(raw) as PageChatTurn[]).filter((t) => t?.content);
+    } catch { /* ignore */ }
+    if (local.length) setChatTurns(local);
+    let alive = true;
+    void loadPageChat(page.id).then((r) => {
+      if (!alive) return;
+      setChatSync(r.ok ? "server" : "device");
+      if (!r.ok || !r.turns.length) return;
+      setChatTurns((prev) => {
+        const seen = new Set(r.turns.map((t) => t.clientId).filter(Boolean));
+        const merged = [...r.turns, ...prev.filter((t) => !seen.has(t.clientId))]
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-100);
+        persistLocal(merged);
+        return merged;
+      });
+    }).catch(() => { if (alive) setChatSync("device"); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page.id]);
+  const appendTurns = useCallback((turns: PageChatTurn[]) => {
+    setChatTurns((prev) => {
+      const next = [...prev, ...turns].slice(-100);
+      persistLocal(next);
+      return next;
+    });
+    void appendPageChat(page.id, turns)
+      .then((r) => setChatSync(r.ok ? "server" : "device"))
+      .catch(() => setChatSync("device"));
+  }, [page.id, persistLocal]);
+  const turn = (role: "user" | "assistant", content: string, summary?: string[]): PageChatTurn => ({
+    clientId: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+    role, content, summary, createdAt: new Date().toISOString(),
+  });
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 8000);
+    return () => clearTimeout(t);
+  }, [toast]);
+  useEffect(() => {
+    if (!previewOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setPreviewOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewOpen]);
+
+  /** Apply a transform NOW (explicit button/chip = confirmation),
+   *  show the diff in a toast + chat turn, keep Undo one tap away. */
+  function applyTransform(result: TransformResult, label: string, userText?: string) {
+    setBlocks(result.blocks);
+    if (result.theme) setTheme(result.theme);
+    if (result.design) setDesign((prev) => ({ ...prev, ...result.design }));
+    setPendingAi(null);
+    setToast({ title: label, lines: result.summary });
+    appendTurns([
+      ...(userText ? [turn("user", userText)] : []),
+      turn("assistant", `${label} ✓`, result.summary),
+    ]);
+    const focusId = selectedId && result.blocks.some((b) => b.id === selectedId)
+      ? selectedId : result.blocks[result.blocks.length - 1]?.id;
+    if (focusId) requestAnimationFrame(() =>
+      document.getElementById(`canvas-block-${focusId}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+  }
+  /** Free-text prompt: propose in chat, apply only on confirm. */
+  function runAiPrompt(text: string) {
+    const result = applyPagePrompt(blocks, text, selectedId ?? undefined);
+    if (!result) {
+      appendTurns([turn("user", text), turn("assistant",
+        "I couldn't tell what to change — try “improve copy”, “add FAQ”, “centre this”, or “change heading to …”.")]);
+      return;
+    }
+    const noChange = !result.theme && !result.design
+      && JSON.stringify(result.blocks) === JSON.stringify(blocks);
+    if (noChange) {
+      appendTurns([turn("user", text), turn("assistant",
+        "It's already like that — no change needed. Try “improve copy” or “improve layout” for a fresh take.")]);
+      return;
+    }
+    appendTurns([turn("user", text), turn("assistant", "Here's what I'd change — apply it?")]);
     setPendingAi(result);
   }
+  /** Record one undo snapshot at the start of a slider/resize gesture. */
+  const beginGesture = () => {
+    if (gestureRecorded.current) return;
+    gestureRecorded.current = true;
+    undoStack.current.push(snapshot(blocks));
+    if (undoStack.current.length > 50) undoStack.current.shift();
+    redoStack.current = [];
+    force((n) => n + 1);
+  };
+  const endGesture = () => { gestureRecorded.current = false; };
+  const dropOn = (targetId: string) => {
+    if (dragId && dropTarget?.id === targetId) {
+      const next = reorderBlocks(blocks, dragId, targetId, dropTarget.pos);
+      if (next !== blocks) { setBlocks(next); setSelectedId(dragId); setMsg("Section moved — draft autosaves."); }
+    }
+    setDragId(null); setDropTarget(null);
+  };
+  const dragOverProps = (id: string) => ({
+    onDragOver: (e: ReactDragEvent) => {
+      if (!dragId || dragId === id) return;
+      e.preventDefault();
+      const r = e.currentTarget.getBoundingClientRect();
+      setDropTarget({ id, pos: e.clientY < r.top + r.height / 2 ? "before" : "after" });
+    },
+    onDrop: (e: ReactDragEvent) => { e.preventDefault(); dropOn(id); },
+  });
+  const dropShadow = (id: string): CSSProperties | undefined =>
+    dropTarget?.id === id && dragId && dragId !== id
+      ? { boxShadow: dropTarget.pos === "before" ? "inset 0 3px 0 #14532d" : "inset 0 -3px 0 #14532d" }
+      : undefined;
   const input = "w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm";
   const chip = "rounded-full border border-[#e7dfd0] bg-white px-3 py-1.5 text-xs font-medium hover:border-emerald-700";
   const views = analytics?.views ?? Number(page.views ?? 0);
@@ -331,6 +499,47 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
       return (VARIANTS[b.type] ?? []).includes(v) ? v : fallback;
     };
 
+    const imageWidth = Math.min(100, Math.max(40,
+      typeof b.imageWidth === "number" ? b.imageWidth : 100));
+    /** Image at imageWidth% with a drag-to-resize corner when selected. */
+    const sizedImage = (src: string, cls: string, center = true) => (
+      <div className={`group/img relative ${center ? "mx-auto" : ""}`}
+        style={{ width: `${imageWidth}%` }}>
+        <SafeImg src={src} alt="" label={title} from={d.primary} to={d.accent} className={cls} />
+        {selectedId === b.id && (
+          <span role="slider" aria-label="Image width" aria-valuenow={imageWidth}
+            aria-valuemin={40} aria-valuemax={100} tabIndex={0}
+            title={`Image width ${imageWidth}% — drag to resize`}
+            className="absolute -right-2 -bottom-2 z-20 flex h-6 w-6 cursor-nwse-resize touch-none items-center justify-center rounded-full bg-emerald-900 text-[10px] text-yellow-200 shadow"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+              e.preventDefault();
+              patchRecord(b.id, { imageWidth: Math.min(100, Math.max(40,
+                imageWidth + (e.key === "ArrowRight" ? 5 : -5))) });
+            }}
+            onPointerDown={(e) => {
+              e.preventDefault(); e.stopPropagation();
+              beginGesture();
+              const wrap = (e.currentTarget as HTMLElement).parentElement!;
+              const parentW = wrap.parentElement?.clientWidth || wrap.clientWidth;
+              const startX = e.clientX; const startW = imageWidth;
+              const onMove = (ev: PointerEvent) => {
+                const next = Math.min(100, Math.max(40,
+                  Math.round(startW + ((ev.clientX - startX) / parentW) * 100)));
+                patch(b.id, { imageWidth: next });
+              };
+              const onUp = () => {
+                endGesture();
+                window.removeEventListener("pointermove", onMove);
+                window.removeEventListener("pointerup", onUp);
+              };
+              window.addEventListener("pointermove", onMove);
+              window.addEventListener("pointerup", onUp);
+            }}>⤡</span>
+        )}
+      </div>
+    );
     const heroInner = () => {
       const image = str(b.image);
       const images = strArr(b.images);
@@ -354,14 +563,12 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
         case "left": return (
           <div className="py-6">
             <div className="max-w-2xl">{heading}{sub("mt-3 text-lg", { color: d.muted })}{cta}</div>
-            {image && <SafeImg src={image} alt="" label={title} from={d.primary} to={d.accent}
-              className="mt-7 aspect-video w-full rounded-3xl object-cover" />}
+            {image && <div className="mt-7">{sizedImage(image, "aspect-video w-full rounded-3xl object-cover", false)}</div>}
           </div>);
         case "split": return (
           <div className={`grid items-center gap-8 py-6 ${cols2}`}>
             <div>{heading}{sub("mt-3 text-lg", { color: d.muted })}{cta}</div>
-            <SafeImg src={image} alt="" label={title} from={d.primary} to={d.accent}
-              className="aspect-[4/3] w-full rounded-3xl object-cover shadow-lg" />
+            {sizedImage(image, "aspect-[4/3] w-full rounded-3xl object-cover shadow-lg")}
           </div>);
         case "banner": return (
           <div className="relative overflow-hidden rounded-[2rem] shadow-lg">
@@ -388,8 +595,7 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
               <span className="mt-5 inline-block font-semibold underline underline-offset-4" style={{ color: d.primary }}>
                 {str(b.cta) || "Book your slot"} →</span>
             </div>
-            {image && <SafeImg src={image} alt="" label={title} from={d.primary} to={d.accent}
-              className="mt-8 h-44 w-full rounded-3xl object-cover" />}
+            {image && <div className="mt-8">{sizedImage(image, "h-44 w-full rounded-3xl object-cover", false)}</div>}
           </div>);
         case "grid": {
           const tiles = (images.length ? images : image ? [image] : []).slice(0, 4);
@@ -412,8 +618,7 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
         default: return ( // center
           <div className="py-6 text-center">
             {heading}{sub("mx-auto mt-3 max-w-xl text-lg", { color: d.muted })}{cta}
-            {image && <SafeImg src={image} alt="" label={title} from={d.primary} to={d.accent}
-              className="mt-8 aspect-video w-full rounded-3xl object-cover shadow-lg" />}
+            {image && <div className="mt-8">{sizedImage(image, "aspect-video w-full rounded-3xl object-cover shadow-lg")}</div>}
           </div>);
       }
     };
@@ -478,12 +683,10 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
         inner = image ? (
           <div className={`grid items-center gap-8 ${cols2}`}>
             {str(b.variant) === "image-left" && (
-              <SafeImg src={image} alt="" label={title} from={d.primary} to={d.accent}
-                className="aspect-[4/3] w-full rounded-3xl object-cover shadow" />)}
+              sizedImage(image, "aspect-[4/3] w-full rounded-3xl object-cover shadow"))}
             {text}
             {str(b.variant) !== "image-left" && (
-              <SafeImg src={image} alt="" label={title} from={d.primary} to={d.accent}
-                className="aspect-[4/3] w-full rounded-3xl object-cover shadow" />)}
+              sizedImage(image, "aspect-[4/3] w-full rounded-3xl object-cover shadow"))}
           </div>
         ) : text;
         break;
@@ -493,7 +696,7 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
       case "gallery": {
         const images = strArr(b.images);
         const v = variant("grid");
-        inner = (<>{head("Gallery")}
+        inner = (<div className="mx-auto" style={{ width: `${imageWidth}%` }}>{head("Gallery")}
           {!images.length && (
             <div className={`mt-4 grid gap-3 ${galleryCols}`}>
               {[0, 1, 2].map((i) => (
@@ -519,7 +722,7 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
                 <SafeImg key={`${src}-${i}`} src={src} alt="" label={title} from={d.primary} to={d.accent}
                   className="aspect-square w-full rounded-2xl object-cover" />))}
             </div>)}
-        </>);
+        </div>);
         break;
       }
       case "testimonials": {
@@ -566,11 +769,29 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
         </>);
         break;
       }
-      case "form": inner = (<div className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>{head("Send an enquiry")}
-        <div className={`mt-4 grid gap-2 ${cols2}`}>
-          {["Your name", "Phone / WhatsApp", "Email", "What do you need?"].map((ph) => (
-            <div key={ph} className="rounded-xl border border-black/10 bg-white px-3 py-2.5 text-sm text-slate-400">{ph}</div>))}
-        </div>{btn("Send enquiry")}</div>); break;
+      case "form": {
+        const fields = (Array.isArray(b.fields) && b.fields.length
+          ? b.fields as Record<string, unknown>[]
+          : [{ label: "Your name", type: "name", required: true },
+             { label: "Phone / WhatsApp", type: "phone", required: true },
+             { label: "Email", type: "email" },
+             { label: "What do you need?", type: "textarea" }]);
+        inner = (<div className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>{head("Send an enquiry")}
+          <div className={`mt-4 grid gap-3 ${cols2}`}>
+            {fields.map((f, i) => (
+              <label key={i} className={`block text-left text-sm font-medium ${f.type === "textarea" ? "col-span-full" : ""}`}>
+                {str(f.label) || "Field"}{f.required ? <span aria-hidden className="text-red-600"> *</span> : null}
+                {f.type === "textarea"
+                  ? <textarea disabled rows={3} placeholder={str(f.placeholder) || "Type here…"}
+                      className="mt-1 w-full rounded-xl border border-black/15 bg-white px-3 py-2.5 text-sm" />
+                  : <input disabled placeholder={str(f.placeholder) || str(f.label)}
+                      className="mt-1 w-full rounded-xl border border-black/15 bg-white px-3 py-2.5 text-sm" />}
+              </label>))}
+          </div>
+          <p className="mt-2 text-xs" style={{ color: d.muted }}>Submissions become CRM leads with page attribution.</p>
+          {btn("Send enquiry")}</div>);
+        break;
+      }
       case "contact": inner = (<>{head("Contact")}<div className="mt-2 space-y-1" style={{ color: d.muted }}>
         {b.phone ? <p>📞 {str(b.phone)}</p> : null}{b.email ? <p>✉️ {str(b.email)}</p> : null}
         {b.address ? <p>📍 {str(b.address)}</p> : null}
@@ -586,13 +807,18 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
             value={str(b.sub)} placeholder="Add a line…"
             onCommit={(v) => patchRecord(b.id, { sub: v })} />
         </p>{btn(str(b.cta) || "Book your slot")}</div>); break;
-      case "whatsapp": inner = (<div className="text-right"><span className="inline-block rounded-full bg-[#25D366] px-4 py-2 font-semibold text-white shadow">💬 WhatsApp{b.phone ? ` · ${str(b.phone)}` : " (add number →)"}</span></div>); break;
+      case "whatsapp": inner = (<div className="text-right">
+        <span className="inline-block rounded-full bg-[#25D366] px-4 py-2 font-semibold text-white shadow">💬 WhatsApp{b.phone ? ` · ${str(b.phone)}` : " (add number →)"}</span>
+        <p className="mt-1 text-xs" style={{ color: d.muted }}>Floats bottom-right on the live page.</p></div>); break;
       case "footer": inner = (<footer className="border-t border-black/10 pt-4 text-center text-sm" style={{ color: d.muted }}>
         {str(b.text) || `© ${title}`} · Powered by YourBizz</footer>); break;
       default: inner = head(b.type);
     }
+    const paddingY = Math.min(96, Math.max(0,
+      typeof b.paddingY === "number" ? b.paddingY : 12));
     return (
       <div key={b.id} id={`canvas-block-${b.id}`}
+        {...dragOverProps(b.id)}
         onClick={(e) => {
           // Inline editing / FAQ toggling selects without yanking the
           // editor panel into view mid-typing on smaller screens.
@@ -600,10 +826,15 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
           if (t.closest('[contenteditable="true"], summary')) { setSelectedId(b.id); return; }
           selectSection(b.id, { fromCanvas: true });
         }}
-        className={`group relative cursor-pointer rounded-2xl p-3 transition ${align} ${b.hidden ? "opacity-40" : ""} ${selectedId === b.id ? "outline-2 outline-emerald-800" : "hover:outline-1 hover:outline-dashed hover:outline-emerald-600"}`}
-        style={bg ? { background: bg } : undefined}>
+        className={`group relative cursor-pointer rounded-2xl px-3 transition ${align} ${b.hidden ? "opacity-40" : ""} ${dragId === b.id ? "opacity-50" : ""} ${selectedId === b.id ? "outline-2 outline-emerald-800" : "hover:outline-1 hover:outline-dashed hover:outline-emerald-600"}`}
+        style={{ ...(bg ? { background: bg } : {}), paddingTop: paddingY, paddingBottom: paddingY, ...dropShadow(b.id) }}>
         <span className={`absolute -top-2 left-3 z-10 rounded-full px-2 py-0.5 text-[10px] font-bold ${selectedId === b.id ? "bg-emerald-900 text-yellow-200" : "bg-yellow-200 text-emerald-950 opacity-0 group-hover:opacity-100"}`}>
           {LABELS[b.type] ?? b.type}{b.hidden ? " · hidden" : ""}</span>
+        <span draggable title="Drag to reorder this section" aria-label={`Drag ${LABELS[b.type] ?? b.type} section to reorder`}
+          className={`absolute -top-2 right-3 z-10 cursor-grab rounded-full bg-emerald-900 px-2 py-0.5 text-[10px] font-bold text-yellow-200 active:cursor-grabbing ${selectedId === b.id ? "" : "opacity-0 group-hover:opacity-100"}`}
+          onClick={(e) => e.stopPropagation()}
+          onDragStart={(e) => { setDragId(b.id); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", b.id); }}
+          onDragEnd={() => { setDragId(null); setDropTarget(null); }}>⠿ drag</span>
         {inner}
       </div>
     );
@@ -639,6 +870,29 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
             setBlocks(rest);
             setSelectedId(rest[Math.min(selectedIdx, rest.length - 1)]?.id ?? null);
           }}>Delete</button>
+      </div>
+      <div className="space-y-2 rounded-2xl bg-white/60 p-3 ring-1 ring-slate-100">
+        <label className="block text-xs font-semibold text-slate-600">
+          Section spacing (top & bottom): {typeof selected.paddingY === "number" ? selected.paddingY : 12}px
+          <input type="range" min={0} max={96} step={4} className="mt-1 w-full"
+            aria-label="Section padding"
+            value={typeof selected.paddingY === "number" ? selected.paddingY : 12}
+            onPointerDown={beginGesture} onFocus={beginGesture}
+            onPointerUp={endGesture} onBlur={endGesture}
+            onChange={(e) => patch(selected.id, { paddingY: Number(e.target.value) })} />
+        </label>
+        {(selected.type === "hero" || selected.type === "about" || selected.type === "gallery") && (
+          <label className="block text-xs font-semibold text-slate-600">
+            Image width: {typeof selected.imageWidth === "number" ? selected.imageWidth : 100}%
+            <input type="range" min={40} max={100} step={5} className="mt-1 w-full"
+              aria-label="Image width"
+              value={typeof selected.imageWidth === "number" ? selected.imageWidth : 100}
+              onPointerDown={beginGesture} onFocus={beginGesture}
+              onPointerUp={endGesture} onBlur={endGesture}
+              onChange={(e) => patch(selected.id, { imageWidth: Number(e.target.value) })} />
+            <span className="mt-0.5 block font-normal text-slate-500">Or drag the ⤡ corner on the image itself.</span>
+          </label>
+        )}
       </div>
       {selected.type === "hero" && (
         <label className="block text-xs font-semibold text-slate-600">Hero layout
@@ -743,8 +997,8 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
       <div className="rounded-2xl bg-[#faf6ec] p-3 ring-1 ring-[#e7dfd0]">
         <p className="text-xs font-bold text-slate-700">✦ Ask Urbis about this section</p>
         <div className="mt-2 flex flex-wrap gap-1">
-          <button className={chip} onClick={() => runAi(improveCopy(blocks, selected.id))}>Improve copy</button>
-          <button className={chip} onClick={() => runAi(improveLayout(blocks, selected.id))}>Improve layout</button>
+          <button className={chip} onClick={() => applyTransform(improveCopy(blocks, selected.id), `Improved ${LABELS[selected.type] ?? selected.type} copy`, "Improve copy")}>Improve copy</button>
+          <button className={chip} onClick={() => applyTransform(improveLayout(blocks, selected.id), `Improved ${LABELS[selected.type] ?? selected.type} layout`, "Improve layout")}>Improve layout</button>
         </div>
       </div>
     </div>
@@ -773,8 +1027,16 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
         <button onClick={redo} disabled={!redoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Redo">↪</button>
         <span className="flex-1" />
         <span className="text-xs text-slate-500">{dirty ? "Unsaved changes…" : msg || (published ? "Live" : "Draft")}</span>
-        <a href={publicUrl} target="_blank" rel="noreferrer" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium">
-          {published ? "View live ↗" : "Preview URL ↗"}</a>
+        <button onClick={() => {
+            void savePageDraft(page.id, payload()).then(() => {
+              setPreviewDevice(device); setPreviewKey((k) => k + 1); setPreviewOpen(true);
+            });
+          }}
+          className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold">
+          👁 Preview</button>
+        {published
+          ? <a href={publicUrl} target="_blank" rel="noreferrer" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium">View live ↗</a>
+          : <a href={`/dashboard/pages/${page.id}/preview`} target="_blank" rel="noreferrer" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium">Preview URL ↗</a>}
         <button onClick={() => void publish()}
           className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200">
           {published ? "Publish changes" : "🌐 Publish"}</button>
@@ -882,50 +1144,54 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
       )}
 
       {tab === "build" && (
-        <div className="grid items-start gap-4 lg:grid-cols-[280px_minmax(0,1fr)] xl:grid-cols-[280px_minmax(0,1fr)_320px]">
+        <div className="grid items-start gap-4 lg:grid-cols-[320px_minmax(0,1fr)] xl:grid-cols-[320px_minmax(0,1fr)_320px]">
           <aside className="space-y-4 rounded-3xl border border-[#e7dfd0] bg-[#fffdf7] p-4 xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)] xl:overflow-y-auto">
-            <div>
-              <p className="text-sm font-bold text-slate-900">✦ Urbis AI</p>
-              <p className="mt-0.5 text-xs text-slate-500">
-                {selected ? `Editing: ${LABELS[selected.type]} section` : "Editing the whole page — click a section to target it."}
-              </p>
-              <div className="mt-2 flex gap-1">
-                <input className={`${input} flex-1`} placeholder="Ask for a change, a new section…"
-                  value={aiPrompt} onChange={(e) => setAiPrompt(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter") runAi(applyPagePrompt(blocks, aiPrompt, selectedId ?? undefined)); }} />
-                <button className="rounded-lg bg-emerald-900 px-3 text-sm font-semibold text-yellow-200"
-                  onClick={() => runAi(applyPagePrompt(blocks, aiPrompt, selectedId ?? undefined))}>Ask</button>
-              </div>
-              <div className="mt-2 flex flex-wrap gap-1">
-                <button className={chip} onClick={() => runAi(improveCopy(blocks, selectedId ?? undefined))}>Improve copy →</button>
-                <button className={chip} onClick={() => runAi(improveLayout(blocks, selectedId ?? undefined))}>Improve layout →</button>
-                {missing.slice(0, 3).map((t) => (
-                  <button key={t} className={chip} onClick={() => runAi(addSection(blocks, t, selectedId ?? undefined))}>
-                    Add {LABELS[t]} →</button>
-                ))}
-              </div>
-              {pendingAi && (
-                <div className="mt-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3">
-                  <p className="text-xs font-bold text-emerald-950">Urbis will:</p>
-                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs text-slate-700">
-                    {pendingAi.summary.map((s) => <li key={s}>{s}</li>)}
-                  </ul>
-                  <div className="mt-2 flex gap-1">
-                    <button className="rounded-lg bg-emerald-900 px-3 py-1.5 text-xs font-semibold text-yellow-200"
-                      onClick={() => { setBlocks(pendingAi.blocks); setPendingAi(null); setMsg("Applied — undo (↩) if you change your mind."); }}>
-                      Apply</button>
-                    <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium"
-                      onClick={() => setPendingAi(null)}>Cancel</button>
-                  </div>
-                </div>
-              )}
-            </div>
+            <PageBuilderChat
+              turns={chatTurns}
+              syncNote={chatSync === "server"
+                ? "History saved with this page — it survives reload."
+                : chatSync === "loading" ? "Loading conversation…"
+                : "History saved on this device (server sync unavailable)."}
+              targetLabel={selected
+                ? `Editing: ${LABELS[selected.type]} section — click empty canvas for the whole page.`
+                : "Editing the whole page — click a section to target it."}
+              suggestions={[
+                { label: "Improve copy", run: () => applyTransform(
+                    improveCopy(blocks, selectedId ?? undefined),
+                    selected ? `Improved ${LABELS[selected.type]} copy` : "Improved page copy",
+                    "Improve copy") },
+                { label: "Improve layout", run: () => applyTransform(
+                    improveLayout(blocks, selectedId ?? undefined),
+                    selected ? `Improved ${LABELS[selected.type]} layout` : "Improved page layout",
+                    "Improve layout") },
+                ...missing.slice(0, 3).map((t) => ({
+                  label: `Add ${LABELS[t]}`,
+                  run: () => applyTransform(addSection(blocks, t, selectedId ?? undefined),
+                    `Added ${LABELS[t]} section`, `Add ${LABELS[t]}`),
+                })),
+              ]}
+              pendingSummary={pendingAi?.summary ?? null}
+              onSend={runAiPrompt}
+              onSuggestion={(run) => run()}
+              onConfirmPending={() => { if (pendingAi) applyTransform(pendingAi, "Applied Urbis change"); }}
+              onCancelPending={() => {
+                setPendingAi(null);
+                appendTurns([turn("assistant", "Cancelled — nothing changed.")]);
+              }}
+            />
             <div>
               <p className="text-sm font-bold text-slate-900">Sections</p>
               <div className="mt-2 space-y-1">
                 {blocks.map((b, i) => (
                   <div key={b.id} onClick={() => selectSection(b.id)}
-                    className={`flex cursor-pointer items-center gap-1 rounded-xl px-2 py-1.5 text-sm ${selectedId === b.id ? "bg-emerald-900 font-semibold text-yellow-200" : "hover:bg-[#faf6ec]"} ${b.hidden ? "opacity-50" : ""}`}>
+                    draggable
+                    onDragStart={(e) => { setDragId(b.id); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", b.id); }}
+                    onDragEnd={() => { setDragId(null); setDropTarget(null); }}
+                    {...dragOverProps(b.id)}
+                    style={dropShadow(b.id)}
+                    title="Drag to reorder"
+                    className={`flex cursor-grab items-center gap-1 rounded-xl px-2 py-1.5 text-sm active:cursor-grabbing ${selectedId === b.id ? "bg-emerald-900 font-semibold text-yellow-200" : "hover:bg-[#faf6ec]"} ${b.hidden ? "opacity-50" : ""} ${dragId === b.id ? "opacity-50" : ""}`}>
+                    <span aria-hidden className="shrink-0 opacity-60">⠿</span>
                     <span className="min-w-0 flex-1 truncate">{LABELS[b.type] ?? b.type}
                       {b.heading ? <span className="opacity-70"> · {str(b.heading).slice(0, 24)}</span> : null}</span>
                     <button aria-label="Move up" className="px-1" onClick={(e) => { e.stopPropagation(); move(i, -1); }}>↑</button>
@@ -952,12 +1218,13 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
             </div>
           </aside>
 
-          <div className="min-w-0 overflow-x-auto rounded-3xl bg-[#efe9da] p-3 sm:p-5">
+          <div ref={canvasWrapRef} className="min-w-0 overflow-x-auto rounded-3xl bg-[#efe9da] p-3 sm:p-5">
             <p className="mb-2 text-center text-xs font-medium text-slate-500">
-              {DEVICE_LABEL[device]} · click a section to select it, click text to edit inline
+              {DEVICE_LABEL[device]}{fitScale < 1 ? ` · scaled ${Math.round(fitScale * 100)}% to fit` : ""}
+              {" "}· click a section to select it, click text to edit inline, drag ⠿ to reorder
             </p>
             <div className="mx-auto transition-[width] duration-300"
-              style={{ width: DEVICE_WIDTH[device] }}>
+              style={{ width: DEVICE_WIDTH[device], zoom: fitScale }}>
               <div
                 className={`overflow-hidden shadow-lg ring-1 ring-black/10 ${
                   device === "mobile" ? "rounded-[2.2rem] border-[10px] border-slate-800"
@@ -991,6 +1258,49 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
             className="scroll-mt-4 rounded-3xl border border-[#e7dfd0] bg-[#fffdf7] p-4 lg:col-span-2 xl:sticky xl:top-4 xl:col-span-1 xl:max-h-[calc(100dvh-2rem)] xl:overflow-y-auto">
             {editPanel}
           </aside>
+        </div>
+      )}
+
+      {toast && (
+        <div role="status" className="fixed right-4 bottom-4 z-50 w-[min(92vw,380px)] rounded-2xl bg-emerald-950 p-4 text-yellow-50 shadow-2xl">
+          <p className="text-sm font-bold">{toast.title} ✓</p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs opacity-90">
+            {toast.lines.map((l) => <li key={l}>{l}</li>)}
+          </ul>
+          <div className="mt-3 flex gap-2">
+            <button onClick={() => { undo(); setToast(null); setMsg("Undone — draft autosaves."); }}
+              className="rounded-lg bg-yellow-300 px-3 py-1.5 text-xs font-bold text-emerald-950">↩ Undo</button>
+            <button onClick={() => setToast(null)}
+              className="rounded-lg border border-yellow-50/40 px-3 py-1.5 text-xs font-medium">Keep</button>
+          </div>
+        </div>
+      )}
+
+      {previewOpen && (
+        <div role="dialog" aria-label="Page preview"
+          className="fixed inset-0 z-50 flex flex-col bg-black/75 p-3 sm:p-5"
+          onClick={(e) => { if (e.target === e.currentTarget) setPreviewOpen(false); }}>
+          <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center gap-2 pb-3">
+            <p className="text-sm font-bold text-white">👁 Draft preview — {title}</p>
+            <span className="flex-1" />
+            {([["desktop", "🖥 Desktop"], ["tablet", "▭ Tablet 768"], ["mobile", "📱 Mobile 390"]] as const).map(([k, label]) => (
+              <button key={k} onClick={() => setPreviewDevice(k)} aria-pressed={previewDevice === k}
+                className={`rounded-full px-3 py-1.5 text-sm ${previewDevice === k ? "bg-yellow-300 font-semibold text-emerald-950" : "bg-white/15 text-white"}`}>{label}</button>
+            ))}
+            <a href={`/dashboard/pages/${page.id}/preview`} target="_blank" rel="noreferrer"
+              className="rounded-full bg-white/15 px-3 py-1.5 text-sm text-white">Open full ↗</a>
+            <button onClick={() => setPreviewOpen(false)} aria-label="Close preview"
+              className="rounded-full bg-white px-3 py-1.5 text-sm font-semibold">✕ Close</button>
+          </div>
+          <div className="mx-auto w-full flex-1 overflow-auto">
+            <iframe key={previewKey} title="Draft page preview"
+              src={`/dashboard/pages/${page.id}/preview`}
+              className="mx-auto block h-full rounded-2xl bg-white shadow-2xl transition-[width] duration-300"
+              style={{ width: DEVICE_WIDTH[previewDevice], maxWidth: "100%", minHeight: "70dvh" }} />
+          </div>
+          <p className="pt-2 text-center text-xs text-white/70">
+            {DEVICE_LABEL[previewDevice]} · private draft — publish to make it public. Esc closes.
+          </p>
         </div>
       )}
     </div>

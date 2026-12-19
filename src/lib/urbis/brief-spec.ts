@@ -19,7 +19,7 @@
  * Any other bracketed text is a literal value with the brackets off.
  */
 import {
-  CITIES, detectIndustryKey, getIndustry, type MenuCategory,
+  CITIES, detectIndustryKey, getIndustry, inferDietary, type MenuCategory,
 } from "./knowledge.ts";
 
 export interface BriefPaletteColour { name: string; hex: string; role: "bg" | "primary" | "accent" | "text" }
@@ -54,7 +54,19 @@ export interface BriefSpec {
   gallery: boolean;
   /** "Gallery: a grid of 6 to 8 photos" -> { min: 6, max: 8 }. */
   galleryCount?: { min: number; max: number } | null;
+  /** Gallery sub-topics for image-search expansion ("barista",
+   *  "coffee drinks", "cafe interior") derived from the brief. */
+  galleryTopics: string[];
   locationHours: boolean;
+  /** Street address named in the brief, if any. */
+  address: string | null;
+  /** Phone number named in the brief, if any. */
+  phone: string | null;
+  /** Story detail named in the brief ("family-run since 1998"). */
+  story: string | null;
+  /** Sourcing/origin detail ("beans from Coorg estates, roasted
+   *  in-house") — café about copy must carry it when given. */
+  origin: string | null;
 }
 
 const titleCase = (s: string) =>
@@ -457,12 +469,93 @@ function extractMenuCategories(prompt: string, industry: string): MenuCategory[]
       ?? kb.find((c) =>
         name.toLowerCase().startsWith(c.name.toLowerCase() + " ") ||
         c.name.toLowerCase().startsWith(name.toLowerCase() + " "));
-    if (fromKb) { out.push({ name, items: fromKb.items }); continue; }
+    if (fromKb) {
+      out.push({ name, items: fromKb.items.map((i) => ({
+        ...i, dietary: i.dietary ?? inferDietary(i.name, i.desc) })) });
+      continue;
+    }
     // Unknown category: honest starter items from the catalogue.
-    const items = getIndustry(industry).services.slice(0, 3);
+    const items = getIndustry(industry).services.slice(0, 3)
+      .map((i) => ({ ...i, dietary: i.dietary ?? inferDietary(i.name, i.desc) }));
     if (items.length) out.push({ name, items });
   }
   return out;
+}
+
+/* ---------------- address / story / origin / gallery topics ---------------- */
+
+function extractAddress(text: string): string | null {
+  const labelled = text.match(
+    /\b(?:address|located at|situated at|find us at|visit us at)\s*(?:is|:|-)?\s*([^.;]{6,120})/i);
+  const street = text.match(
+    /\b(\d{1,5}[A-Za-z]?\s+(?:[A-Z][\w'.]*\s+){0,4}?(?:Road|Street|Lane|Avenue|Nagar|Layout|Cross|Highway|Marg|Salai)(?:\s*,\s*[A-Z][\w'.]*(?:\s+[A-Z][\w'.]*){0,2})?)/);
+  const raw = (labelled?.[1] ?? street?.[1] ?? "").trim()
+    .replace(/\s+(?:opening hours|hours|phone|contact|footer)\b.*$/i, "")
+    .replace(/[,\s]+$/, "");
+  if (!raw || raw.split(" ").length < 2 || isPlaceholderSlot(raw) ||
+      /\b(address|opening hours|phone)\b/i.test(raw)) return null;
+  return raw;
+}
+
+function extractStory(text: string): string | null {
+  const labelled = text.match(
+    /\b(?:our story|about us|story)\s*(?:is|:|-)\s*([^.;]{20,240})/i);
+  const founded = text.match(
+    /\b((?:family[- ]run|founded|started|established|serving)[^.;]{8,160})/i);
+  const raw = (labelled?.[1] ?? founded?.[1] ?? "").trim();
+  // "About: a short story of the shop" describes the section, it is
+  // not story content.
+  if (!raw || /^(a\s+)?(short\s+)?story\b/i.test(raw) ||
+      /\bstory of the\b/i.test(raw)) return null;
+  return raw.replace(/[,\s]+$/, "");
+}
+
+function extractOrigin(text: string): string | null {
+  const m = text.match(
+    /([^.;]*\b(?:beans?|coffee|produce|ingredients?)\b[^.;]*\b(?:from|estate|origin|grown|sourced|roasted|roasting)\b[^.;]*)/i)
+    ?? text.match(/([^.;]*\bsingle[- ]origin\b[^.;]*)/i)
+    ?? text.match(/([^.;]*\b(?:sourced|grown) (?:from|in|at)\b[^.;]*)/i);
+  const raw = (m?.[1] ?? "").trim()
+    .replace(/^.*\b(?:sections?|about|menu|gallery)\s*:\s*/i, "")
+    .replace(/[,\s]+$/, "");
+  return raw && raw.split(" ").length >= 4 ? raw : null;
+}
+
+/**
+ * Gallery sub-topics for image-search expansion. A single query
+ * ("coffee shop") rarely yields 6-8 relevant verified photos; the
+ * brief's own subjects (menu categories, food-and-drink photography,
+ * the space, the people) each get a query.
+ */
+function extractGalleryTopics(
+  text: string, businessType: string | null, industry: string,
+  menuCategories: MenuCategory[],
+): string[] {
+  const topics: string[] = [];
+  const add = (t: string) => {
+    const clean = t.trim().toLowerCase();
+    if (clean && !topics.includes(clean)) topics.push(clean);
+  };
+  const subject = businessType ?? getIndustry(industry).label;
+  const galleryClause = text.match(/\bgallery\b[^.;]*/i)?.[0] ?? "";
+  const scope = `${galleryClause} ${text}`;
+  if (/\b(interior|space|seating|ambience|atmosphere|inside|corner)\b/i.test(scope))
+    add(`${subject} interior`);
+  if (/\bbaristas?\b/i.test(scope) || industry === "cafe") add("barista pouring latte art");
+  if (/\b(food and drink|food|drinks?)\b/i.test(scope)) add(`${subject} food and drink`);
+  for (const cat of menuCategories) add(cat.name.toLowerCase());
+  if (industry === "cafe") {
+    add("coffee shop interior");
+    add("coffee cup cafe table");
+    add("fresh pastries bakery counter");
+    add("coffee beans roasting");
+  }
+  if (/\b(people|customers?|guests?|team|staff)\b/i.test(scope))
+    add(`${subject} customers`);
+  if (/\b(exterior|storefront|outside|street)\b/i.test(scope))
+    add(`${subject} storefront`);
+  add(`${subject} interior`);
+  return topics.slice(0, 6);
 }
 
 /* ---------------- main extractor ---------------- */
@@ -636,7 +729,12 @@ export function extractBriefSpec(prompt: string): BriefSpec {
     reviews: sections.some((s) => s.type === "testimonials"),
     gallery: sections.some((s) => s.type === "gallery"),
     galleryCount,
+    galleryTopics: extractGalleryTopics(text, businessType, industry, menuCategories),
     locationHours: sections.some((s) => s.type === "location"),
+    address: extractAddress(text),
+    phone: text.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? null,
+    story: extractStory(text),
+    origin: extractOrigin(text),
   };
 }
 

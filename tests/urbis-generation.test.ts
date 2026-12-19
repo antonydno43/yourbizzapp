@@ -77,9 +77,9 @@ test("diversity: salon/agency/gym/restaurant are substantially different pages",
   }
 });
 
-test("deterministic: same prompt + name = same page (except block ids)", () => {
+test("deterministic with explicit seed; unseeded generations vary (ram: same prompt must not give same site)", () => {
   const [p, n] = SAMPLES[0];
-  const a = generatePageDraft(p, n), b = generatePageDraft(p, n);
+  const a = generatePageDraft(p, n, { seed: 42 }), b = generatePageDraft(p, n, { seed: 42 });
   assert.deepEqual(stripIds(a.blocks), stripIds(b.blocks));
   assert.deepEqual(a.meta, b.meta);
   assert.equal(a.theme, b.theme);

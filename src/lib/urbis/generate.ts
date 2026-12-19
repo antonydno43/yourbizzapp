@@ -3,14 +3,20 @@
  * Deterministic own engine (zero external AI calls): the prompt is
  * analysed for industry, variant, goal, tone, location, audience and
  * named services/prices, then composed from the knowledge base with a
- * seeded PRNG. Same prompt = same page; different industry/tone/goal =
- * different layout, theme, fonts, sections and copy.
+ * seeded PRNG. Each generation varies by seed (explicit seed =
+ * reproducible; default = fresh nonce + rotation counter) — layout
+ * archetype, theme shade, font pairing, copy and section variants
+ * rotate while brief specifics (section order, menu, buttons,
+ * palette family) are preserved. Repeating a prompt must not return
+ * an identical, hardcoded-looking site.
  */
 import {
   INDUSTRIES, FORM_PURPOSES, CITIES, getIndustry, detectIndustryKey, detectVariant,
-  industryKeywords,
+  industryKeywords, inferDietary,
   unsplash, type GoalKey, type ToneKey, type IndustryKB, type FormFieldDef,
+  type DietaryTag,
 } from "./knowledge.ts";
+export type { DietaryTag };
 import { headlineCoherence, copyGibberish } from "./validate-site.ts";
 import {
   extractBriefSpec, stripBracketPlaceholders, type BriefSpec,
@@ -412,12 +418,22 @@ function effectiveIndustry(a: PromptAnalysis, rng: () => number): IndustryKB {
 }
 
 /* ---------------- guided questions (only missing slots) ---------------- */
-export interface GuidedQuestion { id: string; question: string; options: { value: string; label: string; recommended?: boolean }[] }
+export interface GuidedQuestion {
+  id: string; question: string;
+  options: { value: string; label: string; recommended?: boolean }[];
+  /** True when the user may type their own answer (name/city slots). */
+  freeText?: boolean;
+  inputType?: "text";
+}
 export interface GuidedAnswers {
   variant?: string; goal?: string; style?: string;
   location?: string; audience?: string; tone?: string;
   businessName?: string;
+  /** Explicit generation seed: same seed = same page. Omit for a
+   *  fresh variation on every generation. */
+  seed?: number | string;
 }
+export interface GenerationOptions { seed?: number | string }
 const GOAL_GENERIC_LABELS: Record<GoalKey, string> = {
   booking: "Request an appointment / booking", sales: "View services and pricing",
   leads: "Send enquiries / get a quote", calls: "Call or WhatsApp us", visit: "Visit us in person",
@@ -429,11 +445,11 @@ export function guidedQuestions(prompt: string): GuidedQuestion[] {
     // buttons, palette/vibe). Only bracket slots are missing.
     const questions: GuidedQuestion[] = [];
     if (spec.placeholders.some((x) => /name|shop|business/i.test(x)) && !spec.businessName)
-      questions.push({ id: "businessName",
+      questions.push({ id: "businessName", freeText: true, inputType: "text",
         question: "Your brief left the shop name blank — what should the site call the business?",
         options: [{ value: "workspace", label: "Use my workspace name", recommended: true }] });
     if (spec.placeholders.some((x) => /city|location|town/i.test(x)) && !spec.city)
-      questions.push({ id: "location",
+      questions.push({ id: "location", freeText: true, inputType: "text",
         question: "Your brief left the city blank — which city is the business in?",
         options: [{ value: "", label: "Add the city later — keep copy location-neutral for now", recommended: true }] });
     return questions;
@@ -476,6 +492,8 @@ export interface PageDesign {
   [k: string]: unknown;
   headingFont?: string; bodyFont?: string;
   bg?: string; text?: string; brand?: string; button?: string; buttonText?: string;
+  /** Theme-shade variants rotated per generation (palette family kept). */
+  surface?: string; muted?: string; accent?: string;
   radius?: number; brandName?: string;
 }
 export interface PageDraft {
@@ -484,7 +502,9 @@ export interface PageDraft {
   meta: { industry: string; goal: GoalKey; tone: ToneKey; layout: string; seed: number;
           variant: string | null; location: string | null; theme: PageTheme;
           subject: string | null; knownIndustry: boolean; imageQuery: string;
-          seoTitle: string; seoDescription: string; brief?: BriefSpec };
+          seoTitle: string; seoDescription: string; brief?: BriefSpec;
+          /** Honest shortfalls (gallery count, placeholder address…). */
+          assumptions?: string[] };
 }
 const TONE_THEMES: Record<string, PageTheme[]> = {
   premium: ["dark", "royal", "rose"], budget: ["sunshine", "cream", "ocean"],
@@ -533,8 +553,38 @@ function fill(template: string, ctx: { name: string; location: string | null; au
     .replace(/\s+/g, " ").replace(/\s+([,.])/g, "$1").trim();
 }
 
+/* Generation variation: an explicit seed reproduces a page exactly;
+ * the default is a fresh nonce plus a rotation counter, so repeating
+ * the same prompt rotates layout archetype / radius / copy instead of
+ * returning an identical site. The counter (not just randomness)
+ * guarantees consecutive generations actually differ. */
+let generationCounter = 0;
+function resolveSeed(explicit: number | string | undefined, promptSeed: number):
+  { seed: number; variantIndex: number } {
+  if (explicit !== undefined && explicit !== null && explicit !== "") {
+    const seed = typeof explicit === "number"
+      ? explicit >>> 0 : hashSeed(String(explicit));
+    return { seed: (seed ^ promptSeed) >>> 0, variantIndex: seed % 997 };
+  }
+  const variantIndex = generationCounter++;
+  const nonce = (Date.now() ^ Math.floor(Math.random() * 0xffffffff) ^
+    Math.imul(variantIndex + 1, 0x9e3779b1)) >>> 0;
+  return { seed: (nonce ^ promptSeed) >>> 0, variantIndex };
+}
+/** Lighten (amt>0) or darken (amt<0) a #rrggbb colour by a fraction. */
+function shadeHex(hex: string, amt: number): string {
+  const m = hex.match(/^#([0-9a-f]{6})$/i);
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  const ch = (v: number) => Math.max(0, Math.min(255,
+    Math.round(amt >= 0 ? v + (255 - v) * amt : v * (1 + amt))));
+  const [r, g, b] = [ch(n >> 16 & 255), ch(n >> 8 & 255), ch(n & 255)];
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`.toUpperCase();
+}
+
 function buildPage(prompt: string, businessName: string,
-  answers: GuidedAnswers, ctx?: WorkspaceContext): PageDraft {
+  answers: GuidedAnswers, ctx?: WorkspaceContext,
+  options: GenerationOptions = {}): PageDraft {
   const a = analyzePrompt(prompt, businessName);
   const spec = extractBriefSpec(prompt);
   const ind = effectiveIndustry(a, mulberry32(a.seed));
@@ -542,7 +592,10 @@ function buildPage(prompt: string, businessName: string,
   // a [Shop Name] slot or a brief that never names the business.
   // A placeholder passed as the name ("[Shop Name]") resolves to
   // nothing and falls through to the workspace name.
-  const title = [spec.businessName, businessName, a.businessNameHint, ctx?.orgName]
+  const title = [spec.businessName,
+    answers.businessName && answers.businessName !== "workspace"
+      ? answers.businessName : null,
+    businessName, a.businessNameHint, ctx?.orgName]
     .map((candidate) => stripBracketPlaceholders((candidate ?? "").trim()))
     .find(Boolean) || "My Business";
   const variant = answers.variant && ind.variants.some((v) => v.value === answers.variant)
@@ -552,7 +605,10 @@ function buildPage(prompt: string, businessName: string,
   const tone = (answers.tone && answers.tone in TONE_THEMES ? answers.tone : a.tone) as ToneKey;
   const location = answers.location?.trim() || a.location;
   const audience = answers.audience?.trim() || a.audience || DEFAULT_AUDIENCE[a.industry] || "customers";
-  const rng = mulberry32(hashSeed(`${a.seed}|${variant ?? ""}|${goal}|${tone}|${answers.style ?? ""}`));
+  const { seed: generationSeed, variantIndex } =
+    resolveSeed(options.seed ?? answers.seed, a.seed);
+  const rng = mulberry32(hashSeed(
+    `${generationSeed}|${variant ?? ""}|${goal}|${tone}|${answers.style ?? ""}`));
   const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)];
   const pickPreferred = <T extends string>(preferred: T[], fallback: T[]): T => {
     const both = preferred.filter((x) => fallback.includes(x));
@@ -563,25 +619,49 @@ function buildPage(prompt: string, businessName: string,
     const start = Math.floor(rng() * arr.length);
     return Array.from({ length: Math.min(n, arr.length) }, (_, i) => arr[(start + i) % arr.length]);
   };
+  /** Rotation anchored on the variant index: consecutive generations
+   *  step through copy/image/testimonial variants in order. */
+  const rotateFrom = <T,>(arr: readonly T[], n: number, start: number): T[] => {
+    if (!arr.length) return [];
+    const s = ((start % arr.length) + arr.length) % arr.length;
+    return Array.from({ length: Math.min(n, arr.length) },
+      (_, i) => arr[(s + i) % arr.length]);
+  };
+  const pickRotated = <T,>(arr: readonly T[], offset = 0): T =>
+    arr[(((variantIndex + offset) % arr.length) + arr.length) % arr.length];
 
+  // Variation rotates within the brief's constraints: an explicit
+  // style/palette/font family from the brief is preserved, everything
+  // the brief left open steps through archetypes per generation.
+  const themeCandidates = (tone !== "neutral"
+    ? TONE_THEMES[tone].filter((t) => ind.themes.includes(t))
+    : ind.themes as PageTheme[]);
   const theme: PageTheme =
     answers.style && answers.style in PAGE_THEMES ? (answers.style as PageTheme)
-    : a.style ?? (tone !== "neutral"
-        ? pickPreferred(TONE_THEMES[tone], ind.themes as PageTheme[])
-        : pick(ind.themes as PageTheme[]));
-  const headingFont = spec.fonts.heading ?? (tone !== "neutral"
-    ? pickPreferred(TONE_FONTS[tone], ind.fonts) : pick(ind.fonts));
+    : a.style ?? pickRotated(
+        themeCandidates.length ? themeCandidates
+          : tone !== "neutral" ? TONE_THEMES[tone] : ind.themes as PageTheme[]);
+  const fontCandidates = tone !== "neutral"
+    ? TONE_FONTS[tone].filter((f) => ind.fonts.includes(f)) : ind.fonts;
+  const headingFont = spec.fonts.heading ?? pickRotated(
+    fontCandidates.length ? fontCandidates
+      : tone !== "neutral" ? TONE_FONTS[tone] : ind.fonts, 1);
   const bodyFont = spec.fonts.body ??
     (["display", "serif", "condensed", "mono"].includes(headingFont)
-      ? pick(["instrument", "humanist"]) : headingFont === "rounded" ? "humanist" : "instrument");
-  const layout = tone !== "neutral"
-    ? pickPreferred(TONE_LAYOUTS[tone], ind.layouts) : pick(ind.layouts);
-  const radius = tone === "premium" || layout === "minimal" ? 10
+      ? pickRotated(["instrument", "humanist"], 2)
+      : headingFont === "rounded" ? "humanist" : "instrument");
+  const layoutCandidates = tone !== "neutral"
+    ? TONE_LAYOUTS[tone].filter((l) => ind.layouts.includes(l)) : ind.layouts;
+  const layout = pickRotated(layoutCandidates.length ? layoutCandidates
+    : tone !== "neutral" ? TONE_LAYOUTS[tone] : ind.layouts);
+  const baseRadius = tone === "premium" || layout === "minimal" ? 10
     : tone === "bold" ? 4 : tone === "friendly" || tone === "budget" ? 28 : 18;
+  const radius = pickRotated(
+    [baseRadius, Math.min(40, baseRadius + 10), Math.max(4, baseRadius - 8)], 1);
 
   const fctx = { name: title, location, audience, variant: variantLabel ?? ind.label };
   const cta = spec.buttons[0] ?? pick(ind.ctas[goal] ?? GOAL_CTA_GENERIC[goal]);
-  const baseSub = fill(pick(ind.subs), fctx);
+  const baseSub = fill(rotateFrom(ind.subs, 1, variantIndex)[0], fctx);
   let heroSub = spec.explicit && spec.tagline
     ? `${spec.tagline}${spec.vibe ? ` A ${spec.vibe} ${spec.businessType ?? ind.label}` : ` ${titleCase(spec.businessType ?? ind.label)}`}${location ? ` in ${location}` : ""} — ${baseSub.charAt(0).toLowerCase()}${baseSub.slice(1)}`
     : baseSub;
@@ -591,7 +671,8 @@ function buildPage(prompt: string, businessName: string,
 
   // Services: prompt-named first (exact prices), catalogue fills the rest;
   // workspace products win when present (real data over templates).
-  let services: { name: string; price: number; desc: string; features: string[] }[];
+  let services: { name: string; price: number; desc: string; features: string[];
+    dietary?: DietaryTag[]; category?: string }[];
   if (ctx?.products?.length) {
     services = ctx.products.slice(0, 8).map((p) => ({
       name: p.name, price: p.price, desc: "", features: ["Transparent pricing", "GST invoice available"] }));
@@ -601,15 +682,18 @@ function buildPage(prompt: string, businessName: string,
       const cat = ind.services.find((c) => c.name.toLowerCase().includes(s.name.toLowerCase())
         || s.name.toLowerCase().includes(c.name.toLowerCase().split(" ")[0]));
       return { name: s.name, price: s.price, desc: cat?.desc ?? "",
-        features: cat?.features ?? ["Transparent pricing", "No hidden charges"] };
+        features: cat?.features ?? ["Transparent pricing", "No hidden charges"],
+        ...(cat?.dietary ? { dietary: cat.dietary } : {}) };
     });
     const catalogue = ind.services.filter((s) => !promptNames.has(s.name.toLowerCase()));
     const subjectLed = Boolean(a.subject && a.subject.split(" ").length >= 2);
-    const startAt = subjectLed ? 0 : Math.floor(rng() * Math.min(3, catalogue.length));
+    const startAt = subjectLed || !catalogue.length ? 0
+      : variantIndex % Math.min(3, catalogue.length);
     const rotated = [...catalogue.slice(startAt), ...catalogue.slice(0, startAt)];
     const fillers = [...rotated.filter((s) => s.price > 0), ...rotated.filter((s) => s.price === 0)]
       .map((s) => ({ name: s.name, price: s.price, desc: s.desc,
-        features: s.features ?? [s.desc, "No hidden charges"] }));
+        features: s.features ?? [s.desc, "No hidden charges"],
+        ...(s.dietary ? { dietary: s.dietary } : {}) }));
     services = [...fromPrompt, ...fillers].slice(0, Math.max(6, fromPrompt.length));
   }
   if (spec.menuCategories.length) {
@@ -619,7 +703,18 @@ function buildPage(prompt: string, businessName: string,
         desc: `${cat.name} · ${item.desc}`,
         features: item.features ?? [cat.name],
         category: cat.name,
-      }))) as typeof services;
+        dietary: item.dietary ?? inferDietary(item.name, item.desc),
+      })));
+  }
+  // Dietary badges on food/drink items (explicit catalogue value
+  // wins; prompt-named items are inferred deterministically).
+  const foodIndustry = a.industry === "cafe" || a.industry === "restaurant";
+  if (foodIndustry) {
+    services = services.map((item) => ({
+      ...item,
+      dietary: (item as { dietary?: DietaryTag[] }).dietary ??
+        inferDietary(item.name, item.desc),
+    })) as typeof services;
   }
   const priced = services.filter((s) => s.price > 0);
 
@@ -635,14 +730,17 @@ function buildPage(prompt: string, businessName: string,
   };
   const subjectLabel = a.subject ? titleCase(a.subject) : titleCase(ind.label);
   const pickHeadline = (): string => {
-    for (const raw of rotate(ind.headlines, ind.headlines.length)) {
+    for (const raw of rotateFrom(ind.headlines, ind.headlines.length, variantIndex)) {
       const filled = fill(raw, fctx);
       if (headlineCoherence(filled, coherenceCtx).ok) return filled;
     }
     return `${subjectLabel} at ${title}${location ? ` in ${location}` : ""}`;
   };
-  const pickCopy = (bank: string[], fallback: string, exclude = ""): string => {
-    for (const raw of rotate(bank, bank.length)) {
+  const pickCopy = (bank: string[], fallback: string, exclude = "",
+    start?: number): string => {
+    const ordered = start === undefined
+      ? rotate(bank, bank.length) : rotateFrom(bank, bank.length, start);
+    for (const raw of ordered) {
       const filled = fill(raw, fctx);
       if (filled && filled !== exclude && !copyGibberish(filled)) return filled;
     }
@@ -654,44 +752,77 @@ function buildPage(prompt: string, businessName: string,
     if (variantLabel) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;
   }
   const aboutText = (() => {
-    const text = pickCopy(ind.abouts,
-      `${title} specialises in ${a.subject ?? ind.label}. Clear quotes before we begin, honest timelines, and support after — that is why customers come back and recommend us.`);
+    let text = pickCopy(ind.abouts,
+      `${title} specialises in ${a.subject ?? ind.label}. Clear quotes before we begin, honest timelines, and support after — that is why customers come back and recommend us.`,
+      "", variantIndex);
+    // Brief story/origin details belong in the about copy verbatim-ish,
+    // not summarised away (bean origin for a café, founding story…).
+    const sentence = (raw: string) => {
+      const clean = raw.trim().replace(/\s+/g, " ");
+      return clean.charAt(0).toUpperCase() + clean.slice(1) +
+        (/[.!?]$/.test(clean) ? "" : ".");
+    };
+    if (spec.origin && !text.toLowerCase().includes(
+        spec.origin.toLowerCase().slice(0, 24)))
+      text = `${text} ${sentence(spec.origin)}`;
+    if (spec.story && !text.toLowerCase().includes(
+        spec.story.toLowerCase().slice(0, 24)))
+      text = `${text} ${sentence(spec.story)}`;
     const explicit = answers.audience?.trim() || a.audience;
     return explicit && !text.toLowerCase().includes(explicit.toLowerCase())
       ? `${text} Especially for ${explicit}.` : text;
   })();
   const ctaSub = pickCopy(ind.subs,
     `Tell us what you need and we will confirm price and next steps before you commit.`,
-    heroSub.replace(/^[^—]+— /, ""));
+    heroSub.replace(/^[^—]+— /, ""), variantIndex + 2);
   const imageAlt = `${subjectLabel} at ${title}${location ? ` in ${location}` : ""}`;
   const primaryButton = { id: "btn-primary", label: cta, href: "#enquire", kind: "primary" };
 
   const formDraft = generateFormDraft(prompt);
-  const images = rotate(ind.images, ind.images.length).map(unsplash);
-  const phone = ctx?.phone ?? prompt.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? "";
+  const images = rotateFrom(ind.images, ind.images.length, variantIndex).map(unsplash);
+  const phone = ctx?.phone ?? spec.phone ??
+    prompt.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? "";
   const email = ctx?.email ?? prompt.match(/[\w.+-]+@[\w-]+\.[\w.]+/)?.[0] ?? "";
+  const hoursText = spec.hours ?? "Open daily · 8:00 AM – 10:00 PM";
+  // Contact specifics: real address from workspace/brief wins; with
+  // none, a clearly editable placeholder (never a fake street) so the
+  // location section is complete and obviously needs the real one.
+  const realAddress = ctx?.address?.trim() || spec.address || "";
+  const address = realAddress ||
+    `Add your street address here${location ? `, ${location}` : ""} (edit me)`;
+  const mapQuery = realAddress
+    ? `${title}, ${realAddress}` : [title, location].filter(Boolean).join(", ");
+  const contactFields = {
+    phone, email, address, location: location ?? "", hours: hoursText,
+    mapQuery,
+    ...(realAddress ? {} : { addressPlaceholder: true }),
+  };
 
   const variantFor = (type: string): string => {
-    if (type === "services") return layout === "grid" ? "grid" : layout === "minimal" ? "list" : pick(["cards", "grid", "list"]);
-    if (type === "pricing") return goal === "sales" ? pick(["cards", "grid"]) : pick(["list", "cards"]);
-    if (type === "testimonials") return pick(["quote", "cards", "grid"]);
-    if (type === "faq") return pick(["accordion", "list"]);
+    if (type === "services") return layout === "grid" ? "grid" : layout === "minimal" ? "list" : pickRotated(["cards", "grid", "list"], 3);
+    if (type === "pricing") return goal === "sales" ? pickRotated(["cards", "grid"], 4) : pickRotated(["list", "cards"], 4);
+    if (type === "testimonials") return pickRotated(["quotes", "grid", "list"], 5);
+    if (type === "faq") return pickRotated(["accordion", "open", "grid"], 6);
+    if (type === "gallery") return pickRotated(["grid", "masonry", "list"], 7);
     return "cards";
   };
   const headingFor = (type: string) =>
-    type === "services" && ctx?.products?.length ? "What we offer" : pick(SECTION_HEADINGS[type] ?? [type]);
+    type === "services" && ctx?.products?.length ? "What we offer"
+    : spec.explicit && SECTION_HEADINGS[type]
+      ? SECTION_HEADINGS[type][0]
+      : pickRotated(SECTION_HEADINGS[type] ?? [type], 8);
 
+  const mapsHref =
+    `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
   const buttonHref = (label: string): string =>
-    /menu|price|order|shop/i.test(label) ? "#section-services"
-    : /visit|direction|find|call|contact/i.test(label) ? "#section-contact"
+    /direction|get directions|find us|locate/i.test(label) ? mapsHref
+    : /menu|price|order|shop/i.test(label) ? "#section-services"
+    : /visit|call|contact/i.test(label) ? "#section-contact"
     : "#enquire";
   const specButtons = spec.buttons.map((label, i) => ({
     id: i === 0 ? "btn-primary" : `btn-${i + 1}`, label,
     href: buttonHref(label), kind: i === 0 ? "primary" : "secondary",
   }));
-  const hoursText = spec.hours ?? "Open daily · 8:00 AM – 10:00 PM";
-  const locationAddress = [ctx?.address || location || "", hoursText]
-    .filter(Boolean).join(" · ");
   const newsletterFields = [
     { id: "name", key: "name", label: "Your name", type: "name", required: false },
     { id: "email", key: "email", label: "Email for our newsletter", type: "email", required: true },
@@ -706,10 +837,11 @@ function buildPage(prompt: string, businessName: string,
       cta, ctaHref: specButtons[0]?.href ?? "#enquire",
       buttons: specButtons.length ? specButtons : [primaryButton], layout,
       image: images[0], imageAlt, eyebrow: variantLabel ?? undefined,
+      ...(layout === "grid" ? { images: images.slice(0, 4) } : {}),
       align: layout === "center" || layout === "banner" ? "center" : "left" },
     about: { id: blockId(), type: "about",
       heading: spec.sections.find((x) => x.type === "about")?.heading ?? "About us",
-      text: aboutText,
+      text: aboutText, variant: pickRotated(["split", "center", "list"], 9),
       image: images[1] ?? images[0], imageAlt },
     services: { id: blockId(), type: "services",
       heading: spec.menuCategories.length ? "Our menu" : headingFor("services"),
@@ -717,57 +849,73 @@ function buildPage(prompt: string, businessName: string,
       ...(spec.menuCategories.length
         ? { categories: spec.menuCategories.map((c) => ({
             name: c.name,
-            items: c.items.map((i) => ({ name: i.name, price: i.price, desc: i.desc })),
+            items: c.items.map((i) => ({ name: i.name, price: i.price, desc: i.desc,
+              dietary: i.dietary ?? inferDietary(i.name, i.desc) })),
           })) }
         : {}),
       items: services },
     pricing: { id: blockId(), type: "pricing", heading: headingFor("pricing"),
       variant: variantFor("pricing"),
-      items: priced.map((s) => ({ name: s.name, price: s.price, desc: s.desc, features: s.features })) },
+      items: priced.map((s) => ({ name: s.name, price: s.price, desc: s.desc,
+        features: s.features, ...(s.dietary ? { dietary: s.dietary } : {}) })) },
     products: { id: blockId(), type: "products", heading: headingFor("products"),
-      variant: pick(["grid", "cards"]), items: (priced.length ? priced : services).slice(0, 6) },
+      variant: pickRotated(["grid", "cards"], 10),
+      items: (priced.length ? priced : services).slice(0, 6) },
     gallery: { id: blockId(), type: "gallery",
       heading: spec.sections.find((x) => x.type === "gallery")?.heading ?? headingFor("gallery"),
+      variant: variantFor("gallery"),
       // Brief's requested grid size ("6 to 8 photos") when it gave
-      // one; the curated pool caps what can actually be placed.
+      // one; live image search expands sub-topic queries to fill it
+      // (images.ts), curated pool is only the fallback.
       images: images.slice(0, spec.galleryCount?.max ?? 4),
+      credits: images.slice(0, spec.galleryCount?.max ?? 4).map(() => ""),
       alts: images.slice(0, spec.galleryCount?.max ?? 4)
         .map((_, i) => `${imageAlt} — photo ${i + 1}`) },
     testimonials: { id: blockId(), type: "testimonials",
       heading: sampleReviews ? "Customer reviews (sample)" : headingFor("testimonials"),
       variant: variantFor("testimonials"),
       ...(sampleReviews ? { sample: true } : {}),
-      items: rotate(ind.testimonials, 3).map((t) => sampleReviews
+      items: rotateFrom(ind.testimonials, 3, variantIndex).map((t) => sampleReviews
         ? { ...t, rating: 5, sample: true,
             role: "Sample review — replace with a real customer review" }
         : { ...t, rating: 5 }) },
     faq: { id: blockId(), type: "faq", heading: headingFor("faq"),
       variant: variantFor("faq"),
-      items: rotate(ind.faqs, 4).map(([q, ans]) =>
+      items: rotateFrom(ind.faqs, 4, variantIndex).map(([q, ans]) =>
         ({ q: fill(q, fctx), a: fill(ans, fctx) })) },
     form: { id: blockId(), type: "form",
       heading: goal === "booking" ? formDraft.headline
-        : pick(["Send an enquiry", "Get a callback", formDraft.headline]),
+        : pickRotated(["Send an enquiry", "Get a callback", formDraft.headline], 11),
       sub: formDraft.description, formSlug: "", purpose: formDraft.purpose,
       fields: formDraft.fields, bound: true, binding: "inline-enquiry" },
-    cta: { id: blockId(), type: "cta", heading: pick(CTA_HEADINGS),
+    cta: { id: blockId(), type: "cta", heading: pickRotated(CTA_HEADINGS, 12),
       sub: ctaSub, cta, ctaHref: "#enquire",
       buttons: [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }] },
-    contact: { id: blockId(), type: "contact", heading: headingFor("contact"),
-      phone, email, address: ctx?.address ?? location ?? "", location: location ?? "" },
+    contact: { id: blockId(), type: "contact",
+      heading: spec.sections.find((x) => x.type === "contact")?.heading
+        ?? headingFor("contact"),
+      ...contactFields,
+      showForm: spec.newsletter || spec.sections.some(
+        (x) => x.type === "contact" || x.type === "contact-newsletter"),
+      newsletter: spec.newsletter },
     location: { id: blockId(), type: "contact", heading: "Location & hours",
-      phone, email, address: locationAddress, location: location ?? "",
-      hours: hoursText },
+      ...contactFields,
+      // The brief's contact+newsletter ask rides on the first contact
+      // block too, so the renderer shows form + signup from it.
+      showForm: spec.newsletter || spec.sections.some(
+        (x) => x.type === "contact" || x.type === "contact-newsletter"),
+      newsletter: spec.newsletter },
     newsletter: { id: blockId(), type: "form", heading: "Join our newsletter",
       sub: `Seasonal specials, new ${spec.menuCategories.length ? "menu items" : "offers"} and events from ${title} — once in a while, never spam.`,
       formSlug: "", purpose: "newsletter", fields: newsletterFields,
+      ...contactFields, showForm: true, newsletter: true,
       bound: true, binding: "inline-enquiry" },
     "contact-newsletter": { id: blockId(), type: "form",
       heading: "Contact & newsletter",
       sub: `Questions, bulk orders or just hello — write to ${title}${location ? ` in ${location}` : ""}. Add your email to join the newsletter for seasonal specials and events.`,
       formSlug: "", purpose: "newsletter", fields: newsletterFields,
-      phone, email, address: locationAddress, location: location ?? "",
-      hours: hoursText, bound: true, binding: "inline-enquiry" },
+      ...contactFields, showForm: true, newsletter: true,
+      bound: true, binding: "inline-enquiry" },
     whatsapp: { id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone },
     footer: { id: blockId(), type: "footer",
       ...(spec.social.length
@@ -829,29 +977,59 @@ function buildPage(prompt: string, businessName: string,
   const blocks = rawBlocks.map((b) => stripSlots(b) as PageBlock);
 
   const palette = PAGE_THEMES[theme];
+  // Theme shade rotates within the palette family: surface/muted/
+  // accent shift a few percent per generation while the brief's
+  // bg/brand anchors stay exactly as specified.
+  const shadeAmt = pickRotated([0, 0.06, -0.06, 0.12], 13);
+  const accentBase = spec.palette.find((c) => c.role === "accent")?.hex
+    ?? palette.accent;
+  const assumptions: string[] = [];
+  const galleryBlock = blocks.find((b) => b.type === "gallery");
+  if (spec.galleryCount && galleryBlock &&
+      (galleryBlock.images as string[]).length < spec.galleryCount.min) {
+    assumptions.push(
+      `Gallery: brief asked for ${spec.galleryCount.min}–${spec.galleryCount.max} photos; ` +
+      `only ${(galleryBlock.images as string[]).length} curated photos are placed until ` +
+      `live image search verifies more relevant ones.`);
+  }
+  if (!realAddress && blocks.some((b) => b.type === "contact")) {
+    assumptions.push(
+      "Street address not given — the location section shows an editable " +
+      "address placeholder; replace it with the real address before publishing.");
+  }
+  if (!phone && blocks.some((b) => b.type === "contact")) {
+    assumptions.push("Phone number not given — add it so visitors can call or WhatsApp.");
+  }
   return {
     title, blocks, theme,
     design: { headingFont, bodyFont, bg: palette.bg, text: palette.text,
       brand: palette.primary, button: palette.primary, buttonText: palette.accent,
+      surface: shadeHex(palette.surface, shadeAmt),
+      muted: shadeHex(palette.muted, -shadeAmt),
+      accent: shadeHex(accentBase, shadeAmt),
       radius, brandName: title,
       // Brief palette/fonts override the theme defaults.
       ...spec.design,
       ...(spec.palette.length
         ? { palette: spec.palette.map((c) => ({ name: c.name, hex: c.hex, role: c.role })) }
         : {}) },
-    meta: { industry: a.industry, goal, tone, layout, seed: a.seed, variant, location, theme,
+    meta: { industry: a.industry, goal, tone, layout, seed: generationSeed,
+      variant, location, theme,
       subject: a.subject, knownIndustry: a.knownIndustry, imageQuery: a.imageQuery,
       seoTitle: `${title}${variantLabel ? ` — ${variantLabel}` : ""}${location ? ` in ${location}` : ""}`,
       seoDescription: stripBracketPlaceholders(heroSub, slotReplacements).slice(0, 300),
+      ...(assumptions.length ? { assumptions } : {}),
       ...(spec.explicit ? { brief: spec } : {}) },
   };
 }
-export function generatePageDraft(prompt: string, businessName: string): PageDraft {
-  return buildPage(prompt, businessName, {});
+export function generatePageDraft(prompt: string, businessName: string,
+  options: GenerationOptions = {}): PageDraft {
+  return buildPage(prompt, businessName, {}, undefined, options);
 }
 export function generateGuidedPage(prompt: string, businessName: string,
-  answers: GuidedAnswers = {}, ctx?: WorkspaceContext): PageDraft {
-  return buildPage(prompt, businessName, answers, ctx);
+  answers: GuidedAnswers = {}, ctx?: WorkspaceContext,
+  options: GenerationOptions = {}): PageDraft {
+  return buildPage(prompt, businessName, answers, ctx, options);
 }
 
 /** Validation context for a brief — pass to validateSite() so headline
@@ -859,10 +1037,12 @@ export function generateGuidedPage(prompt: string, businessName: string,
 export function coherenceContextFor(prompt: string, businessName = "",
   serviceNames: string[] = []) {
   const a = analyzePrompt(prompt, businessName);
+  const spec = extractBriefSpec(prompt);
   return {
     businessName: businessName || a.businessNameHint || undefined,
     industry: a.industry, subject: a.subject,
     keywords: industryKeywords(a.industry), serviceNames,
+    ...(spec.galleryCount ? { galleryCount: spec.galleryCount } : {}),
   };
 }
 
@@ -1052,10 +1232,10 @@ export function resolveDesign(themeKey: string, design?: PageDesign | null) {
   const theme = PAGE_THEMES[(themeKey in PAGE_THEMES ? themeKey : "cream") as PageTheme];
   const font = (k?: string) => FONT_CHOICES.find((f) => f.key === k)?.stack ?? FONT_CHOICES[0].stack;
   return {
-    bg: design?.bg || theme.bg, surface: theme.surface,
-    text: design?.text || theme.text, muted: theme.muted,
+    bg: design?.bg || theme.bg, surface: design?.surface || theme.surface,
+    text: design?.text || theme.text, muted: design?.muted || theme.muted,
     primary: design?.brand || theme.primary,
-    accent: theme.accent,
+    accent: design?.accent || theme.accent,
     button: design?.button || theme.primary,
     buttonText: design?.buttonText || theme.accent,
     radius: typeof design?.radius === "number" ? Math.min(40, Math.max(0, design.radius)) : 999,

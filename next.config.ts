@@ -15,8 +15,8 @@ const csp = [
   "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
   "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.razorpay.com",
-  "frame-src https://api.razorpay.com https://checkout.razorpay.com",
-  "frame-ancestors 'none'",
+  "frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.google.com https://maps.google.com https://www.openstreetmap.org",
+  "frame-ancestors 'self'",
   "base-uri 'self'",
   "form-action 'self'",
   "object-src 'none'",
@@ -26,7 +26,7 @@ const csp = [
 const securityHeaders = [
   { key: "Content-Security-Policy", value: csp },
   { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
-  { key: "X-Frame-Options", value: "DENY" },
+  { key: "X-Frame-Options", value: "SAMEORIGIN" },
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   {
@@ -48,7 +48,19 @@ const nextConfig: NextConfig = {
     },
   },
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders }];
+    // Public form/widget embeds are meant to be iframed on customer sites;
+    // everything else may only be framed by itself (draft preview overlay).
+    const embedHeaders = securityHeaders.map((h) =>
+      h.key === "Content-Security-Policy"
+        ? { ...h, value: h.value.replace("frame-ancestors 'self'", "frame-ancestors *") }
+        : h.key === "X-Frame-Options"
+          ? { ...h, value: "ALLOWALL" }
+          : h);
+    return [
+      { source: "/:path*", headers: securityHeaders },
+      { source: "/f/:path*", headers: embedHeaders },
+      { source: "/widget/:path*", headers: embedHeaders },
+    ];
   },
 };
 

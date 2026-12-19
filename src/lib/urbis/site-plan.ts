@@ -31,7 +31,10 @@ import {
 } from "./generate.ts";
 import { getIndustry, industryKeywords } from "./knowledge.ts";
 import { validateSite, type SiteIssue } from "./validate-site.ts";
-import { searchLiveImages, type ImageSearchOptions } from "./images.ts";
+import {
+  gallerySubtopicQueries, searchLiveImagesExpanded,
+  type ImageSearchOptions,
+} from "./images.ts";
 import {
   extractBriefSpec, stripBracketPlaceholders, type BriefSpec,
 } from "./brief-spec.ts";
@@ -39,6 +42,8 @@ export type { BriefSpec };
 
 export interface SiteBrief {
   prompt: string;
+  /** Explicit generation seed (reproducible); omit for fresh variation. */
+  seed?: number | string;
   businessName?: string;
   /** Workspace name — fallback only, never overrides a brief name. */
   fallbackName?: string;
@@ -59,6 +64,9 @@ export interface PlannedPage {
 export interface SitePlan {
   /** Original brief, kept so Build is reproducible from the plan. */
   prompt: string;
+  /** Generation seed pinned at plan time so plan and build agree;
+   *  a new plan for the same brief gets a fresh seed (variation). */
+  seed?: number | string;
   businessName: string;
   industry: string;
   subject: string | null;
@@ -93,6 +101,8 @@ export interface SitePlan {
 export interface VerifiedImage { url: string; alt?: string; credit?: string }
 export interface SiteContext extends Omit<WorkspaceContext, "orgName"> {
   orgName?: string;
+  /** Override the plan's generation seed. */
+  seed?: number | string;
   /** URLs verified loadable (images.ts). Strings or rich objects. */
   verifiedImages?: (string | VerifiedImage)[];
   /** Existing form slug to bind enquiry sections to. */
@@ -280,10 +290,15 @@ export function buildSitePlan(
     a.businessNameHint]
     .map((candidate) => stripBracketPlaceholders((candidate ?? "").trim()))
     .find(Boolean) || "My Business";
-  // Theme/design/goal come from the same deterministic engine that
-  // will build the pages, so plan and build never disagree.
+  // Theme/design/goal come from the same engine that will build the
+  // pages, pinned to one seed so plan and build never disagree. A
+  // fresh plan for the same brief gets a fresh seed, so repeating a
+  // brief varies the design instead of returning an identical site.
+  const seed = b.seed ?? answers.seed ??
+    ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
   const draft = generateGuidedPage(b.prompt, businessName,
-    { ...answers, tone: answers.tone ?? spec.tone ?? undefined });
+    { ...answers, tone: answers.tone ?? spec.tone ?? undefined },
+    undefined, { seed });
   const ind = getIndustry(a.industry);
   const visual = ["salon", "restaurant", "cafe", "wedding", "photography",
     "hotel", "boutique", "construction", "realestate", "gym", "jewellery",
@@ -344,6 +359,20 @@ export function buildSitePlan(
       : "No testimonials section until real customer reviews exist (samples are never published as real).");
   }
   assumptions.push("Photos are placed only after load verification; without verified photos the site is text-led with no gallery.");
+  if (spec.galleryCount) {
+    assumptions.push(
+      `Gallery: brief asked for ${spec.galleryCount.min}–${spec.galleryCount.max} photos; ` +
+      `image search expands sub-topic queries (space, drinks, people, menu) ` +
+      `to reach that count with verified relevant photos, and the build ` +
+      `reports honestly if fewer are found.`);
+  }
+  if (!spec.address && (spec.locationHours || spec.sections.some(
+      (x) => x.type === "contact" || x.type === "contact-newsletter"))) {
+    assumptions.push(
+      "Street address not in the brief — the location section uses your " +
+      "workspace address if set, otherwise a clearly editable address " +
+      "placeholder to replace before publishing.");
+  }
   const basePalette = PAGE_THEMES[draft.theme];
   const palette = spec.palette.length ? {
     ...basePalette,
@@ -354,7 +383,7 @@ export function buildSitePlan(
     accent: spec.palette.find((c) => c.role === "accent")?.hex ?? basePalette.accent,
   } : basePalette;
   return {
-    prompt: b.prompt, businessName, industry: a.industry,
+    prompt: b.prompt, seed, businessName, industry: a.industry,
     subject: spec.businessType ?? a.subject,
     goal: draft.meta.goal, tone: spec.vibe ?? draft.meta.tone,
     location: spec.city ?? draft.meta.location,
@@ -386,7 +415,8 @@ export function generateSiteFromPlan(
 ): GeneratedSite {
   const spec = plan.briefSpec ?? extractBriefSpec(plan.prompt);
   const draft = generateGuidedPage(plan.prompt, plan.businessName, plan.answers,
-    { ...ctx, orgName: ctx.orgName ?? plan.businessName });
+    { ...ctx, orgName: ctx.orgName ?? plan.businessName },
+    { seed: ctx.seed ?? plan.seed });
   const byType = (type: string) => draft.blocks.find((b) => b.type === type);
   const subjectLabel = plan.subject ?? getIndustry(plan.industry).label;
   const altFor = (what: string) =>
@@ -402,10 +432,13 @@ export function generateSiteFromPlan(
   const formBlock = (): PageBlock => {
     const form = byType("form");
     return form ? { ...cloneBlock(form), id: blockId(),
-        // The home contact+newsletter form is not every page's enquiry form.
+        // The home contact+newsletter form is not every page's enquiry
+        // form: contact specifics stay on the contact section.
         ...(spec.explicit ? { heading: "Send an enquiry",
           sub: `Tell ${plan.businessName} what you need and we will reply within working hours.`,
-          purpose: "enquiry" } : {}),
+          purpose: "enquiry", showForm: false, newsletter: false,
+          address: undefined, mapQuery: undefined, hours: undefined,
+          addressPlaceholder: undefined } : {}),
         formSlug: ctx.formSlug ?? String(form.formSlug ?? ""),
         bound: true, binding: ctx.formSlug ? "form" : "inline-enquiry" }
       : { id: blockId(), type: "form", heading: "Send an enquiry",
@@ -441,24 +474,30 @@ export function generateSiteFromPlan(
       : null;
     const cta = specButtons?.[0]?.label ??
       (spec.explicit ? "Send an enquiry" : String(draftHero?.cta ?? "Send an enquiry"));
-    const layout = opts.image
-      ? (draft.meta.layout === "banner" ? "banner" : "split")
-      : "center";
+    const draftLayout = String(draftHero?.layout ?? draft.meta.layout);
+    const layout = !opts.image ? "center"
+      : draftLayout === "grid" && verified.length < 4 ? "split"
+      : ["center", "left", "split", "banner", "minimal", "grid"]
+          .includes(draftLayout) ? draftLayout : "split";
     return { id: blockId(), type: "hero", heading, sub, cta,
       ...(opts.home && spec.tagline ? { tagline: spec.tagline } : {}),
       ctaHref: specButtons?.[0]?.href ?? "#enquire",
       buttons: specButtons?.length ? specButtons
         : [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }],
-      layout, align: layout === "split" ? "left" : "center",
+      layout, align: layout === "split" || layout === "left" || layout === "minimal"
+        ? "left" : "center",
       eyebrow: opts.eyebrow,
       navLinks: plan.navLinks,
+      ...(layout === "grid" && opts.image
+        ? { images: verified.slice(0, 4).map((i) => i.url) } : {}),
       ...(opts.image ? { image: opts.image.url,
         imageAlt: opts.image.alt || altFor(subjectLabel),
         ...(opts.image.credit ? { imageCredit: opts.image.credit } : {}) } : {}) };
   };
   const galleryBlock = (images: VerifiedImage[]): PageBlock | null =>
     images.length >= 2 ? { id: blockId(), type: "gallery",
-      heading: spec.gallery ? "Gallery" : "See our work", variant: "grid",
+      heading: spec.gallery ? "Gallery" : "See our work",
+      variant: String(byType("gallery")?.variant ?? "grid"),
       images: images.map((i) => i.url),
       alts: images.map((i, n) => i.alt || `${altFor(subjectLabel)} — photo ${n + 1}`),
       credits: images.map((i) => i.credit ?? "").filter(Boolean) } : null;
@@ -502,21 +541,32 @@ export function generateSiteFromPlan(
       .filter((i) => Number(i.price) > 0)
       // Price list only — repeating service descriptions here is the
       // duplicate-filler pattern §32.4 bans.
-      .map((i) => ({ name: String(i.name ?? ""), price: Number(i.price), desc: "", features: [] }));
+      .map((i) => ({ name: String(i.name ?? ""), price: Number(i.price), desc: "",
+        features: [],
+        ...(Array.isArray(i.dietary) ? { dietary: i.dietary } : {}) }));
     return items.length ? { id: blockId(), type: "pricing", heading,
       variant: "list", items } : null;
   };
   const contactBlock = (): PageBlock | null => {
     const contact = byType("contact");
+    const address = ctx.address || String(contact?.address ?? "") ||
+      `Add your street address here${plan.location ? `, ${plan.location}` : ""} (edit me)`;
+    const addressIsPlaceholder = !ctx.address &&
+      (contact?.addressPlaceholder === true || !String(contact?.address ?? ""));
     const block: PageBlock = { id: blockId(), type: "contact",
       heading: spec.locationHours ? "Location & hours" : "Visit or talk to us",
       phone, email: ctx.email || String(contact?.email ?? ""),
-      address: ctx.address || String(contact?.address ?? "") ||
-        [plan.location ?? "", spec.hours ?? ""].filter(Boolean).join(" · "),
-      location: plan.location ?? "",
-      ...(spec.locationHours
-        ? { hours: spec.hours ?? "Open daily · 8:00 AM – 10:00 PM" } : {}) };
-    return block.phone || block.email || block.address ? block : null;
+      address, location: plan.location ?? "",
+      hours: String(contact?.hours ?? "") ||
+        spec.hours || "Open daily · 8:00 AM – 10:00 PM",
+      mapQuery: ctx.address
+        ? `${plan.businessName}, ${ctx.address}`
+        : String(contact?.mapQuery ?? "") ||
+          [plan.businessName, plan.location].filter(Boolean).join(", "),
+      showForm: contact?.showForm === true || spec.newsletter,
+      newsletter: contact?.newsletter === true || spec.newsletter,
+      ...(addressIsPlaceholder ? { addressPlaceholder: true } : {}) };
+    return block;
   };
   const whatsappBlock = (): PageBlock | null => phone
     ? { id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone }
@@ -697,11 +747,34 @@ export function generateSiteFromPlan(
   if (!verified.length) {
     assumptions.push("No verified photos yet — heroes are text-led and the gallery is omitted until photos are verified/uploaded.");
   }
+  // Gallery count vs brief: never silently place 4 when 6-8 were
+  // asked for (or omit the gallery without saying why).
+  if (spec.galleryCount) {
+    const home = pages.find((pg) => pg.slug === "home") ?? pages[0];
+    const gallery = home?.blocks.find((b) => b.type === "gallery");
+    const placed = Array.isArray(gallery?.images) ? gallery.images.length : 0;
+    if (placed < spec.galleryCount.min) {
+      assumptions.push(
+        `Gallery: brief asked for ${spec.galleryCount.min}–${spec.galleryCount.max} photos; ` +
+        (placed
+          ? `${placed} verified relevant photos are placed. `
+          : `the gallery is omitted because fewer than 2 verified relevant photos were available. `) +
+        `Upload more photos to reach ${spec.galleryCount.min}.`);
+    }
+  }
   if (spec.reviews && !ctx.testimonials?.length && !ctx.hasTestimonials) {
     assumptions.push("Reviews are sample-labelled — replace with real customer reviews before publishing.");
   }
-  if (!phone && !ctx.email && !ctx.address) {
-    assumptions.push("No phone/email/address yet — contact details section omitted until added; enquiry form still captures leads.");
+  const homeContact = pages[0]?.blocks.find((b) => b.type === "contact");
+  if (homeContact?.addressPlaceholder === true) {
+    assumptions.push(
+      "Street address is an editable placeholder in the location section — " +
+      "replace it with the real address before publishing.");
+  }
+  if (!phone) {
+    assumptions.push(
+      "No phone number yet — add it so the location/contact section can " +
+      "show call and WhatsApp actions; the enquiry form still captures leads.");
   }
   const serviceNames = (Array.isArray(byType("services")?.items)
     ? byType("services")!.items as Record<string, unknown>[] : [])
@@ -710,6 +783,7 @@ export function generateSiteFromPlan(
     businessName: plan.businessName, industry: plan.industry,
     subject: plan.subject, keywords: industryKeywords(plan.industry),
     serviceNames,
+    ...(spec.galleryCount ? { galleryCount: spec.galleryCount } : {}),
   });
   return { businessName: plan.businessName, theme: plan.theme,
     design: plan.design, brand: plan.brand, navLinks: plan.navLinks,
@@ -730,8 +804,15 @@ export async function generateSiteWithLiveImages(
     return generateSiteFromPlan(plan, ctx);
   // Hero + about take photos first; a brief asking for a 6-8 photo
   // gallery needs that many more verified images than the default.
+  // One query rarely yields that many relevant verified photos, so
+  // expand per sub-topic from the brief (space/drinks/baristas/menu).
   const galleryMax = plan.briefSpec?.galleryCount?.max ?? 0;
-  const live = await searchLiveImages(plan.imageQuery,
+  const queries = gallerySubtopicQueries(plan.imageQuery, {
+    industry: plan.industry, subject: plan.subject,
+    topics: plan.briefSpec?.galleryTopics,
+    menuCategories: plan.briefSpec?.menuCategories.map((c) => c.name),
+  });
+  const live = await searchLiveImagesExpanded(queries,
     { count: Math.max(6, galleryMax + 2), ...opts });
   return generateSiteFromPlan(plan, {
     ...ctx,

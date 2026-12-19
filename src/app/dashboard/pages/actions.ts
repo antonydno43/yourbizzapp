@@ -26,6 +26,24 @@ export async function createPage(formData: FormData) {
   if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message.includes("pages") ? "Apply migration 20261218180000_urbis_ai_pages.sql in Supabase first." : error.message)}`);
   redirect(`/dashboard/pages/${data.id}?created=1`);
 }
+/**
+ * Blank page: empty draft (no blocks) straight into the canvas, where
+ * "add a section" / Ask Urbis fills it. Title is optional — blank
+ * becomes "Untitled page"; a typed title still passes junk validation.
+ */
+export async function createBlankPage(formData: FormData) {
+  const { org } = await ctx();
+  const typed = String(formData.get("title") ?? "").trim().slice(0, 120);
+  if (typed) {
+    const invalid = titleValidationError(typed, "page title");
+    if (invalid) redirect(`/dashboard/pages?error=${encodeURIComponent(invalid)}`);
+  }
+  const title = typed || "Untitled page";
+  const r = await insertPageDraft(org.orgId, { blocks: [] }, title);
+  if ("error" in r) redirect(`/dashboard/pages?error=${encodeURIComponent(
+    r.error.includes("pages") ? "Apply migration 20261218180000_urbis_ai_pages.sql in Supabase first." : r.error)}`);
+  redirect(`/dashboard/pages/${r.id}?created=1`);
+}
 export async function savePage(id: string, payload: { title: string; slug: string; theme: string; blocks: unknown[]; seo_title: string; seo_description: string }) {
   const { org, supabase } = await ctx();
   const { error } = await supabase.from("pages").update({
@@ -169,12 +187,16 @@ export async function insertPageDraft(orgId: string, draft: PageDraftLike, title
 export async function createGuidedPage(prompt: string, name: string, answers: GuidedAnswers) {
   const invalidPrompt = titleValidationError(prompt, "description of your page");
   if (invalidPrompt) return { ok: false, message: invalidPrompt };
-  if (name.trim()) {
-    const invalidName = titleValidationError(name, "page title");
+  // A shop name typed in the guided wizard wins over the name field;
+  // the "workspace" sentinel means "use my workspace name".
+  const answerName = answers.businessName?.trim();
+  const typedName = answerName && answerName !== "workspace" ? answerName : name.trim();
+  if (typedName) {
+    const invalidName = titleValidationError(typedName, "page title");
     if (invalidName) return { ok: false, message: invalidName };
   }
   const { org } = await ctx();
-  const title = name.trim().slice(0, 120) || org.orgName;
+  const title = typedName.slice(0, 120) || org.orgName;
   const context = await workspacePageContext();
   const draft = await enrichPageDraftImages(generateGuidedPage(prompt, title, answers, context));
   const r = await insertPageDraft(org.orgId, draft, title);
