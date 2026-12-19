@@ -30,7 +30,7 @@ const ENTITY_WORDS: [UrbisEntity, RegExp][] = [
   ["module", /\b(modules?|apps?|trackers?)\b/i],
   ["workflow", /\b(workflows?|automations?|rules?)\b/i],
 ];
-const CREATE = /\b(add|create|new|make|insert|register|raise|book|schedule|bill|ser|seru|jodo|banao|naya|create pannu|add pannu|remind me)\b/i;
+const CREATE = /\b(add|create|new|make|build|generate|set up|setup|insert|register|raise|book|schedule|bill|ser|seru|jodo|banao|naya|create pannu|add pannu|remind me)\b/i;
 const DELETE = /\b(delete|remove|erase|hatao|delete pannu|remove pannu)\b/i;
 const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|resolve|paid|maathu|badlo)\b/i;
 const NEGATION = /\b(don't|do not|never|dont|no need to|stop)\b[^.]*\b(delete|remove|erase|create|add|update|change)\b/i;
@@ -83,7 +83,7 @@ export function extractDate(text: string, now = new Date()): string | null {
 }
 function cleanName(raw: string): string {
   return raw.replace(/\b(phone|mobile|email|from|in|at|for|with|amount|value|price|stage|priority|tomorrow|today|next|due|on|by|gst|plus|and)\b.*$/i,"")
-    .replace(/\b(lead|contact|deal|ticket|task|invoice|bill|appointment|page|form|module|workflow|automation|pannu|banao|hatao)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,c=>c.toUpperCase());
+    .replace(/\b(lead|contact|deal|ticket|task|invoice|bill|appointment|landing page|page|website|site|form|module|workflow|automation|pannu|banao|hatao)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
 }
 export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const prompt = promptRaw.trim().slice(0, 500);
@@ -104,16 +104,32 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const source = prompt.match(/\b(referral|website|social|advertisement|event|cold call)\b/i);
   if (source) fields.source = source[1].toLowerCase().replace(" ","_");
 
-  // Entity = earliest entity word in the sentence (so "form for appointment"
-  // is a form, "bill customer Meena" is an invoice), with strong overrides.
-  let entity: UrbisEntity | null = null; let bestPos = Infinity;
+  // Entity = the object of the create verb: the earliest entity noun at or
+  // after the verb ("create form for my salon page" = form, "create ticket
+  // on pages" = ticket, "create website with booking form" = page).
+  // Compound nouns collapse to their head ("booking form" = form,
+  // "booking page" = page). No page-word override: context words later in
+  // the sentence never hijack the intent. Verb-last phrasing ("lead add
+  // pannu", "invoice banao") falls back to the earliest entity noun.
+  const scan = prompt
+    .replace(/\b(booking|appointment|enquiry|inquiry|lead|ticket|feedback|admission|registration|contact|order|web|online)(\s+(booking|appointment))?\s+(forms?)\b/gi,
+      (m, _a, _b, _c, head) => head + " ".repeat(m.length - head.length))
+    .replace(/\b(booking|landing|web|home|sales)\s+(pages?)\b/gi,
+      (m, _a, head) => head + " ".repeat(m.length - head.length))
+    .replace(/\bsupport\s+(tickets?)\b/gi,
+      (m, head) => head + " ".repeat(m.length - head.length));
+  const hits: { entity: UrbisEntity; pos: number }[] = [];
   for (const [e, re] of ENTITY_WORDS) {
-    const m = prompt.match(re);
-    if (m && m.index !== undefined && m.index < bestPos) { bestPos = m.index; entity = e; }
+    const global = new RegExp(re.source, "gi");
+    for (const m of scan.matchAll(global)) if (m.index !== undefined) hits.push({ entity: e, pos: m.index });
   }
-  if (/\b(workflow|automation)\b/i.test(prompt)) entity = "workflow";
+  hits.sort((x, y) => x.pos - y.pos);
+  const verbPos = prompt.search(CREATE);
+  let entity: UrbisEntity | null =
+    (verbPos >= 0 ? hits.find((h) => h.pos >= verbPos) : undefined)?.entity
+    ?? hits[0]?.entity ?? null;
   if (/^\s*(when|whenever|if)\b/i.test(prompt) && /\b(send|create task|notify|whatsapp|email)\b/i.test(prompt)) entity = "workflow";
-  if (/\b(page|website|landing page|site)\b/i.test(prompt) && CREATE.test(prompt)) entity = "page";
+  if (/^\s*automation\s*:/i.test(prompt)) entity = "workflow";
   if (/\bremind me\b/i.test(prompt)) entity = "task";
   // "customer" context: a person (phone / single name) is a contact;
   // a company-ish name stays an account.
@@ -128,7 +144,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
         options: ["Show overdue invoices", "How many hot leads?"] } };
   }
   // Two different record types in one create = ask to split (never half-do).
-  const entityHits = ENTITY_WORDS.filter(([, re]) => re.test(prompt)).map(([e]) => e);
+  const entityHits = [...new Set(hits.map((h) => h.entity))];
   if (CREATE.test(prompt) && !DELETE.test(prompt) && entityHits.length > 1 &&
       /\band\b/i.test(prompt) && !["page","form","module","workflow"].includes(entity ?? "")) {
     return { kind: "clarify", entity: null, prompt, fields, targetQuery: null, confidence: 0.6,
@@ -172,16 +188,31 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   }
   // Name / title extraction
   const namePatterns = [
-    new RegExp(`\\b(?:lead|enquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|staff(?: member)?|product|item|ticket|case|complaint|task|invoice|bill|appointment|booking|meeting|page|form|module|app)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
+    new RegExp(`\\b(?:lead|enquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|staff(?: member)?|product|item|ticket|case|complaint|task|invoice|bill|appointment|booking|meeting|landing page|page|website|site|form|module|app)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
     /\bfor\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
     /\bfrom\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
     /\b(?:add|create|new|make|raise|book|schedule)\s+(?:a\s+|an\s+)?["']?([A-Z][A-Za-z .&'-]{1,60})/,
   ];
   let name = "";
-  for (const re of namePatterns) { const m = prompt.match(re); if (m) { name = cleanName(m[1]); if (name) break; } }
+  for (const re of namePatterns) { const m = scan.match(re); if (m) { name = cleanName(m[1]); if (name) break; } }
+  // A lone industry/context word is not a business name ("page for my gym"
+  // -> no name; the server defaults to the workspace name). Forms keep it
+  // ("form for my salon" -> "Salon" is a fine form name).
+  if (name && (entity === "page" || entity === "module") &&
+      /^(salon|gym|clinic|agency|shop|store|restaurant|cafe|bakery|school|business|company|website|page|app|tracker|module|hotel|spa|studio|booking|enquiry|appointment|feedback|admission|registration|contact|order|support)$/i.test(name)) name = "";
+  if (!name && entity === "ticket") {
+    const leftover = prompt.replace(CREATE, " ").replace(/\b(a|an|the|my|for|on|in|at|ticket|case|complaint|website|site)\b/gi, " ")
+      .replace(/\s+/g, " ").trim();
+    if (leftover) name = leftover.replace(/\b\w/g, (c) => c.toUpperCase());
+  }
   if (name && !/^(a|an|the|my|new)$/i.test(name)) fields.name = name;
   const targetQuery = (kind==="update"||kind==="delete"||kind==="search") ? (fields.name as string ?? prompt.replace(DELETE,"").replace(UPDATE,"").replace(SEARCH,"").trim()) : null;
-  if ((kind==="create"||kind==="generate") && !fields.name && entity!=="task" && entity!=="workflow") {
+  // Generate entities with an industry/purpose in the prompt don't need a
+  // name clarify — the server defaults the name (workspace / purpose).
+  const generateContext = /\b(salon|spa|clinic|dental|doctor|hospital|gym|yoga|fitness|restaurant|cafe|bakery|school|coaching|tuition|academy|agency|marketing|software|shop|store|grocery|trader|wholesale|wedding|photograph|repair|hotel|travel|jewellery|boutique|fashion|construction|interior|finance|property|real ?estate|appointment|booking|feedback|admission|enquiry|reservation|trial|application|registration|vehicle|inventory|track|business|service|product|customer|order|expense|student|patient|employee|attendance|stock|lead|sales|menu|price|pricing|ticket|support|complaint)\b/i
+    .test(prompt.replace(/\b(pages?|websites?|site|forms?|modules?|apps?|workflows?|automations?)\b/gi, " "));
+  if ((kind==="create"||kind==="generate") && !fields.name && entity!=="task" && entity!=="workflow" &&
+      !(kind === "generate" && generateContext)) {
     return { kind:"clarify", entity, prompt, fields, targetQuery:null, confidence:0.5,
       summary:`What name should the ${entity} have?`,
       clarify:{ question:`What name should the ${entity} have? Reply like: create ${entity} <name>`, options:[] } };

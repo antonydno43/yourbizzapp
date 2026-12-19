@@ -19,7 +19,7 @@ export default async function PageBuilderPage({ params }: { params: Promise<{ id
       .eq("org_id", org.orgId).eq("page_id", id).then((r) => r, () => ({ count: 0 })),
   ]);
   return (
-    <div className="mx-auto max-w-[1600px] space-y-4">
+    <div className="w-full space-y-3">
       <Link href="/dashboard/pages" className="text-sm font-medium text-emerald-800">← All pages</Link>
       <PageHeader title={page.title}
         sub={page.is_published

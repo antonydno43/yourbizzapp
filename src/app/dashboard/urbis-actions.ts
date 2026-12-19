@@ -7,11 +7,13 @@
  */
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canDelete } from "@/lib/org";
-import { parsePrompt, type ParsedAction } from "@/lib/urbis/parser";
+import type { ParsedAction } from "@/lib/urbis/parser";
+import { routePrompt } from "@/lib/urbis/route";
 import { buildUrbisChips, type UrbisChip, type UrbisChipContext } from "@/lib/urbis/suggestions";
 import { cache } from "react";
+import * as generate from "@/lib/urbis/generate";
 import { generateGuidedPage, inferFormFields, inferModuleFields, inferWorkflow, type GuidedAnswers } from "@/lib/urbis/generate";
-import { workspacePageContext } from "@/app/dashboard/pages/actions";
+import { workspacePageContext, insertPageDraft } from "@/app/dashboard/pages/actions";
 import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 
 export interface UrbisPreview {
@@ -93,6 +95,52 @@ function matchScore(name: string, q: string): number {
   return d <= 2 ? 4 + d : 9;
 }
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
+
+/**
+ * Form draft from the Urbis brain (generate.ts). Accessed defensively so
+ * this layer keeps working — with inferFormFields() — until
+ * generateFormDraft lands, and uses it automatically once it does.
+ * Contract: generateFormDraft(prompt) -> { name, headline, description,
+ * fields, theme, successMessage, purpose }.
+ */
+interface FormDraftLike {
+  name?: string; headline?: string; description?: string;
+  fields?: Record<string, unknown>[]; theme?: unknown;
+  successMessage?: string; purpose?: string;
+}
+function formDraftFor(prompt: string): FormDraftLike | null {
+  const fn = (generate as Record<string, unknown>).generateFormDraft;
+  if (typeof fn !== "function") return null;
+  try { return (fn as (p: string) => FormDraftLike)(prompt) ?? null; }
+  catch { return null; }
+}
+/** Builder/public form render by field.id; older inference used key. */
+function normalizeFormFields(fields: Record<string, unknown>[]): Record<string, unknown>[] {
+  return fields.map((f, i) => ({
+    ...f,
+    id: String(f.id ?? f.key ?? slugify(String(f.label ?? `field-${i + 1}`))),
+  }));
+}
+/**
+ * A page/form prompt whose only gap is the name is not a clarify: the
+ * workspace name (page) or the generated draft name (form) fills it, and
+ * the confirm card shows it as an editable field. Clarify only when the
+ * name is truly unknowable.
+ */
+function resolveGenerate(parsed: ParsedAction, orgName: string): ParsedAction {
+  if (parsed.kind !== "clarify") return parsed;
+  if (parsed.entity === "page") {
+    const name = String(parsed.fields.name ?? "").trim() || orgName;
+    return { ...parsed, kind: "generate", clarify: undefined,
+      fields: { ...parsed.fields, name }, summary: `Generate page: ${name}` };
+  }
+  if (parsed.entity === "form") {
+    const name = String(parsed.fields.name ?? "").trim() || formDraftFor(parsed.prompt)?.name?.trim();
+    if (name) return { ...parsed, kind: "generate", clarify: undefined,
+      fields: { ...parsed.fields, name }, summary: `Generate form: ${name}` };
+  }
+  return parsed;
+}
 const splitName = (n: string) => { const p = n.trim().split(/\s+/); return { first: p[0] ?? n, last: p.slice(1).join(" ") || "-" }; };
 
 async function logAction(orgId: string, userId: string, parsed: ParsedAction, status: string,
@@ -109,9 +157,11 @@ async function logAction(orgId: string, userId: string, parsed: ParsedAction, st
 
 export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
   const org = await getOrgContext();
-  if (!org) return { parsed: parsePrompt(prompt), error: "No workspace selected." };
+  // Universal routing: intent from the prompt only, never the surface
+  // the user typed on (Pages/Forms/Desk/floating all behave the same).
+  if (!org) return { parsed: routePrompt(prompt).parsed, error: "No workspace selected." };
   const supabase = await createClient();
-  const parsed = parsePrompt(prompt);
+  const parsed = resolveGenerate(routePrompt(prompt).parsed, org.orgName);
   // Learning: apply stored patterns (e.g. preferred city/stage) when missing.
   try {
     const { data: patterns } = await supabase.from("ai_patterns")
@@ -130,14 +180,40 @@ export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
     return { parsed, ...answer };
   }
   if (parsed.kind === "generate" && parsed.entity) {
-    const name = String(parsed.fields.name ?? org.orgName);
-    const plan = parsed.entity === "page"
-      ? [`Create page "${name}" (draft, not published)`, "Hero, about, services, pricing, testimonials, FAQ, enquiry form, contact, WhatsApp blocks", "You review in the Pages builder, then publish"]
-      : parsed.entity === "form"
-      ? [`Create form "${name}"`, `Fields: ${inferFormFields(prompt).map((f) => f.label).join(", ")}`, "Submissions become CRM leads"]
-      : parsed.entity === "module"
-      ? [`Create custom module "${name}"`, `Fields: ${inferModuleFields(prompt).map((f) => f.label).join(", ")}`, "Appears under Custom modules"]
-      : (() => { const w = inferWorkflow(prompt); return [`Create workflow on "${w.trigger}"`, `Actions: ${w.actions.map((a) => String(a.type).replace(/_/g, " ")).join(", ")}`, "Manage it in Automation"]; })();
+    // Plan text reflects the ACTUAL generated draft (sections/fields),
+    // never a hardcoded list.
+    let name = String(parsed.fields.name ?? org.orgName);
+    let plan: string[];
+    if (parsed.entity === "page") {
+      const context = await workspacePageContext().catch(() => ({ orgName: org.orgName }));
+      const draft = generateGuidedPage(prompt, name, {}, context) as
+        ReturnType<typeof generateGuidedPage> & { design?: unknown; meta?: unknown };
+      const sections = [...new Set(draft.blocks.map((b) =>
+        b.type.charAt(0).toUpperCase() + b.type.slice(1)))];
+      plan = [
+        `Create page "${name}" (draft, not published)`,
+        `Sections: ${sections.join(", ")}`,
+        `Theme: ${draft.theme}${draft.design ? " with generated design" : ""}`,
+        "You review in the Pages builder, then publish",
+      ];
+    } else if (parsed.entity === "form") {
+      const draft = formDraftFor(prompt);
+      if (draft?.name && !parsed.fields.name) { name = draft.name; parsed.fields.name = name; }
+      const fields = (draft?.fields?.length ? draft.fields : inferFormFields(prompt)) as Record<string, unknown>[];
+      plan = [
+        `Create form "${name}"${draft?.purpose ? ` — ${draft.purpose}` : ""}`,
+        ...(draft?.headline ? [`Headline: ${draft.headline}`] : []),
+        `Fields: ${fields.map((f) => String(f.label ?? f.key ?? f.id ?? "field")).join(", ")}`,
+        draft?.successMessage
+          ? `On submit: “${draft.successMessage}” — submissions become CRM leads`
+          : "Submissions become CRM leads",
+      ];
+    } else if (parsed.entity === "module") {
+      plan = [`Create custom module "${name}"`, `Fields: ${inferModuleFields(prompt).map((f) => f.label).join(", ")}`, "Appears under Custom modules"];
+    } else {
+      const w = inferWorkflow(prompt);
+      plan = [`Create workflow on "${w.trigger}"`, `Actions: ${w.actions.map((a) => String(a.type).replace(/_/g, " ")).join(", ")}`, "Manage it in Automation"];
+    }
     return { parsed, plan };
   }
   if ((parsed.kind === "update" || parsed.kind === "delete") && parsed.entity && TABLES[parsed.entity]) {
@@ -241,8 +317,11 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
   if (!org) return { ok: false, message: "No workspace selected." };
   if (org.role === "viewer") return { ok: false, message: "Viewers cannot make changes. Ask an admin for edit access." };
   const supabase = await createClient();
-  const parsed = parsePrompt(prompt);
-  for (const [k, v] of Object.entries(edited)) if (v.trim()) parsed.fields[k] = isNaN(Number(v)) || k === "phone" ? v.trim() : Number(v);
+  // Same universal routing as preview — confirm executes what was shown,
+  // whatever surface the prompt was typed on.
+  const routed = routePrompt(prompt).parsed;
+  for (const [k, v] of Object.entries(edited)) if (v.trim()) routed.fields[k] = isNaN(Number(v)) || k === "phone" ? v.trim() : Number(v);
+  const parsed = resolveGenerate(routed, org.orgName);
   const f = parsed.fields;
   const name = String(f.name ?? "").trim();
   const fail = async (message: string) => { await logAction(org.orgId, org.userId, parsed, "failed", { message }); return { ok: false, message }; };
@@ -301,39 +380,49 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       if (parsed.entity === "page") {
         const context = await workspacePageContext().catch(() => ({ orgName: org.orgName }));
         const draft = generateGuidedPage(prompt, name || org.orgName, guided ?? {}, context);
-        const slug = `${slugify(name || org.orgName)}-${Math.random().toString(36).slice(2, 5)}`;
-        const { data, error } = await supabase.from("pages").insert({
-          org_id: org.orgId, title: draft.title, slug, theme: draft.theme,
-          blocks: draft.blocks, draft_blocks: draft.blocks,
-          seo_title: draft.title, seo_description: `${draft.title} — services, pricing and enquiries.`,
-        }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft_blocks" } }));
-        if (error && /draft_blocks/.test(error.message)) {
-          const retry = await supabase.from("pages").insert({
-            org_id: org.orgId, title: draft.title, slug, theme: draft.theme, blocks: draft.blocks,
-            seo_title: draft.title, seo_description: `${draft.title} — services, pricing and enquiries.`,
-          }).select("id").single();
-          if (retry.error) return fail(retry.error.message);
-          return done(`Page draft "${draft.title}" created — review and publish it.`, `/dashboard/pages/${retry.data.id}`,
-            { type: "delete", table: "pages", id: retry.data.id });
-        }
-        if (error) return fail(error.message.includes("pages") ? "Pages need the Urbis migration applied first (20261218180000)." : error.message);
-        return done(`Page draft "${draft.title}" created — review and publish it.`, `/dashboard/pages/${data.id}`,
-          { type: "delete", table: "pages", id: data.id });
+        const r = await insertPageDraft(org.orgId, draft, draft.title);
+        if ("error" in r) return fail(r.error.includes("pages")
+          ? "Pages need the Urbis migration applied first (20261218180000)." : r.error);
+        return done(`Page draft "${draft.title}" created — review and publish it.`, `/dashboard/pages/${r.id}`,
+          { type: "delete", table: "pages", id: r.id });
       }
       if (parsed.entity === "form") {
-        const slug = `${slugify(name || "enquiry")}-${Math.random().toString(36).slice(2, 6)}`;
-        const { data, error } = await supabase.from("web_forms").insert({
-          org_id: org.orgId, name: name || "Enquiry form", slug, headline: name || "Send an enquiry",
-          fields: inferFormFields(prompt),
-        }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "fields" } }));
-        if (error || !data) {
-          const retry = await supabase.from("web_forms").insert({
-            org_id: org.orgId, name: name || "Enquiry form", slug, headline: name || "Send an enquiry",
-          }).select("id").single();
-          if (retry.error) return fail(retry.error.message);
-          return done(`Form "${name}" created.`, "/dashboard/forms", { type: "delete", table: "web_forms", id: retry.data.id });
+        // Purpose-built draft (headline/fields/theme/success) stored
+        // where the schema allows, degrading column-by-column:
+        // web_forms has fields+theme jsonb, success_message and
+        // landing_benefits (shown under the headline); purpose rides
+        // inside theme jsonb — there is no purpose column.
+        const draft = formDraftFor(prompt);
+        const formName = name || draft?.name || "Enquiry form";
+        const slug = `${slugify(formName)}-${Math.random().toString(36).slice(2, 6)}`;
+        const fields = normalizeFormFields(
+          (draft?.fields?.length ? draft.fields : inferFormFields(prompt)) as Record<string, unknown>[]);
+        const theme: Record<string, unknown> = {
+          ...(draft?.theme && typeof draft.theme === "object" ? draft.theme as Record<string, unknown>
+            : draft?.theme ? { key: String(draft.theme) } : {}),
+          ...(draft?.purpose ? { purpose: draft.purpose } : {}),
+        };
+        const attempts: Record<string, unknown>[] = [
+          { org_id: org.orgId, name: formName, slug,
+            headline: draft?.headline || formName, fields, theme,
+            success_message: draft?.successMessage || null,
+            landing_benefits: draft?.description || null },
+          { org_id: org.orgId, name: formName, slug,
+            headline: draft?.headline || formName, fields },
+          { org_id: org.orgId, name: formName, slug, headline: formName },
+        ];
+        let lastError = "";
+        for (const row of attempts) {
+          const { data, error } = await supabase.from("web_forms").insert(row)
+            .select("id").single().then((r) => r, () => ({ data: null, error: { message: "fields" } }));
+          if (!error && data) return done(
+            `Form "${formName}" created with ${fields.length} fields.`, "/dashboard/forms",
+            { type: "delete", table: "web_forms", id: data.id });
+          lastError = error?.message ?? "Could not create the form.";
+          // Only missing-column errors degrade; real errors surface.
+          if (!/column|schema cache|PGRST204|fields|theme|success_message|landing_benefits/i.test(lastError)) break;
         }
-        return done(`Form "${name}" created with smart fields.`, "/dashboard/forms", { type: "delete", table: "web_forms", id: data.id });
+        return fail(lastError);
       }
       if (parsed.entity === "module") {
         const { data, error } = await supabase.from("custom_modules").insert({

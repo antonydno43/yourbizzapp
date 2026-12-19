@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { generatePageDraft, generateGuidedPage, blockId, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
+import { generatePageDraft, generateGuidedPage, PAGE_THEMES, blockId, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 async function ctx() {
@@ -110,28 +110,60 @@ export async function workspacePageContext(): Promise<WorkspaceContext> {
   };
 }
 
-/** Guided creation: prompt + 3 answers -> draft page shaped by both. */
+/**
+ * Insert a generated page draft, storing theme/design/meta where the
+ * schema allows. pages.theme is a checked text key; design/draft_design
+ * jsonb arrive with the canvas migration (20261218210000), so a
+ * missing-column error retries without them instead of failing.
+ * generateGuidedPage may return design + meta (seoTitle/seoDescription)
+ * alongside theme — read defensively so older drafts keep working.
+ */
+export interface PageDraftLike {
+  title?: string; blocks: unknown[]; theme?: unknown;
+  design?: Record<string, unknown>;
+  meta?: { seoTitle?: string; seo_title?: string; title?: string;
+           seoDescription?: string; seo_description?: string; description?: string };
+}
+const PAGE_THEME_KEYS = Object.keys(PAGE_THEMES);
+export async function insertPageDraft(orgId: string, draft: PageDraftLike, title: string):
+  Promise<{ id: string } | { error: string }> {
+  const supabase = await createClient();
+  const theme = typeof draft.theme === "string" && PAGE_THEME_KEYS.includes(draft.theme)
+    ? draft.theme : "cream";
+  const design: Record<string, unknown> = {
+    ...(draft.design ?? {}),
+    ...(draft.theme && typeof draft.theme === "object" ? draft.theme as Record<string, unknown> : {}),
+  };
+  const seoTitle = (draft.meta?.seoTitle ?? draft.meta?.seo_title ?? draft.meta?.title ?? title).slice(0, 160);
+  const seoDescription = (draft.meta?.seoDescription ?? draft.meta?.seo_description
+    ?? draft.meta?.description ?? `${title} — services, pricing and enquiries.`).slice(0, 300);
+  const slug = `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`;
+  const attempts: Record<string, unknown>[] = [
+    { org_id: orgId, title, slug, theme, blocks: draft.blocks,
+      draft_blocks: draft.blocks, design, draft_design: design,
+      seo_title: seoTitle, seo_description: seoDescription },
+    { org_id: orgId, title, slug, theme, blocks: draft.blocks,
+      seo_title: seoTitle, seo_description: seoDescription },
+  ];
+  let lastError = "Could not create the page.";
+  for (const row of attempts) {
+    const { data, error } = await supabase.from("pages").insert(row)
+      .select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft_blocks" } }));
+    if (!error && data) return { id: data.id as string };
+    lastError = error?.message ?? lastError;
+    if (!/draft_blocks|draft_design|design|column|schema cache|PGRST204/i.test(lastError)) break;
+  }
+  return { error: lastError };
+}
+
+/** Guided creation: prompt + answers -> draft page shaped by both. */
 export async function createGuidedPage(prompt: string, name: string, answers: GuidedAnswers) {
-  const { org, supabase } = await ctx();
+  const { org } = await ctx();
   const title = name.trim().slice(0, 120) || org.orgName;
   const context = await workspacePageContext();
   const draft = generateGuidedPage(prompt, title, answers, context);
-  const { data, error } = await supabase.from("pages").insert({
-    org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
-    theme: draft.theme, blocks: draft.blocks, draft_blocks: draft.blocks,
-    seo_title: title, seo_description: `${title} — services, pricing and enquiries.`,
-  }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft" } }));
-  if (error || !data) {
-    // Pre-canvas-migration fallback: no draft_blocks column yet.
-    const retry = await supabase.from("pages").insert({
-      org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
-      theme: draft.theme, blocks: draft.blocks,
-      seo_title: title, seo_description: `${title} — services, pricing and enquiries.`,
-    }).select("id").single();
-    if (retry.error) return { ok: false, message: retry.error.message };
-    return { ok: true, id: retry.data.id as string };
-  }
-  return { ok: true, id: data.id as string };
+  const r = await insertPageDraft(org.orgId, draft, title);
+  return "error" in r ? { ok: false, message: r.error } : { ok: true, id: r.id };
 }
 
 export interface PageDraftPayload {

@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { planById } from "@/lib/plans";
+import { UrbisPanel } from "@/components/urbis";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createWebForm, toggleWebForm } from "../suite-actions";
@@ -33,6 +34,7 @@ export default async function FormsPage() {
         sub="Public web-to-lead forms. Every submission becomes a CRM lead — spam bots are stopped by honeypot, timing and rate-limit checks."
         action={<Badge tone="indigo">{list.length} / {limit} forms</Badge>}
       />
+      <UrbisPanel compact />
 
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New form</h2>

@@ -25,9 +25,12 @@ export function UrbisOrb({ size = 40 }: { size?: number }) {
 
 type Phase = "idle" | "thinking" | "card" | "done";
 
-export function UrbisPanel({ compact = false, initial = "", examples }: {
+export function UrbisPanel({ compact = false, initial = "", autoAsk = false, examples }: {
   compact?: boolean;
   initial?: string;
+  /** Ask the initial prompt immediately (hand-off from another surface,
+   * e.g. a form/ticket prompt typed into the Pages creator). */
+  autoAsk?: boolean;
   /**
    * Suggestion chips generated from this workspace's data. When omitted
    * (e.g. the floating panel), the panel fetches them itself via the
@@ -60,6 +63,14 @@ export function UrbisPanel({ compact = false, initial = "", examples }: {
   const [guided, setGuided] = useState<GuidedAnswers>({});
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const autoAsked = useRef(false);
+  useEffect(() => {
+    if (autoAsk && initial.trim() && !autoAsked.current) {
+      autoAsked.current = true;
+      void ask(initial);
+    }
+  }, [autoAsk, initial]);
 
   async function ask(p: string) {
     if (!p.trim()) return;
@@ -160,7 +171,7 @@ export function UrbisPanel({ compact = false, initial = "", examples }: {
               </p>
               {preview.plan && <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-700">
                 {preview.plan.map((s) => <li key={s}>{s}</li>)}</ul>}
-              {p?.kind === "generate" && p?.entity === "page" && !result && (
+              {p?.kind === "generate" && p?.entity === "page" && !result && guidedQuestions(p.prompt).length > 0 && (
                 <div className="mt-3 space-y-3 rounded-2xl bg-white/70 p-3 ring-1 ring-emerald-100">
                   <p className="text-xs font-bold text-slate-700">A little direction first — optional, or just Confirm to skip</p>
                   {guidedQuestions(p.prompt).map((q) => (
@@ -234,8 +245,15 @@ export function UrbisPanel({ compact = false, initial = "", examples }: {
 
 export function UrbisFloating() {
   const [open, setOpen] = useState(false);
+  const [handoff, setHandoff] = useState("");
   useEffect(() => {
-    const onAsk = (e: Event) => { setOpen(true); };
+    // Any surface can hand a prompt to the universal panel:
+    // window.dispatchEvent(new CustomEvent("urbis:open", { detail: { prompt } }))
+    const onAsk = (e: Event) => {
+      const prompt = (e as CustomEvent<{ prompt?: string }>).detail?.prompt ?? "";
+      setHandoff(prompt);
+      setOpen(true);
+    };
     window.addEventListener("urbis:open", onAsk);
     return () => window.removeEventListener("urbis:open", onAsk);
   }, []);
@@ -248,7 +266,7 @@ export function UrbisFloating() {
       {open && (
         <div className="fixed inset-x-3 bottom-20 z-50 mx-auto max-w-xl sm:inset-x-auto sm:right-5 sm:w-[34rem]">
           <div className="max-h-[75dvh] overflow-y-auto rounded-3xl shadow-2xl">
-            <UrbisPanel />
+            <UrbisPanel key={handoff} initial={handoff} autoAsk={!!handoff} />
           </div>
         </div>
       )}

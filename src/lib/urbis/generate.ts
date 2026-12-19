@@ -1,4 +1,17 @@
-/** Urbis generation templates: prompt -> page/form/module/workflow drafts. */
+/**
+ * Urbis generation engine — prompt -> page/form/module/workflow drafts.
+ * Deterministic own engine (zero external AI calls): the prompt is
+ * analysed for industry, variant, goal, tone, location, audience and
+ * named services/prices, then composed from the knowledge base with a
+ * seeded PRNG. Same prompt = same page; different industry/tone/goal =
+ * different layout, theme, fonts, sections and copy.
+ */
+import {
+  INDUSTRIES, FORM_PURPOSES, CITIES, getIndustry, detectIndustryKey, detectVariant,
+  unsplash, type GoalKey, type ToneKey, type IndustryKB, type FormFieldDef,
+} from "./knowledge.ts";
+export type { GoalKey, ToneKey };
+
 export interface PageBlock { id: string; type: string; [k: string]: unknown }
 let seq = 0;
 export const blockId = () => `b${Date.now().toString(36)}${(seq++).toString(36)}`;
@@ -8,219 +21,595 @@ export const PAGE_THEMES = {
   dark: { label:"Dark premium", bg:"#101613", surface:"#1A211D", text:"#F4F1E8", muted:"#A8B0A6", primary:"#FFD964", accent:"#14532D" },
   minimal: { label:"Minimal white", bg:"#FFFFFF", surface:"#F7F7F5", text:"#161616", muted:"#666666", primary:"#161616", accent:"#E8E4D8" },
   sunshine: { label:"Sunshine", bg:"#FFF7D6", surface:"#FFFFFF", text:"#26220F", muted:"#7A6F45", primary:"#14532D", accent:"#FFC93C" },
+  rose: { label:"Rose blush", bg:"#FFF5F6", surface:"#FFFFFF", text:"#33161D", muted:"#8A5A64", primary:"#BE185D", accent:"#FDE68A" },
+  ocean: { label:"Ocean blue", bg:"#EFF6FB", surface:"#FFFFFF", text:"#0C2436", muted:"#54707F", primary:"#0369A1", accent:"#BAE6FD" },
+  royal: { label:"Royal indigo", bg:"#F3F1FA", surface:"#FFFFFF", text:"#1E1B3A", muted:"#625C85", primary:"#4338CA", accent:"#F59E0B" },
+  terracotta: { label:"Terracotta warmth", bg:"#FBF3EC", surface:"#FFFDF9", text:"#332015", muted:"#8A6A55", primary:"#C2410C", accent:"#FDE68A" },
+  lavender: { label:"Soft lavender", bg:"#F6F3FC", surface:"#FFFFFF", text:"#2A2140", muted:"#6F6390", primary:"#7C3AED", accent:"#DDD6FE" },
+  slate: { label:"Slate & steel", bg:"#F1F5F9", surface:"#FFFFFF", text:"#0F172A", muted:"#64748B", primary:"#0F766E", accent:"#99F6E4" },
 } as const;
 export type PageTheme = keyof typeof PAGE_THEMES;
-
-const INDUSTRIES: Record<string,{match:RegExp;tagline:string;services:[string,number][];faq:[string,string][]}> = {
-  salon:{match:/salon|spa|beauty|hair/i,tagline:"Look good, feel great — walk in or book ahead.",
-    services:[["Haircut & styling",399],["Beard trim",199],["Facial",999],["Hair colour",1499]],
-    faq:[["Do I need an appointment?","Walk-ins welcome; booking guarantees your slot."],["What payment methods?","UPI, cards and cash."]]},
-  clinic:{match:/clinic|doctor|dental|hospital|physio/i,tagline:"Trusted care, clear pricing, easy appointments.",
-    services:[["Consultation",500],["Health checkup",1499],["Follow-up visit",300]],
-    faq:[["How do I book?","Use the form below or WhatsApp us."],["Do you accept insurance?","Ask our front desk for empanelled insurers."]]},
-  agency:{match:/agency|marketing|design|software|consult/i,tagline:"We help small businesses grow with work that shows results.",
-    services:[["Starter package",14999],["Growth package",29999],["Scale package",49999]],
-    faq:[["How fast do we start?","Kickoff within 3 working days."],["Is there a lock-in?","No — monthly plans, cancel anytime."]]},
-  trader:{match:/trader|wholesale|shop|store|retail|textile|grocery/i,tagline:"Quality stock, honest prices, GST billing.",
-    services:[["Bulk orders",0],["Home delivery",0],["GST invoice",0]],
-    faq:[["Do you deliver?","Yes, within the city on orders above ₹500."],["GST billing?","Yes, share your GSTIN at checkout."]]},
-  restaurant:{match:/restaurant|cafe|hotel|food|bakery|tiffin/i,tagline:"Fresh, hot and made to order.",
-    services:[["Breakfast combo",149],["Lunch thali",199],["Family pack",599]],
-    faq:[["Home delivery?","Yes — order on WhatsApp."],["Bulk/party orders?","Book 1 day ahead."]]},
-  gym:{match:/gym|fitness|yoga|workout|trainer/i,tagline:"Stronger every day — plans for every level, trainers who push you kindly.",
-    services:[["Monthly membership",1499],["Personal training",7999],["Yoga batch",999]],
-    faq:[["Is there a trial?","Yes — first session free, book below."],["Timings?","5 AM–10 PM, all days."]]},
-  coaching:{match:/coaching|tuition|academy|classes|school|institute|course/i,tagline:"Small batches, personal attention, results parents can see.",
-    services:[["Foundation batch",4999],["Exam crash course",9999],["1-to-1 mentoring",14999]],
-    faq:[["Batch size?","Maximum 20 students per batch."],["Demo class?","First class free — enquire below."]]},
-  realestate:{match:/real ?estate|property|properties|builder|plots?|flats?|homes?/i,tagline:"Verified properties, clear titles, guided site visits.",
-    services:[["Site visit",0],["Home loan assistance",0],["Registration support",0]],
-    faq:[["Are titles verified?","Yes — legal verification before listing."],["Site visits?","Free guided visits, book below."]]},
-  wedding:{match:/wedding|marriage|event|banquet|photograph|decor/i,tagline:"Your day, beautifully planned — you enjoy, we handle the rest.",
-    services:[["Silver package",49999],["Gold package",99999],["Platinum package",199999]],
-    faq:[["How early to book?","3–6 months ahead for peak dates."],["Advance payment?","30% to block your date."]]},
-  repair:{match:/repair|service cent|mechanic|plumb|electric|appliance|garage/i,tagline:"Fast, honest repairs with upfront pricing and warranty.",
-    services:[["Inspection visit",299],["General service",999],["Repair with warranty",1999]],
-    faq:[["Warranty?","90 days on parts and labour."],["Same-day service?","Book before noon for same-day visit."]]},
-  generic:{match:/./,tagline:"Quality service you can trust, at honest prices.",
-    services:[["Basic service",999],["Standard service",1999],["Premium service",3999]],
-    faq:[["How do I get started?","Send the form below and we will call you back."],["Where are you located?","See contact details below."]]},
+const THEME_BLURB: Record<string, string> = {
+  cream:"warm & friendly", dark:"dark & premium", minimal:"clean & minimal", sunshine:"bright & cheerful",
+  rose:"soft blush pink", ocean:"calm blue", royal:"indigo & gold", terracotta:"earthy orange",
+  lavender:"soft purple", slate:"modern grey-teal",
 };
-export function generatePageDraft(prompt: string, businessName: string) {
-  const ind = Object.values(INDUSTRIES).find((i)=>i.match.test(prompt)) ?? INDUSTRIES.generic;
-  // Prices mentioned in prompt override first service prices.
-  const prices = [...prompt.matchAll(/(?:₹|rs\.?)\s*([\d,]+)/gi)].map(m=>+m[1].replace(/,/g,""));
-  const services = ind.services.map(([name,price],i)=>({name, price: prices[i] ?? price, desc:""}));
-  const blocks: PageBlock[] = [
-    {id:blockId(),type:"hero",heading:businessName,sub:ind.tagline,cta:"Book / Enquire"},
-    {id:blockId(),type:"about",heading:"About us",text:`${businessName} serves customers with honest pricing and dependable service. ${ind.tagline}`},
-    {id:blockId(),type:"services",heading:"Services",items:services},
-    {id:blockId(),type:"pricing",heading:"Pricing",items:services.filter(s=>s.price>0).map(s=>({name:s.name,price:s.price,features:["Transparent pricing","GST invoice available"]}))},
-    {id:blockId(),type:"testimonials",heading:"What customers say"},
-    {id:blockId(),type:"faq",heading:"FAQs",items:ind.faq.map(([q,a])=>({q,a}))},
-    {id:blockId(),type:"form",heading:"Send an enquiry",formSlug:""},
-    {id:blockId(),type:"contact",heading:"Contact",phone:"",email:"",address:""},
-    {id:blockId(),type:"whatsapp",heading:"Chat on WhatsApp",phone:""},
-    {id:blockId(),type:"footer",text:`© ${businessName}`},
-  ];
-  return { title: businessName, blocks };
+
+/* ---------------- prompt analysis ---------------- */
+export interface PromptService { name: string; price: number }
+export interface PromptAnalysis {
+  industry: string; variant: string | null; goal: GoalKey | null;
+  tone: ToneKey; location: string | null; audience: string | null;
+  services: PromptService[]; businessNameHint: string | null;
+  style: PageTheme | null; seed: number;
 }
-export function inferFormFields(prompt: string) {
-  const base = [
-    {key:"name",label:"Your name",type:"text",required:true},
-    {key:"phone",label:"Phone / WhatsApp",type:"phone",required:true},
-    {key:"email",label:"Email",type:"email",required:false},
-  ];
-  const extra: typeof base = [];
-  if (/appointment|booking|date/i.test(prompt)) extra.push({key:"date",label:"Preferred date",type:"date",required:false});
-  if (/service|treatment|package/i.test(prompt)) extra.push({key:"service",label:"Service needed",type:"text",required:false});
-  if (/address|delivery|city/i.test(prompt)) extra.push({key:"city",label:"City",type:"text",required:false});
-  if (/budget|price|amount/i.test(prompt)) extra.push({key:"budget",label:"Budget",type:"number",required:false});
-  extra.push({key:"message",label:"Message",type:"textarea",required:false});
-  return [...base, ...extra];
+function hashSeed(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return h >>> 0;
 }
-export function inferModuleFields(prompt: string) {
-  const fields = [{key:"name",label:"Name",type:"text",required:true},
-    {key:"phone",label:"Phone",type:"text",required:false},
-    {key:"status",label:"Status",type:"select",options:["New","In progress","Done"],required:false}];
-  if (/vehicle|service|repair/i.test(prompt)) fields.push(
-    {key:"vehicle_number",label:"Vehicle number",type:"text",required:false},
-    {key:"service_date",label:"Service date",type:"date",required:false},
-    {key:"amount",label:"Amount",type:"number",required:false} as never);
-  if (/property|rent|tenant/i.test(prompt)) fields.push(
-    {key:"rent",label:"Rent",type:"number",required:false},
-    {key:"due_date",label:"Due date",type:"date",required:false} as never);
-  if (/student|course|class/i.test(prompt)) fields.push(
-    {key:"course",label:"Course",type:"text",required:false},
-    {key:"fees",label:"Fees",type:"number",required:false} as never);
-  fields.push({key:"notes",label:"Notes",type:"textarea",required:false} as never);
-  return fields;
-}
-export function inferWorkflow(prompt: string) {
-  const t = prompt.toLowerCase();
-  const trigger = /deal.*won|won/.test(t) ? "deal.won"
-    : /deal/.test(t) ? "deal.created"
-    : /ticket|case|complaint/.test(t) ? "case.created"
-    : /invoice.*paid|payment/.test(t) ? "invoice.paid"
-    : /form/.test(t) ? "form.submitted" : "lead.created";
-  const actions: Record<string,unknown>[] = [];
-  if (/whatsapp/.test(t)) actions.push({type:"send_whatsapp",message:"Hello! Thanks for reaching out. We will contact you shortly."});
-  if (/email|mail/.test(t)) actions.push({type:"send_email",subject:"Thanks for your enquiry",body:"Hello, thanks for reaching out. Our team will contact you shortly."});
-  if (/task|follow.?up|remind/.test(t)) actions.push({type:"create_task",title:"Follow up",due_days:1,priority:"high"});
-  if (/notify|alert|team/.test(t)) actions.push({type:"notify_team",message:"New activity needs attention"});
-  if (!actions.length) actions.push({type:"create_task",title:"Follow up",due_days:1,priority:"high"});
-  return { trigger, actions };
+function mulberry32(seed: number) {
+  let a = seed;
+  return () => { a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 
-/** Detect industry key from a prompt (any business type; generic fallback). */
-export function detectIndustry(prompt: string): string {
-  for (const [key, ind] of Object.entries(INDUSTRIES)) {
-    if (key !== "generic" && ind.match.test(prompt)) return key;
+const GOAL_PATTERNS: [GoalKey, RegExp][] = [
+  ["calls", /\b(get|more|receive|drive|increase)\b[^.]{0,24}\b(calls?|whatsapp)\b|\bcall us\b|\bphone enquir/i],
+  ["booking", /\b(bookings?|appointments?|reservations?|reserve a table|book a (slot|chair|table|visit|trial|demo|session)|site visits?|free trial|demo class)\b/i],
+  ["sales", /\b(sell online|online store|e-?commerce|take orders|order online|show (pricing|prices|menu|products)|view prices|shopping)\b/i],
+  ["leads", /\b(leads?|enquir(?:y|ies)|sign ?ups?|demo requests?|get customers|admissions?|quote requests?)\b/i],
+  ["visit", /\b(walk-?ins?|visit us|footfall|directions|find us|store visits?)\b/i],
+];
+const TONE_PATTERNS: [ToneKey, RegExp][] = [
+  ["premium", /\b(premium|luxury|luxurious|high-?end|upscale|elegant|5-?star|exclusive)\b/i],
+  ["budget", /\b(budget|affordable|cheap|low[- ]price|value for money|economical|pocket[- ]friendly)\b/i],
+  ["bold", /\b(bold|vibrant|eye-?catching|striking|energetic)\b/i],
+  ["traditional", /\b(traditional|heritage|old-?school|classic look)\b/i],
+  ["modern", /\b(modern|contemporary|sleek|futuristic|techy)\b/i],
+  ["friendly", /\b(friendly|warm|welcoming|cosy|cozy|family feel)\b/i],
+];
+const STYLE_WORDS: [PageTheme, RegExp][] = [
+  ["dark", /\bdark (theme|look|mode)\b/i], ["minimal", /\bminimal(ist)? (theme|look|white)\b/i],
+  ["cream", /\bcream\b/i], ["sunshine", /\bsunshine|bright yellow\b/i],
+  ["rose", /\brose|blush|pink theme\b/i], ["ocean", /\bocean|blue theme\b/i],
+  ["royal", /\broyal|indigo\b/i], ["terracotta", /\bterracotta|earthy orange\b/i],
+  ["lavender", /\blavender|purple theme\b/i], ["slate", /\bslate|grey theme|gray theme\b/i],
+];
+const AUDIENCE_PATTERNS: [string, RegExp][] = [
+  ["women", /\bfor (women|ladies|girls)\b|\bwomen'?s\b|\bladies\b/i],
+  ["men", /\bfor men\b|\bmen'?s\b/i],
+  ["children", /\bfor (kids|children)\b|\bkids\b/i],
+  ["students", /\bfor students\b|\bstudents\b/i],
+  ["families", /\bfor families\b|\bfamily[- ]friendly\b/i],
+  ["senior citizens", /\b(senior citizens|elderly|seniors)\b/i],
+  ["startups", /\bfor startups\b|\bstartups\b/i],
+  ["small businesses", /\bfor (small )?businesses\b|\bsmes?\b/i],
+  ["brides", /\bfor brides\b|\bbridal\b/i],
+  ["working professionals", /\bworking professionals\b|\bprofessionals\b/i],
+  ["parents", /\bfor parents\b|\bparents\b/i],
+  ["travellers", /\bfor (tourists|travellers|travelers)\b|\btourists\b/i],
+  ["homeowners", /\bfor homeowners\b|\bhomeowners\b/i],
+];
+const DEFAULT_AUDIENCE: Record<string, string> = {
+  salon:"our clients", clinic:"patients", cafe:"coffee lovers", restaurant:"food lovers",
+  gym:"members", coaching:"students", school:"children", agency:"growing brands",
+  software:"small businesses", trader:"smart shoppers", grocery:"families",
+  realestate:"home buyers", wedding:"couples", photography:"families and brands",
+  repair:"homeowners", automobile:"car owners", hotel:"travellers", jewellery:"families",
+  boutique:"shoppers", construction:"homeowners", finance:"business owners", generic:"customers",
+};
+
+function detectLocation(prompt: string): string | null {
+  const sorted = [...CITIES].sort((a, b) => b.length - a.length);
+  for (const c of sorted) {
+    if (new RegExp(`\\b${c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(prompt))
+      return c === "Bangalore" ? "Bengaluru" : c === "Gurgaon" ? "Gurugram" : c;
   }
-  return "generic";
+  const m = prompt.match(/\b(?:in|at|near)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/);
+  if (m && !/^(January|February|March|April|May|June|July|August|September|October|November|December|The|My|Our|India)$/.test(m[1]))
+    return m[1];
+  return null;
 }
-export const INDUSTRY_KEYS = Object.keys(INDUSTRIES);
+const SERVICE_STOP = /^(and|with|services?|service|offerings?|menu|treatments?|prices?|pricing|for|the|a|an|our|my|include|including|like|rs|inr|only|just|at|starting|from)$/i;
+function cleanServiceName(raw: string): string {
+  const words = raw.replace(/[₹]/g, " ").split(/\s+/).filter(Boolean);
+  while (words.length && SERVICE_STOP.test(words[0])) words.shift();
+  while (words.length && SERVICE_STOP.test(words[words.length - 1])) words.pop();
+  const name = words.slice(-4).join(" ").trim();
+  if (name.length < 3 || /\b(create|page|website|form|business|salon|clinic|gym|restaurant|shop|store|website)\b/i.test(name) && words.length <= 2) return "";
+  return name.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+/** Services + prices named in the prompt: "haircut 300, facial ₹999", lists, bare prices. */
+export function parsePromptServices(prompt: string, ind: IndustryKB): PromptService[] {
+  const out: PromptService[] = [];
+  const seen = new Set<string>();
+  const add = (name: string, price: number) => {
+    const key = name.toLowerCase();
+    if (name && !seen.has(key)) { seen.add(key); out.push({ name, price }); }
+  };
+  // name-price pairs, comma/and separated or running text
+  for (const m of prompt.matchAll(/([A-Za-z][A-Za-z&'/-]*(?:\s+[A-Za-z][A-Za-z&'/-]*){0,3})\s*(?:for|at|@|[-–—:=])?\s*(?:₹|rs\.?|inr)\s*([\d,]{2,7})\b|([A-Za-z][A-Za-z&'/-]*(?:\s+[A-Za-z][A-Za-z&'/-]*){0,3})\s*[-–—:=]\s*([\d,]{2,7})\b|([A-Za-z][A-Za-z&'/-]*(?:\s+[A-Za-z][A-Za-z&'/-]*){0,2})\s+([\d,]{2,6})\b(?=\s*(?:,|;|and\b|$|\.))/gi)) {
+    const name = cleanServiceName(m[1] ?? m[3] ?? m[5] ?? "");
+    const price = parseInt((m[2] ?? m[4] ?? m[6] ?? "").replace(/,/g, ""), 10);
+    if (name && price >= 10 && price <= 10000000) add(name, price);
+  }
+  // "services include X, Y and Z" (no prices) -> catalogue price if known
+  const list = prompt.match(/\b(?:services?|offerings?|treatments?|menu)\s*(?:include|includes|:|-)\s*([^.;]+)/i);
+  if (list) {
+    for (const part of list[1].split(/,|\band\b/i)) {
+      const name = cleanServiceName(part.replace(/[\d₹,]+/g, " "));
+      if (!name || name.split(" ").length > 4) continue;
+      const cat = ind.services.find((s) => s.name.toLowerCase().includes(name.toLowerCase()) || name.toLowerCase().includes(s.name.toLowerCase().split(" ")[0]));
+      add(cat?.name ?? name, cat?.price ?? 0);
+    }
+  }
+  // bare ₹ prices with no names -> assign to catalogue in order (legacy behaviour)
+  if (!out.length) {
+    const prices = [...prompt.matchAll(/(?:₹|rs\.?)\s*([\d,]+)/gi)].map((m) => +m[1].replace(/,/g, ""));
+    prices.slice(0, ind.services.length).forEach((price, i) => add(ind.services[i].name, price));
+  }
+  return out;
+}
+function detectNameHint(prompt: string): string | null {
+  const quoted = prompt.match(/["“]([^"”]{2,60})["”]/);
+  if (quoted) return quoted[1].trim();
+  const named = prompt.match(/\b(?:named|called)\s+([A-Z][\w&'.]*(?:\s+[A-Z][\w&'.]*){0,3})/);
+  if (named) return named[1].trim();
+  const forName = prompt.match(/\bfor\s+([A-Z][\w&'.]+(?:\s+[A-Z][\w&'.]+){1,3})\b/);
+  if (forName && !CITIES.some((c) => forName[1].includes(c))) return forName[1].trim();
+  return null;
+}
+export function analyzePrompt(prompt: string, businessName = ""): PromptAnalysis {
+  const industry = detectIndustryKey(prompt);
+  const ind = getIndustry(industry);
+  const goal = GOAL_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? null;
+  const tone = TONE_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? "neutral";
+  const style = STYLE_WORDS.find(([, re]) => re.test(prompt))?.[0] ?? null;
+  return {
+    industry, variant: detectVariant(ind, prompt), goal, tone,
+    location: detectLocation(prompt),
+    audience: AUDIENCE_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? null,
+    services: parsePromptServices(prompt, ind),
+    businessNameHint: detectNameHint(prompt), style,
+    seed: hashSeed(`${prompt.trim().toLowerCase()}|${businessName.trim().toLowerCase()}`),
+  };
+}
+export function detectIndustry(prompt: string): string { return detectIndustryKey(prompt); }
+export const INDUSTRY_KEYS = INDUSTRIES.map((i) => i.key);
 
-/** Guided creation — "A little direction first" (3 quick questions). */
+/* ---------------- guided questions (only missing slots) ---------------- */
 export interface GuidedQuestion { id: string; question: string; options: { value: string; label: string; recommended?: boolean }[] }
-const VARIANTS: Record<string, [string, string][]> = {
-  salon: [["hair", "Hair salon"], ["beauty", "Beauty salon — multiple services"], ["spa", "Spa & wellness"], ["nails", "Nail studio"]],
-  clinic: [["general", "General clinic"], ["dental", "Dental clinic"], ["physio", "Physiotherapy"], ["ayurveda", "Ayurveda / wellness"]],
-  restaurant: [["dinein", "Dine-in restaurant"], ["cafe", "Café"], ["bakery", "Bakery"], ["cloud", "Cloud kitchen / delivery"]],
-  agency: [["marketing", "Marketing agency"], ["design", "Design studio"], ["software", "Software / IT services"], ["consulting", "Consulting"]],
-  trader: [["retail", "Retail shop"], ["wholesale", "Wholesale / distribution"], ["textile", "Textiles / garments"], ["grocery", "Grocery / provisions"]],
-  gym: [["gym", "Gym"], ["yoga", "Yoga studio"], ["crossfit", "CrossFit / functional"], ["dance", "Dance / Zumba"]],
-  coaching: [["school", "School subjects (6–12)"], ["competitive", "Competitive exams"], ["spoken", "Spoken English / skills"], ["coding", "Coding for kids/adults"]],
-  realestate: [["plots", "Plots & land"], ["flats", "Flats & apartments"], ["rentals", "Rentals"], ["commercial", "Commercial spaces"]],
-  wedding: [["planning", "Wedding planning"], ["photo", "Photography / films"], ["decor", "Décor & flowers"], ["venue", "Venue / banquet hall"]],
-  repair: [["appliance", "Appliance repair"], ["vehicle", "Vehicle service"], ["home", "Plumbing / electrical"], ["electronics", "Mobile / electronics"]],
-  generic: [["services", "Services business"], ["products", "Products / shop"], ["professional", "Professional practice"], ["local", "Local business"]],
+export interface GuidedAnswers {
+  variant?: string; goal?: string; style?: string;
+  location?: string; audience?: string; tone?: string;
+}
+const GOAL_GENERIC_LABELS: Record<GoalKey, string> = {
+  booking: "Request an appointment / booking", sales: "View services and pricing",
+  leads: "Send enquiries / get a quote", calls: "Call or WhatsApp us", visit: "Visit us in person",
 };
 export function guidedQuestions(prompt: string): GuidedQuestion[] {
-  const ind = detectIndustry(prompt);
-  const label = ind === "generic" ? "business" : ind === "realestate" ? "property business" : ind;
-  return [
-    { id: "variant", question: `What kind of ${label} is this website for?`,
-      options: VARIANTS[ind].map(([value, l], i) => ({ value, label: l, recommended: i === 0 })) },
-    { id: "goal", question: "What should visitors primarily do?",
-      options: [
-        { value: "appointment", label: "Request an appointment / booking", recommended: true },
-        { value: "call", label: "Call or WhatsApp us" },
-        { value: "pricing", label: "View services and pricing" },
-        { value: "visit", label: "Visit us in person" },
-      ] },
-    { id: "style", question: "What look should the page have?",
-      options: [
-        { value: "cream", label: "Warm cream & green (YourBizz)", recommended: true },
-        { value: "dark", label: "Dark & premium" },
-        { value: "minimal", label: "Clean minimal white" },
-        { value: "sunshine", label: "Bright sunshine" },
-      ] },
-  ];
+  const a = analyzePrompt(prompt);
+  const ind = getIndustry(a.industry);
+  const questions: GuidedQuestion[] = [];
+  if (!a.variant) {
+    questions.push({ id: "variant",
+      question: `What kind of ${ind.label} is this website for?`,
+      options: ind.variants.map((v, i) => ({ value: v.value, label: v.label, recommended: i === 0 })) });
+  }
+  if (!a.goal) {
+    const order: GoalKey[] = [ind.defaultGoal, "booking", "leads", "sales", "calls", "visit"]
+      .filter((g, i, arr) => arr.indexOf(g) === i) as GoalKey[];
+    questions.push({ id: "goal", question: "What should visitors primarily do?",
+      options: order.slice(0, 4).map((g, i) => ({
+        value: g, label: ind.goalLabels[g] ?? GOAL_GENERIC_LABELS[g], recommended: i === 0 })) });
+  }
+  if (!a.style && a.tone === "neutral") {
+    const themes = [...ind.themes, "dark", "minimal", "cream"]
+      .filter((t, i, arr) => t in PAGE_THEMES && arr.indexOf(t) === i).slice(0, 4) as PageTheme[];
+    questions.push({ id: "style", question: "What look should the page have?",
+      options: themes.map((t, i) => ({
+        value: t, label: `${PAGE_THEMES[t].label} — ${THEME_BLURB[t]}`, recommended: i === 0 })) });
+  }
+  return questions;
 }
-export interface GuidedAnswers { variant?: string; goal?: string; style?: string }
-const GOAL_CTA: Record<string, string> = {
-  appointment: "Request an appointment", call: "Call / WhatsApp us",
-  pricing: "See services & prices", visit: "Plan your visit",
-};
 
-/** Workspace data used to prefill a page instead of generic filler. */
+/* ---------------- page composition ---------------- */
 export interface WorkspaceContext {
   orgName: string;
   products?: { name: string; price: number }[];
   phone?: string; email?: string; address?: string;
   hasTestimonials?: boolean;
 }
-/**
- * Page draft shaped by guided answers + workspace data. Services come
- * from Inventory products when they exist; contact block from workspace
- * contact info; CTA/theme from answers.
- */
-export function generateGuidedPage(prompt: string, businessName: string,
-  answers: GuidedAnswers = {}, ctx?: WorkspaceContext) {
-  const draft = generatePageDraft(prompt, businessName);
-  const cta = GOAL_CTA[answers.goal ?? "appointment"] ?? "Book / Enquire";
-  const variantLabel = VARIANTS[detectIndustry(prompt)]
-    .find(([v]) => v === answers.variant)?.[1];
-  for (const b of draft.blocks) {
-    if (b.type === "hero") {
-      b.cta = cta;
-      if (variantLabel) b.sub = `${variantLabel} — ${String(b.sub ?? "")}`.trim();
-    }
-    if (b.type === "cta") b.cta = cta;
-    if ((b.type === "services" || b.type === "pricing") && ctx?.products?.length) {
-      b.items = ctx.products.slice(0, 8).map((p) => ({ name: p.name, price: p.price, desc: "", features: ["Transparent pricing"] }));
-      if (b.type === "services") b.heading = "What we offer";
-    }
-    if (b.type === "contact" && ctx) {
-      if (ctx.phone) b.phone = ctx.phone;
-      if (ctx.email) b.email = ctx.email;
-      if (ctx.address) b.address = ctx.address;
-    }
-    if (b.type === "whatsapp" && ctx?.phone) b.phone = ctx.phone;
-    if (b.type === "form") b.heading = answers.goal === "appointment" ? "Request an appointment" : "Send an enquiry";
-  }
-  // Goal = pricing: move pricing right after hero. Goal = call: WhatsApp early.
-  const order = (type: string) => draft.blocks.findIndex((b) => b.type === type);
-  if (answers.goal === "pricing" && order("pricing") > 1) {
-    const [pricing] = draft.blocks.splice(order("pricing"), 1);
-    draft.blocks.splice(1, 0, pricing);
-  }
-  const theme = (["cream", "dark", "minimal", "sunshine"].includes(answers.style ?? "")
-    ? answers.style : "cream") as PageTheme;
-  return { ...draft, theme };
-}
-
-/** Per-page design overrides (Design tab), stored as jsonb. */
 export interface PageDesign {
+  [k: string]: unknown;
   headingFont?: string; bodyFont?: string;
   bg?: string; text?: string; brand?: string; button?: string; buttonText?: string;
   radius?: number; brandName?: string;
 }
+export interface PageDraft {
+  title: string; blocks: PageBlock[]; theme: PageTheme;
+  design: PageDesign;
+  meta: { industry: string; goal: GoalKey; tone: ToneKey; layout: string; seed: number;
+          variant: string | null; location: string | null; theme: PageTheme;
+          seoTitle: string; seoDescription: string };
+}
+const TONE_THEMES: Record<string, PageTheme[]> = {
+  premium: ["dark", "royal", "rose"], budget: ["sunshine", "cream", "ocean"],
+  bold: ["dark", "terracotta", "sunshine"], traditional: ["cream", "terracotta", "rose"],
+  modern: ["minimal", "slate", "ocean"], friendly: ["cream", "sunshine", "rose"],
+};
+const TONE_FONTS: Record<string, string[]> = {
+  premium: ["display", "serif"], budget: ["rounded", "geometric"], bold: ["condensed", "geometric"],
+  traditional: ["serif", "classic"], modern: ["geometric", "mono", "instrument"], friendly: ["rounded", "humanist"],
+};
+const TONE_LAYOUTS: Record<string, string[]> = {
+  premium: ["minimal", "split"], budget: ["grid", "center"], bold: ["banner", "grid"],
+  traditional: ["center", "split"], modern: ["minimal", "left"], friendly: ["center", "split"],
+};
+const GOAL_CTA_GENERIC: Record<GoalKey, string[]> = {
+  booking: ["Book now", "Reserve your slot"], sales: ["See prices & order", "Shop now"],
+  leads: ["Get a free quote", "Send an enquiry"], calls: ["Call / WhatsApp us"],
+  visit: ["Plan your visit", "Get directions"],
+};
+const SECTION_HEADINGS: Record<string, string[]> = {
+  services: ["What we offer", "Our services", "Services & prices", "Everything under one roof"],
+  pricing: ["Transparent pricing", "Pricing", "Plans & prices", "Honest prices, no surprises"],
+  gallery: ["A look inside", "Gallery", "Recent work", "See it for yourself"],
+  testimonials: ["What customers say", "Loved by our customers", "Real reviews", "Word of mouth"],
+  faq: ["Common questions", "FAQs", "Good to know", "Questions, answered"],
+  products: ["Popular picks", "Our products", "Best sellers", "Shop favourites"],
+  contact: ["Visit us", "Contact & timings", "Find us here", "Get in touch"],
+};
+const CTA_HEADINGS = ["Ready when you are", "Let's get started", "Your next step is easy", "Still thinking it over?"];
+
+function normalizeGoal(g?: string): GoalKey | null {
+  const map: Record<string, GoalKey> = {
+    booking: "booking", appointment: "booking", book: "booking",
+    sales: "sales", pricing: "sales", sell: "sales",
+    leads: "leads", lead: "leads", enquiry: "leads",
+    calls: "calls", call: "calls", visit: "visit",
+  };
+  return g ? map[g.toLowerCase()] ?? null : null;
+}
+function fill(template: string, ctx: { name: string; location: string | null; audience: string; variant: string }) {
+  return template
+    .replaceAll("{name}", ctx.name)
+    .replaceAll("{location}", ctx.location ? ` in ${ctx.location}` : "")
+    .replaceAll("{audience}", ctx.audience)
+    .replaceAll("{variant}", ctx.variant)
+    .replace(/\s+/g, " ").replace(/\s+([,.])/g, "$1").trim();
+}
+
+function buildPage(prompt: string, businessName: string,
+  answers: GuidedAnswers, ctx?: WorkspaceContext): PageDraft {
+  const a = analyzePrompt(prompt, businessName);
+  const ind = getIndustry(a.industry);
+  const title = businessName.trim() || a.businessNameHint || ctx?.orgName || "My Business";
+  const variant = answers.variant && ind.variants.some((v) => v.value === answers.variant)
+    ? answers.variant : a.variant;
+  const variantLabel = ind.variants.find((v) => v.value === variant)?.label ?? null;
+  const goal = normalizeGoal(answers.goal) ?? a.goal ?? ind.defaultGoal;
+  const tone = (answers.tone && answers.tone in TONE_THEMES ? answers.tone : a.tone) as ToneKey;
+  const location = answers.location?.trim() || a.location;
+  const audience = answers.audience?.trim() || a.audience || DEFAULT_AUDIENCE[a.industry] || "customers";
+  const rng = mulberry32(hashSeed(`${a.seed}|${variant ?? ""}|${goal}|${tone}|${answers.style ?? ""}`));
+  const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)];
+  const pickPreferred = <T extends string>(preferred: T[], fallback: T[]): T => {
+    const both = preferred.filter((x) => fallback.includes(x));
+    return pick(both.length ? both : preferred.length ? preferred : fallback);
+  };
+  const rotate = <T,>(arr: readonly T[], n: number): T[] => {
+    if (!arr.length) return [];
+    const start = Math.floor(rng() * arr.length);
+    return Array.from({ length: Math.min(n, arr.length) }, (_, i) => arr[(start + i) % arr.length]);
+  };
+
+  const theme: PageTheme =
+    answers.style && answers.style in PAGE_THEMES ? (answers.style as PageTheme)
+    : a.style ?? (tone !== "neutral"
+        ? pickPreferred(TONE_THEMES[tone], ind.themes as PageTheme[])
+        : pick(ind.themes as PageTheme[]));
+  const headingFont = tone !== "neutral"
+    ? pickPreferred(TONE_FONTS[tone], ind.fonts) : pick(ind.fonts);
+  const bodyFont = ["display", "serif", "condensed", "mono"].includes(headingFont)
+    ? pick(["instrument", "humanist"]) : headingFont === "rounded" ? "humanist" : "instrument";
+  const layout = tone !== "neutral"
+    ? pickPreferred(TONE_LAYOUTS[tone], ind.layouts) : pick(ind.layouts);
+  const radius = tone === "premium" || layout === "minimal" ? 10
+    : tone === "bold" ? 4 : tone === "friendly" || tone === "budget" ? 28 : 18;
+
+  const fctx = { name: title, location, audience, variant: variantLabel ?? ind.label };
+  const cta = pick(ind.ctas[goal] ?? GOAL_CTA_GENERIC[goal]);
+  let heroSub = fill(pick(ind.subs), fctx);
+  if (variantLabel) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;
+  if (tone === "premium") heroSub += " A premium experience, start to finish.";
+  if (tone === "budget") heroSub += " Honest, pocket-friendly pricing — no surprises.";
+
+  // Services: prompt-named first (exact prices), catalogue fills the rest;
+  // workspace products win when present (real data over templates).
+  let services: { name: string; price: number; desc: string; features: string[] }[];
+  if (ctx?.products?.length) {
+    services = ctx.products.slice(0, 8).map((p) => ({
+      name: p.name, price: p.price, desc: "", features: ["Transparent pricing", "GST invoice available"] }));
+  } else {
+    const promptNames = new Set(a.services.map((s) => s.name.toLowerCase()));
+    const fromPrompt = a.services.map((s) => {
+      const cat = ind.services.find((c) => c.name.toLowerCase().includes(s.name.toLowerCase())
+        || s.name.toLowerCase().includes(c.name.toLowerCase().split(" ")[0]));
+      return { name: s.name, price: s.price, desc: cat?.desc ?? "",
+        features: cat?.features ?? ["Transparent pricing", "No hidden charges"] };
+    });
+    const catalogue = ind.services.filter((s) => !promptNames.has(s.name.toLowerCase()));
+    const startAt = Math.floor(rng() * Math.min(3, catalogue.length));
+    const rotated = [...catalogue.slice(startAt), ...catalogue.slice(0, startAt)];
+    const fillers = [...rotated.filter((s) => s.price > 0), ...rotated.filter((s) => s.price === 0)]
+      .map((s) => ({ name: s.name, price: s.price, desc: s.desc,
+        features: s.features ?? [s.desc, "No hidden charges"] }));
+    services = [...fromPrompt, ...fillers].slice(0, Math.max(6, fromPrompt.length));
+  }
+  const priced = services.filter((s) => s.price > 0);
+  const formDraft = generateFormDraft(prompt);
+  const images = rotate(ind.images, ind.images.length).map(unsplash);
+  const phone = ctx?.phone ?? prompt.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? "";
+  const email = ctx?.email ?? prompt.match(/[\w.+-]+@[\w-]+\.[\w.]+/)?.[0] ?? "";
+
+  const variantFor = (type: string): string => {
+    if (type === "services") return layout === "grid" ? "grid" : layout === "minimal" ? "list" : pick(["cards", "grid", "list"]);
+    if (type === "pricing") return goal === "sales" ? pick(["cards", "grid"]) : pick(["list", "cards"]);
+    if (type === "testimonials") return pick(["quote", "cards", "grid"]);
+    if (type === "faq") return pick(["accordion", "list"]);
+    return "cards";
+  };
+  const headingFor = (type: string) =>
+    type === "services" && ctx?.products?.length ? "What we offer" : pick(SECTION_HEADINGS[type] ?? [type]);
+
+  const blocksByType: Record<string, PageBlock> = {
+    hero: { id: blockId(), type: "hero", heading: fill(pick(ind.headlines), fctx), sub: heroSub,
+      cta, layout, image: images[0], eyebrow: variantLabel ?? undefined,
+      align: layout === "center" || layout === "banner" ? "center" : "left" },
+    about: { id: blockId(), type: "about", heading: "About us",
+      text: (() => { const text = fill(pick(ind.abouts), fctx);
+        const explicit = answers.audience?.trim() || a.audience;
+        return explicit && !text.toLowerCase().includes(explicit.toLowerCase())
+          ? `${text} Especially for ${explicit}.` : text; })(),
+      image: images[1] ?? images[0] },
+    services: { id: blockId(), type: "services", heading: headingFor("services"),
+      variant: variantFor("services"), items: services },
+    pricing: { id: blockId(), type: "pricing", heading: headingFor("pricing"),
+      variant: variantFor("pricing"),
+      items: priced.map((s) => ({ name: s.name, price: s.price, desc: s.desc, features: s.features })) },
+    products: { id: blockId(), type: "products", heading: headingFor("products"),
+      variant: pick(["grid", "cards"]), items: (priced.length ? priced : services).slice(0, 6) },
+    gallery: { id: blockId(), type: "gallery", heading: headingFor("gallery"),
+      images: images.slice(0, 4) },
+    testimonials: { id: blockId(), type: "testimonials", heading: headingFor("testimonials"),
+      variant: variantFor("testimonials"),
+      items: rotate(ind.testimonials, 3).map((t) => ({ ...t, rating: 5 })) },
+    faq: { id: blockId(), type: "faq", heading: headingFor("faq"),
+      variant: variantFor("faq"), items: rotate(ind.faqs, 4).map(([q, ans]) => ({ q, a: ans })) },
+    form: { id: blockId(), type: "form",
+      heading: goal === "booking" ? formDraft.headline
+        : pick(["Send an enquiry", "Get a callback", formDraft.headline]),
+      sub: formDraft.description, formSlug: "", purpose: formDraft.purpose, fields: formDraft.fields },
+    cta: { id: blockId(), type: "cta", heading: pick(CTA_HEADINGS),
+      sub: fill(pick(ind.subs), fctx), cta },
+    contact: { id: blockId(), type: "contact", heading: headingFor("contact"),
+      phone, email, address: ctx?.address ?? "", location: location ?? "" },
+    whatsapp: { id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone },
+    footer: { id: blockId(), type: "footer",
+      text: `© ${title}${location ? ` · ${location}` : ""}` },
+  };
+
+  const visual = ["salon","restaurant","cafe","wedding","photography","hotel","boutique","construction","realestate","gym","jewellery","cafe"].includes(a.industry);
+  const showGallery = visual || rng() < 0.6;
+  const showPricing = priced.length > 0 && (goal === "sales" || goal === "booking" || rng() < 0.75);
+  const showProducts = Boolean(ind.products || ctx?.products?.length) && services.length > 0;
+  const showCta = goal === "leads" || goal === "calls" || rng() < 0.55;
+  const orders: Record<GoalKey, string[]> = {
+    booking: ["hero","services","form","gallery","testimonials","pricing","faq","about","cta","contact","whatsapp","footer"],
+    sales: ["hero","pricing","products","services","testimonials","gallery","about","faq","form","cta","contact","whatsapp","footer"],
+    leads: ["hero","about","services","testimonials","form","pricing","gallery","faq","cta","contact","whatsapp","footer"],
+    calls: ["hero","services","contact","whatsapp","testimonials","gallery","about","faq","form","cta","footer"],
+    visit: ["hero","gallery","about","services","contact","testimonials","pricing","faq","form","whatsapp","footer"],
+  };
+  let order = orders[goal].filter((t) =>
+    (t !== "gallery" || showGallery) && (t !== "pricing" || showPricing)
+    && (t !== "products" || showProducts) && (t !== "cta" || showCta));
+  // Seeded middle-section variation (never hero/footer, never pricing-first for sales).
+  if (goal !== "sales" && rng() < 0.5) {
+    const i = order.indexOf("about"), j = order.indexOf("testimonials");
+    if (i > 0 && j > 0) [order[i], order[j]] = [order[j], order[i]];
+  }
+  if (rng() < 0.4) {
+    const i = order.indexOf("faq"), j = order.indexOf("testimonials");
+    if (i > 0 && j > 0) [order[i], order[j]] = [order[j], order[i]];
+  }
+  order = [...new Set(order)];
+  const blocks = order.map((t) => blocksByType[t]);
+
+  const palette = PAGE_THEMES[theme];
+  return {
+    title, blocks, theme,
+    design: { headingFont, bodyFont, bg: palette.bg, text: palette.text,
+      brand: palette.primary, button: palette.primary, buttonText: palette.accent,
+      radius, brandName: title },
+    meta: { industry: a.industry, goal, tone, layout, seed: a.seed, variant, location, theme,
+      seoTitle: `${title}${variantLabel ? ` — ${variantLabel}` : ""}${location ? ` in ${location}` : ""}`,
+      seoDescription: heroSub.slice(0, 300) },
+  };
+}
+export function generatePageDraft(prompt: string, businessName: string): PageDraft {
+  return buildPage(prompt, businessName, {});
+}
+export function generateGuidedPage(prompt: string, businessName: string,
+  answers: GuidedAnswers = {}, ctx?: WorkspaceContext): PageDraft {
+  return buildPage(prompt, businessName, answers, ctx);
+}
+
+/* ---------------- form generation ---------------- */
+export type FormDraftField = FormFieldDef & { id: string };
+export interface FormDraft {
+  name: string; headline: string; description: string;
+  fields: FormDraftField[];
+  theme: { primary: string; bg: string; image?: string };
+  successMessage: string; purpose: string;
+}
+function detectFormPurpose(prompt: string): string {
+  const t = prompt.toLowerCase();
+  if (/\b(job|hiring|career|vacancy|resume|apply for (a )?(job|position|role)|recruitment)\b/.test(t)) return "job-application";
+  if (/\b(feedback|review form|customer survey|satisfaction|nps|rating form)\b/.test(t)) return "feedback";
+  if (/\b(admission|admissions)\b/.test(t) && /\b(coaching|tuition|academy|course|neet|jee)\b/.test(t)) return "coaching-enquiry";
+  if (/\b(school|kindergarten|playschool|pre-?school|montessori|admissions?)\b/.test(t)) return "school-admissions";
+  if (/\b(coaching|tuition|demo class|course enquiry|neet|jee|spoken english|academy)\b/.test(t)) return "coaching-enquiry";
+  if (/\b(event|workshop|seminar|conference|webinar|registration|register for)\b/.test(t)) return "event-registration";
+  if (/\b(restaurant|reserve a table|table reservation|dine-?in|cafe|café|bakery)\b/.test(t)) return "restaurant-reservation";
+  if (/\b(gym|fitness|yoga|zumba|crossfit|free trial|trial session)\b/.test(t)) return "gym-trial";
+  if (/\b(clinic|doctor|dental|dentist|patient|hospital|physio|ayurveda)\b/.test(t)) return "clinic-appointment";
+  if (/\b(salon|spa|haircut|beauty parlou?r|bridal makeup|barber)\b/.test(t)) return "salon-booking";
+  if (/\b(real ?estate|property|properties|plots?|flats?|site visit|villas?)\b/.test(t)) return "realestate-enquiry";
+  return "generic-lead";
+}
+/** Purpose-aware form draft: fields, copy and theme fit what the form is FOR. */
+export function generateFormDraft(prompt: string): FormDraft {
+  const purpose = detectFormPurpose(prompt);
+  const base = FORM_PURPOSES[purpose];
+  const a = analyzePrompt(prompt);
+  const ind = getIndustry(a.industry);
+  let fields: FormFieldDef[] = base.fields.map((f) => ({ ...f, options: f.options ? [...f.options] : undefined }));
+
+  // Salon service options follow the prompt/catalogue, not a fixed list.
+  if (purpose === "salon-booking") {
+    const names = a.services.length
+      ? [...a.services.map((s) => s.name), "Other"]
+      : [...ind.services.map((s) => s.name), "Other"];
+    fields = fields.map((f) => f.key === "service" ? { ...f, options: names } : f);
+  }
+  if (purpose === "generic-lead") {
+    const extra: FormFieldDef[] = [];
+    const has = (k: string) => fields.some((f) => f.key === k);
+    if (a.industry !== "generic" && ind.services.length)
+      extra.push({ key: "service", label: "Service needed", type: "dropdown", required: false,
+        options: [...ind.services.map((s) => s.name), "Other"] });
+    if (/\b(appointment|booking|schedule|visit)\b/i.test(prompt)) {
+      extra.push({ key: "preferred_date", label: "Preferred date", type: "date", required: false, width: "half" });
+      extra.push({ key: "preferred_time", label: "Preferred time", type: "appointment", required: false,
+        width: "half", options: ["10:00 AM","12:00 PM","3:00 PM","5:00 PM","7:00 PM"] });
+    }
+    if (/\b(budget|price|quote|estimate)\b/i.test(prompt))
+      extra.push({ key: "budget", label: "Your budget (₹)", type: "currency", required: false });
+    if (/\b(city|area|location|address|delivery)\b/i.test(prompt) && !has("city"))
+      extra.push({ key: "city", label: "Your city / area", type: "text", required: false });
+    // Insert extras before the message field so the form still ends open-ended.
+    const msgIdx = fields.findIndex((f) => f.key === "message");
+    fields = [...fields.slice(0, msgIdx), ...extra, ...fields.slice(msgIdx)];
+  }
+  const hint = a.businessNameHint;
+  return {
+    name: base.name,
+    headline: hint && purpose !== "generic-lead" ? `${base.headline} — ${hint}` : base.headline,
+    description: base.description,
+    fields: fields.map((f) => ({ ...f, id: f.key })),
+    theme: { primary: base.primary, bg: base.bg, image: base.image },
+    successMessage: base.successMessage,
+    purpose,
+  };
+}
+export function inferFormFields(prompt: string): FormDraftField[] {
+  return generateFormDraft(prompt).fields;
+}
+
+/* ---------------- module & workflow inference ---------------- */
+export interface ModuleField { key: string; label: string; type: string; required: boolean; options?: string[] }
+export function inferModuleFields(prompt: string): ModuleField[] {
+  const t = prompt.toLowerCase();
+  const fields: ModuleField[] = [
+    { key: "name", label: "Name", type: "text", required: true },
+    { key: "phone", label: "Phone", type: "phone", required: false },
+    { key: "status", label: "Status", type: "select", options: ["New", "In progress", "Done"], required: false },
+  ];
+  const add = (...fs: ModuleField[]) => { for (const f of fs) if (!fields.some((x) => x.key === f.key)) fields.push(f); };
+  if (/vehicle|car|bike|service|repair|garage/.test(t)) add(
+    { key: "vehicle_number", label: "Vehicle number", type: "text", required: false },
+    { key: "vehicle_model", label: "Vehicle model", type: "text", required: false },
+    { key: "service_date", label: "Service date", type: "date", required: false },
+    { key: "next_service_due", label: "Next service due", type: "date", required: false },
+    { key: "amount", label: "Amount (₹)", type: "number", required: false });
+  if (/property|rent|tenant|lease/.test(t)) add(
+    { key: "property", label: "Property", type: "text", required: false },
+    { key: "rent", label: "Rent (₹)", type: "number", required: false },
+    { key: "deposit", label: "Deposit (₹)", type: "number", required: false },
+    { key: "due_date", label: "Rent due date", type: "date", required: false });
+  if (/student|course|class|coaching|school/.test(t)) add(
+    { key: "course", label: "Course / class", type: "text", required: false },
+    { key: "batch", label: "Batch timing", type: "text", required: false },
+    { key: "fees", label: "Fees (₹)", type: "number", required: false },
+    { key: "fees_due_date", label: "Fees due date", type: "date", required: false });
+  if (/inventory|stock|warehouse|godown/.test(t)) add(
+    { key: "sku", label: "SKU / code", type: "text", required: false },
+    { key: "quantity", label: "Quantity in stock", type: "number", required: false },
+    { key: "reorder_level", label: "Reorder level", type: "number", required: false },
+    { key: "supplier", label: "Supplier", type: "text", required: false },
+    { key: "purchase_price", label: "Purchase price (₹)", type: "number", required: false });
+  if (/patient|clinic|appointment|treatment/.test(t)) add(
+    { key: "age", label: "Age", type: "number", required: false },
+    { key: "concern", label: "Concern / diagnosis", type: "text", required: false },
+    { key: "appointment_date", label: "Appointment date", type: "date", required: false },
+    { key: "doctor", label: "Doctor", type: "text", required: false });
+  if (/employee|attendance|staff|leave/.test(t)) add(
+    { key: "role", label: "Role", type: "text", required: false },
+    { key: "joining_date", label: "Joining date", type: "date", required: false },
+    { key: "salary", label: "Salary (₹)", type: "number", required: false });
+  if (/order|delivery|dispatch|shipment/.test(t)) add(
+    { key: "order_value", label: "Order value (₹)", type: "number", required: false },
+    { key: "delivery_date", label: "Delivery date", type: "date", required: false },
+    { key: "address", label: "Delivery address", type: "textarea", required: false });
+  if (/expense|payment|bill/.test(t)) add(
+    { key: "amount", label: "Amount (₹)", type: "number", required: false },
+    { key: "category", label: "Category", type: "select", options: ["Rent", "Salary", "Utilities", "Stock", "Marketing", "Other"], required: false },
+    { key: "expense_date", label: "Date", type: "date", required: false });
+  add({ key: "notes", label: "Notes", type: "textarea", required: false });
+  return fields;
+}
+export function inferWorkflow(prompt: string) {
+  const t = prompt.toLowerCase();
+  const trigger = /deal.*won|won/.test(t) ? "deal.won"
+    : /invoice.*overdue|overdue.*invoice|payment reminder/.test(t) ? "invoice.overdue"
+    : /invoice.*paid|payment (received|done)/.test(t) ? "invoice.paid"
+    : /ticket|case|complaint/.test(t) ? "case.created"
+    : /form/.test(t) ? "form.submitted"
+    : /deal/.test(t) ? "deal.created" : "lead.created";
+  const messages: Record<string, string> = {
+    "lead.created": "Hello! Thanks for your enquiry. Our team will call you shortly.",
+    "form.submitted": "Hello! We received your form. We will contact you shortly.",
+    "deal.won": "Thank you for choosing us! Your order is confirmed and our team will share next steps.",
+    "invoice.paid": "Payment received — thank you! Your receipt is on its way.",
+    "invoice.overdue": "Gentle reminder: your invoice is due. Please pay at your convenience or call us.",
+    "case.created": "We've received your request and assigned it to our team. Updates will follow here.",
+    "deal.created": "Hello! Thanks for your interest. We will share details shortly.",
+  };
+  const actions: Record<string, unknown>[] = [];
+  if (/whatsapp/.test(t)) actions.push({ type: "send_whatsapp", message: messages[trigger] });
+  if (/email|mail/.test(t)) actions.push({ type: "send_email", subject: "Thanks for reaching out", body: messages[trigger] });
+  if (/task|follow.?up|remind|call/.test(t)) actions.push({ type: "create_task", title: "Follow up", due_days: 1, priority: "high" });
+  if (/notify|alert|team/.test(t)) actions.push({ type: "notify_team", message: "New activity needs attention" });
+  if (!actions.length) actions.push({ type: "create_task", title: "Follow up", due_days: 1, priority: "high" });
+  return { trigger, actions };
+}
+
+/* ---------------- design resolution ---------------- */
 export const FONT_CHOICES = [
   { key: "instrument", label: "Instrument Sans (modern)", stack: "'Instrument Sans',system-ui,sans-serif" },
   { key: "serif", label: "Elegant serif", stack: "Georgia,'Times New Roman',serif" },
+  { key: "display", label: "Display serif (premium)", stack: "'Playfair Display',Didot,Georgia,serif" },
   { key: "rounded", label: "Friendly rounded", stack: "'Trebuchet MS','Segoe UI',system-ui,sans-serif" },
+  { key: "geometric", label: "Geometric sans", stack: "Poppins,Montserrat,'Segoe UI',system-ui,sans-serif" },
+  { key: "humanist", label: "Humanist sans", stack: "'Source Sans 3','Segoe UI',system-ui,sans-serif" },
+  { key: "condensed", label: "Bold condensed", stack: "'Archivo Narrow','Arial Narrow',Arial,sans-serif" },
+  { key: "mono", label: "Tech mono", stack: "'Space Grotesk',ui-monospace,'SF Mono',monospace" },
+  { key: "book", label: "Book serif", stack: "'Iowan Old Style',Palatino,Georgia,serif" },
   { key: "classic", label: "Classic sans", stack: "Arial,Helvetica,sans-serif" },
 ] as const;
 export function resolveDesign(themeKey: string, design?: PageDesign | null) {

@@ -3,7 +3,6 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, DoneErrorBanner } from "@/components/ui";
-import { UrbisPanel } from "@/components/urbis";
 import { GuidedPageCreator } from "@/components/guided-page";
 import { createPage, togglePublish, duplicatePage, deletePage, restorePage, createFromTemplate } from "./actions";
 
@@ -50,8 +49,9 @@ export default async function PagesPage({ searchParams }: { searchParams: Promis
       <DoneErrorBanner done={sp.done} error={sp.error} />
       {error && tableMissing && <Card><p className="text-sm text-amber-800">Pages table not found yet. If you just applied migration <b>20261218180000_urbis_ai_pages.sql</b>, wait ~30 seconds and refresh (Supabase schema cache). If you have not applied it, paste it in the Supabase SQL editor once. Everything else keeps working.</p></Card>}
       {error && !tableMissing && <Card><p className="text-sm text-red-800">Pages could not load: {error.message}{error.code ? ` (${error.code})` : ""}. This is not a missing migration — send this message to support/your admin.</p></Card>}
+      {/* One universal Urbis input: page prompts go guided, every other
+          intent hands off to the confirm card — no duplicate panel. */}
       <GuidedPageCreator orgName={org.orgName} />
-      <UrbisPanel compact />
       <Card>
         <form action={createPage} className="flex flex-wrap gap-2">
           <input name="title" placeholder="New page title — e.g. Sri Salon" className="min-w-0 flex-1 rounded-xl border border-slate-200 px-4 py-2.5 text-sm" />

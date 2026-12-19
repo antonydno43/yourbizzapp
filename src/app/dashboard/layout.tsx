@@ -5,8 +5,7 @@ import { getOrgContext, getUserOrgs } from "@/lib/org";
 import { planById, trialDaysLeft } from "@/lib/plans";
 import { Logo } from "@/components/brand";
 import { Icon, type IconName } from "@/components/icons";
-import { SignOutButton } from "@/components/signout-button";
-import { OrgSwitcher } from "@/components/org-switcher";
+import { DashboardSidebar, DashboardContent } from "@/components/dashboard-sidebar";
 import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
 import { ErrorReporter } from "@/components/error-reporter";
 import { CommandPalette } from "@/components/command-palette";
@@ -222,80 +221,20 @@ export default async function DashboardLayout({
       <LoginPing />
       <QuickAdd />
       <ErrorReporter />
-      <aside className="hidden h-full w-64 shrink-0 flex-col border-r border-[#e7dfd0] bg-[#fffdf7] md:flex">
-        <div className="flex h-16 items-center border-b border-slate-200 px-5">
-          <Logo />
-        </div>
-        <OrgSwitcher orgs={orgs} activeId={org.orgId} />
-        <div className="flex items-center gap-2 px-3 pt-3">
-          <form action="/dashboard/search" method="get" className="relative flex-1">
-            <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-            <input
-              name="q"
-              placeholder="Search everything…"
-              aria-label="Search everything"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-sm outline-none focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20"
-            />
-          </form>
-          <Link
-            href="/dashboard/notifications"
-            aria-label={`Notifications${unreadCount ? ` (${unreadCount} unread)` : ""}`}
-            className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-          >
-            <Icon name="bell" className="h-5 w-5" />
-            {!!unreadCount && (
-              <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
-                {unreadCount > 9 ? "9+" : unreadCount}
-              </span>
-            )}
-          </Link>
-        </div>
-        <nav className="flex-1 overflow-y-auto p-3" aria-label="YourBizz apps">
-          {visibleSections.map((section) => (
-            <div key={section.title} className="mb-4">
-              <p className="px-3 pb-1.5 text-[11px] font-bold uppercase tracking-widest text-slate-400">
-                {section.title}
-              </p>
-              <div className="space-y-0.5">
-                {section.items.map((item) => (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    <Icon name={item.icon} className="h-5 w-5 shrink-0" />
-                    {item.label}
-                  </Link>
-                ))}
-              </div>
-            </div>
-          ))}
-        </nav>
-        <div className="border-t border-slate-200 p-3">
-          {["owner", "admin"].includes(org.role) ? (
-            <Link
-              href="/dashboard/billing"
-              className="mb-2 flex items-center justify-between rounded-xl bg-indigo-50 px-3 py-2.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
-            >
-              <span>{plan.name} plan{trialLeft > 0 ? ` · trial ${trialLeft}d` : ""}</span>
-              <span aria-hidden="true">→</span>
-            </Link>
-          ) : (
-            <div className="mb-2 flex items-center justify-between rounded-xl bg-indigo-50 px-3 py-2.5 text-xs font-semibold text-indigo-700">
-              <span>{plan.name} plan{trialLeft > 0 ? ` · trial ${trialLeft}d` : ""}</span>
-            </div>
-          )}
-          <div className="mb-2 px-3 py-1">
-            <p className="truncate text-sm font-semibold text-slate-900">
-              {profile?.full_name ?? "Teammate"}
-            </p>
-            <p className="truncate text-xs text-slate-500">{user.email}</p>
-          </div>
-          <SignOutButton />
-        </div>
-      </aside>
+      <DashboardSidebar
+        sections={visibleSections}
+        orgs={orgs}
+        activeId={org.orgId}
+        activeOrgName={orgs.find((o) => o.orgId === org.orgId)?.orgName ?? "Workspace"}
+        unreadCount={unreadCount ?? 0}
+        planName={plan.name}
+        trialLeft={trialLeft}
+        role={org.role}
+        userName={profile?.full_name ?? "Teammate"}
+        userEmail={user.email ?? ""}
+      />
 
-      <div className="flex min-w-0 flex-1 flex-col md:h-full md:overflow-y-auto">
+      <DashboardContent topBar={<>
         <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-4 md:hidden">
           <Logo />
           <div className="flex items-center gap-2">
@@ -341,8 +280,7 @@ export default async function DashboardLayout({
             )}
           </div>
         )}
-        <main id="main-content" className="min-w-0 flex-1 bg-[#faf6ec] p-4 sm:p-6 lg:p-8">{children}</main>
-      </div>
+      </>}>{children}</DashboardContent>
     </div>
   );
 }

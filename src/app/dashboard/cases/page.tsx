@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
+import { UrbisPanel } from "@/components/urbis";
 import { Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { ratingUrl } from "@/lib/rating";
 import { autoAssignTickets, mergeTickets } from "../batch2-actions";
@@ -95,6 +96,7 @@ export default async function CasesPage({
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
+      <UrbisPanel compact />
       <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-violet-700 via-indigo-600 to-cyan-500 p-6 text-white shadow-lg shadow-indigo-600/20 sm:p-8">
         <div aria-hidden className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-white/10 blur-2xl" />
         <div className="relative flex flex-wrap items-end justify-between gap-4">
