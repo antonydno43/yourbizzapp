@@ -138,7 +138,6 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
       { href: "/dashboard/people", label: "People", icon: "team" },
       { href: "/dashboard/automation", label: "Automation", icon: "automation" },
       { href: "/dashboard/ai", label: "Urbis AI", icon: "ai" },
-      { href: "/dashboard/studio", label: "Studio", icon: "ai" },
       { href: "/dashboard/pages", label: "Pages", icon: "edit" },
       { href: "/dashboard/reports", label: "Analytics", icon: "reports" },
       { href: "/dashboard/verticals", label: "Verticals", icon: "grid" },

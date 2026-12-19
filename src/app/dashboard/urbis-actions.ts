@@ -11,6 +11,7 @@ import { rateLimitActor } from "@/lib/rate-limit";
 import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
 import { isValidEmail } from "@/lib/security";
+import { titleValidationError } from "@/lib/title-validation";
 import type { ParsedAction } from "@/lib/urbis/parser";
 import { routePrompt } from "@/lib/urbis/route";
 import { buildUrbisChips, type UrbisChip, type UrbisChipContext } from "@/lib/urbis/suggestions";
@@ -138,17 +139,42 @@ function formDraftFor(prompt: string): FormDraftLike | null {
  * the confirm card shows it as an editable field. Clarify only when the
  * name is truly unknowable.
  */
+/**
+ * Junk-name guard for generated pages/forms: the FINAL name (parsed,
+ * workspace/draft-filled, or edited on the confirm card — "s", "123",
+ * "!!!") must be a real title before anything is created.
+ */
+function generateNameError(parsed: ParsedAction): string | null {
+  if (parsed.kind !== "generate") return null;
+  if (parsed.entity !== "page" && parsed.entity !== "form") return null;
+  return titleValidationError(
+    String(parsed.fields.name ?? ""),
+    parsed.entity === "page" ? "page title" : "form name"
+  );
+}
 function resolveGenerate(parsed: ParsedAction, orgName: string): ParsedAction {
   if (parsed.kind !== "clarify") return parsed;
   if (parsed.entity === "page") {
     const name = String(parsed.fields.name ?? "").trim() || orgName;
+    // A junk explicit name ("s") is not promoted to a generate card —
+    // clarify with the friendly reason instead of creating a junk page.
+    const invalid = titleValidationError(name, "page title");
+    if (invalid) return { ...parsed, fields: { ...parsed.fields, name },
+      summary: "Page name needed",
+      clarify: { question: invalid, options: [] } };
     return { ...parsed, kind: "generate", clarify: undefined,
       fields: { ...parsed.fields, name }, summary: `Generate page: ${name}` };
   }
   if (parsed.entity === "form") {
     const name = String(parsed.fields.name ?? "").trim() || formDraftFor(parsed.prompt)?.name?.trim();
-    if (name) return { ...parsed, kind: "generate", clarify: undefined,
-      fields: { ...parsed.fields, name }, summary: `Generate form: ${name}` };
+    if (name) {
+      const invalid = titleValidationError(name, "form name");
+      if (invalid) return { ...parsed, fields: { ...parsed.fields, name },
+        summary: "Form name needed",
+        clarify: { question: invalid, options: [] } };
+      return { ...parsed, kind: "generate", clarify: undefined,
+        fields: { ...parsed.fields, name }, summary: `Generate form: ${name}` };
+    }
   }
   return parsed;
 }
@@ -447,6 +473,8 @@ export async function previewUrbis(prompt: string, targetId?: string): Promise<U
   const doRoute = routeDoPrompt(prompt);
   if (doRoute) return previewToolPrompt(org, supabase, prompt, doRoute, targetId);
   const parsed = resolveGenerate(routePrompt(prompt).parsed, org.orgName);
+  const junkName = generateNameError(parsed);
+  if (junkName) return { parsed, error: junkName };
   // Learning: apply stored patterns (e.g. preferred city/stage) when missing.
   try {
     const { data: patterns } = await supabase.from("ai_patterns")
@@ -640,6 +668,14 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
   const f = parsed.fields;
   const name = String(f.name ?? "").trim();
   const fail = async (message: string) => { await logAction(org.orgId, org.userId, parsed, "failed", { message }); return { ok: false, message }; };
+  // Confirm-card edits are re-validated server-side: editing the name
+  // to "s" must create nothing, however the preview looked.
+  const junkName = generateNameError(parsed);
+  if (junkName) return fail(junkName);
+  if (parsed.kind === "clarify" && (parsed.entity === "page" || parsed.entity === "form")) {
+    const invalid = titleValidationError(name, parsed.entity === "page" ? "page title" : "form name");
+    if (invalid) return fail(invalid);
+  }
   const done = async (message: string, href: string, undo: Record<string, unknown> | null) => {
     const actionId = await logAction(org.orgId, org.userId, parsed, "done", { message, href }, undo);
     // Learning: remember edited defaults for this entity.
@@ -764,7 +800,7 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         }
         if (inserted.error) return fail(inserted.error.message);
         return done(
-          `Module draft "${name}" created — it is NOT live yet. Review it in Custom modules and Publish, or build the full app in Studio.`,
+          `Module draft "${name}" created — it is NOT live yet. Review it in Custom modules and Publish, or build the full app as an Urbis AI build project.`,
           "/dashboard/modules", { type: "delete", table: "custom_modules", id: inserted.data.id });
       }
       if (parsed.entity === "workflow") {
@@ -901,7 +937,7 @@ export async function undoUrbis(actionId: string): Promise<UrbisResult> {
   // Phase 7: undo may only touch the tables Urbis itself writes, and
   // a restored row is forced into THIS workspace — a crafted
   // undo_payload can never aim at another table or tenant.
-  const UNDO_TABLES = new Set([...Object.values(TABLES).map((t) => t.table), "pages"]);
+  const UNDO_TABLES = new Set([...Object.values(TABLES).map((t) => t.table), "pages", "web_forms", "custom_modules", "workflows"]);
   if (!UNDO_TABLES.has(String(undo.table)))
     return { ok: false, message: "This action cannot be undone automatically." };
   let error: { message: string } | null = null;

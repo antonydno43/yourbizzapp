@@ -45,7 +45,7 @@ async function guard(
 }
 const friendly = (e: { message: string; code?: string }) =>
   classifyStudioError(e) === "migration_missing"
-    ? `Studio tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
+    ? `Urbis AI build project tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
     : e.message;
 const back = (id: string, done?: string, error?: string) =>
   redirect(`/dashboard/studio/${id}?${done ? `done=${encodeURIComponent(done)}` : `error=${encodeURIComponent(error ?? "Something went wrong.")}`}`);
@@ -72,7 +72,9 @@ export async function generatePlanAction(formData: FormData) {
   const project = await loadProject(supabase, actor, id);
   const brief = String(project.brief?.prompt ?? project.goal ?? "");
   if (!brief) back(id, undefined, "This project has no brief to plan from.");
-  const plan = buildSitePlan({ prompt: brief, businessName: orgName });
+  // orgName is fallback only — a name in the brief (or a [Shop Name]
+  // slot filled by the workspace) wins; it must not override the brief.
+  const plan = buildSitePlan({ prompt: brief, fallbackName: orgName });
   const saved = await updateProject(supabase, actor, id, {
     plan: { state: "review", schema_version: "1.0", sitePlan: plan as unknown as Record<string, unknown> },
     status: "needs_review",

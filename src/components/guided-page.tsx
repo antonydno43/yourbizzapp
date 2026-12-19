@@ -33,7 +33,7 @@ export function GuidedPageCreator({ orgName }: { orgName: string }) {
     setBusy(true); setError("");
     const r = await createGuidedPage(pagePrompt, pageName, finalAnswers);
     setBusy(false);
-    if (r.ok && r.id) router.push(`/dashboard/pages/${r.id}`);
+    if (r.ok && r.id) router.push(`/dashboard/pages/${r.id}?created=1`);
     else { setError(r.message ?? "Could not create the page."); setStep(-1); }
   }
 

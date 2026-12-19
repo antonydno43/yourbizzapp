@@ -19,8 +19,10 @@
  * generateSiteWithLiveImages() does the verified search for you.
  *
  * Testimonials rule: KB sample reviews are NOT published as if real
- * (§32.4). They appear only when ctx.testimonials / hasTestimonials
- * says real reviews exist.
+ * (§32.4). They appear when ctx.testimonials / hasTestimonials says
+ * real reviews exist, or — when the brief explicitly asks for a
+ * reviews section — clearly sample-labelled until real ones replace
+ * them.
  */
 import {
   analyzePrompt, blockId, generateGuidedPage, guidedQuestions,
@@ -30,10 +32,16 @@ import {
 import { getIndustry, industryKeywords } from "./knowledge.ts";
 import { validateSite, type SiteIssue } from "./validate-site.ts";
 import { searchLiveImages, type ImageSearchOptions } from "./images.ts";
+import {
+  extractBriefSpec, stripBracketPlaceholders, type BriefSpec,
+} from "./brief-spec.ts";
+export type { BriefSpec };
 
 export interface SiteBrief {
   prompt: string;
   businessName?: string;
+  /** Workspace name — fallback only, never overrides a brief name. */
+  fallbackName?: string;
   answers?: GuidedAnswers;
   /** Explicit page slugs/titles, e.g. ["home","services","contact"]. */
   pages?: string[];
@@ -61,7 +69,8 @@ export interface SitePlan {
   theme: PageTheme;
   brand: {
     name: string;
-    palette: (typeof PAGE_THEMES)[PageTheme];
+    palette: { label: string; bg: string; surface: string; text: string;
+      muted: string; primary: string; accent: string };
     headingFont?: string;
     bodyFont?: string;
     radius?: number;
@@ -71,6 +80,9 @@ export interface SitePlan {
   pages: PlannedPage[];
   navLinks: { label: string; href: string; slug: string }[];
   imageQuery: string;
+  /** Extracted brief spec (palette/fonts/sections/menu/buttons). */
+  briefSpec?: BriefSpec;
+  tagline?: string | null;
   /** Sensible defaults taken where the brief was silent (§31). */
   assumptions: string[];
   /** Only-the-missing-slots questions for the refine step (§18.2). */
@@ -144,7 +156,11 @@ function requestedPages(brief: SiteBrief): string[] | null {
   }
   // "Include Home, Services, Projects, About and Contact" — only an
   // explicit list counts; a passing mention is a section, not a page.
-  const list = t.match(/\b(?:include|includes|including|pages?|sections?)\s*[:\-]?\s*([^.;]+)/);
+  // A "Sections:" list is page structure, NOT a sitemap — treating
+  // "Sections: hero, story, menu, gallery, reviews, contact, footer"
+  // as pages produced a site with no home page at all.
+  const list = /\bsections?\s*[:\-]/.test(t) ? null
+    : t.match(/\b(?:include|includes|including|pages?)\s*[:\-]?\s*([^.;]+)/);
   if (list && /,|\band\b/.test(list[1])) {
     const found = PAGE_ALIASES
       .map(([slug, re]) => ({ slug, pos: list[1].search(re) }))
@@ -156,7 +172,25 @@ function requestedPages(brief: SiteBrief): string[] | null {
   return null;
 }
 
-function sectionPlan(slug: string, visual: boolean, hasReviews: boolean): PlannedSection[] {
+function sectionPlan(slug: string, visual: boolean, hasReviews: boolean,
+  spec?: BriefSpec, businessName = ""): PlannedSection[] {
+  if (slug === "home" && spec?.explicit && spec.sections.length >= 3) {
+    return spec.sections.map((sec) => ({
+      type: sec.type === "menu" ? "services" : sec.type,
+      heading: sec.type === "hero" ? businessName || sec.heading
+        : sec.type === "menu" ? "Our menu" : sec.heading,
+      purpose: sec.type === "hero"
+        ? `${spec.tagline ? `Tagline: ${spec.tagline}. ` : ""}${spec.buttons.length ? `Buttons: ${spec.buttons.join(" / ")}` : sec.purpose}`
+        : sec.type === "menu" && spec.menuCategories.length
+          ? `Categories: ${spec.menuCategories.map((c) =>
+              `${c.name} (${c.items.map((i) => `${i.name} ₹${i.price}`).join(", ")})`).join(" · ")}`
+          : sec.type === "location"
+            ? `Location${spec.city ? ` in ${spec.city}` : ""} and opening hours${spec.hours ? `: ${spec.hours}` : " (confirm hours)"}`
+            : sec.type === "footer" && spec.social.length
+              ? `Nav, credits and social links (${spec.social.join(", ")})`
+              : sec.purpose,
+    }));
+  }
   const S = (type: string, heading: string, purpose: string): PlannedSection =>
     ({ type, heading, purpose });
   switch (slug) {
@@ -236,11 +270,20 @@ export function buildSitePlan(
 ): SitePlan {
   const b: SiteBrief = typeof brief === "string" ? { prompt: brief } : brief;
   const answers = b.answers ?? {};
-  const a = analyzePrompt(b.prompt, b.businessName ?? "");
-  const businessName = (b.businessName ?? "").trim() || a.businessNameHint || "My Business";
+  const spec = extractBriefSpec(b.prompt);
+  const a = analyzePrompt(b.prompt,
+    spec.businessName ?? b.fallbackName ?? b.businessName ?? "");
+  // Brief name first; workspace/org name is fallback only ([Shop Name]).
+  // A placeholder passed as the name resolves to nothing and falls
+  // through to the next candidate instead of rendering literally.
+  const businessName = [spec.businessName, b.businessName, b.fallbackName,
+    a.businessNameHint]
+    .map((candidate) => stripBracketPlaceholders((candidate ?? "").trim()))
+    .find(Boolean) || "My Business";
   // Theme/design/goal come from the same deterministic engine that
   // will build the pages, so plan and build never disagree.
-  const draft = generateGuidedPage(b.prompt, businessName, answers);
+  const draft = generateGuidedPage(b.prompt, businessName,
+    { ...answers, tone: answers.tone ?? spec.tone ?? undefined });
   const ind = getIndustry(a.industry);
   const visual = ["salon", "restaurant", "cafe", "wedding", "photography",
     "hotel", "boutique", "construction", "realestate", "gym", "jewellery",
@@ -256,7 +299,13 @@ export function buildSitePlan(
     const def = PAGE_DEFS[slug] ?? { title: slug.replace(/\b\w/g, (c) => c.toUpperCase()), purpose: "Custom page" };
     return {
       slug, title: def.title, purpose: def.purpose,
-      sections: sectionPlan(slug, visual, Boolean(opts.hasTestimonials)),
+      sections: sectionPlan(slug, visual, Boolean(opts.hasTestimonials), spec, businessName)
+        .map((sec) => slug === "services" && sec.type === "services" && spec.menuCategories.length
+          ? { ...sec, heading: "Our menu",
+              purpose: `Categories: ${spec.menuCategories.map((c) => c.name).join(", ")} with items and prices` }
+          : slug === "contact" && sec.type === "contact" && spec.locationHours
+            ? { ...sec, heading: "Location & hours" }
+            : sec),
       seoTitle: slug === "home"
         ? draft.meta.seoTitle
         : `${def.title} — ${businessName}${a.location ? ` in ${a.location}` : ""}`,
@@ -266,29 +315,58 @@ export function buildSitePlan(
     };
   });
   const assumptions: string[] = [];
-  if (!b.businessName && !a.businessNameHint) {
+  if (spec.placeholders.some((x) => /name|shop|business/i.test(x)) && !spec.businessName) {
+    assumptions.push(`Brief had a shop-name slot — using the workspace name "${businessName}" until you confirm the shop name.`);
+  } else if (!spec.businessName && !b.businessName && !b.fallbackName && !a.businessNameHint) {
     assumptions.push("Business name not given — using a placeholder name to replace.");
   }
-  if (!a.location) assumptions.push("Location not given — copy stays location-neutral until you add it.");
+  if (spec.placeholders.some((x) => /city|location|town/i.test(x)) && !spec.city) {
+    assumptions.push("Brief had a city slot — copy stays location-neutral until you confirm the city.");
+  } else if (!a.location) {
+    assumptions.push("Location not given — copy stays location-neutral until you add it.");
+  }
+  if (spec.palette.length)
+    assumptions.push(`Palette from brief: ${spec.palette.map((c) => `${c.name} ${c.hex}`).join(", ")}.`);
+  if (spec.fonts.heading || spec.fonts.body)
+    assumptions.push(`Typography from brief: ${spec.fonts.heading ?? "default"} headings, ${spec.fonts.body ?? "default"} body.`);
+  if (spec.vibe) assumptions.push(`Vibe from brief (first option): ${spec.vibe}.`);
+  if (spec.taglineWasPlaceholder && spec.tagline)
+    assumptions.push(`Tagline was a bracket slot — generated: "${spec.tagline}"`);
+  if (spec.locationHours && !spec.hours)
+    assumptions.push("Opening hours not given — showing daily 8:00 AM – 10:00 PM; confirm your real hours.");
   if (a.goal === null && !answers.goal) {
     assumptions.push(`Primary visitor action assumed: ${draft.meta.goal} (industry default).`);
   }
   assumptions.push("Catalogue services/prices are starting points — confirm your real prices before publishing.");
   if (!opts.hasTestimonials) {
-    assumptions.push("No testimonials section until real customer reviews exist (samples are never published as real).");
+    assumptions.push(spec.reviews
+      ? "Reviews section uses clearly sample-labelled reviews until real customer reviews exist — replace before publishing."
+      : "No testimonials section until real customer reviews exist (samples are never published as real).");
   }
   assumptions.push("Photos are placed only after load verification; without verified photos the site is text-led with no gallery.");
+  const basePalette = PAGE_THEMES[draft.theme];
+  const palette = spec.palette.length ? {
+    ...basePalette,
+    bg: spec.design.bg ?? basePalette.bg,
+    surface: spec.design.bg ?? basePalette.surface,
+    text: spec.design.text ?? basePalette.text,
+    primary: spec.design.brand ?? basePalette.primary,
+    accent: spec.palette.find((c) => c.role === "accent")?.hex ?? basePalette.accent,
+  } : basePalette;
   return {
-    prompt: b.prompt, businessName, industry: a.industry, subject: a.subject,
-    goal: draft.meta.goal, tone: draft.meta.tone, location: draft.meta.location,
+    prompt: b.prompt, businessName, industry: a.industry,
+    subject: spec.businessType ?? a.subject,
+    goal: draft.meta.goal, tone: spec.vibe ?? draft.meta.tone,
+    location: spec.city ?? draft.meta.location,
     audience: a.audience, theme: draft.theme,
-    brand: { name: businessName, palette: PAGE_THEMES[draft.theme],
+    brand: { name: businessName, palette,
       headingFont: draft.design.headingFont, bodyFont: draft.design.bodyFont,
       radius: draft.design.radius },
     design: draft.design, pages,
     navLinks: pages.map((p) => ({ label: p.title, href: `/${p.slug}`, slug: p.slug })),
     imageQuery: a.imageQuery, assumptions,
     questions: guidedQuestions(b.prompt), answers,
+    ...(spec.explicit ? { briefSpec: spec, tagline: spec.tagline } : {}),
   };
 }
 
@@ -306,6 +384,7 @@ const cloneBlock = (b: PageBlock): PageBlock =>
 export function generateSiteFromPlan(
   plan: SitePlan, ctx: SiteContext = {},
 ): GeneratedSite {
+  const spec = plan.briefSpec ?? extractBriefSpec(plan.prompt);
   const draft = generateGuidedPage(plan.prompt, plan.businessName, plan.answers,
     { ...ctx, orgName: ctx.orgName ?? plan.businessName });
   const byType = (type: string) => draft.blocks.find((b) => b.type === type);
@@ -323,6 +402,10 @@ export function generateSiteFromPlan(
   const formBlock = (): PageBlock => {
     const form = byType("form");
     return form ? { ...cloneBlock(form), id: blockId(),
+        // The home contact+newsletter form is not every page's enquiry form.
+        ...(spec.explicit ? { heading: "Send an enquiry",
+          sub: `Tell ${plan.businessName} what you need and we will reply within working hours.`,
+          purpose: "enquiry" } : {}),
         formSlug: ctx.formSlug ?? String(form.formSlug ?? ""),
         bound: true, binding: ctx.formSlug ? "form" : "inline-enquiry" }
       : { id: blockId(), type: "form", heading: "Send an enquiry",
@@ -334,7 +417,10 @@ export function generateSiteFromPlan(
   };
   const footerBlock = (): PageBlock => ({
     id: blockId(), type: "footer",
-    text: `© ${plan.businessName}${plan.location ? ` · ${plan.location}` : ""}`,
+    text: `© ${plan.businessName}${plan.location ? ` · ${plan.location}` : ""}${spec.social.length ? ` · Follow us on ${spec.social.join(" & ")}` : ""}`,
+    ...(spec.social.length
+      ? { social: spec.social, socialLinks: spec.social.map((label) => ({ label })) }
+      : {}),
     navLinks: plan.navLinks,
   });
   const ctaBlock = (): PageBlock => {
@@ -346,16 +432,23 @@ export function generateSiteFromPlan(
           buttons: [{ id: "btn-primary", label: "Send an enquiry", href: "#enquire", kind: "primary" }] };
   };
   const heroBlock = (
-    heading: string, sub: string, opts: { image?: VerifiedImage; eyebrow?: string } = {},
+    heading: string, sub: string,
+    opts: { image?: VerifiedImage; eyebrow?: string; home?: boolean } = {},
   ): PageBlock => {
     const draftHero = byType("hero");
-    const cta = String(draftHero?.cta ?? "Send an enquiry");
+    const specButtons = opts.home && Array.isArray(draftHero?.buttons)
+      ? draftHero.buttons as { id: string; label: string; href: string; kind: string }[]
+      : null;
+    const cta = specButtons?.[0]?.label ??
+      (spec.explicit ? "Send an enquiry" : String(draftHero?.cta ?? "Send an enquiry"));
     const layout = opts.image
       ? (draft.meta.layout === "banner" ? "banner" : "split")
       : "center";
     return { id: blockId(), type: "hero", heading, sub, cta,
-      ctaHref: "#enquire",
-      buttons: [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }],
+      ...(opts.home && spec.tagline ? { tagline: spec.tagline } : {}),
+      ctaHref: specButtons?.[0]?.href ?? "#enquire",
+      buttons: specButtons?.length ? specButtons
+        : [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }],
       layout, align: layout === "split" ? "left" : "center",
       eyebrow: opts.eyebrow,
       navLinks: plan.navLinks,
@@ -365,13 +458,15 @@ export function generateSiteFromPlan(
   };
   const galleryBlock = (images: VerifiedImage[]): PageBlock | null =>
     images.length >= 2 ? { id: blockId(), type: "gallery",
-      heading: "See our work", variant: "grid",
+      heading: spec.gallery ? "Gallery" : "See our work", variant: "grid",
       images: images.map((i) => i.url),
       alts: images.map((i, n) => i.alt || `${altFor(subjectLabel)} — photo ${n + 1}`),
       credits: images.map((i) => i.credit ?? "").filter(Boolean) } : null;
   const testimonialsBlock = (): PageBlock | null => {
     const real = ctx.testimonials?.filter((t) => t.quote && t.name) ?? [];
-    if (!real.length && !ctx.hasTestimonials) return null;
+    // Brief asked for reviews: real ones win; otherwise the draft's
+    // clearly sample-labelled block (never passed off as real).
+    if (!real.length && !ctx.hasTestimonials && !spec.reviews) return null;
     if (real.length) {
       return { id: blockId(), type: "testimonials",
         heading: "Loved by our customers", variant: "cards",
@@ -382,7 +477,15 @@ export function generateSiteFromPlan(
   };
   const faqBlock = (heading: string, offset = 0): PageBlock | null => {
     const faq = byType("faq");
-    if (!faq || !Array.isArray(faq.items) || !faq.items.length) return null;
+    if (!faq || !Array.isArray(faq.items) || !faq.items.length) {
+      // Brief-ordered home has no FAQ block; other pages still get
+      // the industry FAQ the plan promised.
+      const items = getIndustry(plan.industry).faqs.slice(0, 4)
+        .map(([q, a]) => ({ q, a }));
+      return items.length
+        ? { id: blockId(), type: "faq", heading, variant: "accordion", items }
+        : null;
+    }
     const items = faq.items as unknown[];
     const rotated = [...items.slice(offset), ...items.slice(0, offset)];
     return { ...cloneBlock(faq), id: blockId(), heading,
@@ -406,10 +509,13 @@ export function generateSiteFromPlan(
   const contactBlock = (): PageBlock | null => {
     const contact = byType("contact");
     const block: PageBlock = { id: blockId(), type: "contact",
-      heading: "Visit or talk to us",
+      heading: spec.locationHours ? "Location & hours" : "Visit or talk to us",
       phone, email: ctx.email || String(contact?.email ?? ""),
-      address: ctx.address || String(contact?.address ?? ""),
-      location: plan.location ?? "" };
+      address: ctx.address || String(contact?.address ?? "") ||
+        [plan.location ?? "", spec.hours ?? ""].filter(Boolean).join(" · "),
+      location: plan.location ?? "",
+      ...(spec.locationHours
+        ? { hours: spec.hours ?? "Open daily · 8:00 AM – 10:00 PM" } : {}) };
     return block.phone || block.email || block.address ? block : null;
   };
   const whatsappBlock = (): PageBlock | null => phone
@@ -426,11 +532,74 @@ export function generateSiteFromPlan(
     const add = (b: PageBlock | null) => { if (b) blocks.push(b); };
     switch (planned.slug) {
       case "home": {
-        add(heroBlock(homeHeading, homeSub, { image: nextImage(),
+        if (spec.explicit && spec.sections.length >= 3) {
+          // Built home = the brief's ordered sections, composed by the
+          // draft engine, with verified photos substituted and the
+          // gallery omitted until relevant verified photos exist.
+          for (const sec of spec.sections) {
+            switch (sec.type) {
+              case "hero":
+                add(heroBlock(homeHeading, homeSub, { image: nextImage(), home: true,
+                  eyebrow: typeof draftHero?.eyebrow === "string" ? draftHero.eyebrow : undefined }));
+                break;
+              case "about": {
+                if (aboutDraft) {
+                  const img = nextImage();
+                  add({ ...cloneBlock(aboutDraft), id: blockId(),
+                    ...(img ? { image: img.url, imageAlt: img.alt || altFor(subjectLabel),
+                        ...(img.credit ? { imageCredit: img.credit } : {}) }
+                      : { image: undefined, imageAlt: undefined }) });
+                }
+                break;
+              }
+              case "menu":
+                add(servicesBlock(spec.menuCategories.length ? "Our menu" : "What we offer"));
+                break;
+              case "gallery": {
+                // Brief asked for a grid of 6 to 8 photos: place up
+                // to the requested max from the verified pool (hero
+                // and about already took theirs), not a fixed 4.
+                const want = spec.galleryCount?.max ?? 4;
+                const picks = verified.slice(imgCursor, imgCursor + want);
+                imgCursor += picks.length;
+                add(galleryBlock(picks));
+                break;
+              }
+              case "testimonials": add(testimonialsBlock()); break;
+              case "location": add(contactBlock()); break;
+              case "contact": add(contactBlock()); break;
+              case "newsletter":
+              case "contact-newsletter": {
+                const form = byType("form");
+                add(form ? { ...cloneBlock(form), id: blockId(),
+                    formSlug: ctx.formSlug ?? String(form.formSlug ?? ""),
+                    bound: true, binding: ctx.formSlug ? "form" : "inline-enquiry" }
+                  : formBlock());
+                break;
+              }
+              case "faq": add(faqBlock(sec.heading)); break;
+              case "pricing": add(pricingBlock(sec.heading)); break;
+              case "products": {
+                const products = byType("products");
+                if (products) add({ ...cloneBlock(products), id: blockId() });
+                break;
+              }
+              case "form": add(formBlock()); break;
+              case "cta": add(ctaBlock()); break;
+              case "footer": break; // appended below, always last
+              default: break;
+            }
+          }
+          if (!blocks.some((b) => b.type === "hero"))
+            blocks.unshift(heroBlock(homeHeading, homeSub, { home: true }));
+          break;
+        }
+        add(heroBlock(homeHeading, homeSub, { image: nextImage(), home: true,
           eyebrow: typeof draftHero?.eyebrow === "string" ? draftHero.eyebrow : undefined }));
         add(servicesBlock("What we offer"));
-        add(galleryBlock(verified.slice(imgCursor, imgCursor + 4)));
-        imgCursor += Math.min(4, Math.max(0, verified.length - imgCursor));
+        const galleryWant = spec.galleryCount?.max ?? 4;
+        add(galleryBlock(verified.slice(imgCursor, imgCursor + galleryWant)));
+        imgCursor += Math.min(galleryWant, Math.max(0, verified.length - imgCursor));
         add(testimonialsBlock());
         add(faqBlock("Questions, answered"));
         add(ctaBlock());
@@ -456,7 +625,7 @@ export function generateSiteFromPlan(
       case "services": {
         add(heroBlock(`${subjectLabel} — services & pricing`,
           `Everything ${plan.businessName} offers, with clear prices. Enquire and we confirm your slot and quote before you commit.`));
-        add(servicesBlock("What we offer"));
+        add(servicesBlock(spec.menuCategories.length ? "Our menu" : "What we offer"));
         add(pricingBlock("Price list"));
         add(formBlock());
         break;
@@ -528,6 +697,9 @@ export function generateSiteFromPlan(
   if (!verified.length) {
     assumptions.push("No verified photos yet — heroes are text-led and the gallery is omitted until photos are verified/uploaded.");
   }
+  if (spec.reviews && !ctx.testimonials?.length && !ctx.hasTestimonials) {
+    assumptions.push("Reviews are sample-labelled — replace with real customer reviews before publishing.");
+  }
   if (!phone && !ctx.email && !ctx.address) {
     assumptions.push("No phone/email/address yet — contact details section omitted until added; enquiry form still captures leads.");
   }
@@ -553,7 +725,14 @@ export async function generateSiteWithLiveImages(
   plan: SitePlan, ctx: SiteContext = {}, opts: ImageSearchOptions = {},
 ): Promise<GeneratedSite> {
   if (ctx.verifiedImages?.length) return generateSiteFromPlan(plan, ctx);
-  const live = await searchLiveImages(plan.imageQuery, { count: 6, ...opts });
+  // No subject/industry: skip live search, stay curated/text-led.
+  if (!plan.subject && plan.industry === "generic")
+    return generateSiteFromPlan(plan, ctx);
+  // Hero + about take photos first; a brief asking for a 6-8 photo
+  // gallery needs that many more verified images than the default.
+  const galleryMax = plan.briefSpec?.galleryCount?.max ?? 0;
+  const live = await searchLiveImages(plan.imageQuery,
+    { count: Math.max(6, galleryMax + 2), ...opts });
   return generateSiteFromPlan(plan, {
     ...ctx,
     verifiedImages: live.map((i) => ({ url: i.url, alt: i.title || undefined,

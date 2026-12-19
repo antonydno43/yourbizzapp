@@ -8,6 +8,7 @@ export type GoalKey = "booking" | "sales" | "leads" | "calls" | "visit";
 export type ToneKey = "premium" | "budget" | "friendly" | "modern" | "traditional" | "bold" | "neutral";
 
 export interface ServiceItem { name: string; price: number; desc: string; features?: string[] }
+export interface MenuCategory { name: string; items: ServiceItem[] }
 export interface VariantDef { value: string; label: string; match?: RegExp }
 export interface IndustryKB {
   key: string; label: string; match: RegExp;
@@ -26,6 +27,8 @@ export interface IndustryKB {
   defaultGoal: GoalKey;
   /** Show a products section (shop-like industries). */
   products?: boolean;
+  /** Categorised menu (café/restaurant briefs ask for menu sections). */
+  menuCategories?: MenuCategory[];
 }
 const img = (id: string) => `https://images.unsplash.com/photo-${id}?auto=format&fit=crop&w=1600&q=80`;
 export const unsplash = img;
@@ -84,16 +87,41 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Kavitha M.",quote:"Got a same-day dental slot for severe pain. Painless root canal, clear pricing.",role:"Dental patient"},
     {name:"Mohammed Faiz",quote:"Physio after my knee injury got me back to football in six weeks.",role:"Physiotherapy"}],
   themes:["ocean","minimal","cream"], fonts:["humanist","instrument","classic"], layouts:["left","split","minimal"], defaultGoal:"booking" },
-{ key:"cafe", label:"café / bakery", match:/caf[eé]|bakery|coffee shop|patisserie|cake shop|bakehouse|confection/i,
+{ key:"cafe", label:"café / bakery", match:/caf[eé]|bakery|coffee shop|coffee house|patisserie|cake shop|bakehouse|confection|\bcoffee\b/i,
   variants:[{value:"cafe",label:"Café",match:/caf[eé]|coffee/i},{value:"bakery",label:"Bakery",match:/bakery|bakehouse/i},
     {value:"cakes",label:"Cake studio",match:/cake|patisserie|confection/i},{value:"roastery",label:"Coffee roastery",match:/roaster/i}],
   services:[
     {name:"Filter coffee / espresso",price:99,desc:"Freshly brewed, single-origin beans roasted in small batches."},
-    {name:"Cappuccino & lattes",price:179,desc:"Velvety steamed milk, house blend, latte art on request."},
+    {name:"Cappuccino",price:179,desc:"Velvety steamed milk, house blend, latte art on request."},
+    {name:"Café latte",price:199,desc:"Double shot under silky milk — hot or iced."},
+    {name:"Masala chai",price:99,desc:"Slow-brewed with ginger, cardamom and lemongrass."},
     {name:"Fresh croissant",price:129,desc:"Baked every morning — flaky, buttery, gone by noon."},
     {name:"Sourdough loaf",price:249,desc:"Slow-fermented 24 hours, crusty outside, soft inside."},
     {name:"Custom celebration cake",price:899,desc:"Designed to your theme, eggless options, 24-hour notice."},
     {name:"All-day breakfast plate",price:299,desc:"Eggs, toast, grilled veggies and coffee — served till close."}],
+  menuCategories:[
+    {name:"Coffee",items:[
+      {name:"Espresso",price:99,desc:"Double shot of the house blend, rich crema."},
+      {name:"Filter coffee",price:99,desc:"South-Indian style, frothed and served in a davara."},
+      {name:"Cappuccino",price:179,desc:"Velvety steamed milk, cocoa dusting, latte art on request."},
+      {name:"Café latte",price:199,desc:"Double shot under silky milk — hot or iced."},
+      {name:"Cold brew",price:229,desc:"18-hour steep, served over ice with orange peel."}]},
+    {name:"Tea",items:[
+      {name:"Masala chai",price:99,desc:"Slow-brewed with ginger, cardamom and lemongrass."},
+      {name:"Green tea",price:129,desc:"Light, grassy whole-leaf green tea."},
+      {name:"Hibiscus iced tea",price:149,desc:"Tart, ruby-red and lightly sweetened."},
+      {name:"Matcha latte",price:249,desc:"Ceremonial-grade matcha whisked with steamed milk."}]},
+    {name:"Pastries",items:[
+      {name:"Butter croissant",price:129,desc:"Baked every morning — flaky, buttery, gone by noon."},
+      {name:"Almond croissant",price:179,desc:"Twice-baked with almond frangipane."},
+      {name:"Banana bread slice",price:119,desc:"Toasted, with salted butter."},
+      {name:"Blueberry muffin",price:149,desc:"Bursting berries, crumble top."},
+      {name:"Sourdough loaf",price:249,desc:"Slow-fermented 24 hours, crusty outside, soft inside."}]},
+    {name:"Seasonal",items:[
+      {name:"Seasonal special brew",price:249,desc:"Single-origin beans from this season's harvest."},
+      {name:"Mango cold brew tonic",price:279,desc:"Cold brew, tonic and Alphonso mango — summer only."},
+      {name:"Spiced pumpkin latte",price:269,desc:"Autumn spices, espresso and steamed milk."},
+      {name:"Seasonal fruit tart",price:199,desc:"Whatever fruit is best this week, on vanilla custard."}]}],
   faqs:[["Do you take cake orders online?","Yes — share your design and date on WhatsApp, we confirm within an hour."],
     ["Eggless / vegan options?","Plenty. Most cakes can be made eggless and we keep vegan bakes daily."],
     ["Is there Wi-Fi and seating for work?","Yes, fast Wi-Fi, plug points and a quiet corner for laptop work."],

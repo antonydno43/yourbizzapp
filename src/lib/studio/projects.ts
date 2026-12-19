@@ -33,7 +33,7 @@ export type Result<T> =
 
 const fail = <T>(error: StudioDbError): Result<T> => ({ ok: false, error });
 const EDITOR_ONLY: StudioDbError = {
-  message: "Only workspace owners, admins and managers can edit Studio projects.",
+  message: "Only workspace owners, admins and managers can edit Urbis AI build projects.",
   code: "42501",
 };
 

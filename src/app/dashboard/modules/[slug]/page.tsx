@@ -127,7 +127,7 @@ export default async function ModuleRecordsPage({
       )}
       {status === "draft" && (
         <p className="rounded-xl bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900">
-          This module is a <b>draft</b> — publish it from Studio (or the modules
+          This module is a <b>draft</b> — publish it from its Urbis AI build project (or the modules
           list) before adding live records. Test records are allowed here.
         </p>
       )}
@@ -284,7 +284,7 @@ export default async function ModuleRecordsPage({
             {list.length === 0 && (
               <p className="px-5 py-10 text-center text-sm text-slate-500">
                 {testMode
-                  ? "No test records yet — seed samples from Studio or add one on the left."
+                  ? "No test records yet — seed samples from its Urbis AI build project or add one on the left."
                   : "No live records yet — add the first one on the left."}
               </p>
             )}

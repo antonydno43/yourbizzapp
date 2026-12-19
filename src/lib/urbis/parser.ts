@@ -7,6 +7,7 @@
 export type UrbisEntity = "lead"|"deal"|"contact"|"account"|"task"|"invoice"|"ticket"|"product"|"employee"|"appointment"|"note"|"page"|"form"|"module"|"workflow";
 export type UrbisKind = "create"|"update"|"delete"|"search"|"report"|"generate"|"clarify"|"unknown";
 import { semanticEntityScores, isAmbiguous, type EntityScore } from "./semantics.ts";
+import { isPlaceholderSlot, resolveBracketSlots } from "./brief-spec.ts";
 export interface ParsedAction {
   kind: UrbisKind; entity: UrbisEntity | null; prompt: string;
   fields: Record<string, string | number | null>;
@@ -87,7 +88,9 @@ function cleanName(raw: string): string {
     .replace(/\b(lead|prospect|contact|deal|opportunity|ticket|case|complaint|grievance|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|landing page|page|website|webpage|homepage|microsite|portal|site|form|questionnaire|survey|application|registration|enrolment|module|tracker|workflow|automation|rule|pannu|banao|hatao|uruvakku)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
 }
 export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
-  const prompt = promptRaw.trim().slice(0, 500);
+  // Actions accept 4000 chars; truncating at 500 silently dropped the
+  // tail of long briefs (sections, palette, buttons) before execution.
+  const prompt = promptRaw.trim().slice(0, 4000);
   const text = " " + prompt + " ";
   const fields: Record<string,string|number|null> = {};
   const phone = extractPhone(prompt); if (phone) fields.phone = phone;
@@ -120,6 +123,19 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
       (m, head) => head + " ".repeat(m.length - head.length));
   const ranked: EntityScore[] = semanticEntityScores(prompt);
   let entity: UrbisEntity | null = ranked[0] && ranked[0].score >= 0.9 ? ranked[0].entity : null;
+  // Brief pre-route: a long prompt naming a website/page/site plus
+  // design/section vocabulary IS a page brief, however far the object
+  // noun sits from the verb and however many section nouns (menu,
+  // form, reviews…) follow it. Without this, a full coffee-shop brief
+  // scored 0.88 and clarified "What should I create?" — with no page
+  // option. A form/ticket named as the direct object up front still
+  // wins ("create a form for my website with sections…").
+  const briefPage =
+    prompt.length > 160 &&
+    /\b(website|web\s?site|landing page|web\s?page|homepage|home page|site|page)\b/i.test(prompt) &&
+    /\b(design|sections?|hero|menu|gallery|palette|colou?rs?|fonts?|typography|layout|footer|newsletter|tagline|vibe|theme|about|reviews?|testimonials?)\b/i.test(prompt) &&
+    !/^\s*(please\s+)?(create|build|make|design|generate|add|new|raise|open)\b[^.]{0,40}\b(form|ticket|lead|deal|invoice|task|contact|appointment|booking)\b/i.test(prompt);
+  if (briefPage) entity = "page";
   const entityConfidence = ranked[0]?.confidence ?? 0;
   if (/^\s*(when|whenever|if)\b/i.test(prompt) && /\b(send|create task|notify|whatsapp|email)\b/i.test(prompt)) entity = "workflow";
   if (/^\s*automation\s*:/i.test(prompt)) entity = "workflow";
@@ -138,7 +154,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   }
   // Two different record types in one create = ask to split (never half-do).
   const entityHits = ranked.filter((r) => r.score >= 1.8).map((r) => r.entity);
-  if (CREATE.test(prompt) && !DELETE.test(prompt) && entityHits.length > 1 &&
+  if (!briefPage && CREATE.test(prompt) && !DELETE.test(prompt) && entityHits.length > 1 &&
       /\band\b/i.test(prompt) && !["page","form","module","workflow"].includes(entity ?? "")) {
     return { kind: "clarify", entity: null, prompt, fields, targetQuery: null, confidence: 0.6,
       summary: "One record at a time, please.",
@@ -147,7 +163,8 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   }
 
   let kind: UrbisKind = "unknown";
-  if (DELETE.test(prompt)) kind = "delete";
+  if (DELETE.test(prompt) && !briefPage) kind = "delete";
+  else if (briefPage) kind = "generate";
   else if (entity && ["page","form","module","workflow"].includes(entity) && (CREATE.test(prompt) || entity==="workflow")) kind = "generate";
   else if (/\b(how many|how much|total)\b/i.test(prompt)) kind = "report";
   else if (/^\s*open\s+(a\s+)?(ticket|case|complaint)\b/i.test(prompt)) kind = "create";
@@ -161,7 +178,8 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // clear cases). Phone/company context already resolved customer above.
   const customerResolved = /\bcustomers?\b/i.test(prompt) &&
     (Boolean(phone) || /\b(corp|ltd|limited|traders|hospital|industries|enterprises|solutions|labs|retail|stores?)\b/i.test(prompt));
-  if ((kind === "create" || kind === "generate" || kind === "delete" || kind === "update") &&
+  if (!briefPage &&
+      (kind === "create" || kind === "generate" || kind === "delete" || kind === "update") &&
       entity && ranked.length > 1 && isAmbiguous(ranked, prompt) && !customerResolved &&
       ranked[1].score >= 1.2 &&
       !/^\s*(when|whenever|if|automation\s*:)\b/i.test(prompt) && !/\bremind me\b/i.test(prompt)) {
@@ -189,12 +207,12 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   if (!entity && kind === "create") {
     return { kind:"clarify", entity:null, prompt, fields, targetQuery:null, confidence:0.4,
       summary:"What should I create?",
-      clarify:{ question:"What should I create?", options:["Create lead","Create deal","Create task","Create invoice","Create ticket"] } };
+      clarify:{ question:"What should I create?", options:["Create page","Create form","Create lead","Create deal","Create task","Create ticket"] } };
   }
   if (kind === "unknown") {
     return { kind:"clarify", entity, prompt, fields, targetQuery:null, confidence:0.3,
       summary:"I can create, update, delete, search and report. Try one of these:",
-      clarify:{ question:"What would you like me to do?", options:["Create lead","Create deal","Show overdue invoices","Create form named Enquiry"] } };
+      clarify:{ question:"What would you like me to do?", options:["Create page","Create form","Create lead","Create deal","Show overdue invoices"] } };
   }
   // Name / title extraction
   const namePatterns = [
@@ -204,7 +222,46 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     /\b(?:add|create|new|make|raise|book|schedule|build|launch|design|prepare|draft|open|uruvakku|banao)\s+(?:a\s+|an\s+|the\s+)?["']?([A-Z][A-Za-z .&'-]{1,60})/,
   ];
   let name = "";
-  for (const re of namePatterns) { const m = scan.match(re); if (m) { name = cleanName(m[1]); if (name) break; } }
+  // Bracket placeholders ([Shop Name], [City]) are slots to fill, never
+  // literal names — blank them before name extraction.
+  const scanNoSlots = scan.replace(/\[[^\]]*\]/g, " ");
+  for (const re of namePatterns) { const m = scanNoSlots.match(re); if (m) { name = cleanName(m[1]); if (name) break; } }
+  name = name.replace(/\s+\b(called|named)\b.*$/i, "").trim();
+  if (briefPage) {
+    // A long brief's business name is only a real called/named/quoted
+    // name; anything else ("Coffee Shop Called") is brief prose, and
+    // the workspace name is the honest fallback. Bracket slots are
+    // never names: called [Shop Name] is a blank, and the first
+    // quoted string in a template brief is often "[your tagline]"
+    // (followed by button labels) — skip slots and buttons and take
+    // the first quoted string that could actually be a name.
+    const resolved = resolveBracketSlots(prompt);
+    const called = resolved.match(/\b(?:called|named)\s+["']?([A-Z][\w&'.]*(?:\s+[A-Z][\w&'.]*){0,3})/);
+    const quotedName = [...prompt.matchAll(/["“]([^"”]{2,60})["”]/g)]
+      .map((m) => ({
+        text: resolveBracketSlots(m[1].trim()),
+        // A quoted string introduced as the tagline/buttons is copy,
+        // not the business name, however name-like it looks.
+        copy: /\b(tagline|slogan|buttons?|cta|headline)\b[^"“]{0,30}$/i
+          .test(prompt.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0)),
+      }))
+      .find(({ text: q, copy }) => q && !copy && !/[\[\]]/.test(q) &&
+        /^[A-Za-z][A-Za-z0-9 &'’\-]*$/.test(q) && q.split(/\s+/).length <= 6 &&
+        !isPlaceholderSlot(q) &&
+        !/\b(view menu|visit us|book now|order now|see menu|get directions|call us|tagline|slogan)\b/i.test(q))
+      ?.text;
+    name = called && !isPlaceholderSlot(called[1])
+      ? cleanName(called[1])
+      : quotedName ? cleanName(quotedName) : "";
+    if (/^(shop|business|company|city|name|your|the)$/i.test(name)) name = "";
+  }
+  // No bracket slot ever surfaces as a name (or in the summary):
+  // "[Your Tagline]" is a blank to fill, not a business.
+  if (/[\[\]]/.test(name)) {
+    const resolvedName = resolveBracketSlots(name);
+    name = resolvedName && !isPlaceholderSlot(resolvedName) ? resolvedName : "";
+  }
+  if (name && isPlaceholderSlot(name)) name = "";
   // A lone industry/context word is not a business name ("page for my gym"
   // -> no name; the server defaults to the workspace name). Forms keep it
   // ("form for my salon" -> "Salon" is a fine form name).
@@ -222,7 +279,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const generateContext = /\b(salon|spa|clinic|dental|doctor|hospital|gym|yoga|fitness|restaurant|cafe|bakery|school|coaching|tuition|academy|agency|marketing|software|shop|store|grocery|trader|wholesale|wedding|photograph|repair|hotel|travel|jewellery|boutique|fashion|construction|interior|finance|property|real ?estate|appointment|booking|feedback|admission|enquiry|reservation|trial|application|registration|vehicle|inventory|track|business|service|product|customer|order|expense|student|patient|employee|attendance|stock|lead|sales|menu|price|pricing|ticket|support|complaint)\b/i
     .test(prompt.replace(/\b(pages?|websites?|site|forms?|modules?|apps?|workflows?|automations?)\b/gi, " "));
   if ((kind==="create"||kind==="generate") && !fields.name && entity!=="task" && entity!=="workflow" &&
-      !(kind === "generate" && generateContext)) {
+      !(kind === "generate" && (generateContext || briefPage))) {
     return { kind:"clarify", entity, prompt, fields, targetQuery:null, confidence:0.5,
       summary:`What name should the ${entity} have?`,
       clarify:{ question:`What name should the ${entity} have? Reply like: create ${entity} <name>`, options:[] } };

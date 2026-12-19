@@ -379,8 +379,7 @@ export async function createWebForm(formData: FormData) {
     throw new Error(inserted.error?.message ?? "Could not create the form.");
   await auditSafe(org.orgId, org.userId, "form.created", "web_form", inserted.data.id);
   revalidatePath("/dashboard/forms");
-  redirect(`/dashboard/forms/${inserted.data.id}/builder?done=` +
-    encodeURIComponent("Draft form created — build it, preview, then Publish to go live."));
+  redirect(`/dashboard/forms/${inserted.data.id}/builder?created=1`);
 }
 
 export async function toggleWebForm(id: string, active: boolean) {

@@ -128,6 +128,7 @@ export interface ContinuationContext {
 
 export type ContinuationKind =
   | "continue"
+  | "build"
   | "edit"
   | "add_artifact"
   | "connect"
@@ -162,7 +163,17 @@ export function detectContinuationIntent(prompt: string): ContinuationIntent {
   ) {
     return { kind: "new_project", isContinuation: false, artifact };
   }
-  if (/^\s*(continue|carry on|keep going|resume|go ahead|proceed)\b/.test(text)) {
+  // Affirmation / build-it: "ok build it", "yes", "looks good, go
+  // ahead" — the state machine (resolveContinuationAction) decides
+  // what this resumes; it must never fall through to edit intents,
+  // where "build" matched nothing and the reply was a dead ack.
+  if (
+    /^\s*(ok|okay|yes|yeah|yep|sure|great|perfect|approved?|confirm(ed)?|done|go ahead|proceed|build it|build this|build now|make it|create it|do it|apply it|apply|looks good|sounds good|that works|lets do it|let's do it)\b/.test(text) &&
+    !/\b(change|update|edit|remove|delete|add|replace|rename|move|fix)\b/.test(text)
+  ) {
+    return { kind: "build", isContinuation: true, artifact };
+  }
+  if (/^\s*(continue|carry on|keep going|resume)\b/.test(text)) {
     return { kind: "continue", isContinuation: true, artifact };
   }
   if (/\b(connect|link|integrate|wire|sync)\b/.test(text) && artifact) {
@@ -181,6 +192,43 @@ export function detectContinuationIntent(prompt: string): ContinuationIntent {
   return { kind: "unknown", isContinuation: false, artifact };
 }
 
+export interface ContinuationState {
+  /** A site plan exists (project.plan.sitePlan). */
+  hasPlan: boolean;
+  /** Plan is awaiting review/approval (plan.state === "review"). */
+  planInReview: boolean;
+  /** A chat edit proposal is pending Apply. */
+  hasPendingProposal: boolean;
+  /** The site/form/app has already been built. */
+  hasBuiltArtifact?: boolean;
+}
+export type ContinuationAction =
+  | "build"
+  | "generate_plan"
+  | "apply_proposal"
+  | "already_built"
+  | "none";
+
+/**
+ * Follow-up state machine, checked BEFORE edit intents:
+ * affirmation/build + plan in review -> build it; no plan yet ->
+ * generate the plan; a pending proposal -> apply it; "continue"
+ * resumes whichever of those is next. Anything else is an edit/ack
+ * for the normal follow-up handling.
+ */
+export function resolveContinuationAction(
+  prompt: string,
+  state: ContinuationState
+): ContinuationAction {
+  const intent = detectContinuationIntent(prompt);
+  if (intent.kind !== "build" && intent.kind !== "continue") return "none";
+  if (state.hasPendingProposal) return "apply_proposal";
+  if (state.hasPlan && state.planInReview && !state.hasBuiltArtifact) return "build";
+  if (!state.hasPlan) return "generate_plan";
+  if (state.hasBuiltArtifact) return "already_built";
+  return "build";
+}
+
 /** Guess the project type from the opening brief (user can change it later). */
 export function inferProjectType(brief: string): ProjectType {
   const t = brief.toLowerCase();
@@ -194,15 +242,76 @@ export function inferProjectType(brief: string): ProjectType {
 }
 
 /** Short human name from a brief prompt; falls back to the workspace name. */
+const BRIEF_INDUSTRY_LABELS: [RegExp, string][] = [
+  [/coffee shop|caf[eé]|bakery/i, "Coffee shop"],
+  [/restaurant|dhaba|biryani|cloud kitchen/i, "Restaurant"],
+  [/salon|spa|beauty parlou?r/i, "Salon"],
+  [/dental|dentist/i, "Dental clinic"],
+  [/clinic|hospital/i, "Clinic"],
+  [/gym|fitness|yoga/i, "Gym"],
+  [/photograph/i, "Photography studio"],
+  [/school|kindergarten|playschool/i, "School"],
+  [/coaching|tuition|academy/i, "Coaching"],
+  [/hotel|resort|homestay/i, "Hotel"],
+  [/jewellery|jewelry/i, "Jewellery shop"],
+  [/boutique|fashion/i, "Boutique"],
+  [/real ?estate|property/i, "Real estate"],
+  [/grocery|kirana|supermarket/i, "Grocery store"],
+  [/agency|marketing/i, "Agency"],
+  [/software|saas/i, "Software company"],
+  [/wedding/i, "Wedding planner"],
+  [/repair|plumber|electrician/i, "Repair service"],
+  [/construction|interior/i, "Construction"],
+];
+function capAtWordBoundary(text: string, max = 48): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max);
+  const at = cut.lastIndexOf(" ");
+  return (at > 12 ? cut.slice(0, at) : cut).trimEnd();
+}
 export function projectNameFromBrief(brief: string, fallback: string): string {
-  const cleaned = brief
-    .replace(/^(please\s+)?(create|build|make|design|generate|set up)\s+(me\s+)?(a|an|the)?\s*/i, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/[.!?]+$/, "");
-  if (!cleaned) return fallback.slice(0, 160) || "Untitled project";
+  const raw = brief.replace(/\s+/g, " ").trim();
+  // Prefer an explicit real name: called/named X or a quoted name.
+  // Bracket placeholders ([Shop Name]) are slots, never literal names.
+  const called = raw.match(
+    /\b(?:called|named)\s+["']?([A-Z][\w&'.]*(?:\s+(?:[A-Z][\w&'.]*|&)){0,3})/
+  );
+  if (called && !/^(shop|business|company|city|name)$/i.test(called[1].trim()))
+    return capAtWordBoundary(called[1].replace(/[.!?,;:]+$/, ""));
+  const quoted = raw.match(/["“]([^"”]{2,60})["”]/);
+  if (quoted && !/\b(view menu|visit us|book now|order now|tagline)\b/i.test(quoted[1]))
+    return capAtWordBoundary(quoted[1].trim());
+  // Strip verb chains + articles, each with a word boundary — the old
+  // regex ate the "a" of "and" ("Create and build…" -> "Nd build…").
+  let cleaned = raw.replace(/\[[^\]]*\]/g, " ");
+  for (let i = 0; i < 6; i++) {
+    const next = cleaned
+      .replace(/^please\b\s*/i, "")
+      .replace(
+        /^(create|build|make|design|generate|develop|launch|set up|setup|prepare|draft|start)\b\s*/i,
+        ""
+      )
+      .replace(/^(and|then)\b\s*/i, "")
+      .replace(/^(me|us)\b\s*/i, "")
+      .replace(/^(a|an|the)\b\s*/i, "")
+      .trim();
+    if (next === cleaned.trim()) { cleaned = next; break; }
+    cleaned = next;
+  }
+  cleaned = cleaned.replace(/[.!?]+$/, "").trim();
+  if (!cleaned) return capAtWordBoundary(fallback, 160) || "Untitled project";
+  // A long brief is not a title: "<Industry> website" beats a mangled
+  // 80-char slice of the opening sentence.
+  if (cleaned.length > 48 || cleaned.split(" ").length > 7) {
+    const industry = BRIEF_INDUSTRY_LABELS.find(([re]) => re.test(raw))?.[1];
+    if (industry) return `${industry} website`;
+    return capAtWordBoundary(
+      cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+    );
+  }
   const name = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-  return (name.length > 80 ? `${name.slice(0, 77).trimEnd()}…` : name).slice(0, 160);
+  return capAtWordBoundary(name);
 }
 
 /**

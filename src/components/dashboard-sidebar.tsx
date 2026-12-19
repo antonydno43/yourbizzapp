@@ -2,10 +2,13 @@
 
 /**
  * Dashboard sidebar. On the Pages builder route (/dashboard/pages/<id>) it
- * collapses to an icon rail so the canvas gets the full width; every other
- * route keeps the full labelled sidebar. Mobile keeps its own header/nav
+ * collapses to an icon rail so the canvas gets the full width; hovering or
+ * focusing the rail expands it as an overlay (labels shown) over the
+ * reserved 72px column, so the canvas never reflows. Every other route
+ * keeps the full labelled sidebar. Mobile keeps its own header/nav
  * (rendered by the layout) — this aside is md+ only, as before.
  */
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Logo } from "@/components/brand";
@@ -54,20 +57,58 @@ export function DashboardSidebar({ sections, orgs, activeId, activeOrgName, unre
 }) {
   const pathname = usePathname() ?? "";
   const rail = BUILDER_ROUTE.test(pathname);
+  // Builder rail expands on hover/focus as an overlay; `compact` is the
+  // only state that hides labels. Reset when navigating away/back.
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => { setExpanded(false); }, [pathname]);
+  // Hover intent: only expand after the pointer rests on the rail for
+  // ~150ms, so sweeping past it to the canvas does not flash the full
+  // sidebar open. Leaving cancels a pending expand; Esc collapses.
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelHover = () => {
+    if (hoverTimer.current) { clearTimeout(hoverTimer.current); hoverTimer.current = null; }
+  };
+  useEffect(() => cancelHover, []);
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setExpanded(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [expanded]);
+  const compact = rail && !expanded;
   const isActive = (href: string) =>
-    href === "/dashboard" ? pathname === href : pathname === href || pathname.startsWith(`${href}/`);
+    // One AI: build-project detail pages live under /dashboard/studio/<id>
+    // but belong to Urbis AI in the nav.
+    href === "/dashboard/ai"
+      ? pathname === href || pathname.startsWith(`${href}/`) ||
+        pathname === "/dashboard/studio" || pathname.startsWith("/dashboard/studio/")
+      : href === "/dashboard"
+        ? pathname === href
+        : pathname === href || pathname.startsWith(`${href}/`);
   const planLabel = `${planName} plan${trialLeft > 0 ? ` · trial ${trialLeft}d` : ""}`;
 
   return (
+    <div className={`relative hidden shrink-0 md:block ${rail ? "w-[72px]" : "w-64"}`}>
     <aside aria-label="YourBizz sidebar"
-      className={`hidden h-full shrink-0 flex-col border-r border-[#e7dfd0] bg-[#fffdf7] transition-[width] duration-200 md:flex ${rail ? "w-[72px]" : "w-64"}`}>
-      <div className={`flex h-16 items-center border-b border-slate-200 ${rail ? "justify-center px-2" : "px-5"}`}>
-        {rail ? (
+      onMouseEnter={() => {
+        if (!rail || expanded) return;
+        cancelHover();
+        hoverTimer.current = setTimeout(() => setExpanded(true), 150);
+      }}
+      onMouseLeave={() => { cancelHover(); setExpanded(false); }}
+      onFocus={() => { if (rail) setExpanded(true); }}
+      onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setExpanded(false); }}
+      className={`flex h-full flex-col border-r border-[#e7dfd0] bg-[#fffdf7] transition-[width] duration-200 ${
+        rail
+          ? `absolute inset-y-0 left-0 z-40 ${expanded ? "w-64 shadow-2xl" : "w-[72px]"}`
+          : "w-64"}`}>
+      <div className={`flex h-16 items-center border-b border-slate-200 ${compact ? "justify-center px-2" : "px-5"}`}>
+        {compact ? (
           <div className="w-9 overflow-hidden [&_a>span:first-child]:shrink-0" title="YourBizz"><Logo /></div>
         ) : <Logo />}
       </div>
 
-      {rail ? (
+      {compact ? (
         <div className="flex justify-center border-b border-slate-100 py-3">
           <span title={`Workspace: ${activeOrgName}`}
             className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-900 text-sm font-bold text-yellow-200">
@@ -78,8 +119,8 @@ export function DashboardSidebar({ sections, orgs, activeId, activeOrgName, unre
         <OrgSwitcher orgs={orgs} activeId={activeId} />
       )}
 
-      <div className={`flex items-center gap-2 pt-3 ${rail ? "flex-col px-2" : "px-3"}`}>
-        {rail ? (
+      <div className={`flex items-center gap-2 pt-3 ${compact ? "flex-col px-2" : "px-3"}`}>
+        {compact ? (
           <Link href="/dashboard/search" title="Search everything" aria-label="Search everything"
             className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50">
             <Icon name="search" className="h-5 w-5" />
@@ -103,10 +144,10 @@ export function DashboardSidebar({ sections, orgs, activeId, activeOrgName, unre
         </Link>
       </div>
 
-      <nav className={`flex-1 overflow-y-auto ${rail ? "p-2" : "p-3"}`} aria-label="YourBizz apps">
+      <nav className={`flex-1 overflow-y-auto ${compact ? "p-2" : "p-3"}`} aria-label="YourBizz apps">
         {sections.map((section) => (
-          <div key={section.title} className={rail ? "mb-2 border-b border-slate-100 pb-2 last:border-0" : "mb-4"}>
-            {!rail && (
+          <div key={section.title} className={compact ? "mb-2 border-b border-slate-100 pb-2 last:border-0" : "mb-4"}>
+            {!compact && (
               <p className="px-3 pb-1.5 text-[11px] font-bold uppercase tracking-widest text-slate-400">
                 {section.title}
               </p>
@@ -114,16 +155,16 @@ export function DashboardSidebar({ sections, orgs, activeId, activeOrgName, unre
             <div className="space-y-0.5">
               {section.items.map((item) => (
                 <Link key={item.href} href={item.href}
-                  title={rail ? item.label : undefined}
-                  aria-label={rail ? item.label : undefined}
+                  title={compact ? item.label : undefined}
+                  aria-label={compact ? item.label : undefined}
                   aria-current={isActive(item.href) ? "page" : undefined}
                   className={`flex items-center rounded-lg text-sm font-medium transition ${
-                    rail ? "justify-center px-0 py-2.5" : "gap-3 px-3 py-2"
+                    compact ? "justify-center px-0 py-2.5" : "gap-3 px-3 py-2"
                   } ${isActive(item.href)
                     ? "bg-emerald-900 text-yellow-200"
                     : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"}`}>
                   <Icon name={item.icon} className="h-5 w-5 shrink-0" />
-                  {!rail && item.label}
+                  {!compact && item.label}
                 </Link>
               ))}
             </div>
@@ -131,8 +172,8 @@ export function DashboardSidebar({ sections, orgs, activeId, activeOrgName, unre
         ))}
       </nav>
 
-      <div className={`border-t border-slate-200 ${rail ? "p-2" : "p-3"}`}>
-        {rail ? (
+      <div className={`border-t border-slate-200 ${compact ? "p-2" : "p-3"}`}>
+        {compact ? (
           <div className="flex flex-col items-center gap-2">
             {["owner", "admin"].includes(role) ? (
               <Link href="/dashboard/billing" title={planLabel} aria-label={planLabel}
@@ -176,5 +217,6 @@ export function DashboardSidebar({ sections, orgs, activeId, activeOrgName, unre
         )}
       </div>
     </aside>
+    </div>
   );
 }

@@ -26,6 +26,7 @@ import { isPublicHttpsUrl, RATE_BUDGETS } from "../hardening.ts";
 export interface LiveImage {
   url: string;
   title: string;
+  tags?: string[];
   creator: string;
   licence: string;
   licenceUrl: string;
@@ -98,6 +99,7 @@ async function fetchJson(url: string, signal: AbortSignal, fetchImpl: typeof fet
 
 interface OpenverseResult {
   url?: string; title?: string; creator?: string; license?: string;
+  tags?: { name?: string }[];
   license_version?: string; license_url?: string; foreign_landing_url?: string;
   width?: number; height?: number;
 }
@@ -108,7 +110,9 @@ export function parseOpenverse(json: unknown): LiveImage[] {
     if (!r.url || !isPublicHttpsUrl(r.url) || !r.license || !licenceAllowed(r.license)) continue;
     const licence = licenceLabel(r.license, r.license_version);
     out.push({
-      url: r.url, title: r.title ?? "", creator: r.creator ?? "",
+      url: r.url, title: r.title ?? "",
+      tags: (r.tags ?? []).map((t) => t.name ?? "").filter(Boolean),
+      creator: r.creator ?? "",
       licence, licenceUrl: r.license_url ?? "",
       source: "openverse", sourceUrl: r.foreign_landing_url ?? r.url,
       width: r.width ?? 0, height: r.height ?? 0,
@@ -142,6 +146,7 @@ export function parseWikimedia(json: unknown): LiveImage[] {
       // thumburl is a sized rendition (1600px) — lighter than originals.
       url: info.thumburl ?? info.url,
       title: (page.title ?? "").replace(/^File:/, "").replace(/\.[a-z]+$/i, ""),
+      tags: (meta.Categories?.value ?? "").split("|").filter(Boolean),
       creator, licence,
       licenceUrl: meta.LicenseUrl?.value ?? "",
       source: "wikimedia", sourceUrl: info.descriptionurl ?? info.url,
@@ -170,9 +175,40 @@ function wikimediaUrl(query: string): string {
 
 /* ---------------- ranking + verification ---------------- */
 
-function relevance(img: LiveImage, query: string): number {
-  const words = query.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
-  const hay = `${img.title} ${img.url}`.toLowerCase();
+const GENERIC_QUERY_TERMS = new Set([
+  "small", "business", "interior", "premium", "warm", "welcoming",
+  "photo", "photos", "image", "images", "picture", "pictures",
+  "the", "and", "for", "with", "near", "best", "top", "new",
+]);
+const stemTerm = (w: string) =>
+  w.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/(ies)$/, "y")
+    .replace(/(sses|shes|ches|xes|zes)$/, "s").replace(/s$/, "")
+    .replace(/e$/, "");
+/** Meaningful subject terms of a query (generic filler removed). */
+export function imageQueryTerms(query: string): string[] {
+  return [...new Set(query.toLowerCase().split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 2 && !GENERIC_QUERY_TERMS.has(w))
+    .map(stemTerm).filter((w) => w.length > 2))];
+}
+/**
+ * Relevance FLOOR: at least one query term must match the image title
+ * or tags. Ranking alone let a large landscape cocktail photo win a
+ * coffee-shop query on size bonus — irrelevant-but-big is still
+ * irrelevant, and curated/text-led beats a wrong photo.
+ */
+export function imageMatchesQuery(img: LiveImage, query: string): boolean {
+  const terms = imageQueryTerms(query);
+  if (!terms.length) return false;
+  const hay = `${img.title} ${(img.tags ?? []).join(" ")}`
+    .toLowerCase().split(/[^a-z0-9]+/).map(stemTerm);
+  return terms.some((t) => hay.some((h) =>
+    h === t || (t.length >= 5 && h.startsWith(t.slice(0, 5))) ||
+    (h.length >= 5 && t.startsWith(h.slice(0, 5)))));
+}
+export function imageRelevance(img: LiveImage, query: string): number {
+  if (!imageMatchesQuery(img, query)) return -Infinity;
+  const words = imageQueryTerms(query);
+  const hay = `${img.title} ${(img.tags ?? []).join(" ")}`.toLowerCase();
   let score = words.filter((w) => hay.includes(w)).length * 2;
   if (img.width >= 1200 && img.width > img.height) score += 3;      // large landscape
   else if (img.width >= 800 && img.width >= img.height) score += 1.5;
@@ -181,6 +217,7 @@ function relevance(img: LiveImage, query: string): number {
   if (img.licence === "CC0" || img.licence === "Public Domain") score += 0.5;
   return score;
 }
+const relevance = imageRelevance;
 
 /**
  * Verification outcome. "broken" is definitive (404/410, forbidden, or
@@ -277,7 +314,9 @@ export async function verifyImageUrls(
  */
 export async function searchLiveImages(query: string, opts: ImageSearchOptions = {}): Promise<LiveImage[]> {
   const q = query.trim().toLowerCase().slice(0, 100);
-  if (!q) return [];
+  // No subject/industry terms -> no live search at all; a generic
+  // "small business interior" hunt only returns irrelevant stock.
+  if (!q || !imageQueryTerms(q).length) return [];
   const count = opts.count ?? 4;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const cached = cache.get(q);
@@ -300,6 +339,7 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
     const seen = new Set<string>();
     const ranked = pool
       .filter((i) => !seen.has(i.url) && seen.add(i.url))
+      .filter((i) => imageMatchesQuery(i, q))
       .sort((a, b) => relevance(b, q) - relevance(a, q));
     let chosen = ranked.slice(0, count * 2);
     if (opts.verify !== false && chosen.length) {
@@ -389,7 +429,8 @@ export async function enrichPageDraftImages(
   draft: PageDraft, opts: ImageSearchOptions = {},
 ): Promise<PageDraft & { imageSource: "live" | "curated" }> {
   const query = draft.meta.imageQuery;
-  const images = await searchLiveImages(query, { count: 5, ...opts });
+  const images = !draft.meta.subject && !draft.meta.knownIndustry
+    ? [] : await searchLiveImages(query, { count: 5, ...opts });
   if (!images.length) {
     const pruned = await pruneDraftImages(draft, opts);
     return { ...pruned, imageSource: "curated" };
@@ -425,7 +466,8 @@ export async function enrichPageDraftImages(
 export async function enrichFormDraftImage(
   draft: FormDraft, opts: ImageSearchOptions = {},
 ): Promise<FormDraft & { imageSource: "live" | "curated" }> {
-  const [img] = await searchLiveImages(draft.imageQuery, { count: 1, ...opts });
+  const [img] = !draft.subject
+    ? [] : await searchLiveImages(draft.imageQuery, { count: 1, ...opts });
   if (!img) return { ...draft, imageSource: "curated" };
   return {
     ...draft, imageSource: "live",

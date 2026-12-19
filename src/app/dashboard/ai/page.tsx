@@ -1,10 +1,19 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
-import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge } from "@/components/ui";
+import { canManage, getOrgContext, type OrgRole } from "@/lib/org";
+import { PageHeader, Card, Badge, EmptyState, DoneErrorBanner } from "@/components/ui";
 import { UrbisPanel } from "@/components/urbis";
 import { urbisSuggestions } from "../urbis-actions";
+import { listProjects } from "@/lib/studio/projects";
+import { providerState } from "@/lib/studio/provider";
+import {
+  classifyStudioError,
+  PROJECT_TYPES,
+  STUDIO_MIGRATION_FILE,
+  type ProjectStatus,
+} from "@/lib/studio/types";
+import { createStudioProject } from "../studio/actions";
 import { fmtDateTime, inrShort, daysAgo } from "@/lib/utils";
 import {
   scoreLead,
@@ -14,7 +23,7 @@ import {
   forecastPipeline,
 } from "@/lib/ai-engine";
 
-export default async function AIPage({ searchParams }: { searchParams: Promise<{ q?: string }> }) {
+export default async function AIPage({ searchParams }: { searchParams: Promise<{ q?: string; done?: string; error?: string }> }) {
   const sp = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -119,11 +128,12 @@ export default async function AIPage({ searchParams }: { searchParams: Promise<{
   return (
     <div className="mx-auto max-w-7xl space-y-8">
       <PageHeader
-        title="✦ Urbis AI Studio"
+        title="✦ Urbis AI"
         sub="Your own AI, trained on your business — zero external AI calls, every action confirmed by you first."
       />
       <UrbisPanel initial={sp.q ?? ""} />
-      <UrbisStudioExtras orgId={org.orgId} />
+      <BuildProjects orgId={org.orgId} role={org.role} done={sp.done} error={sp.error} />
+      <UrbisExtras orgId={org.orgId} />
 
       <div className="grid gap-4 sm:grid-cols-3">
         <Card className="p-5">
@@ -269,7 +279,167 @@ export default async function AIPage({ searchParams }: { searchParams: Promise<{
   );
 }
 
-async function UrbisStudioExtras({ orgId }: { orgId: string }) {
+const PROJECT_STATUS_TONE: Record<ProjectStatus, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
+  idea: "slate", planning: "indigo", building: "cyan", needs_review: "amber",
+  testing: "amber", published: "green", paused: "slate", failed: "red", archived: "slate",
+};
+
+/**
+ * Build projects — the one-AI home for project-based building (formerly
+ * the separate Studio list). Every website, form or app keeps its brief,
+ * chat history and versions in one place, so you can continue days later.
+ * Project detail still lives at /dashboard/studio/<id>.
+ */
+async function BuildProjects({ orgId, role, done, error: bannerError }: {
+  orgId: string; role: OrgRole; done?: string; error?: string;
+}) {
+  const supabase = await createClient();
+  let result = await listProjects(supabase, orgId);
+  // Post-migration schema-cache lag: retry once before alarming (Pages pattern).
+  if (!result.ok && classifyStudioError(result.error) === "migration_missing") {
+    await new Promise((r) => setTimeout(r, 1200));
+    result = await listProjects(supabase, orgId);
+  }
+  const projects = result.ok ? result.data : [];
+  const error = result.ok ? null : result.error;
+  const missing = error && classifyStudioError(error) === "migration_missing";
+  const provider = providerState();
+  const editable = canManage(role);
+
+  return (
+    <section id="projects" aria-label="Build projects" className="scroll-mt-6 space-y-4">
+      <div>
+        <h2 className="text-xl font-bold text-slate-900">Build projects</h2>
+        <p className="mt-1 text-sm text-slate-500">
+          Project-based building with Urbis — every website, form or app keeps its
+          brief, chat history and versions in one place, so you can continue days later.
+        </p>
+      </div>
+      <DoneErrorBanner done={done} error={bannerError} />
+      {missing && (
+        <Card>
+          <p className="text-sm text-amber-800">
+            Build project tables not found yet. If you just applied migration{" "}
+            <b>{STUDIO_MIGRATION_FILE}</b>, wait ~30 seconds and refresh
+            (Supabase schema cache). If you have not applied it, paste it in
+            the Supabase SQL editor once. Everything else keeps working.
+          </p>
+        </Card>
+      )}
+      {error && !missing && (
+        <Card>
+          <p className="text-sm text-red-800">
+            Build projects could not load: {error.message}
+            {error.code ? ` (${error.code})` : ""}. This is not a missing
+            migration — send this message to support/your admin.
+          </p>
+        </Card>
+      )}
+
+      {editable ? (
+        <Card>
+          <form action={createStudioProject} className="space-y-3">
+            <label className="block text-sm font-medium text-slate-800" htmlFor="project-brief">
+              Build project — saved with history &amp; versions
+            </label>
+            <p className="text-xs text-slate-500">
+              Describe a website, form or app. Unlike Quick ask above, this
+              keeps the brief, chat and every version so you can plan,
+              build, review and publish step by step.
+            </p>
+            <textarea
+              id="project-brief"
+              name="brief"
+              rows={3}
+              required
+              minLength={3}
+              placeholder="e.g. Website for my salon with services, prices and online booking"
+              className="w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                name="type"
+                defaultValue=""
+                className="rounded-xl border border-slate-200 px-3 py-2.5 text-sm"
+                aria-label="Project type"
+              >
+                <option value="">Auto-detect type</option>
+                {PROJECT_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t.replace("_", " ")}
+                  </option>
+                ))}
+              </select>
+              <button className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200">
+                + Create project
+              </button>
+              <span className="text-xs text-slate-500">
+                Creates the project and opens it — then generate a plan, review it, build the draft and publish.
+              </span>
+            </div>
+          </form>
+        </Card>
+      ) : (
+        <Card>
+          <p className="text-sm text-slate-600">
+            You can view build projects in this workspace. Creating or editing
+            projects needs an owner, admin or manager role.
+          </p>
+        </Card>
+      )}
+
+      <details className="rounded-2xl border border-[#e7dfd0] bg-[#fffdf7] px-4 py-2.5 text-xs text-slate-500">
+        <summary className="cursor-pointer font-medium text-slate-600">
+          AI provider: {provider.active === "local" ? provider.local.label : provider.external.label}
+          {" · "}
+          {provider.active === "local" ? provider.local.costNote : provider.external.costNote}
+        </summary>
+        {!provider.external.configured && (
+          <p className="mt-1.5">{provider.external.setupHint}</p>
+        )}
+      </details>
+
+      {!projects.length && !error ? (
+        <EmptyState
+          icon="✦"
+          title="No build projects yet"
+          sub="Describe a website, form or app above — its brief and conversation will be saved here so you can continue any time."
+        />
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {projects.map((p) => (
+            <Card key={p.id}>
+              <div className="flex items-start justify-between gap-2">
+                <h3 className="font-semibold text-slate-900">{p.name}</h3>
+                <Badge tone={PROJECT_STATUS_TONE[p.status]}>{p.status.replace("_", " ")}</Badge>
+              </div>
+              <p className="mt-1 line-clamp-2 text-sm text-slate-500">{p.goal ?? "No goal recorded."}</p>
+              <p className="mt-2 text-xs text-slate-400">
+                {p.type.replace("_", " ")} · updated{" "}
+                {new Date(p.updated_at).toLocaleDateString("en-IN", {
+                  day: "numeric",
+                  month: "short",
+                  year: "numeric",
+                })}
+                {p.page_id ? " · linked page" : ""}
+              </p>
+              <div className="mt-4">
+                <Link
+                  href={`/dashboard/studio/${p.id}`}
+                  className="rounded-lg bg-emerald-900 px-3 py-1.5 text-sm font-semibold text-yellow-200"
+                >
+                  Open project
+                </Link>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+async function UrbisExtras({ orgId }: { orgId: string }) {
   const supabase = await createClient();
   const [suggestions, history] = await Promise.all([
     urbisSuggestions(),

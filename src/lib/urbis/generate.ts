@@ -12,6 +12,10 @@ import {
   unsplash, type GoalKey, type ToneKey, type IndustryKB, type FormFieldDef,
 } from "./knowledge.ts";
 import { headlineCoherence, copyGibberish } from "./validate-site.ts";
+import {
+  extractBriefSpec, stripBracketPlaceholders, type BriefSpec,
+} from "./brief-spec.ts";
+export type { BriefSpec };
 export type { GoalKey, ToneKey };
 
 export interface PageBlock { id: string; type: string; [k: string]: unknown }
@@ -227,19 +231,28 @@ export function buildImageQuery(a: Omit<PromptAnalysis, "imageQuery">): string {
 }
 
 export function analyzePrompt(prompt: string, businessName = ""): PromptAnalysis {
-  const industry = detectIndustryKey(prompt);
+  const spec = extractBriefSpec(prompt);
+  const industry = spec.industry;
   const ind = getIndustry(industry);
   const goal = GOAL_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? null;
-  const tone = TONE_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? "neutral";
-  const style = STYLE_WORDS.find(([, re]) => re.test(prompt))?.[0] ?? null;
+  const tone = (spec.tone as ToneKey | null) ??
+    TONE_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? "neutral";
+  const style = STYLE_WORDS.find(([, re]) => re.test(prompt))?.[0] ??
+    (spec.palette.some((c) => c.name === "cream") ? "cream" as PageTheme : null);
+  const nameSlot = spec.placeholders.some((x) => /name|shop|business/i.test(x));
+  const citySlot = spec.placeholders.some((x) => /city|location|town/i.test(x));
   const base = {
     industry, variant: detectVariant(ind, prompt), goal, tone,
-    location: detectLocation(prompt),
+    // Bracket slots are never literal values: [City] means "ask",
+    // not a place called City.
+    location: spec.city ?? (citySlot ? null : detectLocation(prompt)),
     audience: AUDIENCE_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? null,
     services: parsePromptServices(prompt, ind),
-    businessNameHint: detectNameHint(prompt), style,
+    businessNameHint: spec.businessName ?? (nameSlot ? null : detectNameHint(prompt)),
+    style,
     seed: hashSeed(`${prompt.trim().toLowerCase()}|${businessName.trim().toLowerCase()}`),
-    subject: extractSubject(prompt, businessName),
+    subject: spec.explicit && spec.businessType
+      ? spec.businessType : extractSubject(prompt, businessName),
     knownIndustry: industry !== "generic",
   };
   return { ...base, imageQuery: buildImageQuery(base) };
@@ -403,12 +416,28 @@ export interface GuidedQuestion { id: string; question: string; options: { value
 export interface GuidedAnswers {
   variant?: string; goal?: string; style?: string;
   location?: string; audience?: string; tone?: string;
+  businessName?: string;
 }
 const GOAL_GENERIC_LABELS: Record<GoalKey, string> = {
   booking: "Request an appointment / booking", sales: "View services and pricing",
   leads: "Send enquiries / get a quote", calls: "Call or WhatsApp us", visit: "Visit us in person",
 };
 export function guidedQuestions(prompt: string): GuidedQuestion[] {
+  const spec = extractBriefSpec(prompt);
+  if (spec.explicit) {
+    // The brief already answered variant/goal/style (business type,
+    // buttons, palette/vibe). Only bracket slots are missing.
+    const questions: GuidedQuestion[] = [];
+    if (spec.placeholders.some((x) => /name|shop|business/i.test(x)) && !spec.businessName)
+      questions.push({ id: "businessName",
+        question: "Your brief left the shop name blank — what should the site call the business?",
+        options: [{ value: "workspace", label: "Use my workspace name", recommended: true }] });
+    if (spec.placeholders.some((x) => /city|location|town/i.test(x)) && !spec.city)
+      questions.push({ id: "location",
+        question: "Your brief left the city blank — which city is the business in?",
+        options: [{ value: "", label: "Add the city later — keep copy location-neutral for now", recommended: true }] });
+    return questions;
+  }
   const a = analyzePrompt(prompt);
   const ind = effectiveIndustry(a, mulberry32(a.seed));
   const questions: GuidedQuestion[] = [];
@@ -455,7 +484,7 @@ export interface PageDraft {
   meta: { industry: string; goal: GoalKey; tone: ToneKey; layout: string; seed: number;
           variant: string | null; location: string | null; theme: PageTheme;
           subject: string | null; knownIndustry: boolean; imageQuery: string;
-          seoTitle: string; seoDescription: string };
+          seoTitle: string; seoDescription: string; brief?: BriefSpec };
 }
 const TONE_THEMES: Record<string, PageTheme[]> = {
   premium: ["dark", "royal", "rose"], budget: ["sunshine", "cream", "ocean"],
@@ -507,8 +536,15 @@ function fill(template: string, ctx: { name: string; location: string | null; au
 function buildPage(prompt: string, businessName: string,
   answers: GuidedAnswers, ctx?: WorkspaceContext): PageDraft {
   const a = analyzePrompt(prompt, businessName);
+  const spec = extractBriefSpec(prompt);
   const ind = effectiveIndustry(a, mulberry32(a.seed));
-  const title = businessName.trim() || a.businessNameHint || ctx?.orgName || "My Business";
+  // Brief name wins; the workspace/org name is only the fallback for
+  // a [Shop Name] slot or a brief that never names the business.
+  // A placeholder passed as the name ("[Shop Name]") resolves to
+  // nothing and falls through to the workspace name.
+  const title = [spec.businessName, businessName, a.businessNameHint, ctx?.orgName]
+    .map((candidate) => stripBracketPlaceholders((candidate ?? "").trim()))
+    .find(Boolean) || "My Business";
   const variant = answers.variant && ind.variants.some((v) => v.value === answers.variant)
     ? answers.variant : a.variant;
   const variantLabel = ind.variants.find((v) => v.value === variant)?.label ?? null;
@@ -533,20 +569,24 @@ function buildPage(prompt: string, businessName: string,
     : a.style ?? (tone !== "neutral"
         ? pickPreferred(TONE_THEMES[tone], ind.themes as PageTheme[])
         : pick(ind.themes as PageTheme[]));
-  const headingFont = tone !== "neutral"
-    ? pickPreferred(TONE_FONTS[tone], ind.fonts) : pick(ind.fonts);
-  const bodyFont = ["display", "serif", "condensed", "mono"].includes(headingFont)
-    ? pick(["instrument", "humanist"]) : headingFont === "rounded" ? "humanist" : "instrument";
+  const headingFont = spec.fonts.heading ?? (tone !== "neutral"
+    ? pickPreferred(TONE_FONTS[tone], ind.fonts) : pick(ind.fonts));
+  const bodyFont = spec.fonts.body ??
+    (["display", "serif", "condensed", "mono"].includes(headingFont)
+      ? pick(["instrument", "humanist"]) : headingFont === "rounded" ? "humanist" : "instrument");
   const layout = tone !== "neutral"
     ? pickPreferred(TONE_LAYOUTS[tone], ind.layouts) : pick(ind.layouts);
   const radius = tone === "premium" || layout === "minimal" ? 10
     : tone === "bold" ? 4 : tone === "friendly" || tone === "budget" ? 28 : 18;
 
   const fctx = { name: title, location, audience, variant: variantLabel ?? ind.label };
-  const cta = pick(ind.ctas[goal] ?? GOAL_CTA_GENERIC[goal]);
-  let heroSub = fill(pick(ind.subs), fctx);
-  if (variantLabel) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;
-  if (tone === "premium") heroSub += " A premium experience, start to finish.";
+  const cta = spec.buttons[0] ?? pick(ind.ctas[goal] ?? GOAL_CTA_GENERIC[goal]);
+  const baseSub = fill(pick(ind.subs), fctx);
+  let heroSub = spec.explicit && spec.tagline
+    ? `${spec.tagline}${spec.vibe ? ` A ${spec.vibe} ${spec.businessType ?? ind.label}` : ` ${titleCase(spec.businessType ?? ind.label)}`}${location ? ` in ${location}` : ""} — ${baseSub.charAt(0).toLowerCase()}${baseSub.slice(1)}`
+    : baseSub;
+  if (variantLabel && !spec.explicit) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;
+  if (tone === "premium" && !spec.explicit) heroSub += " A premium experience, start to finish.";
   if (tone === "budget") heroSub += " Honest, pocket-friendly pricing — no surprises.";
 
   // Services: prompt-named first (exact prices), catalogue fills the rest;
@@ -571,6 +611,15 @@ function buildPage(prompt: string, businessName: string,
       .map((s) => ({ name: s.name, price: s.price, desc: s.desc,
         features: s.features ?? [s.desc, "No hidden charges"] }));
     services = [...fromPrompt, ...fillers].slice(0, Math.max(6, fromPrompt.length));
+  }
+  if (spec.menuCategories.length) {
+    services = spec.menuCategories.flatMap((cat) =>
+      cat.items.map((item) => ({
+        name: item.name, price: item.price,
+        desc: `${cat.name} · ${item.desc}`,
+        features: item.features ?? [cat.name],
+        category: cat.name,
+      }))) as typeof services;
   }
   const priced = services.filter((s) => s.price > 0);
 
@@ -632,27 +681,66 @@ function buildPage(prompt: string, businessName: string,
   const headingFor = (type: string) =>
     type === "services" && ctx?.products?.length ? "What we offer" : pick(SECTION_HEADINGS[type] ?? [type]);
 
+  const buttonHref = (label: string): string =>
+    /menu|price|order|shop/i.test(label) ? "#section-services"
+    : /visit|direction|find|call|contact/i.test(label) ? "#section-contact"
+    : "#enquire";
+  const specButtons = spec.buttons.map((label, i) => ({
+    id: i === 0 ? "btn-primary" : `btn-${i + 1}`, label,
+    href: buttonHref(label), kind: i === 0 ? "primary" : "secondary",
+  }));
+  const hoursText = spec.hours ?? "Open daily · 8:00 AM – 10:00 PM";
+  const locationAddress = [ctx?.address || location || "", hoursText]
+    .filter(Boolean).join(" · ");
+  const newsletterFields = [
+    { id: "name", key: "name", label: "Your name", type: "name", required: false },
+    { id: "email", key: "email", label: "Email for our newsletter", type: "email", required: true },
+    { id: "message", key: "message", label: "Message (optional)", type: "textarea", required: false },
+  ];
+  const sampleReviews = spec.reviews && !ctx?.hasTestimonials;
+
   const blocksByType: Record<string, PageBlock> = {
-    hero: { id: blockId(), type: "hero", heading: pickHeadline(), sub: heroSub,
-      cta, ctaHref: "#enquire", buttons: [primaryButton], layout,
+    hero: { id: blockId(), type: "hero",
+      heading: spec.explicit ? title : pickHeadline(), sub: heroSub,
+      tagline: spec.tagline ?? undefined,
+      cta, ctaHref: specButtons[0]?.href ?? "#enquire",
+      buttons: specButtons.length ? specButtons : [primaryButton], layout,
       image: images[0], imageAlt, eyebrow: variantLabel ?? undefined,
       align: layout === "center" || layout === "banner" ? "center" : "left" },
-    about: { id: blockId(), type: "about", heading: "About us",
+    about: { id: blockId(), type: "about",
+      heading: spec.sections.find((x) => x.type === "about")?.heading ?? "About us",
       text: aboutText,
       image: images[1] ?? images[0], imageAlt },
-    services: { id: blockId(), type: "services", heading: headingFor("services"),
-      variant: variantFor("services"), items: services },
+    services: { id: blockId(), type: "services",
+      heading: spec.menuCategories.length ? "Our menu" : headingFor("services"),
+      variant: spec.menuCategories.length ? "list" : variantFor("services"),
+      ...(spec.menuCategories.length
+        ? { categories: spec.menuCategories.map((c) => ({
+            name: c.name,
+            items: c.items.map((i) => ({ name: i.name, price: i.price, desc: i.desc })),
+          })) }
+        : {}),
+      items: services },
     pricing: { id: blockId(), type: "pricing", heading: headingFor("pricing"),
       variant: variantFor("pricing"),
       items: priced.map((s) => ({ name: s.name, price: s.price, desc: s.desc, features: s.features })) },
     products: { id: blockId(), type: "products", heading: headingFor("products"),
       variant: pick(["grid", "cards"]), items: (priced.length ? priced : services).slice(0, 6) },
-    gallery: { id: blockId(), type: "gallery", heading: headingFor("gallery"),
-      images: images.slice(0, 4),
-      alts: images.slice(0, 4).map((_, i) => `${imageAlt} — photo ${i + 1}`) },
-    testimonials: { id: blockId(), type: "testimonials", heading: headingFor("testimonials"),
+    gallery: { id: blockId(), type: "gallery",
+      heading: spec.sections.find((x) => x.type === "gallery")?.heading ?? headingFor("gallery"),
+      // Brief's requested grid size ("6 to 8 photos") when it gave
+      // one; the curated pool caps what can actually be placed.
+      images: images.slice(0, spec.galleryCount?.max ?? 4),
+      alts: images.slice(0, spec.galleryCount?.max ?? 4)
+        .map((_, i) => `${imageAlt} — photo ${i + 1}`) },
+    testimonials: { id: blockId(), type: "testimonials",
+      heading: sampleReviews ? "Customer reviews (sample)" : headingFor("testimonials"),
       variant: variantFor("testimonials"),
-      items: rotate(ind.testimonials, 3).map((t) => ({ ...t, rating: 5 })) },
+      ...(sampleReviews ? { sample: true } : {}),
+      items: rotate(ind.testimonials, 3).map((t) => sampleReviews
+        ? { ...t, rating: 5, sample: true,
+            role: "Sample review — replace with a real customer review" }
+        : { ...t, rating: 5 }) },
     faq: { id: blockId(), type: "faq", heading: headingFor("faq"),
       variant: variantFor("faq"),
       items: rotate(ind.faqs, 4).map(([q, ans]) =>
@@ -666,10 +754,27 @@ function buildPage(prompt: string, businessName: string,
       sub: ctaSub, cta, ctaHref: "#enquire",
       buttons: [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }] },
     contact: { id: blockId(), type: "contact", heading: headingFor("contact"),
-      phone, email, address: ctx?.address ?? "", location: location ?? "" },
+      phone, email, address: ctx?.address ?? location ?? "", location: location ?? "" },
+    location: { id: blockId(), type: "contact", heading: "Location & hours",
+      phone, email, address: locationAddress, location: location ?? "",
+      hours: hoursText },
+    newsletter: { id: blockId(), type: "form", heading: "Join our newsletter",
+      sub: `Seasonal specials, new ${spec.menuCategories.length ? "menu items" : "offers"} and events from ${title} — once in a while, never spam.`,
+      formSlug: "", purpose: "newsletter", fields: newsletterFields,
+      bound: true, binding: "inline-enquiry" },
+    "contact-newsletter": { id: blockId(), type: "form",
+      heading: "Contact & newsletter",
+      sub: `Questions, bulk orders or just hello — write to ${title}${location ? ` in ${location}` : ""}. Add your email to join the newsletter for seasonal specials and events.`,
+      formSlug: "", purpose: "newsletter", fields: newsletterFields,
+      phone, email, address: locationAddress, location: location ?? "",
+      hours: hoursText, bound: true, binding: "inline-enquiry" },
     whatsapp: { id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone },
     footer: { id: blockId(), type: "footer",
-      text: `© ${title}${location ? ` · ${location}` : ""}` },
+      ...(spec.social.length
+        ? { social: spec.social,
+            socialLinks: spec.social.map((label) => ({ label })) }
+        : {}),
+      text: `© ${title}${location ? ` · ${location}` : ""}${spec.social.length ? ` · Follow us on ${spec.social.join(" & ")}` : ""}` },
   };
 
   const visual = ["salon","restaurant","cafe","wedding","photography","hotel","boutique","construction","realestate","gym","jewellery","cafe"].includes(a.industry);
@@ -697,18 +802,48 @@ function buildPage(prompt: string, businessName: string,
     if (i > 0 && j > 0) [order[i], order[j]] = [order[j], order[i]];
   }
   order = [...new Set(order)];
-  const blocks = order.map((t) => blocksByType[t]);
+  if (spec.explicit && spec.sections.length >= 3) {
+    // The brief's ordered sections ARE the page structure.
+    const mapType = (t: string) => t === "menu" ? "services" : t;
+    const briefOrder = [...new Set(spec.sections.map((x) => mapType(x.type)))]
+      .filter((t) => blocksByType[t]);
+    if (!briefOrder.includes("hero")) briefOrder.unshift("hero");
+    if (!briefOrder.includes("footer")) briefOrder.push("footer");
+    order = briefOrder;
+  }
+  const rawBlocks = order.map((t) => blocksByType[t]).filter(Boolean);
+  // No bracket placeholder ever reaches output copy.
+  const slotReplacements: Record<string, string> = {};
+  for (const slot of spec.placeholders) {
+    slotReplacements[slot] = /tagline|slogan/i.test(slot) ? (spec.tagline ?? "")
+      : /city|location|town/i.test(slot) ? (location ?? "")
+      : title;
+  }
+  const stripSlots = (v: unknown): unknown =>
+    typeof v === "string" ? stripBracketPlaceholders(v, slotReplacements)
+    : Array.isArray(v) ? v.map(stripSlots)
+    : v && typeof v === "object"
+      ? Object.fromEntries(Object.entries(v as Record<string, unknown>)
+          .map(([k, val]) => [k, stripSlots(val)]))
+      : v;
+  const blocks = rawBlocks.map((b) => stripSlots(b) as PageBlock);
 
   const palette = PAGE_THEMES[theme];
   return {
     title, blocks, theme,
     design: { headingFont, bodyFont, bg: palette.bg, text: palette.text,
       brand: palette.primary, button: palette.primary, buttonText: palette.accent,
-      radius, brandName: title },
+      radius, brandName: title,
+      // Brief palette/fonts override the theme defaults.
+      ...spec.design,
+      ...(spec.palette.length
+        ? { palette: spec.palette.map((c) => ({ name: c.name, hex: c.hex, role: c.role })) }
+        : {}) },
     meta: { industry: a.industry, goal, tone, layout, seed: a.seed, variant, location, theme,
       subject: a.subject, knownIndustry: a.knownIndustry, imageQuery: a.imageQuery,
       seoTitle: `${title}${variantLabel ? ` — ${variantLabel}` : ""}${location ? ` in ${location}` : ""}`,
-      seoDescription: heroSub.slice(0, 300) },
+      seoDescription: stripBracketPlaceholders(heroSub, slotReplacements).slice(0, 300),
+      ...(spec.explicit ? { brief: spec } : {}) },
   };
 }
 export function generatePageDraft(prompt: string, businessName: string): PageDraft {

@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { generatePageDraft, generateGuidedPage, PAGE_THEMES, blockId, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
 import { enrichPageDraftImages } from "@/lib/urbis/images";
+import { titleValidationError } from "@/lib/title-validation";
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 async function ctx() {
@@ -14,14 +15,16 @@ async function ctx() {
 }
 export async function createPage(formData: FormData) {
   const { org, supabase } = await ctx();
-  const title = String(formData.get("title") ?? "").trim().slice(0, 120) || org.orgName;
+  const title = String(formData.get("title") ?? "").trim().slice(0, 120);
+  const invalid = titleValidationError(title, "page title");
+  if (invalid) redirect(`/dashboard/pages?error=${encodeURIComponent(invalid)}`);
   const draft = await enrichPageDraftImages(generatePageDraft(title, title));
   const { data, error } = await supabase.from("pages").insert({
     org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
     blocks: draft.blocks, seo_title: title,
   }).select("id").single();
   if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message.includes("pages") ? "Apply migration 20261218180000_urbis_ai_pages.sql in Supabase first." : error.message)}`);
-  redirect(`/dashboard/pages/${data.id}`);
+  redirect(`/dashboard/pages/${data.id}?created=1`);
 }
 export async function savePage(id: string, payload: { title: string; slug: string; theme: string; blocks: unknown[]; seo_title: string; seo_description: string }) {
   const { org, supabase } = await ctx();
@@ -45,12 +48,15 @@ export async function togglePublish(formData: FormData) {
 export async function duplicatePage(formData: FormData) {
   const { org, supabase } = await ctx();
   const { data } = await supabase.from("pages").select("*").eq("id", String(formData.get("id"))).eq("org_id", org.orgId).maybeSingle();
-  if (data) await supabase.from("pages").insert({
+  if (!data) redirect("/dashboard/pages?error=Page not found in this workspace.");
+  const { data: copy, error } = await supabase.from("pages").insert({
     org_id: org.orgId, title: `${data.title} copy`, slug: `${data.slug}-copy-${Math.random().toString(36).slice(2, 5)}`,
     theme: data.theme, blocks: (data.blocks as Record<string, unknown>[]).map((b) => ({ ...b, id: blockId() })),
     seo_title: data.seo_title, seo_description: data.seo_description,
-  });
-  redirect("/dashboard/pages?done=Page duplicated");
+  }).select("id").single();
+  if (error || !copy) redirect(`/dashboard/pages?error=${encodeURIComponent(error?.message ?? "Could not duplicate the page.")}`);
+  // Land straight in the duplicated page's canvas, ready to edit.
+  redirect(`/dashboard/pages/${copy.id}`);
 }
 export async function deletePage(formData: FormData) {
   const { org, supabase } = await ctx();
@@ -76,6 +82,8 @@ export async function createFromTemplate(formData: FormData) {
   const { org, supabase } = await ctx();
   const industry = String(formData.get("industry") ?? "generic");
   const title = String(formData.get("title") ?? "").trim().slice(0, 120) || org.orgName;
+  const invalid = titleValidationError(title, "page title");
+  if (invalid) redirect(`/dashboard/pages?error=${encodeURIComponent(invalid)}`);
   const draft = await enrichPageDraftImages(generatePageDraft(`${industry} page for ${title}`, title));
   const { data, error } = await supabase.from("pages").insert({
     org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
@@ -83,7 +91,7 @@ export async function createFromTemplate(formData: FormData) {
     seo_description: `${title} — services, pricing and enquiries.`,
   }).select("id").single();
   if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message)}`);
-  redirect(`/dashboard/pages/${data.id}`);
+  redirect(`/dashboard/pages/${data.id}?created=1`);
 }
 
 
@@ -159,6 +167,12 @@ export async function insertPageDraft(orgId: string, draft: PageDraftLike, title
 
 /** Guided creation: prompt + answers -> draft page shaped by both. */
 export async function createGuidedPage(prompt: string, name: string, answers: GuidedAnswers) {
+  const invalidPrompt = titleValidationError(prompt, "description of your page");
+  if (invalidPrompt) return { ok: false, message: invalidPrompt };
+  if (name.trim()) {
+    const invalidName = titleValidationError(name, "page title");
+    if (invalidName) return { ok: false, message: invalidName };
+  }
   const { org } = await ctx();
   const title = name.trim().slice(0, 120) || org.orgName;
   const context = await workspacePageContext();

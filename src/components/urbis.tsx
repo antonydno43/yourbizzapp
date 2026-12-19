@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { previewUrbis, executeUrbis, undoUrbis, urbisChips, type UrbisPreview, type UrbisResult } from "@/app/dashboard/urbis-actions";
 import type { UrbisChip } from "@/lib/urbis/suggestions";
 import { guidedQuestions, type GuidedAnswers } from "@/lib/urbis/generate";
+import { AutoGrowTextarea } from "@/components/auto-grow-textarea";
 
 export function UrbisOrb({ size = 40 }: { size?: number }) {
   return (
@@ -61,8 +62,11 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
   const [result, setResult] = useState<UrbisResult | null>(null);
   const [listening, setListening] = useState(false);
   const [guided, setGuided] = useState<GuidedAnswers>({});
+  // The ORIGINAL prompt as typed — Confirm must execute this, never a
+  // truncated/parsed echo of it (long briefs lost their tail).
+  const [askedPrompt, setAskedPrompt] = useState("");
   const router = useRouter();
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const autoAsked = useRef(false);
   useEffect(() => {
@@ -75,6 +79,7 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
   async function ask(p: string) {
     if (!p.trim()) return;
     setPhase("thinking"); setResult(null); setPreview(null); setTargetId(undefined); setGuided({});
+    setAskedPrompt(p);
     const pv = await previewUrbis(p);
     setPreview(pv);
     const ed: Record<string, string> = {};
@@ -90,16 +95,31 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
     if (preview.toolPending && !preview.toolRunId) {
       if (!targetId) return;
       setPhase("thinking");
-      const pv = await previewUrbis(preview.parsed.prompt, targetId);
+      const pv = await previewUrbis(askedPrompt || preview.parsed.prompt, targetId);
       setPreview(pv);
       setPhase(pv.answer ? "done" : "card");
       return;
     }
     setPhase("thinking");
     const r = await executeUrbis(
-      preview.parsed.prompt, edited, targetId, guided, preview.toolRunId);
+      askedPrompt || preview.parsed.prompt, edited, targetId, guided, preview.toolRunId);
     setResult(r); setPhase("done");
-    if (r.ok) router.refresh();
+    if (!r.ok) return;
+    // Create -> canvas: a freshly generated page/form opens straight in
+    // its builder instead of leaving the user to hunt for the link.
+    const generated = preview.parsed.kind === "generate" &&
+      (preview.parsed.entity === "page" || preview.parsed.entity === "form");
+    let dest = generated
+      ? r.href ?? r.links?.find((l) => /^\/dashboard\/(pages|forms)\//.test(l.href))?.href
+      : undefined;
+    if (dest) {
+      // Land in the canvas with a "Draft created" banner, and keep
+      // Undo reachable there (the panel unmounts on navigation).
+      const sep = dest.includes("?") ? "&" : "?";
+      dest = `${dest}${sep}created=1${r.actionId ? `&undo=${encodeURIComponent(r.actionId)}` : ""}`;
+      router.push(dest);
+    }
+    else router.refresh();
   }
   function voice() {
     const w = window as unknown as { webkitSpeechRecognition?: new () => {
@@ -120,16 +140,16 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
       <div className="flex items-center gap-3">
         <UrbisOrb size={compact ? 34 : 44} />
         <div className="min-w-0 flex-1">
-          {!compact && <p className="font-semibold text-slate-900">Ask Urbis AI</p>}
-          <p className="truncate text-xs text-slate-500">Your own AI — no external calls. It confirms before changing anything.</p>
+          {!compact && <p className="font-semibold text-slate-900">Quick ask</p>}
+          <p className="text-xs text-slate-500">{compact ? "Your own AI — it confirms before changing anything." : "Ask Urbis AI — one-off questions and actions, confirmed by you first. For a saved build with history & versions, start a build project below."}</p>
         </div>
       </div>
-      <div className="mt-3 flex gap-2">
-        <input ref={inputRef} value={prompt} aria-label="Ask Urbis AI"
-          onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") void ask(prompt); }}
-          placeholder="Ask Urbis — e.g. show overdue invoices, or create a lead…"
-          className="min-w-0 flex-1 rounded-2xl border border-[#e7dfd0] bg-white px-4 py-3 text-sm outline-none focus:border-emerald-700 focus:ring-2 focus:ring-yellow-300" />
+      <div className="mt-3 flex items-start gap-2">
+        <AutoGrowTextarea ref={inputRef} value={prompt} ariaLabel="Quick ask — Ask Urbis AI"
+          onChange={setPrompt}
+          onEnter={() => void ask(prompt)}
+          placeholder="Ask Urbis — e.g. show overdue invoices, or paste a long brief… (Enter to ask, Shift+Enter for a new line)"
+          className="rounded-2xl border border-[#e7dfd0] bg-white px-4 py-3 text-sm outline-none focus:border-emerald-700 focus:ring-2 focus:ring-yellow-300" />
         <button onClick={voice} title="Voice input" aria-label="Voice input"
           className={`rounded-2xl border px-3 text-lg ${listening ? "animate-pulse border-red-300 bg-red-50" : "border-[#e7dfd0] bg-white"}`}>🎙</button>
         <button onClick={() => void ask(prompt)} disabled={phase === "thinking"}

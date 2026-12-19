@@ -56,7 +56,10 @@ export function stem(word: string): string {
 export function tokenize(raw: string): { token: string; stemmed: string; pos: number }[] {
   const text = normalizeText(raw);
   const out: { token: string; stemmed: string; pos: number }[] = [];
-  for (const m of text.matchAll(/[a-z0-9][a-z0-9'-]*/g)) {
+  // Hyphenated words split into their parts ("e-commerce" -> e,
+  // commerce; "coffee-shop" -> coffee, shop) so each part can match
+  // the lexicon; positions stay exact for proximity/compound checks.
+  for (const m of text.matchAll(/[a-z0-9][a-z0-9']*/g)) {
     if (m.index === undefined) continue;
     out.push({ token: m[0], stemmed: stem(m[0]), pos: m.index });
   }
@@ -300,15 +303,23 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
   const tokens = tokenize(prompt);
   const verbPos = verbHit(prompt, "create");
   const scores = new Map<UrbisEntity, EntityScore>();
+  // Proximity is measured in WORDS from the verb, with a floor: in a
+  // long brief ("Create a warm, welcoming website for our coffee shop
+  // with a hero section, menu and gallery…") the object noun can sit
+  // 40+ characters after the verb and must not be discounted below
+  // the entity threshold just for being spelled out in full.
+  const verbWord = verbPos >= 0
+    ? tokens.filter((t) => t.pos < verbPos).length : -1;
   const add = (entity: UrbisEntity, points: number, matched: string, pos: number,
     via: EntityScore["via"]) => {
-    // Proximity: direct object of the verb wins; late context words fade.
     let factor = 1;
-    if (verbPos >= 0) {
-      const rel = pos - verbPos;
-      if (rel >= 0 && rel <= 14) factor = 1.6;
-      else if (rel > 30) factor = 0.55;
-      else if (rel < 0) factor = 0.8;
+    if (verbWord >= 0) {
+      const relWords = tokens.filter((t) => t.pos < pos).length - verbWord;
+      if (relWords < 0) factor = 0.85;
+      else if (relWords <= 2) factor = 1.6; // verb + article + noun
+      else if (relWords <= 5) factor = 1.15;
+      else if (relWords <= 12) factor = 1;
+      else factor = 0.8; // floor — late context fades, never vanishes
     }
     const cur = scores.get(entity);
     const total = points * factor;
@@ -355,12 +366,12 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
   // 2) Exact + stemmed terms, skipping tokens already inside a phrase
   //    (the phrase already counted; double-counting its head would
   //    inflate e.g. appointment inside "booking form").
-  const termIndex = new Map<string, UrbisEntity[]>();
+  const termIndex = new Map<string, { entity: UrbisEntity; term: string }[]>();
   for (const [entity, concept] of Object.entries(ENTITY_CONCEPTS) as [UrbisEntity, Concept][]) {
     for (const term of concept.terms) {
       if (term.includes(" ")) continue;
       const key = stem(term);
-      termIndex.set(key, [...(termIndex.get(key) ?? []), entity]);
+      termIndex.set(key, [...(termIndex.get(key) ?? []), { entity, term }]);
     }
   }
   // Compound nouns: adjacent entity words form one concept whose LAST
@@ -389,22 +400,27 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
     }
     const entities = termIndex.get(t.stemmed);
     if (entities) {
-      for (const e of entities) {
-        add(e, (t.token === t.stemmed ? 2 : 1.6) * discount, t.token, t.pos,
-          t.token === t.stemmed ? "exact" : "stem");
+      for (const { entity: e, term } of entities) {
+        // Stem-to-stem exactness: "website" stems to "websit" on BOTH
+        // sides, so correct spelling is an exact match — comparing
+        // token to its own stem penalised every correctly spelled
+        // word whose stem differs ("website", "invoice", "page").
+        const exact = t.token === term || t.stemmed === stem(term);
+        add(e, (exact ? 2 : 1.6) * discount, t.token, t.pos,
+          t.token === term ? "exact" : "stem");
       }
       continue;
     }
     // 3) Fuzzy: typo tolerance on longer words ("tickt", "invoise",
     //    "websit", "grievence"). Never fuzzy-match short words.
     if (t.token.length >= 5) {
-      let bestEntities: UrbisEntity[] = [];
+      let bestEntities: { entity: UrbisEntity; term: string }[] = [];
       for (const [key, ents] of termIndex) {
         if (key.length < 5 || key[0] !== t.stemmed[0]) continue;
         if (editDistance(t.stemmed, key, 1) <= 1) { bestEntities = ents; break; }
       }
       if (bestEntities.length) {
-        for (const e of bestEntities) add(e, 1.3, t.token, t.pos, "fuzzy");
+        for (const { entity: e } of bestEntities) add(e, 1.3, t.token, t.pos, "fuzzy");
       }
     }
   }

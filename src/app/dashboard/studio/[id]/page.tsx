@@ -28,6 +28,8 @@ import {
   generateFormDraftAction, publishStudioFormAction,
 } from "../form-actions";
 import { DynamicFormFields } from "@/components/dynamic-form-fields";
+import { AutoGrowTextarea } from "@/components/auto-grow-textarea";
+import type { SitePlan } from "@/lib/urbis/site-plan";
 import {
   draftFieldsOf, draftSettingsOf, formIdFromArtifact, formStatusOf,
   hasUnpublishedChanges, loadForm,
@@ -80,15 +82,15 @@ export default async function StudioProjectPage({
       classifyStudioError(projectResult.error) === "migration_missing";
     return (
       <div className="mx-auto max-w-5xl space-y-6">
-        <PageHeader title="Studio project" sub="Persistent build project" />
+        <PageHeader title="Build project" sub="Persistent build project" />
         <Card>
           <p className={`text-sm ${missing ? "text-amber-800" : "text-red-800"}`}>
             {missing
-              ? `Studio tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then refresh.`
+              ? `Build project tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then refresh.`
               : `Project could not load: ${projectResult.error.message}`}
           </p>
-          <Link href="/dashboard/studio" className="mt-3 inline-block text-sm font-medium text-emerald-800 underline">
-            ← All Studio projects
+          <Link href="/dashboard/ai#projects" className="mt-3 inline-block text-sm font-medium text-emerald-800 underline">
+            ← All build projects
           </Link>
         </Card>
       </div>
@@ -98,14 +100,14 @@ export default async function StudioProjectPage({
   if (!project) {
     return (
       <div className="mx-auto max-w-5xl space-y-6">
-        <PageHeader title="Studio project" sub="Persistent build project" />
+        <PageHeader title="Build project" sub="Persistent build project" />
         <Card>
           <p className="text-sm text-slate-600">
             This project does not exist in this workspace (it may belong to
             another workspace, or was deleted).
           </p>
-          <Link href="/dashboard/studio" className="mt-3 inline-block text-sm font-medium text-emerald-800 underline">
-            ← All Studio projects
+          <Link href="/dashboard/ai#projects" className="mt-3 inline-block text-sm font-medium text-emerald-800 underline">
+            ← All build projects
           </Link>
         </Card>
       </div>
@@ -153,12 +155,28 @@ export default async function StudioProjectPage({
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <div>
-        <Link href="/dashboard/studio" className="text-sm font-medium text-emerald-800 underline">
-          ← All Studio projects
+        <Link href="/dashboard/ai#projects" className="text-sm font-medium text-emerald-800 underline">
+          ← All build projects
         </Link>
       </div>
       <PageHeader title={project.name} sub={project.goal ?? "No goal recorded."} />
       <DoneErrorBanner done={sp.done} error={sp.error} />
+      {sp.done && /draft site built/i.test(sp.done) && project.page_id && (
+        <Card className="border-emerald-300 bg-emerald-50">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm font-medium text-emerald-900">
+              Your draft site is ready — open the home page in the visual
+              canvas to edit it, then publish when it looks right.
+            </p>
+            <Link
+              href={`/dashboard/pages/${project.page_id}`}
+              className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200"
+            >
+              Open home page canvas →
+            </Link>
+          </div>
+        </Card>
+      )}
 
       <Card>
         <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -409,57 +427,215 @@ export default async function StudioProjectPage({
         </Card>
       )}
 
-      {editable && !isFormProject && !isCustomAppProject && (
+      {editable && !isFormProject && !isCustomAppProject && (() => {
+        const sitePlan = (project.plan?.sitePlan ?? null) as SitePlan | null;
+        const hasPlan = !!sitePlan?.pages?.length;
+        const built = !!project.page_id;
+        const published = project.status === "published";
+        const spec = sitePlan?.briefSpec;
+        const steps = [
+          { label: "1 · Plan", state: hasPlan ? "done" : "current" },
+          { label: "2 · Approve & build draft", state: built ? "done" : hasPlan ? "current" : "todo" },
+          { label: "3 · Validate & publish", state: published ? "done" : built ? "current" : "todo" },
+        ] as const;
+        // Palette swatches: the brief's own colours when extracted,
+        // else the plan brand palette.
+        const swatches = spec?.palette?.length
+          ? spec.palette.map((c) => ({ name: c.name, hex: c.hex, role: c.role }))
+          : sitePlan
+            ? (["bg", "surface", "primary", "accent", "text"] as const).map((role) => ({
+                name: role, hex: sitePlan.brand.palette[role], role,
+              }))
+            : [];
+        const headingFont = spec?.fonts?.heading ?? sitePlan?.brand?.headingFont;
+        const bodyFont = spec?.fonts?.body ?? sitePlan?.brand?.bodyFont;
+        return (
         <Card>
           <h3 className="font-semibold text-slate-900">Plan → Build → Publish</h3>
-          {(() => {
-            const sitePlan = (project.plan?.sitePlan ?? null) as {
-              businessName?: string; theme?: string; assumptions?: string[];
-              pages?: { slug: string; title: string; purpose: string; sections: { type: string; heading: string }[] }[];
-            } | null;
-            return sitePlan?.pages?.length ? (
-              <div className="mt-3 space-y-2 text-sm">
-                <p className="text-slate-600">
-                  Sitemap for <strong>{sitePlan.businessName}</strong> · theme {sitePlan.theme}
-                  {sitePlan.assumptions?.length ? ` · assumptions: ${sitePlan.assumptions.join("; ")}` : ""}
-                </p>
-                <ul className="space-y-1">
-                  {sitePlan.pages.map((pg) => (
-                    <li key={pg.slug} className="rounded-lg bg-[#faf6ec] px-3 py-2 ring-1 ring-[#e7dfd0]">
-                      <strong>{pg.title}</strong> <span className="text-slate-400">/{pg.slug}</span>
-                      <span className="block text-xs text-slate-500">
-                        {pg.sections.map((s) => s.heading || s.type).join(" → ")}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : (
-              <p className="mt-2 text-sm text-slate-500">
-                No plan yet. Generate the sitemap/theme plan from your brief and review it before building.
+          <ol className="mt-3 flex flex-wrap items-center gap-2 text-xs font-semibold" aria-label="Build progress">
+            {steps.map((step, i) => (
+              <li key={step.label} className="flex items-center gap-2">
+                <span className={`rounded-full px-3 py-1.5 ${
+                  step.state === "done"
+                    ? "bg-emerald-900 text-yellow-200"
+                    : step.state === "current"
+                      ? "bg-yellow-200 text-emerald-950 ring-1 ring-yellow-400"
+                      : "bg-slate-100 text-slate-400"
+                }`}>
+                  {step.state === "done" ? "✓ " : ""}{step.label}
+                </span>
+                {i < steps.length - 1 && <span aria-hidden className="text-slate-300">→</span>}
+              </li>
+            ))}
+          </ol>
+          {hasPlan && sitePlan ? (
+            <div className="mt-4 space-y-4 text-sm">
+              <p className="text-slate-600">
+                Sitemap for <strong>{sitePlan.businessName}</strong> · theme {sitePlan.theme}
+                {sitePlan.tagline ? ` · “${sitePlan.tagline}”` : ""}
+                {spec?.vibe ? ` · vibe: ${spec.vibe}` : ""}
+                {spec?.city ? ` · ${spec.city}` : ""}
+                {sitePlan.assumptions?.length ? ` · assumptions: ${sitePlan.assumptions.join("; ")}` : ""}
               </p>
-            );
-          })()}
-          <div className="mt-4 flex flex-wrap gap-2">
+
+              {(swatches.length > 0 || headingFont || bodyFont || spec?.buttons?.length) && (
+                <div className="grid gap-3 rounded-2xl bg-[#faf6ec] p-4 ring-1 ring-[#e7dfd0] sm:grid-cols-2">
+                  {swatches.length > 0 && (
+                    <div>
+                      <h4 className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                        {spec?.palette?.length ? "Palette from your brief" : "Palette"}
+                      </h4>
+                      <ul className="mt-2 flex flex-wrap gap-2">
+                        {swatches.map((c) => (
+                          <li key={`${c.role}-${c.hex}`} className="flex items-center gap-1.5 rounded-full bg-white py-1 pl-1 pr-2.5 text-xs ring-1 ring-slate-200">
+                            <span aria-hidden className="h-5 w-5 rounded-full ring-1 ring-black/10" style={{ backgroundColor: c.hex }} />
+                            <span className="font-medium capitalize">{c.name}</span>
+                            <span className="text-slate-400">{c.hex} · {c.role}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="space-y-2">
+                    {(headingFont || bodyFont) && (
+                      <p className="text-xs text-slate-600">
+                        <span className="font-bold uppercase tracking-wide text-slate-500">Fonts </span>
+                        {headingFont && <>headings: <b>{headingFont}</b></>}
+                        {headingFont && bodyFont ? " · " : ""}
+                        {bodyFont && <>body: <b>{bodyFont}</b></>}
+                      </p>
+                    )}
+                    {!!spec?.buttons?.length && (
+                      <p className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                        <span className="font-bold uppercase tracking-wide text-slate-500">Buttons</span>
+                        {spec.buttons.map((b) => (
+                          <span key={b} className="rounded-full bg-emerald-900 px-2.5 py-1 font-semibold text-yellow-200">{b}</span>
+                        ))}
+                      </p>
+                    )}
+                    {!!spec?.social?.length && (
+                      <p className="text-xs text-slate-600">
+                        <span className="font-bold uppercase tracking-wide text-slate-500">Social </span>
+                        {spec.social.join(", ")}
+                      </p>
+                    )}
+                    {spec?.hours && (
+                      <p className="text-xs text-slate-600">
+                        <span className="font-bold uppercase tracking-wide text-slate-500">Hours </span>
+                        {spec.hours}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!!spec?.sections?.length && (
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                    Sections from your brief, in order
+                  </h4>
+                  <ol className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {spec.sections.map((sec, i) => (
+                      <li key={`${sec.type}-${i}`} className="flex items-center gap-1.5">
+                        <span className="rounded-full bg-white px-2.5 py-1 text-xs font-medium ring-1 ring-slate-200" title={sec.purpose}>
+                          {i + 1}. {sec.heading || sec.type}
+                        </span>
+                        {i < spec.sections.length - 1 && <span aria-hidden className="text-slate-300">→</span>}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+
+              {!!spec?.menuCategories?.length && (
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wide text-slate-500">Menu categories</h4>
+                  <ul className="mt-2 grid gap-2 sm:grid-cols-2">
+                    {spec.menuCategories.map((cat) => (
+                      <li key={cat.name} className="rounded-lg bg-[#faf6ec] px-3 py-2 ring-1 ring-[#e7dfd0]">
+                        <span className="font-semibold">{cat.name}</span>
+                        <span className="block text-xs text-slate-500">
+                          {cat.items.map((item) => `${item.name} ₹${item.price}`).join(" · ")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <ul className="space-y-1">
+                {sitePlan.pages.map((pg) => (
+                  <li key={pg.slug} className="rounded-lg bg-[#faf6ec] px-3 py-2 ring-1 ring-[#e7dfd0]">
+                    <strong>{pg.title}</strong> <span className="text-slate-400">/{pg.slug}</span>
+                    <span className="block text-xs text-slate-500">
+                      {pg.sections.map((sec) => sec.heading || sec.type).join(" → ")}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+
+              {!!sitePlan.questions?.length && (
+                <div className="rounded-2xl bg-amber-50 p-4 ring-1 ring-amber-200">
+                  <h4 className="text-xs font-bold uppercase tracking-wide text-amber-800">
+                    Still to confirm — answer in the build chat below
+                  </h4>
+                  <ul className="mt-2 list-disc space-y-1 pl-5 text-amber-900">
+                    {sitePlan.questions.map((q) => (
+                      <li key={q.id}>
+                        {q.question}
+                        {!!q.options?.length && (
+                          <span className="block text-xs text-amber-700">
+                            Options: {q.options.map((o) => o.label).join(" · ")}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="mt-2 text-sm text-slate-500">
+              No plan yet. Generate the sitemap/theme plan from your brief and review it before building.
+            </p>
+          )}
+          <div className="mt-4 flex flex-wrap items-center gap-2">
             <form action={generatePlanAction}>
               <input type="hidden" name="project_id" value={project.id} />
-              <button className="rounded-lg border px-3 py-1.5 text-sm font-medium">Generate plan</button>
+              <button className="rounded-lg border px-3 py-1.5 text-sm font-medium">
+                {hasPlan ? "Regenerate plan" : "Generate plan"}
+              </button>
             </form>
             <form action={buildSiteAction}>
               <input type="hidden" name="project_id" value={project.id} />
-              <button className="rounded-lg bg-emerald-900 px-3 py-1.5 text-sm font-semibold text-yellow-200">
+              <button
+                disabled={!hasPlan}
+                title={hasPlan ? undefined : "Generate and review the plan first"}
+                className="rounded-lg bg-emerald-900 px-3 py-1.5 text-sm font-semibold text-yellow-200 disabled:cursor-not-allowed disabled:opacity-40"
+              >
                 Approve &amp; build draft
               </button>
             </form>
             <form action={publishSiteAction}>
               <input type="hidden" name="project_id" value={project.id} />
-              <button className="rounded-lg bg-yellow-300 px-3 py-1.5 text-sm font-semibold text-emerald-950">
+              <button
+                disabled={!built}
+                title={built ? undefined : "Build the draft first, then validate & publish"}
+                className="rounded-lg bg-yellow-300 px-3 py-1.5 text-sm font-semibold text-emerald-950 disabled:cursor-not-allowed disabled:opacity-40"
+              >
                 Validate &amp; publish
               </button>
             </form>
+            {!hasPlan && (
+              <span className="text-xs text-slate-500">Approve &amp; build unlocks once a plan exists.</span>
+            )}
+            {hasPlan && !built && (
+              <span className="text-xs text-slate-500">Validate &amp; publish unlocks once the draft is built.</span>
+            )}
           </div>
         </Card>
-      )}
+        );
+      })()}
 
       <div className="grid gap-6 lg:grid-cols-[1fr_280px]">
         <Card>
@@ -546,14 +722,14 @@ export default async function StudioProjectPage({
             )}
           </div>
           {editable ? (
-            <form action={sendStudioMessage} className="mt-4 flex flex-wrap gap-2">
+            <form action={sendStudioMessage} className="mt-4 flex flex-wrap items-start gap-2">
               <input type="hidden" name="project_id" value={project.id} />
-              <input
+              <AutoGrowTextarea
                 name="content"
                 required
-                placeholder="Continue… / Change the header… / Add a form…"
-                className="min-w-0 flex-1 rounded-xl border border-slate-200 px-4 py-2.5 text-sm"
-                aria-label="Follow-up message"
+                placeholder="Continue… / Change the header… / Add a form… (Enter to send, Shift+Enter for a new line)"
+                ariaLabel="Follow-up message"
+                className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm outline-none focus:border-emerald-700"
               />
               <button className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200">
                 Send

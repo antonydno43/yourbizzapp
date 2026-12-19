@@ -6,6 +6,7 @@ import { getOrgContext, type OrgContext } from "@/lib/org";
 import { rateLimitActor } from "@/lib/rate-limit";
 import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
+import { titleValidationError } from "@/lib/title-validation";
 
 import {
   appendFollowUp,
@@ -24,8 +25,14 @@ import { draftFieldsOf, formIdFromArtifact, loadForm } from "@/lib/forms/publish
 import { applyAppEditIntent, planFromProject } from "@/lib/custom-apps/plan";
 import type { PageBlock } from "@/lib/urbis/generate";
 import {
+  applyProposalAction, buildSiteAction, generatePlanAction,
+} from "./build-actions";
+import { applyFormProposalAction } from "./form-actions";
+import { applyAppProposalAction } from "./app-actions";
+import {
   classifyStudioError,
   detectContinuationIntent,
+  resolveContinuationAction,
   STUDIO_MIGRATION_FILE,
   PROJECT_TYPES,
   type ProjectType,
@@ -61,7 +68,7 @@ async function guard(
 
 function friendly(error: { message: string; code?: string }): string {
   return classifyStudioError(error) === "migration_missing"
-    ? `Studio tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
+    ? `Urbis AI build project tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
     : error.message;
 }
 
@@ -69,6 +76,9 @@ export async function createStudioProject(formData: FormData) {
   const { org, actor, orgName, supabase } = await ctx();
   await guard(org, supabase, "studio-generate", RATE_BUDGETS.studioGenerate);
   const brief = String(formData.get("brief") ?? "").trim();
+  const invalidBrief = titleValidationError(brief, "brief describing what to build");
+  if (invalidBrief)
+    redirect(`/dashboard/ai?error=${encodeURIComponent(invalidBrief)}#projects`);
   const typeRaw = String(formData.get("type") ?? "");
   const type = (PROJECT_TYPES as readonly string[]).includes(typeRaw)
     ? (typeRaw as ProjectType)
@@ -79,8 +89,8 @@ export async function createStudioProject(formData: FormData) {
     type,
   });
   if (!result.ok)
-    redirect(`/dashboard/studio?error=${encodeURIComponent(friendly(result.error))}`);
-  revalidatePath("/dashboard/studio");
+    redirect(`/dashboard/ai?error=${encodeURIComponent(friendly(result.error))}#projects`);
+  revalidatePath("/dashboard/ai");
   redirect(`/dashboard/studio/${result.data.id}?done=Project created — brief saved`);
 }
 
@@ -113,6 +123,60 @@ export async function sendStudioMessage(formData: FormData) {
     redirect(`/dashboard/studio/${projectId}?error=${encodeURIComponent(friendly(saved.error))}`);
 
   const intent = detectContinuationIntent(content);
+  // State machine BEFORE edit intents: "ok build it" / "yes" /
+  // "continue" resume the project lifecycle — pending proposal ->
+  // apply it; plan in review -> build; no plan -> generate the plan.
+  // These actions redirect on completion (throwing), so nothing below
+  // runs for them.
+  if (intent.kind === "build" || intent.kind === "continue") {
+    const { data: recent } = await supabase.from("builder_messages")
+      .select("id, payload").eq("org_id", actor.orgId)
+      .eq("project_id", projectId).eq("role", "assistant")
+      .order("sequence", { ascending: false }).limit(20);
+    const pending = (recent ?? []).find((m) => {
+      const payload = (m as { payload?: Record<string, unknown> }).payload;
+      return payload?.state === "pending" &&
+        ["edit_proposal", "form_edit_proposal", "custom_app_edit_proposal"]
+          .includes(String(payload.kind));
+    }) as { id: string; payload: Record<string, unknown> } | undefined;
+    const planState = String(project.plan?.state ?? "");
+    const hasPlan = Boolean(project.plan?.sitePlan);
+    const action = resolveContinuationAction(content, {
+      hasPlan,
+      planInReview: planState === "review",
+      hasPendingProposal: Boolean(pending),
+      hasBuiltArtifact: Boolean(project.page_id) ||
+        Boolean((project.artifact_ref as Record<string, unknown> | null)?.pages),
+    });
+    const fd = (extra: Record<string, string> = {}) => {
+      const data = new FormData();
+      data.set("project_id", projectId);
+      for (const [k, v] of Object.entries(extra)) data.set(k, v);
+      return data;
+    };
+    if (action === "apply_proposal" && pending) {
+      const kind = String(pending.payload.kind);
+      if (kind === "form_edit_proposal")
+        await applyFormProposalAction(fd({ message_id: pending.id }));
+      else if (kind === "custom_app_edit_proposal")
+        await applyAppProposalAction(fd({ message_id: pending.id }));
+      else await applyProposalAction(fd({ message_id: pending.id }));
+    }
+    if ((action === "build" || action === "generate_plan") &&
+        (project.type === "website" || project.type === "mixed")) {
+      if (action === "generate_plan") await generatePlanAction(fd());
+      else await buildSiteAction(fd());
+    }
+    if (action === "already_built") {
+      await appendMessage(supabase, actor, {
+        projectId, threadId: threadResult.data.id, role: "assistant",
+        content: "Already built — the draft is ready above. Ask for a change (e.g. \"change the heading to …\"), or Publish when you are happy.",
+        payload: { kind: "continuation_ack", intent: intent.kind, action },
+      });
+      revalidatePath(`/dashboard/studio/${projectId}`);
+      redirect(`/dashboard/studio/${projectId}?done=${encodeURIComponent("Already built — draft is ready")}`);
+    }
+  }
   // Follow-up edits act on THIS project's linked page draft: parse the edit
   // intent against current blocks and store a preview proposal. Nothing is
   // written to the page until the user taps Apply.
@@ -220,8 +284,8 @@ export async function archiveStudioProject(formData: FormData) {
   });
   if (!result.ok)
     redirect(`/dashboard/studio/${projectId}?error=${encodeURIComponent(friendly(result.error))}`);
-  revalidatePath("/dashboard/studio");
-  redirect("/dashboard/studio?done=Project archived");
+  revalidatePath("/dashboard/ai");
+  redirect("/dashboard/ai?done=Project archived#projects");
 }
 
 export async function deleteStudioProject(formData: FormData) {
@@ -230,6 +294,6 @@ export async function deleteStudioProject(formData: FormData) {
   const result = await deleteProject(supabase, actor, projectId);
   if (!result.ok)
     redirect(`/dashboard/studio/${projectId}?error=${encodeURIComponent(friendly(result.error))}`);
-  revalidatePath("/dashboard/studio");
-  redirect("/dashboard/studio?done=Project deleted");
+  revalidatePath("/dashboard/ai");
+  redirect("/dashboard/ai?done=Project deleted#projects");
 }

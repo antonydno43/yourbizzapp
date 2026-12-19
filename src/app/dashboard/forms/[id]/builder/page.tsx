@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { FormBuilder } from "@/components/form-builder";
+import { CreatedBanner } from "@/components/created-banner";
 import { saveFormBuilder } from "../../../batch5-actions";
 import {
   publishFormAction, restoreFormVersionAction, saveFormSettingsAction,
@@ -19,7 +20,7 @@ export default async function FormBuilderPage({
   params, searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; created?: string; undo?: string }>;
 }) {
   const { id } = await params;
   const query = await searchParams;
@@ -76,6 +77,9 @@ export default async function FormBuilderPage({
         }
       />
       <DoneErrorBanner done={query.done} error={query.error} />
+      {query.created === "1" && (
+        <CreatedBanner kind="form" undoActionId={query.undo} listHref="/dashboard/forms" />
+      )}
 
       <Card className="p-4">
         <div className="flex flex-wrap items-center gap-2 text-sm">

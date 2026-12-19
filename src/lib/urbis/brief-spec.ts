@@ -1,0 +1,643 @@
+/**
+ * Brief-spec extraction — a long design brief is a spec, not prose to
+ * summarise away. "Create a website for a coffee shop called [Shop
+ * Name] in [City]. Vibe: cozy… palette: espresso brown, cream, sage.
+ * Serif headings, sans body. Sections: hero (View Menu / Visit Us),
+ * story, menu (Coffee/Tea/Pastries/Seasonal), gallery, reviews,
+ * location & hours, contact + newsletter, footer with socials."
+ * Every clause lands in the plan AND the built page.
+ *
+ * Bracket slots come in three kinds, handled generally:
+ *  - placeholders ([Shop Name], [City], [your tagline]): detected,
+ *    reported for guided questions, and NEVER rendered literally. The
+ *    workspace name fills the name slot; a generated tagline fills the
+ *    tagline slot; the city slot stays location-neutral until answered.
+ *  - option lists ([warm and cozy / modern minimalist / rustic]): the
+ *    first option is the chosen value.
+ *  - examples ([e.g. espresso brown, cream and a sage green accent]):
+ *    the example itself is the value to use.
+ * Any other bracketed text is a literal value with the brackets off.
+ */
+import {
+  CITIES, detectIndustryKey, getIndustry, type MenuCategory,
+} from "./knowledge.ts";
+
+export interface BriefPaletteColour { name: string; hex: string; role: "bg" | "primary" | "accent" | "text" }
+export interface BriefSection { type: string; heading: string; purpose: string }
+export interface BriefSpec {
+  /** True when the brief is long/explicit enough to drive composition. */
+  explicit: boolean;
+  businessType: string | null;
+  industry: string;
+  businessName: string | null;
+  /** Bracket slots found, e.g. ["Shop Name", "City", "Your Tagline"]. */
+  placeholders: string[];
+  city: string | null;
+  /** First vibe option when the brief lists choices ("cozy / modern"). */
+  vibe: string | null;
+  tone: string | null;
+  palette: BriefPaletteColour[];
+  design: {
+    bg?: string; text?: string; brand?: string; button?: string;
+    buttonText?: string; headingFont?: string; bodyFont?: string;
+  };
+  fonts: { heading: string | null; body: string | null };
+  sections: BriefSection[];
+  menuCategories: MenuCategory[];
+  buttons: string[];
+  tagline: string | null;
+  taglineWasPlaceholder: boolean;
+  hours: string | null;
+  social: string[];
+  newsletter: boolean;
+  reviews: boolean;
+  gallery: boolean;
+  /** "Gallery: a grid of 6 to 8 photos" -> { min: 6, max: 8 }. */
+  galleryCount?: { min: number; max: number } | null;
+  locationHours: boolean;
+}
+
+const titleCase = (s: string) =>
+  s.replace(/\b\w/g, (c) => c.toUpperCase()).trim();
+
+/* ---------------- bracket slots ---------------- */
+
+export type BracketSlotKind = "placeholder" | "options" | "example" | "value";
+
+/**
+ * Placeholder slots name a thing to fill in later — "[Shop Name]",
+ * "[City]", "[your tagline]", "[insert logo here]", "[TBD]" — as
+ * opposed to bracketed values like "[warm and cozy]" or
+ * "[espresso brown, cream and sage]".
+ */
+const PLACEHOLDER_SLOT =
+  /^(?:(?:your|my|our|the)\s+)?(?:shop|business|company|brand|store|restaurant|cafe|café|salon|owner|contact|opening)?\s*(?:name|tagline|slogan|city|town|location|address|phone(?:\s*number)?|mobile(?:\s*number)?|email(?:\s*address)?|website|url|logo|photo|image|price|date|time|hours?|description|headline|title|text|link|handle|details|info)(?:\s+here)?$/i;
+
+export function isPlaceholderSlot(slot: string): boolean {
+  const s = slot.trim().replace(/\s+/g, " ");
+  if (!s) return true;
+  if (/^(?:tbd|tba|xxx+|\.{2,}|…|placeholder\b.*)$/i.test(s)) return true;
+  if (PLACEHOLDER_SLOT.test(s)) return true;
+  // "[insert opening hours here]", "[add photo]", "[fill in your
+  // name]" — an instruction to fill a slot. The verb alone is not
+  // enough: a parsed name like "Add Vijay" is a person, not a slot.
+  const verb = s.match(/^(?:insert|enter|add|type|put|fill(?:\s+in)?)\s+(.+)$/i);
+  if (verb) {
+    const rest = verb[1].replace(/\s+here$/i, "");
+    return /\bhere$/i.test(verb[1]) || PLACEHOLDER_SLOT.test(rest) ||
+      /^your\s+/i.test(rest) && PLACEHOLDER_SLOT.test(rest);
+  }
+  return false;
+}
+
+// "e.g." keeps its final dot inside the prefix — leaving it behind
+// ("palette of. espresso brown…") would split the clause in two.
+const EXAMPLE_PREFIX =
+  /^(?:e\.g\.|i\.e\.|eg\b|for example\b|example\b|such as\b)[:\s]*/i;
+
+export function bracketSlotKind(slot: string): BracketSlotKind {
+  const s = slot.trim();
+  if (EXAMPLE_PREFIX.test(s)) {
+    // "[e.g. your city]" is still a slot to fill, not an example value.
+    return isPlaceholderSlot(s.replace(EXAMPLE_PREFIX, "")) ? "placeholder" : "example";
+  }
+  if (/\s+\/\s+|\s*\|\s*/.test(s)) {
+    const first = s.split(/\s+\/\s+|\s*\|\s*/)[0];
+    // "[City / Town]" offers two names for the same blank.
+    return isPlaceholderSlot(first) ? "placeholder" : "options";
+  }
+  return isPlaceholderSlot(s) ? "placeholder" : "value";
+}
+
+/**
+ * Resolve one bracket slot to the text that may be shown: first
+ * option for "[a / b / c]", the example for "[e.g. X]", the text
+ * itself for a bracketed value, and the replacement (or nothing)
+ * for a placeholder — a placeholder is never shown literally.
+ */
+export function resolveBracketSlot(slot: string, replacement = ""): string {
+  const s = slot.trim();
+  switch (bracketSlotKind(s)) {
+    case "example": {
+      const example = s.replace(EXAMPLE_PREFIX, "").trim();
+      // "[e.g. warm / modern]" — the example may itself list options.
+      return bracketSlotKind(example) === "options"
+        ? example.split(/\s+\/\s+|\s*\|\s*/)[0].trim() : example;
+    }
+    case "options":
+      return s.split(/\s+\/\s+|\s*\|\s*/)[0].trim();
+    case "value":
+      return s;
+    default:
+      return replacement;
+  }
+}
+
+/**
+ * Placeholder slots in a brief: [Shop Name], [City], [Your Tagline].
+ * Option/example/value brackets are resolved, not placeholders, so
+ * they never trigger guided questions.
+ */
+export function bracketPlaceholders(text: string): string[] {
+  return [...new Set(
+    [...text.matchAll(/\[([^\]]{1,200})\]/g)]
+      .map((m) => m[1].trim())
+      .filter((slot) => slot && bracketSlotKind(slot) === "placeholder")
+  )];
+}
+
+/**
+ * Resolve every bracket slot in output copy. Placeholders take their
+ * replacement or are removed (with dangling connectors); options
+ * take the first choice; examples take the example value. So neither
+ * "[Shop Name]" nor "[warm and cozy / …]" nor "[e.g. espresso …]"
+ * can reach a published page, plan, SEO field or summary literally.
+ */
+export function resolveBracketSlots(
+  text: string, replacements: Record<string, string> = {},
+): string {
+  let out = text.replace(/\[([^\]]{1,200})\]/g, (_m, slot: string) => {
+    const key = Object.keys(replacements).find(
+      (k) => k.toLowerCase() === slot.trim().toLowerCase());
+    return resolveBracketSlot(slot, key ? replacements[key] : "");
+  });
+  out = out
+    .replace(/\b(in|at|near|for|called|named)\s+([,.])/gi, "$2")
+    .replace(/\s+\b(in|at|near|for|called|named)\s*$/i, "")
+    .replace(/\s+([,.!?;:])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return out;
+}
+
+export const stripBracketPlaceholders = resolveBracketSlots;
+
+/* ---------------- colours ---------------- */
+
+const COLOUR_HEX: [RegExp, string, string][] = [
+  [/espresso brown/i, "espresso brown", "#3B2314"],
+  [/dark brown|chocolate brown/i, "dark brown", "#3E2723"],
+  [/\bbrown\b/i, "brown", "#6D4C41"],
+  [/cream|ivory|off[- ]white/i, "cream", "#FAF3E3"],
+  [/sage( green)?/i, "sage green", "#8FA98F"],
+  [/deep green|dark green|forest green/i, "deep green", "#14532D"],
+  [/emerald/i, "emerald", "#047857"],
+  [/\bgreen\b/i, "green", "#2E7D4F"],
+  [/terracotta/i, "terracotta", "#C2410C"],
+  [/mustard|golden yellow/i, "mustard", "#D9A441"],
+  [/\byellow\b/i, "yellow", "#FFD964"],
+  [/\bgold\b/i, "gold", "#B8860B"],
+  [/blush( pink)?|rose pink/i, "blush pink", "#F7D6DC"],
+  [/\bpink\b/i, "pink", "#DB2777"],
+  [/navy( blue)?/i, "navy", "#1E3A5F"],
+  [/sky blue|light blue/i, "sky blue", "#BAE6FD"],
+  [/\bblue\b/i, "blue", "#0369A1"],
+  [/lavender/i, "lavender", "#C4B5FD"],
+  [/\bpurple\b|indigo/i, "purple", "#6D28D9"],
+  [/charcoal/i, "charcoal", "#262626"],
+  [/\bblack\b/i, "black", "#161616"],
+  [/\bwhite\b/i, "white", "#FFFFFF"],
+  [/\bgrey\b|\bgray\b|slate/i, "grey", "#64748B"],
+  [/\borange\b/i, "orange", "#EA580C"],
+  [/\bred\b|maroon/i, "red", "#B91C1C"],
+  [/beige|sand/i, "beige", "#E8DCC8"],
+  [/olive/i, "olive", "#6B7C3F"],
+  [/teal/i, "teal", "#0F766E"],
+];
+const LIGHT = new Set(["cream", "white", "beige", "sky blue", "blush pink", "lavender", "yellow"]);
+
+function extractPalette(prompt: string): BriefPaletteColour[] {
+  // Prefer the palette/colour clause; fall back to the whole brief.
+  // "e.g." must not end the clause: "palette of e.g. espresso brown,
+  // cream and sage" is one clause, not "palette of e".
+  const deEgged = prompt.replace(/\be\.?\s?g\.?(?=\s)/gi, "for example");
+  const clause = deEgged.match(
+    /\b(?:colou?r palette|palette|colou?rs?|theme)\b[^.;]*/i)?.[0] ?? deEgged;
+  const found: { name: string; hex: string; pos: number; len: number }[] = [];
+  for (const [re, name, hex] of COLOUR_HEX) {
+    const m = clause.match(re);
+    if (m && m.index !== undefined && !found.some((f) => f.name === name))
+      found.push({ name, hex, pos: m.index, len: m[0].length });
+  }
+  // Longest match wins per span: "espresso brown" must not also count
+  // as "brown", nor "sage green" as "green".
+  const accepted: typeof found = [];
+  for (const c of [...found].sort((a, b) => b.len - a.len)) {
+    if (!accepted.some((a) => c.pos < a.pos + a.len && a.pos < c.pos + c.len))
+      accepted.push(c);
+  }
+  const ordered = accepted.sort((a, b) => a.pos - b.pos).slice(0, 5);
+  if (ordered.length < 2) return [];
+  // Roles: lightest = background, darkest/first non-light = primary,
+  // the rest accent. Espresso brown + cream + sage -> cream bg,
+  // espresso primary/text, sage accent.
+  const bg = ordered.find((c) => LIGHT.has(c.name));
+  const primary = ordered.find((c) => c !== bg);
+  return ordered.map((c) => ({
+    name: c.name, hex: c.hex,
+    role: c === bg ? "bg" as const : c === primary ? "primary" as const : "accent" as const,
+  }));
+}
+
+/* ---------------- fonts ---------------- */
+
+function extractFonts(prompt: string): { heading: string | null; body: string | null } {
+  const t = prompt.toLowerCase();
+  let heading: string | null = null;
+  let body: string | null = null;
+  if (/serif[^.;]{0,30}(heading|headline|title)|(heading|headline|title)[^.;]{0,30}serif|elegant serif|playfair|georgia|garamond/.test(t))
+    heading = "serif";
+  if (/sans[- ]?serif[^.;]{0,30}(body|text)|(body|text)[^.;]{0,30}sans|inter\b|helvetica|roboto|open sans/.test(t))
+    body = "instrument"; // clean sans body
+  if (!heading && /\bserif\b/.test(t) && !/sans[- ]?serif/.test(t.replace(/serif[^.;]{0,30}heading/g, "")))
+    heading = "serif";
+  if (!body && /sans[- ]?serif/.test(t)) body = "instrument";
+  if (/display font|bold display/.test(t)) heading = "display";
+  if (/rounded font/.test(t)) heading = heading ?? "rounded";
+  if (/monospace|mono font/.test(t)) body = "mono";
+  return { heading, body };
+}
+
+/* ---------------- sections ---------------- */
+
+const SECTION_PATTERNS: [string, RegExp, string, string][] = [
+  ["hero", /\bhero\b|\bheader section\b/i, "Hero", "Headline, tagline and primary buttons"],
+  ["about", /\b(about( us)?|our story|story|who we are)\b/i, "Our story", "Story and trust"],
+  ["menu", /\b(menu|price list|services( section)?|what we offer)\b/i, "Our menu", "Menu categories with items and prices"],
+  // Plural "photos" only: "Hero: a full-width photo" describes the
+  // hero, it is not a gallery section jumping ahead of About.
+  ["gallery", /\b(gallery|photos|portfolio)\b/i, "Gallery", "Verified photos only; omitted until available"],
+  ["testimonials", /\b(reviews?|testimonials?|customer (reviews|stories))\b/i, "Customer reviews", "Real reviews, or clearly sample-labelled until real ones exist"],
+  ["location", /\b(location|opening hours|hours|timings|find us|visit us section|directions)\b/i, "Location & hours", "Where to find us and when we are open"],
+  ["contact", /\bcontact( us| section| form| details)?\b/i, "Contact", "Phone, email, address and enquiry"],
+  ["newsletter", /\b(newsletter|mailing list|subscribe|signup form|sign[- ]up)\b/i, "Newsletter signup", "Email capture for offers and updates"],
+  ["faq", /\b(faqs?|frequently asked|questions)\b/i, "Questions, answered", "Remove pre-sale doubts"],
+  ["pricing", /\bpricing\b/i, "Pricing", "Transparent price list"],
+  ["products", /\b(products|shop section|best ?sellers)\b/i, "Popular picks", "Products with prices"],
+  ["form", /\b(enquiry form|booking form|reservation form|lead form)\b/i, "Send an enquiry", "Lead capture into CRM"],
+  ["cta", /\bcall to action\b|\bcta section\b/i, "Ready when you are", "Second chance at the primary action"],
+  ["footer", /\bfooter\b/i, "Footer", "Nav, credits and social links"],
+];
+
+const SECTION_BY_TYPE = new Map(
+  SECTION_PATTERNS.map(([type, , heading, purpose]) =>
+    [type, { type, heading, purpose } as BriefSection]));
+
+/**
+ * Labelled section list: "Sections, in order: Hero: … About: …
+ * Menu: … Gallery: … Reviews: … Location and hours: … Contact and
+ * newsletter: … Footer: …". The labels ARE the order; words inside
+ * a section's description ("a full-width photo", "view our menu")
+ * are incidental mentions, not sections.
+ */
+const SECTION_LABEL =
+  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|menu|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
+
+function labelSectionType(label: string): string {
+  const t = label.toLowerCase().replace(/\s+/g, " ");
+  if (/^contact/.test(t)) return /newsletter/.test(t) ? "contact-newsletter" : "contact";
+  if (/^about|^our story/.test(t)) return "about";
+  if (/gallery/.test(t)) return "gallery";
+  if (/review|testimonial/.test(t)) return "testimonials";
+  if (/location|opening hours|find us/.test(t)) return "location";
+  if (/newsletter/.test(t)) return "newsletter";
+  if (/faq|frequently/.test(t)) return "faq";
+  if (/enquiry form|booking form/.test(t)) return "form";
+  if (/call to action/.test(t)) return "cta";
+  return t; // hero | menu | pricing | products | footer
+}
+
+function extractSections(prompt: string): BriefSection[] {
+  // Order comes from the explicit sections list when there is one —
+  // "Sections:", "Sections, in order:", "Sections in order -" — so a
+  // "View Menu" hero button or a photography mention earlier in the
+  // brief is not a section jumping the queue ahead of Our story.
+  const clauseAt = prompt.search(/\bsections?\b[^.:;\n]{0,40}[:\-]/i);
+  const scope = (clauseAt >= 0 ? prompt.slice(clauseAt) : prompt)
+    // Button labels are not sections ("View Menu" in the hero clause).
+    // Label-shaped quotes only: an emptied slot (`tagline ""`) must
+    // not pair with the next quote and swallow the text between.
+    .replace(/["“'][^"”'.,;:]{2,40}["”']/g, " ")
+    .replace(/\b(view menu|visit us|book now|order now|see menu|get directions)\b/gi, " ");
+
+  // Labelled list wins outright when it names enough sections.
+  const labelled: BriefSection[] = [];
+  for (const m of scope.matchAll(SECTION_LABEL)) {
+    const type = labelSectionType(m[1]);
+    if (labelled.some((s) => s.type === type)) continue;
+    labelled.push(type === "contact-newsletter"
+      ? { type, heading: "Contact & newsletter",
+          purpose: "Contact details plus newsletter email signup" }
+      : { ...SECTION_BY_TYPE.get(type)! });
+  }
+  if (labelled.length >= 3) {
+    // Contact and newsletter labelled separately still combine, at
+    // whichever of the two the brief listed first.
+    const contactAt = labelled.findIndex((s) => s.type === "contact");
+    const newsletterAt = labelled.findIndex((s) => s.type === "newsletter");
+    if (contactAt >= 0 && newsletterAt >= 0) {
+      const at = Math.min(contactAt, newsletterAt);
+      const combined = labelled.filter(
+        (s) => s.type !== "contact" && s.type !== "newsletter");
+      combined.splice(at, 0, { type: "contact-newsletter",
+        heading: "Contact & newsletter",
+        purpose: "Contact details plus newsletter email signup" });
+      labelled.splice(0, labelled.length, ...combined);
+    }
+    const hero = labelled.filter((s) => s.type === "hero");
+    const footer = labelled.filter((s) => s.type === "footer");
+    const middle = labelled.filter((s) => s.type !== "hero" && s.type !== "footer");
+    return [...hero, ...middle, ...footer];
+  }
+
+  const hits: { section: BriefSection; pos: number }[] = [];
+  for (const [type, re, heading, purpose] of SECTION_PATTERNS) {
+    const m = scope.match(re);
+    if (m && m.index !== undefined)
+      hits.push({ section: { type, heading, purpose }, pos: m.index });
+  }
+  // Contact + newsletter in one breath is one combined section.
+  const hasContact = hits.some((h) => h.section.type === "contact");
+  const hasNewsletter = hits.some((h) => h.section.type === "newsletter");
+  let ordered = hits.sort((a, b) => a.pos - b.pos).map((h) => h.section);
+  if (hasContact && hasNewsletter) {
+    const firstPos = Math.min(
+      hits.find((h) => h.section.type === "contact")!.pos,
+      hits.find((h) => h.section.type === "newsletter")!.pos);
+    ordered = ordered.filter((s) => s.type !== "contact" && s.type !== "newsletter");
+    const combined: BriefSection = {
+      type: "contact-newsletter", heading: "Contact & newsletter",
+      purpose: "Contact details plus newsletter email signup",
+    };
+    const insertAt = ordered.findIndex((s) =>
+      (hits.find((h) => h.section.type === s.type)?.pos ?? Infinity) > firstPos);
+    if (insertAt < 0) ordered.push(combined); else ordered.splice(insertAt, 0, combined);
+  }
+  // Hero first, footer last, whatever order the brief listed them in.
+  const hero = ordered.filter((s) => s.type === "hero");
+  const footer = ordered.filter((s) => s.type === "footer");
+  const middle = ordered.filter((s) => s.type !== "hero" && s.type !== "footer");
+  return [...hero, ...middle, ...footer];
+}
+
+/* ---------------- menu categories ---------------- */
+
+// Multi-word names first in spirit: "Seasonal Specials" is ONE
+// category, never "Seasonal" + "Specials" (overlap suppression below
+// keeps the longest name covering a span).
+const CATEGORY_NAMES = [
+  "Seasonal Specials", "Daily Specials", "Chef Specials", "Main Course",
+  "Hot Drinks", "Cold Drinks", "Fresh Juices", "Baked Goods",
+  "Ice Cream", "Street Food", "North Indian", "South Indian",
+  "Coffee", "Tea", "Pastries", "Seasonal", "Breakfast", "Desserts",
+  "Drinks", "Snacks", "Lunch", "Dinner", "Cakes", "Breads", "Starters",
+  "Mains", "Beverages", "Specials",
+];
+
+/**
+ * Explicit category list: "categories for Coffee, Tea, Pastries and
+ * Seasonal Specials, each item with…" / "categories Coffee, Tea,
+ * Pastries and Seasonal, gallery, reviews…". Category names are the
+ * capitalised phrases in sequence; the list ends at the first
+ * lowercase phrase ("each item…", "gallery…"), which is prose or the
+ * next section, not a category. Multi-word names stay whole.
+ */
+function explicitCategoryList(prompt: string): string[] {
+  const anchor = prompt.match(
+    /\bcategor(?:y|ies)\b\s*(?:for|are|include|includes|:|-)?\s*/i);
+  if (!anchor || anchor.index === undefined) return [];
+  let rest = prompt.slice(anchor.index + anchor[0].length);
+  const names: string[] = [];
+  for (;;) {
+    const m = rest.match(
+      /^([A-Z][\w'’-]*(?:\s+(?:[A-Z][\w'’-]*|&)){0,3})\s*(,\s*(?:and\s+)?|\s+and\s+|\s*[.;]\s*|\s*$)/);
+    if (!m) break;
+    const name = m[1].replace(/\s+/g, " ").trim();
+    // A capitalised section word after the list ("…, Gallery: …")
+    // ends it rather than joining it.
+    if (/^(gallery|reviews?|testimonials?|location|contact|newsletter|footer|about|hero)$/i.test(name))
+      break;
+    if (!names.some((n) => n.toLowerCase() === name.toLowerCase())) names.push(name);
+    rest = rest.slice(m[0].length);
+    if (!/,\s*(?:and\s+)?$|\s+and\s+$/.test(m[0]) && !m[2].includes(",")) break;
+    if (names.length >= 8) break;
+  }
+  return names.length >= 2 ? names : [];
+}
+
+function extractMenuCategories(prompt: string, industry: string): MenuCategory[] {
+  const kb = getIndustry(industry).menuCategories ?? [];
+  // Categories named in the brief, in brief order. Longest span wins
+  // per position, so "Seasonal Specials" is not also counted as
+  // "Seasonal" and "Specials".
+  const spans = CATEGORY_NAMES
+    .map((name) => {
+      const m = prompt.match(new RegExp(`\\b${name.replace(/ /g, "\\s+")}\\b`, "i"));
+      return m && m.index !== undefined
+        ? { name, pos: m.index, len: m[0].length } : null;
+    })
+    .filter((c): c is { name: string; pos: number; len: number } => c !== null);
+  const accepted: typeof spans = [];
+  for (const c of [...spans].sort((a, b) => b.len - a.len)) {
+    if (!accepted.some((a) => c.pos < a.pos + a.len && a.pos < c.pos + c.len))
+      accepted.push(c);
+  }
+  const named = accepted.sort((a, b) => a.pos - b.pos).map((c) => c.name);
+  const explicit = explicitCategoryList(prompt);
+  const inMenuContext = /\bmenu\b/i.test(prompt);
+  if (!inMenuContext && named.length < 2 && explicit.length < 2) return [];
+  const wanted = explicit.length >= 2 ? explicit
+    : named.length >= 2 ? named : kb.map((c) => c.name);
+  const out: MenuCategory[] = [];
+  for (const name of wanted) {
+    // Exact KB category, else the KB category the brief's name
+    // extends ("Seasonal Specials" serves the Seasonal items under
+    // the brief's own heading).
+    const fromKb = kb.find((c) => c.name.toLowerCase() === name.toLowerCase())
+      ?? kb.find((c) =>
+        name.toLowerCase().startsWith(c.name.toLowerCase() + " ") ||
+        c.name.toLowerCase().startsWith(name.toLowerCase() + " "));
+    if (fromKb) { out.push({ name, items: fromKb.items }); continue; }
+    // Unknown category: honest starter items from the catalogue.
+    const items = getIndustry(industry).services.slice(0, 3);
+    if (items.length) out.push({ name, items });
+  }
+  return out;
+}
+
+/* ---------------- main extractor ---------------- */
+
+const BUSINESS_TYPES: [RegExp, string][] = [
+  [/coffee shop|coffee house/i, "coffee shop"],
+  [/caf[eé]/i, "café"],
+  [/bakery/i, "bakery"],
+  [/restaurant/i, "restaurant"],
+  [/salon/i, "salon"],
+  [/dental clinic/i, "dental clinic"],
+  [/clinic/i, "clinic"],
+  [/gym|fitness studio/i, "gym"],
+  [/photography studio/i, "photography studio"],
+  [/school/i, "school"],
+  [/hotel|resort/i, "hotel"],
+  [/boutique/i, "boutique"],
+  [/jewellery shop|jewelry shop/i, "jewellery shop"],
+];
+
+const GENERATED_TAGLINES: Record<string, string> = {
+  cafe: "Slow mornings, honest coffee.",
+  restaurant: "Cooked fresh, served with love.",
+  salon: "Walk in tired. Walk out glowing.",
+  clinic: "Care you can trust, close to home.",
+  gym: "Stronger every day, together.",
+  generic: "Quality you can trust, service with a smile.",
+};
+
+export function extractBriefSpec(prompt: string): BriefSpec {
+  const raw = prompt.slice(0, 4000);
+  const placeholders = bracketPlaceholders(raw);
+  // Extract from the resolved brief: "[warm and cozy / modern …]"
+  // reads as "warm and cozy", "[e.g. espresso brown, cream and a
+  // sage green accent]" as that palette, and placeholders vanish —
+  // so no extractor downstream can pick up a bracket literal as a
+  // name, vibe, colour, button or tagline.
+  const text = resolveBracketSlots(raw);
+  const industry = detectIndustryKey(text);
+  const businessType = BUSINESS_TYPES.find(([re]) => re.test(text))?.[1]
+    ?? (industry !== "generic" ? getIndustry(industry).label : null);
+
+  const called = text.match(
+    /\b(?:called|named)\s+["']?([A-Z][\w&'.]*(?:\s+(?:[A-Z][\w&'.]*|&)){0,3})/);
+  const businessName = called &&
+    !/^(shop|business|company|city|name)$/i.test(called[1].trim()) &&
+    !isPlaceholderSlot(called[1].trim())
+    ? stripBracketPlaceholders(called[1]).replace(/[.!?,;:]+$/, "") || null
+    : null;
+
+  let city: string | null = null;
+  if (!placeholders.some((p) => /city|location|town/i.test(p))) {
+    const sorted = [...CITIES].sort((a, b) => b.length - a.length);
+    for (const c of sorted) {
+      if (new RegExp(`\\b${c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text)) {
+        city = c === "Bangalore" ? "Bengaluru" : c === "Gurgaon" ? "Gurugram" : c;
+        break;
+      }
+    }
+  }
+
+  // Vibe: first option wins ("vibe: cozy / modern / rustic" -> cozy;
+  // "vibe: cozy, warm and welcoming" -> cozy, warm and welcoming).
+  let vibe: string | null = null;
+  const vibeMatch = text.match(
+    /\b(?:vibe|mood|feel|atmosphere|style)\s*(?:is|:|-)?\s*([^.;]+)/i);
+  if (vibeMatch) {
+    vibe = vibeMatch[1].split(/\s*\/\s*|\s+or\s+/i)[0]
+      .replace(/\b(colou?r palette|palette|typography|fonts?|sections?)\b.*$/i, "")
+      .replace(/[\[\]]/g, "")
+      .trim().replace(/,$/, "") || null;
+    if (vibe && vibe.split(" ").length > 6) vibe = vibe.split(",")[0].trim();
+    if (vibe && isPlaceholderSlot(vibe)) vibe = null;
+  }
+  const tone = !vibe ? null
+    : /cozy|cosy|warm|welcoming|relaxed|friendly|homely/i.test(vibe) ? "friendly"
+    : /premium|luxury|elegant|upscale/i.test(vibe) ? "premium"
+    : /bold|vibrant|energetic/i.test(vibe) ? "bold"
+    : /traditional|heritage|classic|rustic/i.test(vibe) ? "traditional"
+    : /modern|sleek|minimal/i.test(vibe) ? "modern"
+    : /budget|affordable/i.test(vibe) ? "budget" : null;
+
+  const palette = extractPalette(text);
+  const fonts = extractFonts(text);
+  const bg = palette.find((c) => c.role === "bg");
+  const primary = palette.find((c) => c.role === "primary");
+  const accent = palette.find((c) => c.role === "accent");
+  const design: BriefSpec["design"] = {
+    ...(bg ? { bg: bg.hex } : {}),
+    ...(primary ? { brand: primary.hex, button: primary.hex, text: primary.hex } : {}),
+    ...(bg && primary ? { buttonText: bg.hex } : {}),
+    ...(accent ? { buttonText: accent.hex } : {}),
+    ...(fonts.heading ? { headingFont: fonts.heading } : {}),
+    ...(fonts.body ? { bodyFont: fonts.body } : {}),
+  };
+  // Button text must contrast the button: cream on espresso reads;
+  // sage on espresso does not. Keep the light colour when we have one.
+  if (bg) design.buttonText = bg.hex;
+
+  const sections = extractSections(text);
+  const menuCategories = extractMenuCategories(text, industry);
+
+  // Named buttons: quoted labels near "button", plus the canonical
+  // café pair when the brief names them in prose.
+  const buttons: string[] = [];
+  for (const m of text.matchAll(/["“']([^"”'.,;:]{2,40})["”']/g)) {
+    const label = resolveBracketSlots(m[1].trim());
+    // A quoted slot ("[your tagline]", resolved to `""`) near the
+    // word "buttons" is the tagline slot, never a button label;
+    // labels are short phrases, not sentence fragments.
+    if (!label || /[\[\]]/.test(label) || isPlaceholderSlot(label) ||
+        !/^[A-Za-z][A-Za-z0-9 &'’\-]*$/.test(label) ||
+        label.split(/\s+/).length > 6 ||
+        /\btagline|slogan\b/i.test(label)) continue;
+    const around = text.slice(Math.max(0, (m.index ?? 0) - 60), (m.index ?? 0) + 80);
+    if (/\bbutton|cta\b/i.test(around) && !buttons.includes(label)) buttons.push(label);
+  }
+  for (const label of ["View Menu", "Visit Us", "Book Now", "Order Now",
+    "See Menu", "Get Directions", "Call Us", "Book a Table"]) {
+    if (new RegExp(`\\b${label}\\b`, "i").test(text) &&
+        !buttons.some((b) => b.toLowerCase() === label.toLowerCase()))
+      buttons.push(label);
+  }
+
+  const taglinePlaceholder = placeholders.some((p) => /tagline|slogan/i.test(p));
+  const quotedTagline = text.match(/\btagline\s*(?:is|:|-)?\s*["“]([^"”]{3,80})["”]/i);
+  const quotedTaglineText = quotedTagline
+    ? resolveBracketSlots(quotedTagline[1].trim()) : "";
+  // "[your tagline]" resolves to nothing above, so a generated
+  // tagline fills the slot — the literal never reaches hero/SEO.
+  const tagline = quotedTaglineText && !isPlaceholderSlot(quotedTaglineText)
+    ? quotedTaglineText
+    : taglinePlaceholder || /\btagline\b/i.test(text)
+      ? GENERATED_TAGLINES[industry] ?? GENERATED_TAGLINES.generic
+      : null;
+
+  // "Gallery: a grid of 6 to 8 photos" / "gallery of 8 photos".
+  const galleryRange = text.match(
+    /\bgallery\b[^.;]{0,60}?(\d{1,2})\s*(?:to|-|–)\s*(\d{1,2})\s*(?:photos?|images?|pictures?)/i)
+    ?? text.match(/\b(\d{1,2})\s*(?:to|-|–)\s*(\d{1,2})\s*(?:photos?|images?|pictures?)\b[^.;]{0,40}?\bgallery\b/i);
+  const gallerySingle = !galleryRange && text.match(
+    /\bgallery\b[^.;]{0,60}?(\d{1,2})\s*(?:photos?|images?|pictures?)/i);
+  const galleryCount = galleryRange
+    ? { min: Math.min(+galleryRange[1], +galleryRange[2]),
+        max: Math.max(+galleryRange[1], +galleryRange[2]) }
+    : gallerySingle
+      ? { min: +gallerySingle[1], max: +gallerySingle[1] }
+      : null;
+
+  const hoursMatch = text.match(
+    /\b(?:open(?:ing hours)?|hours|timings?)\s*(?:are|:|-)?\s*([^.;]{4,60})/i);
+  const hours = hoursMatch && /\d|am|pm|daily|every day|mon/i.test(hoursMatch[1])
+    ? stripBracketPlaceholders(hoursMatch[1].trim()) || null
+    : null;
+
+  const social = ["Instagram", "Facebook", "WhatsApp", "YouTube", "Twitter", "X"]
+    .filter((s) => new RegExp(`\\b${s}\\b`, "i").test(text));
+  const socialGeneric = /\bsocial (links?|media|icons?)\b/i.test(text);
+
+  const explicit =
+    raw.length > 160 &&
+    (sections.length >= 3 || palette.length >= 2 || Boolean(vibe) ||
+      menuCategories.length >= 2 || placeholders.length > 0);
+
+  return {
+    explicit, businessType, industry, businessName, placeholders, city,
+    vibe, tone, palette, design, fonts, sections, menuCategories, buttons,
+    tagline, taglineWasPlaceholder: taglinePlaceholder, hours,
+    social: social.length ? social : socialGeneric ? ["Instagram", "Facebook"] : [],
+    newsletter: sections.some((s) => s.type === "newsletter" || s.type === "contact-newsletter"),
+    reviews: sections.some((s) => s.type === "testimonials"),
+    gallery: sections.some((s) => s.type === "gallery"),
+    galleryCount,
+    locationHours: sections.some((s) => s.type === "location"),
+  };
+}
+
+export { titleCase as briefTitleCase };

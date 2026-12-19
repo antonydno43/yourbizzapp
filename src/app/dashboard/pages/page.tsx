@@ -54,7 +54,7 @@ export default async function PagesPage({ searchParams }: { searchParams: Promis
       <GuidedPageCreator orgName={org.orgName} />
       <Card>
         <form action={createPage} className="flex flex-wrap gap-2">
-          <input name="title" placeholder="New page title — e.g. Sri Salon" className="min-w-0 flex-1 rounded-xl border border-slate-200 px-4 py-2.5 text-sm" />
+          <input name="title" required minLength={3} placeholder="New page title — e.g. Sri Salon" className="min-w-0 flex-1 rounded-xl border border-slate-200 px-4 py-2.5 text-sm" />
           <button className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200">+ Create page</button>
         </form>
       </Card>

@@ -49,7 +49,7 @@ async function guard(
 }
 const friendly = (e: { message: string; code?: string }) =>
   classifyStudioError(e) === "migration_missing"
-    ? `Studio tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
+    ? `Urbis AI build project tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
     : e.message;
 const back = (id: string, done?: string, error?: string): never =>
   redirect(`/dashboard/studio/${id}?${done ? `done=${encodeURIComponent(done)}` : `error=${encodeURIComponent(error ?? "Something went wrong.")}`}`);
@@ -157,7 +157,7 @@ export async function publishStudioFormAction(formData: FormData) {
   const project = await loadProject(supabase, actor, id);
   const formId = formIdOf(project.artifact_ref);
   if (!formId) back(id, undefined, "Generate the form draft first.");
-  const result = await publishForm(supabase, actor, formId!, "Published from Studio");
+  const result = await publishForm(supabase, actor, formId!, "Published from Urbis AI build project");
   if (!result.ok) {
     await recordRun(supabase, actor, { projectId: id, kind: "publish", status: "failed", error: result.error.slice(0, 500) });
     back(id, undefined, result.error);

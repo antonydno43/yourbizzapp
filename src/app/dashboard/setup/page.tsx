@@ -31,7 +31,7 @@ export default async function SetupPage() {
     ["20261216230000_depth_batch3.sql", "payroll_runs", "Depth batch 3: payroll, POS tables, workflow delays"],
     ["20261218150000_checklist_state.sql", "checklist_state", "People onboarding/exit checklist state"],
     ["20261218180000_urbis_ai_pages.sql", "pages", "Urbis AI history/patterns + Pages app"],
-    ["20261219140000_builder_projects.sql", "builder_projects", "Studio persistent builder projects"],
+    ["20261219140000_builder_projects.sql", "builder_projects", "Urbis AI build projects (persistent builder projects)"],
     ["20261219150000_forms_versions.sql", "form_versions", "Forms draft/publish, versioning, CRM mapping"],
     ["20261219160000_cross_app_events.sql", "domain_events", "Cross-app events/outbox, tool approvals, form targets"],
   ];

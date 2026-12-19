@@ -211,7 +211,7 @@ async function publishedModuleOrThrow(
   const mod = await loadModuleBySlug(client, ctx.orgId, slug);
   if (!mod) throw new Error(`Custom module “${slug}” not found in this workspace.`);
   if (moduleStatus(mod) !== "published")
-    throw new Error(`“${mod.name}” is still a draft — publish the app in Studio before Urbis can use it.`);
+    throw new Error(`“${mod.name}” is still a draft — publish the app from its Urbis AI build project before Urbis can use it.`);
   if (!canModuleAccess({
     permissions: modulePermissions(mod), role: ctx.role, action,
     crmAccess: appAccess(ctx, "crm"),

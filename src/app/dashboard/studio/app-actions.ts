@@ -58,7 +58,7 @@ async function guard(
 }
 const friendly = (e: { message: string; code?: string }) =>
   classifyStudioError(e) === "migration_missing"
-    ? `Studio tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
+    ? `Urbis AI build project tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
     : e.message;
 const back = (id: string, done?: string, error?: string): never =>
   redirect(`/dashboard/studio/${id}?${done ? `done=${encodeURIComponent(done)}` : `error=${encodeURIComponent(error ?? "Something went wrong.")}`}`);

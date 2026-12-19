@@ -4,11 +4,16 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader } from "@/components/ui";
 import { PageBuilder } from "@/components/page-builder";
+import { CreatedBanner } from "@/components/created-banner";
 
-export default async function PageBuilderPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function PageBuilderPage({ params, searchParams }: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ created?: string; undo?: string }>;
+}) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
+  const sp = await searchParams;
   const supabase = await createClient();
   const { data: page } = await supabase.from("pages").select("*").eq("id", id).eq("org_id", org.orgId).maybeSingle();
   if (!page) notFound();
@@ -25,6 +30,9 @@ export default async function PageBuilderPage({ params }: { params: Promise<{ id
         sub={page.is_published
           ? "Live — edits autosave to draft and go public only when you Publish."
           : "Draft — autosaves as you edit. Publish when ready."} />
+      {sp.created === "1" && (
+        <CreatedBanner kind="page" undoActionId={sp.undo} listHref="/dashboard/pages" />
+      )}
       <PageBuilder page={page} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
         forms={(forms ?? []) as { name: string; slug: string }[]}
         analytics={{ views: Number(page.views ?? 0), enquiries: enquiries ?? 0 }} />
