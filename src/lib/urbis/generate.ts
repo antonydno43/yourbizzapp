@@ -19,7 +19,8 @@ import {
 export type { DietaryTag };
 import { headlineCoherence, copyGibberish } from "./validate-site.ts";
 import {
-  extractBriefSpec, stripBracketPlaceholders, type BriefSpec,
+  extractBriefSpec, stripBracketPlaceholders, FLOW_RANK,
+  type BriefSpec, type BriefFlowKey,
 } from "./brief-spec.ts";
 export type { BriefSpec };
 export type { GoalKey, ToneKey };
@@ -28,6 +29,25 @@ export interface PageBlock { id: string; type: string; [k: string]: unknown }
 let seq = 0;
 export const blockId = () => `b${Date.now().toString(36)}${(seq++).toString(36)}`;
 export const BLOCK_TYPES = ["hero","about","services","pricing","gallery","testimonials","faq","contact","form","products","cta","whatsapp","footer"] as const;
+/**
+ * Functional integration block types, emitted with these exact type
+ * strings when a brief requests the flow (see brief-spec flows).
+ * Legacy names map onto them — testimonials -> reviews, whatsapp ->
+ * whatsapp-cta, contact -> location, form(purpose) -> enquiry /
+ * newsletter, services(menu) -> live-menu — and gallery already had
+ * the exact name, so it is reused as-is. Kept separate from
+ * BLOCK_TYPES (the page-builder's add-section list) until the
+ * renderer/builder know the new types.
+ */
+export const FUNCTIONAL_BLOCK_TYPES = [
+  "live-menu", "order", "reservation", "enquiry", "catering",
+  "support", "reviews-submit", "newsletter", "whatsapp-cta",
+  "location", "gallery", "reviews",
+] as const;
+export const BLOCK_TYPE_ALIASES: Record<string, string> = {
+  testimonials: "reviews", whatsapp: "whatsapp-cta",
+  contact: "location", services: "live-menu",
+};
 export const PAGE_THEMES = {
   cream: { label:"Cream & green", bg:"#FAF6EC", surface:"#FFFDF7", text:"#1B1C19", muted:"#6B675C", primary:"#14532D", accent:"#FFD964" },
   dark: { label:"Dark premium", bg:"#101613", surface:"#1A211D", text:"#F4F1E8", muted:"#A8B0A6", primary:"#FFD964", accent:"#14532D" },
@@ -503,6 +523,11 @@ export interface PageDraft {
           variant: string | null; location: string | null; theme: PageTheme;
           subject: string | null; knownIndustry: boolean; imageQuery: string;
           seoTitle: string; seoDescription: string; brief?: BriefSpec;
+          /** Briefed nav labels, exactly as listed. */
+          nav?: string[];
+          /** Requested integration flow keys. */
+          flows?: BriefFlowKey[];
+          analytics?: { enabled: boolean; pageViews: boolean; conversions: boolean };
           /** Honest shortfalls (gallery count, placeholder address…). */
           assumptions?: string[] };
 }
@@ -782,8 +807,13 @@ function buildPage(prompt: string, businessName: string,
   const images = rotateFrom(ind.images, ind.images.length, variantIndex).map(unsplash);
   const phone = ctx?.phone ?? spec.phone ??
     prompt.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? "";
-  const email = ctx?.email ?? prompt.match(/[\w.+-]+@[\w-]+\.[\w.]+/)?.[0] ?? "";
-  const hoursText = spec.hours ?? "Open daily · 8:00 AM – 10:00 PM";
+  // spec.email is a real address only — "[owner@email]" never lands here.
+  const email = ctx?.email ?? spec.email ?? "";
+  // Default hours are an editable assumption, labelled as such in
+  // the copy itself — never presented as the business's real hours.
+  const hoursPlaceholder = !spec.hours;
+  const hoursText = spec.hours ??
+    "Open daily · 8:00 AM – 10:00 PM (hours to be confirmed — edit in Pages)";
   // Contact specifics: real address from workspace/brief wins; with
   // none, a clearly editable placeholder (never a fake street) so the
   // location section is complete and obviously needs the real one.
@@ -796,6 +826,7 @@ function buildPage(prompt: string, businessName: string,
     phone, email, address, location: location ?? "", hours: hoursText,
     mapQuery,
     ...(realAddress ? {} : { addressPlaceholder: true }),
+    ...(hoursPlaceholder ? { hoursPlaceholder: true } : {}),
   };
 
   const variantFor = (type: string): string => {
@@ -814,11 +845,23 @@ function buildPage(prompt: string, businessName: string,
 
   const mapsHref =
     `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
+  const flowKeys = new Set(spec.flows.map((f) => f.key));
+  const hasFlow = (k: BriefFlowKey) => flowKeys.has(k);
   const buttonHref = (label: string): string =>
     /direction|get directions|find us|locate/i.test(label) ? mapsHref
+    : /reserve|book a table/i.test(label) && hasFlow("reservation")
+      ? "#section-reservation"
+    : /order|shop|cart/i.test(label) && hasFlow("order") ? "#section-order"
+    : /menu/i.test(label) && hasFlow("live-menu") ? "#section-live-menu"
     : /menu|price|order|shop/i.test(label) ? "#section-services"
-    : /visit|call|contact/i.test(label) ? "#section-contact"
+    : /visit|call|contact/i.test(label)
+      ? (spec.integration ? "#section-location" : "#section-contact")
+    : spec.integration && hasFlow("enquiry") ? "#section-enquiry"
     : "#enquire";
+  // Briefed nav, exactly as listed — hero and footer both carry it.
+  const navLinks = spec.navItems.map((n) => ({
+    label: n.label, href: n.href, slug: "home",
+  }));
   const specButtons = spec.buttons.map((label, i) => ({
     id: i === 0 ? "btn-primary" : `btn-${i + 1}`, label,
     href: buttonHref(label), kind: i === 0 ? "primary" : "secondary",
@@ -828,7 +871,34 @@ function buildPage(prompt: string, businessName: string,
     { id: "email", key: "email", label: "Email for our newsletter", type: "email", required: true },
     { id: "message", key: "message", label: "Message (optional)", type: "textarea", required: false },
   ];
-  const sampleReviews = spec.reviews && !ctx?.hasTestimonials;
+  // Generated testimonials are ALWAYS sample-labelled, even when the
+  // workspace already has real testimonials: invented quotes must
+  // never render as real reviews. The renderer shows approved real
+  // reviews instead whenever they exist.
+  const sampleReviews = true;
+
+  /* Functional flow blocks. Copy rotates per generation (seed/nonce)
+   * while fields/bindings stay brief-faithful. The live menu carries
+   * NO hard-coded items: it is bound to inventory and renders what
+   * stock holds; category names from the brief are structure, not
+   * items. */
+  const F = (key: string, label: string, type: string, required: boolean,
+    extra: Record<string, unknown> = {}) =>
+    ({ id: key, key, label, type, required, ...extra });
+  const flowOpt = (k: BriefFlowKey, opt: string) =>
+    spec.flows.find((f) => f.key === k)?.options[opt];
+  const subFor = (variants: string[], offset: number) =>
+    pickRotated(variants, offset);
+  const whatsappDigits = phone.replace(/\D/g, "");
+  const whatsappHref = whatsappDigits
+    ? `https://wa.me/${whatsappDigits.length === 10 ? "91" : ""}${whatsappDigits}` +
+      `?text=${encodeURIComponent(`Hi ${title}, I have a question.`)}`
+    : "";
+  const analytics = spec.analytics ? {
+    enabled: true,
+    pageViews: flowOpt("analytics", "pageViews") !== false,
+    conversions: Boolean(flowOpt("analytics", "conversions")),
+  } : undefined;
 
   const blocksByType: Record<string, PageBlock> = {
     hero: { id: blockId(), type: "hero",
@@ -838,6 +908,8 @@ function buildPage(prompt: string, businessName: string,
       buttons: specButtons.length ? specButtons : [primaryButton], layout,
       image: images[0], imageAlt, eyebrow: variantLabel ?? undefined,
       ...(layout === "grid" ? { images: images.slice(0, 4) } : {}),
+      ...(navLinks.length ? { navLinks } : {}),
+      ...(analytics ? { analytics } : {}),
       align: layout === "center" || layout === "banner" ? "center" : "left" },
     about: { id: blockId(), type: "about",
       heading: spec.sections.find((x) => x.type === "about")?.heading ?? "About us",
@@ -869,9 +941,14 @@ function buildPage(prompt: string, businessName: string,
       // (images.ts), curated pool is only the fallback.
       images: images.slice(0, spec.galleryCount?.max ?? 4),
       credits: images.slice(0, spec.galleryCount?.max ?? 4).map(() => ""),
+      ...(spec.galleryCount
+        ? { requestedCount: spec.galleryCount.max,
+            minCount: spec.galleryCount.min } : {}),
       alts: images.slice(0, spec.galleryCount?.max ?? 4)
         .map((_, i) => `${imageAlt} — photo ${i + 1}`) },
-    testimonials: { id: blockId(), type: "testimonials",
+    testimonials: { id: blockId(),
+      type: spec.integration ? "reviews" : "testimonials",
+      ...(spec.integration ? { legacyType: "testimonials" } : {}),
       heading: sampleReviews ? "Customer reviews (sample)" : headingFor("testimonials"),
       variant: variantFor("testimonials"),
       ...(sampleReviews ? { sample: true } : {}),
@@ -898,18 +975,39 @@ function buildPage(prompt: string, businessName: string,
       showForm: spec.newsletter || spec.sections.some(
         (x) => x.type === "contact" || x.type === "contact-newsletter"),
       newsletter: spec.newsletter },
-    location: { id: blockId(), type: "contact", heading: "Location & hours",
+    location: { id: blockId(),
+      type: spec.integration ? "location" : "contact",
+      ...(spec.integration ? { legacyType: "contact" } : {}),
+      heading: "Location & hours",
       ...contactFields,
+      ...(spec.integration ? {
+        city: location ?? "",
+        mapEmbedUrl: `https://www.google.com/maps?q=${encodeURIComponent(mapQuery)}&output=embed`,
+        directionsHref: mapsHref, showMap: true,
+      } : {}),
       // The brief's contact+newsletter ask rides on the first contact
       // block too, so the renderer shows form + signup from it.
       showForm: spec.newsletter || spec.sections.some(
         (x) => x.type === "contact" || x.type === "contact-newsletter"),
       newsletter: spec.newsletter },
-    newsletter: { id: blockId(), type: "form", heading: "Join our newsletter",
+    newsletter: { id: blockId(),
+      type: spec.integration ? "newsletter" : "form",
+      ...(spec.integration ? { legacyType: "form" } : {}),
+      heading: "Join our newsletter",
       sub: `Seasonal specials, new ${spec.menuCategories.length ? "menu items" : "offers"} and events from ${title} — once in a while, never spam.`,
-      formSlug: "", purpose: "newsletter", fields: newsletterFields,
+      formSlug: "", purpose: "newsletter",
+      fields: spec.integration
+        ? [F("name", "Your name", "name", false),
+           F("email", "Email for our newsletter", "email", true),
+           F("consent", "Email me updates and offers", "checkbox", true)]
+        : newsletterFields,
+      doubleOptIn: Boolean(flowOpt("newsletter", "doubleOptIn")),
+      consentText: flowOpt("newsletter", "doubleOptIn")
+        ? "We will email a confirmation link — click it to finish subscribing. Unsubscribe anytime."
+        : "Occasional updates only. Unsubscribe anytime.",
+      cta: "Subscribe",
       ...contactFields, showForm: true, newsletter: true,
-      bound: true, binding: "inline-enquiry" },
+      bound: true, binding: "newsletter" },
     "contact-newsletter": { id: blockId(), type: "form",
       heading: "Contact & newsletter",
       sub: `Questions, bulk orders or just hello — write to ${title}${location ? ` in ${location}` : ""}. Add your email to join the newsletter for seasonal specials and events.`,
@@ -917,11 +1015,164 @@ function buildPage(prompt: string, businessName: string,
       ...contactFields, showForm: true, newsletter: true,
       bound: true, binding: "inline-enquiry" },
     whatsapp: { id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone },
+    /* ---- functional integration blocks (exact type strings) ---- */
+    "live-menu": { id: blockId(), type: "live-menu", heading: "Our menu",
+      sub: subFor([
+        `Fresh from ${title}'s kitchen — prices and availability update live from our inventory.`,
+        `Today's menu at ${title}, straight from inventory. Sold-out items are badged as sold out.`,
+        `Browse what is actually available right now at ${title} — the menu is live, not a photo of a board.`,
+      ], 21),
+      variant: pickRotated(["list", "cards", "grid"], 22),
+      source: "inventory", binding: "inventory", live: true,
+      showPrices: true, showAvailability: true,
+      // Category structure from the brief; items come from inventory
+      // at render time. Never hard-coded sample items.
+      categories: spec.menuCategories.map((c) => ({ name: c.name, items: [] })),
+      items: [],
+      emptyState: "Our menu is being updated — please call or WhatsApp us for today's items.",
+      ...(hasFlow("order") ? { orderHref: "#section-order", cta: "Order online" } : {}) },
+    order: { id: blockId(), type: "order", heading: "Order online",
+      sub: subFor([
+        `Pick from the live menu, add to cart and check out — ${title} confirms your order right away.`,
+        `Order in a minute: cart, checkout, done. We will confirm timing before you pay anything extra.`,
+        `Skip the queue at ${title} — order ahead and we will have it ready.`,
+      ], 23),
+      variant: pickRotated(["cart", "list", "cards"], 24),
+      source: "inventory", binding: "orders", live: true,
+      cart: true, checkout: true,
+      fulfillment: [
+        ...(flowOpt("order", "pickup") || !flowOpt("order", "delivery")
+          ? ["pickup"] : []),
+        ...(flowOpt("order", "delivery") ? ["delivery"] : []),
+      ],
+      payment: flowOpt("order", "onlinePayment")
+        ? ["upi", "card", "cash"] : ["upi", "cash"],
+      fields: [
+        F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("orderType", "Pickup or delivery?", "dropdown", true,
+          { options: ["Pickup", "Delivery"] }),
+        F("deliveryAddress", "Delivery address (if delivery)", "textarea", false),
+        F("paymentMethod", "Payment", "dropdown", false,
+          { options: ["UPI", "Card", "Cash"] }),
+        F("notes", "Notes for the kitchen", "textarea", false),
+      ],
+      items: [], emptyState: "Ordering opens once menu items are in inventory.",
+      cta: "Place order", purpose: "order", bound: true },
+    reservation: { id: blockId(), type: "reservation",
+      heading: "Reserve a table",
+      sub: subFor([
+        `Book your table at ${title} — tell us when and how many, we confirm shortly.`,
+        `Reserve ahead so your table is ready when you arrive at ${title}.`,
+        `Planning a visit? Reserve a table and skip the wait.`,
+      ], 25),
+      binding: "reservations", purpose: "reservation", bound: true,
+      fields: [
+        F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("date", "Date", "date", true, { width: "half" }),
+        F("time", "Time", "appointment", true,
+          { width: "half", options: ["9:00 AM", "11:00 AM", "1:00 PM", "4:00 PM", "6:00 PM", "8:00 PM"] }),
+        F("partySize", "Guests", "number", true, { width: "half" }),
+        F("notes", "Occasion / seating preference", "textarea", false),
+      ],
+      confirmation: "We confirm every reservation by phone or WhatsApp.",
+      cta: "Reserve a table" },
+    enquiry: { id: blockId(), type: "enquiry", heading: "Send an enquiry",
+      sub: subFor([
+        `Questions for ${title}? Send an enquiry and we reply within working hours.`,
+        `Tell ${title} what you need — enquiries land straight in our CRM, nothing gets lost.`,
+        `Bulk orders, events or just hello — write to ${title} here.`,
+      ], 26),
+      binding: "crm-lead", purpose: "enquiry", bound: true,
+      destination: "crm",
+      fields: [
+        F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email", "email", false),
+        F("subject", "Subject", "text", false),
+        F("message", "Your message", "textarea", true),
+      ],
+      showForm: true, cta: "Send enquiry" },
+    catering: { id: blockId(), type: "catering",
+      heading: "Catering & custom orders",
+      sub: subFor([
+        `Parties, office lunches${flowOpt("catering", "customCake") ? " and custom cakes" : ""} — tell ${title} the date and headcount, we quote honestly.`,
+        `Catering from ${title}: menus built around your budget and guests.`,
+        `Planning an event? ${title} handles catering end to end — ask for a quote.`,
+      ], 27),
+      binding: "crm-lead", purpose: "catering", bound: true,
+      destination: "crm",
+      fields: [
+        F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email", "email", false),
+        F("eventType", "Event type", "dropdown", false,
+          { options: ["Birthday", "Wedding", "Office / corporate", "House party",
+            ...(flowOpt("catering", "customCake") ? ["Custom cake"] : []), "Other"] }),
+        F("eventDate", "Event date", "date", true, { width: "half" }),
+        F("guests", "Expected guests", "number", false, { width: "half" }),
+        F("message", flowOpt("catering", "customCake")
+          ? "Tell us about the event / custom cake (flavour, size, theme)"
+          : "Tell us about the event and what you need", "textarea", true),
+      ],
+      cta: "Request catering quote" },
+    support: { id: blockId(), type: "support", heading: "Support",
+      sub: subFor([
+        `Something not right? Raise a ticket with ${title} and track it to resolution.`,
+        `Order issue, billing question or feedback — open a support ticket and follow its status.`,
+        `${title} support: raise a ticket, get a tracking id, watch it move.`,
+      ], 28),
+      binding: "support-ticket", purpose: "support", bound: true,
+      tracking: true,
+      trackField: F("ticket_id", "Ticket ID / your phone", "text", false),
+      fields: [
+        F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email", "email", false),
+        F("issue", "Subject", "text", true),
+        F("priority", "Priority", "dropdown", false,
+          { options: ["low", "medium", "high", "urgent"] }),
+        F("category", "Category", "dropdown", false,
+          { options: ["Order issue", "Billing", "Quality", "Delivery", "Other"] }),
+        F("message", "Describe the issue", "textarea", true),
+      ],
+      cta: "Raise a ticket" },
+    "reviews-submit": { id: blockId(), type: "reviews-submit",
+      heading: "Leave a review",
+      sub: subFor([
+        `Visited ${title}? Share how it was — reviews appear after a quick approval.`,
+        `Your review helps neighbours find ${title}. It takes a minute.`,
+        `Rate your experience at ${title} and tell us what stood out.`,
+      ], 29),
+      binding: "reviews", purpose: "review", bound: true,
+      moderation: true,
+      fields: [
+        F("name", "Your name", "name", true),
+        F("email", "Email (not published)", "email", false),
+        F("stars", "Your rating", "rating", true,
+          { options: ["5", "4", "3", "2", "1"] }),
+        F("title", "Review title", "text", false),
+        F("text", "Your review", "textarea", true),
+      ],
+      cta: "Submit review" },
+    "whatsapp-cta": { id: blockId(), type: "whatsapp-cta",
+      heading: "Chat on WhatsApp",
+      sub: `Fastest way to reach ${title} — tap to start a WhatsApp chat.`,
+      label: "Chat on WhatsApp", buttonLabel: "Chat on WhatsApp",
+      phone, href: whatsappHref, visible: true,
+      floating: true,
+      message: `Hi ${title}, I have a question.`,
+      ...(phone ? {} : { phonePlaceholder: true }),
+      legacyType: "whatsapp" },
     footer: { id: blockId(), type: "footer",
       ...(spec.social.length
         ? { social: spec.social,
             socialLinks: spec.social.map((label) => ({ label })) }
         : {}),
+      ...(navLinks.length ? { navLinks } : {}),
+      ...(spec.newsletter ? { newsletter: true } : {}),
+      ...(analytics ? { analytics } : {}),
       text: `© ${title}${location ? ` · ${location}` : ""}${spec.social.length ? ` · Follow us on ${spec.social.join(" & ")}` : ""}` },
   };
 
@@ -952,20 +1203,118 @@ function buildPage(prompt: string, businessName: string,
   order = [...new Set(order)];
   if (spec.explicit && spec.sections.length >= 3) {
     // The brief's ordered sections ARE the page structure.
-    const mapType = (t: string) => t === "menu" ? "services" : t;
+    const mapType = (t: string): string =>
+      t === "menu" ? (hasFlow("live-menu") ? "live-menu" : "services")
+      : spec.integration && t === "contact-newsletter" ? "newsletter"
+      : spec.integration && t === "contact"
+        ? (hasFlow("enquiry") ? "enquiry" : "location")
+      : spec.integration && t === "form" ? "enquiry"
+      : t;
     const briefOrder = [...new Set(spec.sections.map((x) => mapType(x.type)))]
       .filter((t) => blocksByType[t]);
     if (!briefOrder.includes("hero")) briefOrder.unshift("hero");
     if (!briefOrder.includes("footer")) briefOrder.push("footer");
     order = briefOrder;
   }
+  if (spec.integration) {
+    // Every requested flow gets its exact functional block, even when
+    // it was listed in a separate flows clause rather than the
+    // sections list. Display sections keep brief order; flow blocks
+    // interleave by canonical rank. Legacy duplicates of a functional
+    // block (services menu beside live-menu, form beside enquiry,
+    // contact beside location, whatsapp beside whatsapp-cta) drop out.
+    const keyForFlow = (k: BriefFlowKey): string | null =>
+      k === "analytics" ? null
+      : k === "reviews" ? "testimonials"
+      : k;
+    const wanted = spec.flows.map((f) => keyForFlow(f.key))
+      .filter((t): t is string => Boolean(t));
+    if (!(spec.explicit && spec.sections.length >= 3)) {
+      // No explicit section list: start from the goal order, minus
+      // legacy blocks the functional ones replace.
+      order = order.filter((t) =>
+        !(hasFlow("live-menu") && ["services", "pricing", "products"].includes(t)) &&
+        !(hasFlow("enquiry") && t === "form") &&
+        !(hasFlow("location") && t === "contact") &&
+        !(hasFlow("whatsapp-cta") && t === "whatsapp"));
+    }
+    const present = new Set(order);
+    for (const t of wanted) {
+      if (present.has(t) || !blocksByType[t]) continue;
+      const rank = FLOW_RANK[t] ?? 65;
+      const at = order.findIndex((x) => (FLOW_RANK[x] ?? 65) > rank);
+      if (at < 0) order.push(t); else order.splice(at, 0, t);
+      present.add(t);
+    }
+    // Flow blocks often arrive via a separate "flows:" clause after
+    // the sections list, so their extracted position is clause order,
+    // not page order. Re-interleave them by rank around the display
+    // sections (which keep brief order).
+    const FLOW_ONLY = new Set(["order", "reservation", "catering",
+      "enquiry", "support", "reviews-submit", "newsletter", "whatsapp-cta"]);
+    const display = order.filter((t) => !FLOW_ONLY.has(t));
+    for (const t of order.filter((x) => FLOW_ONLY.has(x))
+        .sort((x, y) => (FLOW_RANK[x] ?? 65) - (FLOW_RANK[y] ?? 65))) {
+      const rank = FLOW_RANK[t] ?? 65;
+      const at = display.findIndex((x) => (FLOW_RANK[x] ?? 65) > rank);
+      if (at < 0) display.push(t); else display.splice(at, 0, t);
+    }
+    order = display;
+    // A briefed nav item must anchor to a real block: Menu -> the
+    // menu block (live when requested, else services), Contact ->
+    // location/enquiry. Add the target block if it is missing.
+    for (const item of spec.navItems) {
+      const key = item.target === "live-menu" && !hasFlow("live-menu")
+        ? "services"
+        : item.target === "reviews" ? "testimonials"
+        : item.target === "location" && !hasFlow("location") && hasFlow("enquiry")
+          ? "enquiry"
+          : item.target;
+      if (!present.has(key) && blocksByType[key]) {
+        const rank = FLOW_RANK[key] ?? 65;
+        const at = order.findIndex((x) => (FLOW_RANK[x] ?? 65) > rank);
+        if (at < 0) order.push(key); else order.splice(at, 0, key);
+        present.add(key);
+      }
+      // Nav href must point at the block actually placed (Menu ->
+      // services when no live menu was requested, Reviews -> the
+      // reviews/testimonials block, Contact -> location/enquiry).
+      if (blocksByType[key] && present.has(key))
+        item.href = `#section-${blocksByType[key].type}`;
+    }
+    if (!order.includes("hero")) order.unshift("hero");
+    if (!order.includes("footer")) order.push("footer");
+    // Footer last, hero first, no duplicate block types.
+    const seenTypes = new Set<string>();
+    order = order.filter((t) => {
+      const type = blocksByType[t]?.type ?? t;
+      if (seenTypes.has(type)) return false;
+      seenTypes.add(type);
+      return true;
+    });
+    order = ["hero", ...order.filter((t) => t !== "hero" && t !== "footer"), "footer"];
+    // Re-sync hero/footer nav after any href fix-up above.
+    const syncedNav = spec.navItems.map((n) => ({
+      label: n.label, href: n.href, slug: "home",
+    }));
+    if (syncedNav.length) {
+      blocksByType.hero.navLinks = syncedNav;
+      blocksByType.footer.navLinks = syncedNav;
+    }
+  }
   const rawBlocks = order.map((t) => blocksByType[t]).filter(Boolean);
   // No bracket placeholder ever reaches output copy.
   const slotReplacements: Record<string, string> = {};
   for (const slot of spec.placeholders) {
-    slotReplacements[slot] = /tagline|slogan/i.test(slot) ? (spec.tagline ?? "")
+    slotReplacements[slot] =
+      /tagline|slogan/i.test(slot) ? (spec.tagline ?? "")
       : /city|location|town/i.test(slot) ? (location ?? "")
-      : title;
+      : /email/i.test(slot) ? email
+      : /phone|mobile/i.test(slot) ? phone
+      : /address/i.test(slot) ? (realAddress || "")
+      : /palette|colou?r|font|typography|theme|logo|photo|image/i.test(slot) ? ""
+      : /name/i.test(slot) ? title
+      : "";
   }
   const stripSlots = (v: unknown): unknown =>
     typeof v === "string" ? stripBracketPlaceholders(v, slotReplacements)
@@ -992,13 +1341,40 @@ function buildPage(prompt: string, businessName: string,
       `only ${(galleryBlock.images as string[]).length} curated photos are placed until ` +
       `live image search verifies more relevant ones.`);
   }
-  if (!realAddress && blocks.some((b) => b.type === "contact")) {
+  if (hasFlow("live-menu")) {
+    assumptions.push(
+      "Live menu is bound to inventory — no sample items are hard-coded; " +
+      "add products to Inventory and they appear on the menu with live prices/availability.");
+  }
+  if (hasFlow("order")) {
+    assumptions.push(
+      "Online ordering (cart + checkout) is bound to inventory/orders; " +
+      "confirm fulfilment and payment options before publishing.");
+  }
+  if (flowOpt("newsletter", "doubleOptIn")) {
+    assumptions.push("Newsletter uses double opt-in: subscribers confirm via an emailed link.");
+  }
+  if (analytics) {
+    assumptions.push("Analytics is enabled on the published site (page views" +
+      (analytics.conversions ? " and conversions" : "") + ").");
+  }
+  if (!phone && hasFlow("whatsapp-cta")) {
+    assumptions.push(
+      "WhatsApp button is placed but no phone number was given — add the " +
+      "WhatsApp number so click-to-chat opens a real chat.");
+  }
+  if (!realAddress && blocks.some((b) => b.type === "contact" || b.type === "location")) {
     assumptions.push(
       "Street address not given — the location section shows an editable " +
       "address placeholder; replace it with the real address before publishing.");
   }
-  if (!phone && blocks.some((b) => b.type === "contact")) {
+  if (!phone && blocks.some((b) => b.type === "contact" || b.type === "location")) {
     assumptions.push("Phone number not given — add it so visitors can call or WhatsApp.");
+  }
+  if (hoursPlaceholder && blocks.some((b) => b.type === "contact" || b.type === "location")) {
+    assumptions.push(
+      "Opening hours not given — showing editable placeholder hours " +
+      "(8:00 AM – 10:00 PM, marked 'hours to be confirmed'); edit them in Pages.");
   }
   return {
     title, blocks, theme,
@@ -1019,6 +1395,9 @@ function buildPage(prompt: string, businessName: string,
       seoTitle: `${title}${variantLabel ? ` — ${variantLabel}` : ""}${location ? ` in ${location}` : ""}`,
       seoDescription: stripBracketPlaceholders(heroSub, slotReplacements).slice(0, 300),
       ...(assumptions.length ? { assumptions } : {}),
+      ...(spec.nav.length ? { nav: spec.nav } : {}),
+      ...(spec.flows.length ? { flows: spec.flows.map((f) => f.key) } : {}),
+      ...(analytics ? { analytics } : {}),
       ...(spec.explicit ? { brief: spec } : {}) },
   };
 }
@@ -1043,6 +1422,10 @@ export function coherenceContextFor(prompt: string, businessName = "",
     industry: a.industry, subject: a.subject,
     keywords: industryKeywords(a.industry), serviceNames,
     ...(spec.galleryCount ? { galleryCount: spec.galleryCount } : {}),
+    ...(spec.integration
+      ? { requestedFlows: spec.flows.map((f) => f.blockType),
+          nav: spec.nav }
+      : {}),
   };
 }
 

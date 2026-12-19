@@ -26,7 +26,7 @@
     "build": "next build",
     "dev": "next dev",
     "start": "next start",
-    "test": "node --test tests/unit.test.ts tests/urbis-trials.test.ts tests/page-enquiry.test.ts tests/pages-canvas.test.ts tests/urbis-suggestions.test.ts tests/urbis-generation.test.ts tests/urbis-universal.test.ts tests/urbis-semantics.test.ts tests/studio-projects.test.ts tests/studio-site.test.ts tests/studio-forms.test.ts tests/cross-app.test.ts tests/custom-apps.test.ts tests/urbis-do-insights.test.ts tests/security-hardening.test.ts tests/one-ai-nav.test.ts tests/urbis-brief.test.ts tests/ram-audit.test.ts",
+    "test": "node --test tests/unit.test.ts tests/urbis-trials.test.ts tests/page-enquiry.test.ts tests/pages-canvas.test.ts tests/urbis-suggestions.test.ts tests/urbis-generation.test.ts tests/urbis-universal.test.ts tests/urbis-semantics.test.ts tests/studio-projects.test.ts tests/studio-site.test.ts tests/studio-forms.test.ts tests/cross-app.test.ts tests/custom-apps.test.ts tests/urbis-do-insights.test.ts tests/security-hardening.test.ts tests/one-ai-nav.test.ts tests/urbis-brief.test.ts tests/ram-audit.test.ts tests/storefront-flows.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "version": "1.0.0"

@@ -24,6 +24,29 @@ import {
 
 export interface BriefPaletteColour { name: string; hex: string; role: "bg" | "primary" | "accent" | "text" }
 export interface BriefSection { type: string; heading: string; purpose: string }
+
+/**
+ * Requested integration flows. `key` is the flow, `blockType` is the
+ * exact functional block type generation emits for it. Legacy block
+ * names map onto these (testimonials -> reviews, whatsapp ->
+ * whatsapp-cta, contact -> location, form+purpose -> enquiry /
+ * newsletter); gallery already had the exact name. Analytics is a
+ * flow with no visible block: it rides on page meta / hero / footer.
+ */
+export type BriefFlowKey =
+  | "live-menu" | "order" | "reservation" | "enquiry" | "catering"
+  | "support" | "reviews-submit" | "newsletter" | "whatsapp-cta"
+  | "location" | "gallery" | "reviews" | "analytics";
+export interface BriefFlow {
+  key: BriefFlowKey;
+  /** Exact emitted block type ("analytics" = meta marker, no block). */
+  blockType: string;
+  heading: string;
+  purpose: string;
+  /** Detected sub-options: cart, checkout, tracking, doubleOptIn… */
+  options: Record<string, boolean | number>;
+}
+export interface BriefNavItem { label: string; target: string; href: string }
 export interface BriefSpec {
   /** True when the brief is long/explicit enough to drive composition. */
   explicit: boolean;
@@ -67,6 +90,19 @@ export interface BriefSpec {
   /** Sourcing/origin detail ("beans from Coorg estates, roasted
    *  in-house") — café about copy must carry it when given. */
   origin: string | null;
+  /** Briefed nav labels, exactly as listed ("Menu", "Order", …). */
+  nav: string[];
+  navItems: BriefNavItem[];
+  /** Requested integration flows/sections (see BriefFlow). */
+  flows: BriefFlow[];
+  /** True when the brief asks for functional flows or an explicit
+   *  nav — generation then emits the exact functional block types
+   *  instead of the legacy section types. */
+  integration: boolean;
+  /** Real contact email named in the brief (never a bracket slot). */
+  email: string | null;
+  analytics: boolean;
+  whatsapp: boolean;
 }
 
 const titleCase = (s: string) =>
@@ -83,11 +119,20 @@ export type BracketSlotKind = "placeholder" | "options" | "example" | "value";
  * "[espresso brown, cream and sage]".
  */
 const PLACEHOLDER_SLOT =
-  /^(?:(?:your|my|our|the)\s+)?(?:shop|business|company|brand|store|restaurant|cafe|café|salon|owner|contact|opening)?\s*(?:name|tagline|slogan|city|town|location|address|phone(?:\s*number)?|mobile(?:\s*number)?|email(?:\s*address)?|website|url|logo|photo|image|price|date|time|hours?|description|headline|title|text|link|handle|details|info)(?:\s+here)?$/i;
+  /^(?:(?:your|my|our|the)\s+)?(?:shop|business|company|brand|store|restaurant|cafe|café|salon|owner|contact|opening|colou?r)?\s*(?:name|tagline|slogan|city|town|location|address|phone(?:\s*number)?|mobile(?:\s*number)?|email(?:\s*address)?|website|url|logo|photo|image|price|date|time|hours?|description|headline|title|text|link|handle|details|info|palette|colou?rs?|fonts?|typography|theme)(?:\s+here)?$/i;
 
 export function isPlaceholderSlot(slot: string): boolean {
   const s = slot.trim().replace(/\s+/g, " ");
   if (!s) return true;
+  // "[owner@email]", "[your@email.com]", "[name@domain]" — an email
+  // slot, not a real address. A real bracketed address
+  // ("[hello@beanstory.in]") stays a value.
+  if (/^[\w.+-]+@[\w-]+(?:\.[\w-]+)*$/.test(s)) {
+    const [local, domain] = s.toLowerCase().split("@");
+    return /^(owner|your|you|name|email|contact|info|hello|shop|business)$/.test(local) &&
+      /^(email|example|domain|yourdomain|yourshop|shop|business)(\.|$)/.test(domain) ||
+      /^(email|example|domain|yourdomain)$/.test(domain);
+  }
   if (/^(?:tbd|tba|xxx+|\.{2,}|…|placeholder\b.*)$/i.test(s)) return true;
   if (PLACEHOLDER_SLOT.test(s)) return true;
   // "[insert opening hours here]", "[add photo]", "[fill in your
@@ -275,7 +320,15 @@ function extractFonts(prompt: string): { heading: string | null; body: string | 
 const SECTION_PATTERNS: [string, RegExp, string, string][] = [
   ["hero", /\bhero\b|\bheader section\b/i, "Hero", "Headline, tagline and primary buttons"],
   ["about", /\b(about( us)?|our story|story|who we are)\b/i, "Our story", "Story and trust"],
+  ["live-menu", /\b(live menu|menu (?:from|synced|linked|connected|pulled)[^.;]{0,40}\b(?:inventory|stock|products?)\b|real[- ]time menu|inventory[- ](?:linked|synced) menu)\b/i, "Our menu", "Live menu bound to inventory — items and prices update from stock, never hard-coded"],
   ["menu", /\b(menu|price list|services( section)?|what we offer)\b/i, "Our menu", "Menu categories with items and prices"],
+  ["order", /\b(online order(?:ing|s)?|order online|add to cart|shopping cart|checkout|place (?:an )?order|take orders online)\b/i, "Order online", "Cart and checkout bound to inventory/orders"],
+  ["reservation", /\b(table reservations?|reserve a table|book a table|reservations?)\b/i, "Reserve a table", "Table reservation with date, time and party size"],
+  ["catering", /\b(catering|custom cakes?|party orders?|bulk orders?)\b/i, "Catering & custom orders", "Catering / custom-order enquiry with event date and guests"],
+  ["support", /\b(support tickets?|raise a ticket|ticket tracking|track (?:your |my )?ticket|help ?desk|support section)\b/i, "Support", "Support ticket with tracking"],
+  ["reviews-submit", /\b((?:submit|leave|write|post) (?:a |your )?review|review submission|collect reviews|rate us)\b/i, "Leave a review", "Review submission, held for approval"],
+  ["enquiry", /\b(enquiry (?:form|lead|section)|enquiries (?:go|into|to)[^.;]{0,30}\bcrm\b|lead capture|contact form)\b/i, "Send an enquiry", "Enquiry lead into CRM with visible fields"],
+  ["whatsapp-cta", /\b(whatsapp (?:click[- ]to[- ]chat|chat|button|us|number|ordering)|click[- ]to[- ]chat|chat on whatsapp|floating whatsapp)\b/i, "Chat on WhatsApp", "WhatsApp click-to-chat button"],
   // Plural "photos" only: "Hero: a full-width photo" describes the
   // hero, it is not a gallery section jumping ahead of About.
   ["gallery", /\b(gallery|photos|portfolio)\b/i, "Gallery", "Verified photos only; omitted until available"],
@@ -303,10 +356,18 @@ const SECTION_BY_TYPE = new Map(
  * are incidental mentions, not sections.
  */
 const SECTION_LABEL =
-  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|menu|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
+  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|live menu|menu|online ordering|order online|order|reserve a table|table reservation|reservation|reserve|catering|custom cakes?|support|leave a review|write a review|review submission|enquiry|whatsapp|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
 
 function labelSectionType(label: string): string {
   const t = label.toLowerCase().replace(/\s+/g, " ");
+  if (/^live menu/.test(t)) return "live-menu";
+  if (/^order|online ordering/.test(t)) return "order";
+  if (/^reserve|reservation|table reservation/.test(t)) return "reservation";
+  if (/^catering|custom cake/.test(t)) return "catering";
+  if (/^support/.test(t)) return "support";
+  if (/leave a review|write a review|review submission/.test(t)) return "reviews-submit";
+  if (/^enquiry/.test(t)) return "enquiry";
+  if (/^whatsapp/.test(t)) return "whatsapp-cta";
   if (/^contact/.test(t)) return /newsletter/.test(t) ? "contact-newsletter" : "contact";
   if (/^about|^our story/.test(t)) return "about";
   if (/gallery/.test(t)) return "gallery";
@@ -358,7 +419,9 @@ function extractSections(prompt: string): BriefSection[] {
     }
     const hero = labelled.filter((s) => s.type === "hero");
     const footer = labelled.filter((s) => s.type === "footer");
-    const middle = labelled.filter((s) => s.type !== "hero" && s.type !== "footer");
+    // A live menu IS the menu section — never both.
+    const middle = labelled.filter((s) => s.type !== "hero" && s.type !== "footer" &&
+      !(s.type === "menu" && labelled.some((x) => x.type === "live-menu")));
     return [...hero, ...middle, ...footer];
   }
 
@@ -388,7 +451,8 @@ function extractSections(prompt: string): BriefSection[] {
   // Hero first, footer last, whatever order the brief listed them in.
   const hero = ordered.filter((s) => s.type === "hero");
   const footer = ordered.filter((s) => s.type === "footer");
-  const middle = ordered.filter((s) => s.type !== "hero" && s.type !== "footer");
+  const middle = ordered.filter((s) => s.type !== "hero" && s.type !== "footer" &&
+    !(s.type === "menu" && ordered.some((x) => x.type === "live-menu")));
   return [...hero, ...middle, ...footer];
 }
 
@@ -558,6 +622,193 @@ function extractGalleryTopics(
   return topics.slice(0, 6);
 }
 
+/* ---------------- nav + integration flows ---------------- */
+
+/** Nav label -> block type it anchors to. */
+export function navTargetForLabel(label: string): string {
+  const t = label.toLowerCase().trim();
+  if (/^(home|top)$/.test(t)) return "hero";
+  if (/about|story|who we are/.test(t)) return "about";
+  if (/menu/.test(t)) return "live-menu";
+  if (/order|shop|cart|buy/.test(t)) return "order";
+  if (/reserve|reservation|book/.test(t)) return "reservation";
+  if (/catering|custom|party|bulk/.test(t)) return "catering";
+  if (/support|help|ticket/.test(t)) return "support";
+  if (/review|testimonial/.test(t)) return "reviews";
+  if (/gallery|photos?|portfolio/.test(t)) return "gallery";
+  if (/newsletter|subscribe/.test(t)) return "newsletter";
+  if (/whatsapp|chat/.test(t)) return "whatsapp-cta";
+  if (/enquir|quote/.test(t)) return "enquiry";
+  if (/location|visit|find us|directions|hours/.test(t)) return "location";
+  if (/contact/.test(t)) return "location";
+  if (/pricing|prices/.test(t)) return "pricing";
+  if (/services?/.test(t)) return "services";
+  if (/products?/.test(t)) return "products";
+  if (/faq|questions/.test(t)) return "faq";
+  return t.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "hero";
+}
+
+const NAV_LABEL_OK =
+  /^[A-Za-z][A-Za-z0-9 &'’\-]{0,28}$/;
+/**
+ * Explicit nav list: "Nav: Menu, Order, Reserve, Catering, Support,
+ * Reviews, Contact", "navigation items (Menu, Order, …)", "header
+ * links to Home, About and Contact". The labels ARE the nav, in
+ * order — generation must reproduce them exactly, not invent its own.
+ */
+export function extractNav(text: string): string[] {
+  const clause = text.match(
+    /\b(?:nav(?:igation)?(?:\s+(?:items?|links?|menu|bar))?|header\s+(?:nav(?:igation)?|links?)|menu bar)\b\s*(?:items?|links?)?\s*(?:are|is|with|to|include[sd]?|:|-)?\s*(?:\(([^)]{3,200})\)|([^.;\n]{3,200}))/i);
+  const raw = clause?.[1] ?? clause?.[2];
+  if (!raw) return [];
+  const labels: string[] = [];
+  for (const part of raw.split(/\s*[,|•·]\s*|\s+and\s+|\s*&\s*/i)) {
+    const label = part
+      .replace(/["“”']/g, "")
+      .replace(/^(?:to|links?\s+to|items?\s*:?)\s+/i, "")
+      .split(":")[0]
+      .replace(/\s+(?:sections?|pages?|links?)$/i, "")
+      .replace(/[.!?]+$/, "")
+      .trim();
+    if (!label || !NAV_LABEL_OK.test(label)) continue;
+    if (label.split(/\s+/).length > 4) continue;
+    if (/^(hero|footer|sections?|pages?|the|with|and)$/i.test(label)) continue;
+    if (/\b(should|must|include|includes|showing|sticky|fixed|top)\b/i.test(label)) continue;
+    // Preserve the brief's casing; title-case an all-lowercase label.
+    const cased = label === label.toLowerCase() ? titleCase(label) : label;
+    if (!labels.some((l) => l.toLowerCase() === cased.toLowerCase()))
+      labels.push(cased);
+    if (labels.length >= 10) break;
+  }
+  return labels.length >= 2 ? labels : [];
+}
+
+const FLOW_DEFS: {
+  key: BriefFlowKey; heading: string; purpose: string;
+  pattern: RegExp;
+  options?: (text: string) => Record<string, boolean | number>;
+}[] = [
+  { key: "live-menu", heading: "Our menu",
+    purpose: "Live menu bound to inventory — items, prices and availability update from stock, never hard-coded",
+    pattern: /\b(live menu|menu (?:from|synced|linked|connected|pulled|updated)[^.;]{0,50}\b(?:inventory|stock|products?)\b|(?:inventory|stock)[- ](?:linked|synced|driven) menu|real[- ]time menu|menu (?:items? )?(?:from|in) (?:our |the )?inventory)\b/i,
+    options: () => ({ inventory: true, live: true }) },
+  { key: "order", heading: "Order online",
+    purpose: "Online ordering with cart and checkout, bound to inventory/orders",
+    pattern: /\b(online order(?:ing|s)?|order online|add to cart|shopping cart|checkout|place (?:an )?order online|take orders online|ordering (?:system|flow))\b/i,
+    options: (t) => ({
+      cart: /\bcart\b/i.test(t), checkout: /\bcheckout\b/i.test(t),
+      delivery: /\bdelivery\b/i.test(t), pickup: /\b(pickup|pick[- ]up|takeaway)\b/i.test(t),
+      onlinePayment: /\b(pay online|online payment|upi|razorpay|cards?)\b/i.test(t),
+    }) },
+  { key: "reservation", heading: "Reserve a table",
+    purpose: "Table reservation with date, time and party size",
+    pattern: /\b(table reservations?|reserve a table|book a table|reservations?|reserve (?:your|a) (?:table|slot|seat))\b/i,
+    options: (t) => ({ table: /\btable\b/i.test(t) }) },
+  { key: "enquiry", heading: "Send an enquiry",
+    purpose: "Enquiry form with visible fields; submissions become CRM leads",
+    pattern: /\b(enquiry (?:form|lead|section)|enquiries (?:go|into|to|become)[^.;]{0,40}\b(?:crm|leads?)\b|lead capture|contact form|enquiry lead)\b/i,
+    options: (t) => ({ crmLead: /\b(crm|lead)\b/i.test(t) }) },
+  { key: "catering", heading: "Catering & custom orders",
+    purpose: "Catering / custom-order enquiry with event date, guests and details",
+    pattern: /\b(catering|custom cakes?|party orders?|bulk orders?|custom orders?)\b/i,
+    options: (t) => ({ customCake: /\bcustom cakes?\b/i.test(t) }) },
+  { key: "support", heading: "Support",
+    purpose: "Support ticket submission with status tracking",
+    pattern: /\b(support tickets?|raise a ticket|ticket (?:tracking|status)|track (?:your |my |a )?ticket|help ?desk|support (?:section|form|page))\b/i,
+    options: (t) => ({ tracking: /\btrack(?:ing)?\b|\bstatus\b/i.test(t) }) },
+  { key: "reviews-submit", heading: "Leave a review",
+    purpose: "Review submission with rating, held for approval before publishing",
+    pattern: /\b((?:submit|leave|write|post) (?:a |your )?review|review submission|collect reviews|rate us|review form)\b/i,
+    options: () => ({ moderation: true }) },
+  { key: "newsletter", heading: "Join our newsletter",
+    purpose: "Newsletter signup by email",
+    pattern: /\b(newsletter|mailing list)\b/i,
+    options: (t) => ({
+      doubleOptIn: /\bdouble[- ]opt[- ]in\b|\bconfirm(?:ation)? (?:email|link)\b/i.test(t),
+    }) },
+  { key: "whatsapp-cta", heading: "Chat on WhatsApp",
+    purpose: "Visible WhatsApp click-to-chat button",
+    pattern: /\b(whatsapp (?:click[- ]to[- ]chat|chat|button|us|number|ordering|message)|click[- ]to[- ]chat|chat on whatsapp|floating whatsapp|message us on whatsapp|order (?:on|via) whatsapp)\b/i,
+    options: (t) => ({ clickToChat: true, floating: /\bfloating\b/i.test(t) }) },
+  { key: "location", heading: "Location & hours",
+    purpose: "Address, opening hours, phone and map/directions",
+    pattern: /\b(location(?:\s+(?:map|and|&))?|opening hours|find us|directions|map (?:and|&) (?:address|directions))\b/i,
+    options: (t) => ({
+      map: /\bmap\b/i.test(t), hours: /\bhours\b/i.test(t),
+      phone: /\bphone\b/i.test(t), address: /\baddress\b/i.test(t),
+    }) },
+  { key: "gallery", heading: "Gallery",
+    purpose: "Photo gallery at the briefed count",
+    pattern: /\b(gallery|photo grid)\b/i },
+  { key: "reviews", heading: "Customer reviews",
+    purpose: "Customer reviews (real, or clearly sample-labelled until real ones exist)",
+    pattern: /\b(customer reviews|reviews section|testimonials?)\b/i },
+  { key: "analytics", heading: "Analytics",
+    purpose: "Page-view / conversion analytics on the published site",
+    pattern: /\b(analytics|google analytics|track (?:visits|page ?views|conversions|traffic)|page[- ]view tracking|visitor tracking)\b/i,
+    options: (t) => ({
+      pageViews: /\b(page ?views|visits|traffic)\b/i.test(t),
+      conversions: /\bconversions?\b/i.test(t),
+    }) },
+];
+
+/**
+ * Requested flows from prose, labelled sections and nav labels. A nav
+ * item is evidence: "Support" in the nav means a support flow must
+ * exist for it to anchor to (same for Order / Reserve / Catering).
+ * Plain "reviews" in a nav is the display block; submission needs its
+ * own wording. Plain "menu" in a nav is NOT a live menu.
+ */
+export function extractFlows(
+  text: string, sections: BriefSection[], nav: string[],
+  galleryCount: { min: number; max: number } | null,
+): BriefFlow[] {
+  const navTargets = new Set(nav.map(navTargetForLabel));
+  const sectionTypes = new Set(sections.map((s) => s.type));
+  const flows: BriefFlow[] = [];
+  for (const def of FLOW_DEFS) {
+    const fromText = def.pattern.test(text);
+    const fromSection = sectionTypes.has(def.key) ||
+      (def.key === "reviews" && sectionTypes.has("testimonials")) ||
+      (def.key === "newsletter" && sectionTypes.has("contact-newsletter"));
+    const fromNav = navTargets.has(def.key) &&
+      !["live-menu", "reviews-submit", "analytics", "newsletter"].includes(def.key);
+    if (!fromText && !fromSection && !fromNav) continue;
+    flows.push({
+      key: def.key, blockType: def.key, heading: def.heading,
+      purpose: def.purpose,
+      options: {
+        ...(def.options?.(text) ?? {}),
+        ...(def.key === "gallery" && galleryCount
+          ? { count: galleryCount.max, minCount: galleryCount.min } : {}),
+      },
+    });
+  }
+  return flows;
+}
+
+/**
+ * Canonical page rank per block/section type. Display sections keep
+ * brief order; functional flow blocks (often listed in a separate
+ * "flows:" clause, after the sections) are interleaved by rank so
+ * Order sits after the menu, Enquiry/Support before Location, and
+ * Newsletter/WhatsApp just before the footer.
+ */
+export const FLOW_RANK: Record<string, number> = {
+  hero: 0, about: 10, "live-menu": 20, menu: 20, services: 20,
+  order: 30, reservation: 40, catering: 50, products: 55, pricing: 58,
+  gallery: 60, reviews: 70, testimonials: 70, "reviews-submit": 80,
+  enquiry: 90, form: 90, support: 100, faq: 105, location: 110,
+  contact: 110, "contact-newsletter": 115, newsletter: 120,
+  cta: 125, "whatsapp-cta": 130, whatsapp: 130, footer: 140,
+};
+
+/** Flows that make a brief an integration brief (exact block types). */
+const INTEGRATION_FLOWS = new Set<BriefFlowKey>([
+  "live-menu", "order", "reservation", "catering", "support",
+  "reviews-submit", "whatsapp-cta", "analytics",
+]);
+
 /* ---------------- main extractor ---------------- */
 
 const BUSINESS_TYPES: [RegExp, string][] = [
@@ -692,17 +943,27 @@ export function extractBriefSpec(prompt: string): BriefSpec {
       ? GENERATED_TAGLINES[industry] ?? GENERATED_TAGLINES.generic
       : null;
 
-  // "Gallery: a grid of 6 to 8 photos" / "gallery of 8 photos".
-  const galleryRange = text.match(
-    /\bgallery\b[^.;]{0,60}?(\d{1,2})\s*(?:to|-|–)\s*(\d{1,2})\s*(?:photos?|images?|pictures?)/i)
-    ?? text.match(/\b(\d{1,2})\s*(?:to|-|–)\s*(\d{1,2})\s*(?:photos?|images?|pictures?)\b[^.;]{0,40}?\bgallery\b/i);
-  const gallerySingle = !galleryRange && text.match(
-    /\bgallery\b[^.;]{0,60}?(\d{1,2})\s*(?:photos?|images?|pictures?)/i);
+  // "Gallery: a grid of 6 to 8 photos" / "gallery 8 photos" /
+  // "gallery of eight photos" / "8-photo gallery".
+  const WORD_NUM: Record<string, number> = {
+    two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8,
+    nine: 9, ten: 10, twelve: 12,
+  };
+  const num = (s: string) => WORD_NUM[s.toLowerCase()] ?? parseInt(s, 10);
+  const NUM = "(\\d{1,2}|two|three|four|five|six|seven|eight|nine|ten|twelve)";
+  const galleryRange = text.match(new RegExp(
+    `\\bgallery\\b[^.;]{0,60}?${NUM}\\s*(?:to|-|–)\\s*${NUM}\\s*(?:photos?|images?|pictures?)`, "i"))
+    ?? text.match(new RegExp(
+      `\\b${NUM}\\s*(?:to|-|–)\\s*${NUM}\\s*(?:photos?|images?|pictures?)\\b[^.;]{0,40}?\\bgallery\\b`, "i"));
+  const gallerySingle = !galleryRange && (text.match(new RegExp(
+    `\\bgallery\\b[^.;]{0,60}?${NUM}\\s*(?:photos?|images?|pictures?)`, "i"))
+    ?? text.match(new RegExp(
+      `\\b${NUM}[- ](?:photos?|images?|pictures?)\\s+gallery\\b`, "i")));
   const galleryCount = galleryRange
-    ? { min: Math.min(+galleryRange[1], +galleryRange[2]),
-        max: Math.max(+galleryRange[1], +galleryRange[2]) }
+    ? { min: Math.min(num(galleryRange[1]), num(galleryRange[2])),
+        max: Math.max(num(galleryRange[1]), num(galleryRange[2])) }
     : gallerySingle
-      ? { min: +gallerySingle[1], max: +gallerySingle[1] }
+      ? { min: num(gallerySingle[1]), max: num(gallerySingle[1]) }
       : null;
 
   const hoursMatch = text.match(
@@ -711,30 +972,62 @@ export function extractBriefSpec(prompt: string): BriefSpec {
     ? stripBracketPlaceholders(hoursMatch[1].trim()) || null
     : null;
 
-  const social = ["Instagram", "Facebook", "WhatsApp", "YouTube", "Twitter", "X"]
-    .filter((s) => new RegExp(`\\b${s}\\b`, "i").test(text));
+  const social = [
+    ...(/\bInstagram\b|\bInsta\b|\bIG\b/.test(text) ? ["Instagram"] : []),
+    ...(/\bFacebook\b|\bFB\b/.test(text) ? ["Facebook"] : []),
+    // WhatsApp click-to-chat is a button, not a footer social link —
+    // it only joins socials when named in a footer/social clause.
+    ...((/(?:footer|social)[^.;]{0,80}\bwhatsapp\b|\bwhatsapp\b[^.;]{0,40}(?:footer|social)/i
+      .test(text)) ? ["WhatsApp"] : []),
+    ...["YouTube", "Twitter"]
+      .filter((s) => new RegExp(`\\b${s}\\b`, "i").test(text)),
+  ];
   const socialGeneric = /\bsocial (links?|media|icons?)\b/i.test(text);
 
+  const nav = extractNav(text);
+  const flows = extractFlows(text, sections, nav, galleryCount);
+  const integration = nav.length >= 3 ||
+    flows.some((f) => INTEGRATION_FLOWS.has(f.key)) ||
+    flows.some((f) => f.key === "newsletter" && f.options.doubleOptIn) ||
+    flows.some((f) => f.key === "enquiry" && f.options.crmLead);
+  const navItems: BriefNavItem[] = nav.map((label) => {
+    const target = navTargetForLabel(label);
+    return { label, target, href: `#section-${target}` };
+  });
+  // A real email only: "[owner@email]" resolved away above, and an
+  // example/placeholder domain is never a contact address.
+  const emailMatch = text.match(/[\w.+-]+@[\w-]+\.[\w.]+/)?.[0] ?? null;
+  const email = emailMatch && !isPlaceholderSlot(emailMatch) &&
+    !/@(example|email|domain)\./i.test(emailMatch) ? emailMatch : null;
+
   const explicit =
-    raw.length > 160 &&
-    (sections.length >= 3 || palette.length >= 2 || Boolean(vibe) ||
-      menuCategories.length >= 2 || placeholders.length > 0);
+    (raw.length > 160 &&
+      (sections.length >= 3 || palette.length >= 2 || Boolean(vibe) ||
+        menuCategories.length >= 2 || placeholders.length > 0)) ||
+    (integration && (sections.length >= 2 || nav.length >= 3));
 
   return {
     explicit, businessType, industry, businessName, placeholders, city,
     vibe, tone, palette, design, fonts, sections, menuCategories, buttons,
     tagline, taglineWasPlaceholder: taglinePlaceholder, hours,
     social: social.length ? social : socialGeneric ? ["Instagram", "Facebook"] : [],
-    newsletter: sections.some((s) => s.type === "newsletter" || s.type === "contact-newsletter"),
-    reviews: sections.some((s) => s.type === "testimonials"),
-    gallery: sections.some((s) => s.type === "gallery"),
+    newsletter: sections.some((s) => s.type === "newsletter" || s.type === "contact-newsletter") ||
+      flows.some((f) => f.key === "newsletter"),
+    reviews: sections.some((s) => s.type === "testimonials") ||
+      flows.some((f) => f.key === "reviews"),
+    gallery: sections.some((s) => s.type === "gallery") ||
+      flows.some((f) => f.key === "gallery"),
     galleryCount,
     galleryTopics: extractGalleryTopics(text, businessType, industry, menuCategories),
-    locationHours: sections.some((s) => s.type === "location"),
+    locationHours: sections.some((s) => s.type === "location") ||
+      flows.some((f) => f.key === "location"),
     address: extractAddress(text),
     phone: text.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? null,
     story: extractStory(text),
     origin: extractOrigin(text),
+    nav, navItems, flows, integration, email,
+    analytics: flows.some((f) => f.key === "analytics"),
+    whatsapp: flows.some((f) => f.key === "whatsapp-cta"),
   };
 }
 

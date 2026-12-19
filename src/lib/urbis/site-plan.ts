@@ -36,7 +36,7 @@ import {
   type ImageSearchOptions,
 } from "./images.ts";
 import {
-  extractBriefSpec, stripBracketPlaceholders, type BriefSpec,
+  extractBriefSpec, stripBracketPlaceholders, FLOW_RANK, type BriefSpec,
 } from "./brief-spec.ts";
 export type { BriefSpec };
 
@@ -185,21 +185,68 @@ function requestedPages(brief: SiteBrief): string[] | null {
 function sectionPlan(slug: string, visual: boolean, hasReviews: boolean,
   spec?: BriefSpec, businessName = ""): PlannedSection[] {
   if (slug === "home" && spec?.explicit && spec.sections.length >= 3) {
-    return spec.sections.map((sec) => ({
-      type: sec.type === "menu" ? "services" : sec.type,
-      heading: sec.type === "hero" ? businessName || sec.heading
-        : sec.type === "menu" ? "Our menu" : sec.heading,
-      purpose: sec.type === "hero"
-        ? `${spec.tagline ? `Tagline: ${spec.tagline}. ` : ""}${spec.buttons.length ? `Buttons: ${spec.buttons.join(" / ")}` : sec.purpose}`
-        : sec.type === "menu" && spec.menuCategories.length
-          ? `Categories: ${spec.menuCategories.map((c) =>
-              `${c.name} (${c.items.map((i) => `${i.name} ₹${i.price}`).join(", ")})`).join(" · ")}`
-          : sec.type === "location"
-            ? `Location${spec.city ? ` in ${spec.city}` : ""} and opening hours${spec.hours ? `: ${spec.hours}` : " (confirm hours)"}`
-            : sec.type === "footer" && spec.social.length
-              ? `Nav, credits and social links (${spec.social.join(", ")})`
-              : sec.purpose,
-    }));
+    const hasFlow = (k: string) => spec.flows.some((f) => f.key === k);
+    const plannedType = (t: string): string =>
+      t === "menu" ? (hasFlow("live-menu") ? "live-menu" : "services")
+      : spec.integration && t === "testimonials" ? "reviews"
+      : spec.integration && t === "contact-newsletter" ? "newsletter"
+      : spec.integration && t === "contact"
+        ? (hasFlow("enquiry") ? "enquiry" : "location")
+      : spec.integration && t === "form" ? "enquiry"
+      : t;
+    const planned: PlannedSection[] = [];
+    const seen = new Set<string>();
+    for (const sec of spec.sections) {
+      const type = plannedType(sec.type);
+      if (seen.has(type)) continue;
+      seen.add(type);
+      planned.push({
+        type,
+        heading: sec.type === "hero" ? businessName || sec.heading
+          : sec.type === "menu" || sec.type === "live-menu" ? "Our menu"
+          : sec.heading,
+        purpose: sec.type === "hero"
+          ? `${spec.tagline ? `Tagline: ${spec.tagline}. ` : ""}` +
+            `${spec.nav.length ? `Nav: ${spec.nav.join(" / ")}. ` : ""}` +
+            `${spec.buttons.length ? `Buttons: ${spec.buttons.join(" / ")}` : sec.purpose}`
+          : type === "live-menu"
+            ? `Live menu bound to inventory${spec.menuCategories.length
+                ? ` — categories: ${spec.menuCategories.map((c) => c.name).join(", ")}` : ""}; ` +
+              "items/prices come from stock, never hard-coded"
+            : sec.type === "menu" && spec.menuCategories.length
+              ? `Categories: ${spec.menuCategories.map((c) =>
+                  `${c.name} (${c.items.map((i) => `${i.name} ₹${i.price}`).join(", ")})`).join(" · ")}`
+              : sec.type === "location"
+                ? `Location${spec.city ? ` in ${spec.city}` : ""}, map, address, opening hours${spec.hours ? `: ${spec.hours}` : " (confirm hours)"} and phone`
+                : sec.type === "footer" && (spec.social.length || spec.newsletter)
+                  ? `Nav, credits${spec.social.length ? `, social links (${spec.social.join(", ")})` : ""}${spec.newsletter ? " and newsletter signup" : ""}`
+                  : sec.purpose,
+      });
+    }
+    if (spec.integration) {
+      // Every requested flow is in the plan, interleaved by rank
+      // around the briefed display sections (mirrors generation).
+      const FLOW_ONLY = new Set(["order", "reservation", "catering",
+        "enquiry", "support", "reviews-submit", "newsletter", "whatsapp-cta"]);
+      for (const flow of spec.flows) {
+        if (flow.key === "analytics" || seen.has(flow.blockType)) continue;
+        seen.add(flow.blockType);
+        planned.push({ type: flow.blockType, heading: flow.heading,
+          purpose: flow.purpose });
+      }
+      const display = planned.filter((x) => !FLOW_ONLY.has(x.type));
+      for (const sec of planned.filter((x) => FLOW_ONLY.has(x.type))
+          .sort((x, y) => (FLOW_RANK[x.type] ?? 65) - (FLOW_RANK[y.type] ?? 65))) {
+        const rank = FLOW_RANK[sec.type] ?? 65;
+        const at = display.findIndex((x) => (FLOW_RANK[x.type] ?? 65) > rank);
+        if (at < 0) display.push(sec); else display.splice(at, 0, sec);
+      }
+      const hero = display.filter((x) => x.type === "hero");
+      const footer = display.filter((x) => x.type === "footer");
+      const middle = display.filter((x) => x.type !== "hero" && x.type !== "footer");
+      return [...hero, ...middle, ...footer];
+    }
+    return planned;
   }
   const S = (type: string, heading: string, purpose: string): PlannedSection =>
     ({ type, heading, purpose });
@@ -303,7 +350,16 @@ export function buildSitePlan(
   const visual = ["salon", "restaurant", "cafe", "wedding", "photography",
     "hotel", "boutique", "construction", "realestate", "gym", "jewellery",
   ].includes(a.industry);
-  const slugs = requestedPages(b) ?? ["home", "about", "services", "contact"];
+  // A nav of section/flow labels (Menu, Order, Reserve, Catering,
+  // Support, Reviews, Contact) is a single-page site whose nav
+  // anchors to those blocks — not a sitemap of invented pages.
+  const FLOW_TARGETS = new Set(["live-menu", "order", "reservation",
+    "catering", "support", "reviews", "enquiry", "whatsapp-cta", "newsletter"]);
+  const sectionNav = spec.navItems.length >= 3 &&
+    spec.navItems.filter((n) => FLOW_TARGETS.has(n.target)).length >=
+      Math.ceil(spec.navItems.length / 2);
+  const slugs = requestedPages(b) ??
+    (sectionNav ? ["home"] : ["home", "about", "services", "contact"]);
   const ordered = [...new Set([
     ...(slugs.includes("home") ? ["home"] : []),
     ...slugs.filter((s) => s !== "home" && s !== "contact"),
@@ -352,7 +408,27 @@ export function buildSitePlan(
   if (a.goal === null && !answers.goal) {
     assumptions.push(`Primary visitor action assumed: ${draft.meta.goal} (industry default).`);
   }
-  assumptions.push("Catalogue services/prices are starting points — confirm your real prices before publishing.");
+  if (spec.flows.some((f) => f.key === "live-menu")) {
+    assumptions.push(
+      "Live menu is bound to inventory — no sample items are hard-coded; " +
+      "add products to Inventory and they appear with live prices/availability.");
+  } else {
+    assumptions.push("Catalogue services/prices are starting points — confirm your real prices before publishing.");
+  }
+  if (spec.nav.length)
+    assumptions.push(`Nav from brief, exactly: ${spec.nav.join(", ")}.`);
+  if (spec.integration && spec.flows.length) {
+    assumptions.push(
+      `Integration flows from brief: ${spec.flows.map((f) => f.key).join(", ")} — ` +
+      "each is a functional block (enquiry/catering become CRM leads, " +
+      "support tickets are trackable, review submissions are held for approval).");
+  }
+  if (spec.flows.some((f) => f.key === "newsletter" && f.options.doubleOptIn))
+    assumptions.push("Newsletter uses double opt-in: subscribers confirm via an emailed link.");
+  if (spec.analytics)
+    assumptions.push("Analytics is enabled on the published site.");
+  if (spec.whatsapp && !spec.phone)
+    assumptions.push("WhatsApp click-to-chat button is placed — add the WhatsApp number so it opens a real chat.");
   if (!opts.hasTestimonials) {
     assumptions.push(spec.reviews
       ? "Reviews section uses clearly sample-labelled reviews until real customer reviews exist — replace before publishing."
@@ -392,7 +468,15 @@ export function buildSitePlan(
       headingFont: draft.design.headingFont, bodyFont: draft.design.bodyFont,
       radius: draft.design.radius },
     design: draft.design, pages,
-    navLinks: pages.map((p) => ({ label: p.title, href: `/${p.slug}`, slug: p.slug })),
+    // Briefed nav wins exactly; otherwise the sitemap is the nav.
+    navLinks: spec.nav.length
+      ? ((draft.blocks.find((x) => x.type === "hero")?.navLinks as
+            SitePlan["navLinks"] | undefined) ??
+          spec.navItems.map((n) => ({ label: n.label, href: n.href, slug: "home" })))
+          .map((n) => ({ ...n,
+            href: pages.length > 1 && n.href.startsWith("#")
+              ? `/home${n.href}` : n.href }))
+      : pages.map((p) => ({ label: p.title, href: `/${p.slug}`, slug: p.slug })),
     imageQuery: a.imageQuery, assumptions,
     questions: guidedQuestions(b.prompt), answers,
     ...(spec.explicit ? { briefSpec: spec, tagline: spec.tagline } : {}),
@@ -428,7 +512,9 @@ export function generateSiteFromPlan(
   let imgCursor = 0;
   const nextImage = (): VerifiedImage | undefined => verified[imgCursor++];
 
-  const phone = ctx.phone || String(byType("contact")?.phone ?? "");
+  const phone = ctx.phone || String(
+    byType("contact")?.phone ?? byType("location")?.phone ??
+    byType("whatsapp-cta")?.phone ?? spec.phone ?? "");
   const formBlock = (): PageBlock => {
     const form = byType("form");
     return form ? { ...cloneBlock(form), id: blockId(),
@@ -453,6 +539,12 @@ export function generateSiteFromPlan(
     text: `© ${plan.businessName}${plan.location ? ` · ${plan.location}` : ""}${spec.social.length ? ` · Follow us on ${spec.social.join(" & ")}` : ""}`,
     ...(spec.social.length
       ? { social: spec.social, socialLinks: spec.social.map((label) => ({ label })) }
+      : {}),
+    ...(spec.newsletter ? { newsletter: true } : {}),
+    ...(spec.analytics
+      ? { analytics: { enabled: true, pageViews: true,
+          conversions: spec.flows.some((f) =>
+            f.key === "analytics" && f.options.conversions) } }
       : {}),
     navLinks: plan.navLinks,
   });
@@ -582,6 +674,74 @@ export function generateSiteFromPlan(
     const add = (b: PageBlock | null) => { if (b) blocks.push(b); };
     switch (planned.slug) {
       case "home": {
+        if (spec.integration) {
+          // Functional blocks come from the draft engine exactly as
+          // composed (exact types, briefed nav, flow fields); only
+          // photos are substituted with verified ones — hero/about
+          // go text-led and the gallery is omitted rather than faked
+          // when verified photos are short.
+          for (const draftBlock of draft.blocks) {
+            const block = cloneBlock(draftBlock);
+            block.id = blockId();
+            if (block.type === "hero") {
+              const img = nextImage();
+              block.navLinks = plan.navLinks;
+              if (img) {
+                block.image = img.url;
+                block.imageAlt = img.alt || altFor(subjectLabel);
+                if (img.credit) block.imageCredit = img.credit;
+                if (block.layout === "grid") {
+                  block.images = verified.slice(0, 4).map((i) => i.url);
+                  if ((block.images as string[]).length < 4) {
+                    block.layout = "split";
+                    delete block.images;
+                  }
+                }
+              } else {
+                delete block.image;
+                delete block.images;
+                block.layout = "center";
+                block.align = "center";
+              }
+            } else if (block.type === "about") {
+              const img = nextImage();
+              if (img) {
+                block.image = img.url;
+                block.imageAlt = img.alt || altFor(subjectLabel);
+                if (img.credit) block.imageCredit = img.credit;
+              } else {
+                delete block.image;
+                delete block.imageAlt;
+              }
+            } else if (block.type === "gallery") {
+              const want = spec.galleryCount?.max ?? 4;
+              const picks = verified.slice(imgCursor, imgCursor + want);
+              imgCursor += picks.length;
+              if (picks.length < 2) continue; // omitted, reported below
+              block.images = picks.map((i) => i.url);
+              block.alts = picks.map((i, n) =>
+                i.alt || `${altFor(subjectLabel)} — photo ${n + 1}`);
+              block.credits = picks.map((i) => i.credit ?? "");
+              if (spec.galleryCount) {
+                block.requestedCount = spec.galleryCount.max;
+                block.minCount = spec.galleryCount.min;
+              }
+            } else if (block.type === "reviews") {
+              const real = ctx.testimonials?.filter((t) => t.quote && t.name) ?? [];
+              if (real.length) {
+                block.items = real.slice(0, 6).map((t) => ({ ...t, rating: 5 }));
+                delete block.sample;
+                block.heading = "Customer reviews";
+              }
+            } else if (block.type === "footer") {
+              continue; // appended below, always last
+            }
+            blocks.push(block);
+          }
+          if (!blocks.some((b) => b.type === "hero"))
+            blocks.unshift(heroBlock(homeHeading, homeSub, { home: true }));
+          break;
+        }
         if (spec.explicit && spec.sections.length >= 3) {
           // Built home = the brief's ordered sections, composed by the
           // draft engine, with verified photos substituted and the
@@ -765,7 +925,8 @@ export function generateSiteFromPlan(
   if (spec.reviews && !ctx.testimonials?.length && !ctx.hasTestimonials) {
     assumptions.push("Reviews are sample-labelled — replace with real customer reviews before publishing.");
   }
-  const homeContact = pages[0]?.blocks.find((b) => b.type === "contact");
+  const homeContact = pages[0]?.blocks.find(
+    (b) => b.type === "contact" || b.type === "location");
   if (homeContact?.addressPlaceholder === true) {
     assumptions.push(
       "Street address is an editable placeholder in the location section — " +
@@ -783,7 +944,16 @@ export function generateSiteFromPlan(
     businessName: plan.businessName, industry: plan.industry,
     subject: plan.subject, keywords: industryKeywords(plan.industry),
     serviceNames,
-    ...(spec.galleryCount ? { galleryCount: spec.galleryCount } : {}),
+    ...(spec.galleryCount ? { galleryCount: spec.galleryCount }
+      : spec.integration && spec.gallery
+        ? { galleryCount: { min: 2, max: 12 } } : {}),
+    ...(spec.integration
+      ? { // Gallery omission for unverified photos is a shortfall
+          // warning (above), not a missing-flow error.
+          requestedFlows: spec.flows.map((f) => f.blockType)
+            .filter((t) => t !== "gallery"),
+          nav: spec.nav }
+      : {}),
   });
   return { businessName: plan.businessName, theme: plan.theme,
     design: plan.design, brand: plan.brand, navLinks: plan.navLinks,

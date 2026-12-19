@@ -5,13 +5,26 @@ export function isEmailConfigured(): boolean {
   return !!process.env.RESEND_API_KEY && !!process.env.RESEND_FROM_EMAIL;
 }
 
+/** One email attachment (Resend format). `content` is the raw file
+ *  content (string, e.g. an .ics calendar file, or a Buffer); Resend
+ *  base64-encodes it. `path` (hosted URL) is the alternative. */
+export interface EmailAttachment {
+  filename: string;
+  content?: string | Buffer;
+  path?: string;
+  contentType?: string;
+}
+
 export async function sendEmail(input: {
   to: string;
   subject: string;
   html: string;
   text?: string;
+  attachments?: EmailAttachment[];
 }): Promise<{ ok: boolean; providerId?: string; error?: string }> {
   if (!isEmailConfigured()) return { ok: false, error: "email_not_configured" };
+  const attachments = (input.attachments ?? []).filter(
+    (a) => a.filename && (a.content != null || a.path));
   const resend = new Resend(process.env.RESEND_API_KEY!);
   const { data, error } = await resend.emails.send({
     from: process.env.RESEND_FROM_EMAIL!,
@@ -19,6 +32,7 @@ export async function sendEmail(input: {
     subject: input.subject,
     html: input.html,
     text: input.text,
+    ...(attachments.length ? { attachments } : {}),
   });
   if (error) return { ok: false, error: error.message };
   return { ok: true, providerId: data?.id };

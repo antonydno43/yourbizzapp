@@ -394,6 +394,57 @@ export async function moveDealStage(
     targetType: "deal", targetId: id, event,
     record: { ...dealRow, stage, probability },
   });
+
+  // Catering Deal-Won -> fulfilment project (prep/bake/deliver tasks).
+  // Only for Catering-pipeline deals (or page-catering deals whose
+  // pipeline could not be created) — createCateringProjectOnWon itself
+  // is idempotent, so re-moving into Won never duplicates the project.
+  // Best-effort: a failure here must never break the stage move, which
+  // has already succeeded; it is logged + notified instead.
+  const isWon = stageInfo?.is_closed_won === true ||
+    /^(won|closed won)$/i.test(stage);
+  if (isWon) {
+    try {
+      const svc = await createServiceClient();
+      let isCatering = String(dealRow.source ?? "")
+        .toLowerCase().startsWith("page-catering");
+      if (!isCatering && dealRow.pipeline_id) {
+        const { data: pipeline } = await svc.from("pipelines")
+          .select("name").eq("org_id", org.orgId)
+          .eq("id", dealRow.pipeline_id as string).maybeSingle()
+          .then((r) => r, () => ({ data: null }));
+        isCatering = /^catering$/i.test(String(pipeline?.name ?? ""));
+      }
+      if (isCatering) {
+        const { createCateringProjectOnWon } =
+          await import("@/lib/page-flows/catering");
+        const result = await createCateringProjectOnWon(svc, org.orgId, id);
+        if (!result.ok) {
+          console.error(
+            `Catering project on won failed for deal ${id}:`,
+            result.error, result.warnings);
+          await svc.from("notifications").insert({
+            org_id: org.orgId, profile_id: org.userId,
+            title: "Catering project not created",
+            body: `Deal moved to ${stage}, but its fulfilment project ` +
+              `could not be created (${result.error ?? "unknown error"}). ` +
+              "Create it manually from Projects.",
+            link: "/dashboard/deals",
+          }).then(() => undefined, () => undefined);
+        } else if (!result.deduped && result.ids.projectId) {
+          await svc.from("notifications").insert({
+            org_id: org.orgId, profile_id: org.userId,
+            title: "Catering fulfilment project created",
+            body: "Prep, bake and deliver tasks were created for the won catering deal.",
+            link: "/dashboard/projects",
+          }).then(() => undefined, () => undefined);
+          revalidatePath("/dashboard/projects");
+        }
+      }
+    } catch (err) {
+      console.error(`Catering project on won failed for deal ${id}:`, err);
+    }
+  }
   revalidatePath("/dashboard/deals");
   return { ok: true };
 }

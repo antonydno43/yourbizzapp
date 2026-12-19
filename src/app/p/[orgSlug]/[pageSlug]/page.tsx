@@ -1,27 +1,33 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { createServiceClient, createClient } from "@/lib/supabase/server";
 import { resolveDesign, type PageBlock, type PageDesign } from "@/lib/urbis/generate";
-import { scoreLead } from "@/lib/ai-engine";
-import { cleanText, isValidEmail } from "@/lib/security";
-import { rateLimitRequest } from "@/lib/rate-limit";
 import {
-  ENQUIRY_RATE_LIMIT,
-  ENQUIRY_RATE_WINDOW_MS,
-  classifyLeadInsertError,
   enquiryErrorMessage,
-  enquiryRateKey,
   enquiryRedirectPath,
-  validateEnquiry,
 } from "@/lib/page-enquiry";
-import { redirect } from "next/navigation";
 import { PublicNav } from "@/components/public-page/PublicNav";
 import { Reveal } from "@/components/public-page/Reveal";
 import { HoneypotFields } from "@/components/honeypot";
 import { DynamicFormFields } from "@/components/dynamic-form-fields";
 import type { FormField } from "@/lib/form-fields";
 import { submitWebForm } from "@/app/f/actions";
-import { subscribeNewsletter } from "@/app/p/actions";
+import { subscribeNewsletter, submitPageEnquiry } from "@/app/p/actions";
+import { DietaryBadges, FieldControl, inputCls } from "@/components/page-flows/fields";
+import { CartProvider, LiveMenuBlock, OrderBlock } from "@/components/page-flows/MenuOrder";
+import {
+  CateringBlock, EnquiryBlock, NewsletterBlock, ReservationBlock,
+  ReviewSubmitBlock, SupportBlock, type KbFaq,
+} from "@/components/page-flows/Forms";
+import { LocationBlock, WhatsAppCtaBlock } from "@/components/page-flows/StaticBlocks";
+import { UtmCapture } from "@/components/page-flows/Analytics";
+import { QaPanel } from "@/components/page-flows/QaPanel";
+import {
+  loadFlow, loadQaData, resolveMenuCategories, workspaceOwner,
+} from "@/components/page-flows/server";
+import type {
+  FlowBlockContext, MenuCategoryData, QaData,
+} from "@/components/page-flows/types";
 
 async function loadPage(orgSlug: string, pageSlug: string) {
   let supabase;
@@ -37,12 +43,95 @@ async function loadPage(orgSlug: string, pageSlug: string) {
       .eq("org_id", org.id).eq("slug", pageSlug).eq("is_published", true).maybeSingle());
   }
   if (!page) return null;
-  const [{ data: testimonials }, { data: products }] = await Promise.all([
+  const allBlocks = (Array.isArray(page.blocks) ? page.blocks : []) as PageBlock[];
+  const hasBlock = (...types: string[]) =>
+    allBlocks.some((b) => types.includes(b?.type));
+  const productLimit = hasBlock("live-menu", "order") ? 500 : 12;
+  const [{ data: testimonials }, productsResult] = await Promise.all([
     supabase.from("testimonials").select("customer_name, quote").eq("org_id", org.id).eq("approved", true).limit(6)
       .then((r) => r, () => ({ data: [] })),
-    supabase.from("products").select("name, price_paise, description").eq("org_id", org.id).eq("active", true).limit(12)
-      .then((r) => r, () => ({ data: [] })),
+    // Include menu_published/dietary so the fallback merge can respect
+    // them; pre-migration columns degrade to the basic select.
+    supabase.from("products")
+      .select("id, name, price_paise, description, stock_quantity, active, sku, menu_published, dietary_tags")
+      .eq("org_id", org.id)
+      .limit(productLimit)
+      .then((r) => r, () => ({ data: null, error: { message: "query failed" } })),
   ]);
+  let products = productsResult.data as Record<string, unknown>[] | null;
+  if (!products) {
+    ({ data: products } = await supabase.from("products")
+      .select("id, name, price_paise, description, stock_quantity, active, sku")
+      .eq("org_id", org.id)
+      .limit(productLimit)
+      .then((r) => r, () => ({ data: [] })));
+  }
+  // Functional-block server data, only when the page uses those blocks:
+  // live menu from inventory (flow module), KB FAQs for support, and
+  // approved reviews. Each degrades to the block-config fallback.
+  let liveMenu: MenuCategoryData[] | null = null;
+  let liveMenuEmptyMessage: string | null = null;
+  let kbFaqs: KbFaq[] = [];
+  let approvedReviews: { quote: string; name: string; rating: number }[] = [];
+  if (hasBlock("live-menu", "order")) {
+    const fn = await loadFlow("menu").catch(() => null);
+    if (fn) {
+      try {
+        const res = (await fn(supabase, org.id, {} as never)) as unknown as {
+          ok?: boolean; empty?: boolean; emptyMessage?: string | null;
+          categories?: { name: string; items: Record<string, unknown>[] }[];
+        };
+        const cats = (res?.categories ?? []).map((c) => ({
+          name: c.name,
+          items: (c.items ?? []).map((i) => ({
+            id: String(i.id), productId: String(i.id),
+            name: String(i.name),
+            desc: typeof i.description === "string" ? i.description : undefined,
+            price: Math.round(Number(i.pricePaise ?? 0)) / 100,
+            dietary: Array.isArray(i.dietaryTags)
+              ? i.dietaryTags.filter((t): t is string => typeof t === "string") : [],
+            soldOut: i.soldOut === true,
+          })),
+        })).filter((c) => c.items.length);
+        // A successful live-menu read wins even when EMPTY: falling
+        // back to block items/products would resurrect unpublished
+        // or sold-out items checkout would reject. Fallback below is
+        // only for when the flow itself is unavailable/failing.
+        if (res?.ok !== false) {
+          liveMenu = cats;
+          liveMenuEmptyMessage = res?.emptyMessage ??
+            (cats.length ? null
+              : "Our menu is being updated — please check back shortly, or contact us to order.");
+        }
+      } catch { /* fall back to block config + products below */ }
+    }
+  }
+  if (hasBlock("support")) {
+    const fn = await loadFlow("support", "support-kb").catch(() => null);
+    if (fn) {
+      try {
+        const res = (await fn(supabase, org.id, { limit: 8 } as never)) as unknown as {
+          articles?: { title: string; body: string | null; category?: string }[];
+        };
+        kbFaqs = (res?.articles ?? [])
+          .filter((a) => a.title && a.body)
+          .map((a) => ({ title: a.title, body: String(a.body), category: a.category }));
+      } catch { /* FAQ section simply does not render */ }
+    }
+  }
+  if (hasBlock("reviews", "testimonials")) {
+    const fn = await loadFlow("reviews", "reviews-list").catch(() => null);
+    if (fn) {
+      try {
+        const res = (await fn(supabase, org.id, { limit: 12 } as never)) as unknown as {
+          reviews?: { text: string; name: string; stars: number }[];
+        };
+        approvedReviews = (res?.reviews ?? [])
+          .filter((r) => r.text)
+          .map((r) => ({ quote: r.text, name: r.name, rating: r.stars }));
+      } catch { /* testimonials table fallback stays */ }
+    }
+  }
   // Connected enquiry form (page-level slug wins, else first form block's):
   // load its real fields so the form block renders inline instead of
   // linking away. Org-checked so a slug can never embed another
@@ -62,7 +151,8 @@ async function loadPage(orgSlug: string, pageSlug: string) {
         mode: wf.display_mode ?? "classic", submitLabel: wf.submit_label ?? null };
     }
   }
-  return { org, page, testimonials: testimonials ?? [], products: products ?? [], connectedForm };
+  return { org, page, testimonials: testimonials ?? [], products: products ?? [],
+    connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews };
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ orgSlug: string; pageSlug: string }> }): Promise<Metadata> {
@@ -84,71 +174,12 @@ export async function generateMetadata({ params }: { params: Promise<{ orgSlug: 
 
 async function submitEnquiry(orgId: string, pageId: string, back: string, formData: FormData) {
   "use server";
-  if (String(formData.get("website") ?? "") || String(formData.get("company_website") ?? "")) redirect(enquiryRedirectPath(back, "sent")); // honeypot
-  // rateLimitRequest returns true when the request is ALLOWED (count <= limit).
-  // Fail open if the limiter itself errors — never block a real enquiry on it.
-  const allowed = await rateLimitRequest(
-    enquiryRateKey(pageId), ENQUIRY_RATE_LIMIT, ENQUIRY_RATE_WINDOW_MS
-  ).catch(() => true);
-  if (!allowed) redirect(enquiryRedirectPath(back, "rate"));
-  const name = cleanText(formData.get("name"), 120);
-  const phone = cleanText(formData.get("phone"), 20);
-  const email = cleanText(formData.get("email"), 160);
-  // Built-in form blocks can carry extra fields (date, guests, choice…):
-  // fold every answer beyond the core four into the message so nothing
-  // the visitor typed is lost on its way to the CRM lead.
-  const extras: string[] = [];
-  for (const [key, value] of formData.entries()) {
-    if (["name", "phone", "email", "message", "website",
-         "company_website", "form_started_at"].includes(key)) continue;
-    const v = cleanText(value, 300);
-    if (v && v !== "on") extras.push(`${key.replace(/[_-]+/g, " ")}: ${v}`);
-    else if (v === "on") extras.push(key.replace(/[_-]+/g, " "));
-  }
-  const message = [cleanText(formData.get("message"), 1000), ...extras]
-    .filter(Boolean).join("\n").slice(0, 1000);
-  if (validateEnquiry({ name, phone, email })) redirect(enquiryRedirectPath(back, "fields"));
-  const validEmail = isValidEmail(email) ? email : null;
-  try {
-    const svc = await createServiceClient();
-    const parts = name.split(/\s+/);
-    const lead = {
-      org_id: orgId, first_name: parts[0], last_name: parts.slice(1).join(" ") || "-",
-      phone: phone || null, email: validEmail, source: "website",
-      rating: "warm", score: scoreLead({ source: "website", status: "new", hasEmail: !!validEmail, hasPhone: !!phone,
-        hasCompany: false, daysSinceCreated: 0, activityCount: 0, lastActivityDaysAgo: 0 }).score,
-      ...(message ? { company: message.slice(0, 120) } : {}),
-    };
-    // Attribute the lead to this page; if leads.page_id is not migrated yet,
-    // retry without it rather than losing the enquiry.
-    let { error } = await svc.from("leads").insert({ ...lead, page_id: pageId });
-    if (classifyLeadInsertError(error) === "missing-page-id") {
-      ({ error } = await svc.from("leads").insert(lead));
-    }
-    const kind = classifyLeadInsertError(error);
-    if (kind === "duplicate") {
-      // Same email already a lead for this org (unique index): the enquiry
-      // counts as received. Best-effort refresh of phone/message on the
-      // existing lead so the new enquiry details are not lost.
-      if (validEmail) {
-        const patch: Record<string, string> = { updated_at: new Date().toISOString() };
-        if (phone) patch.phone = phone;
-        if (message) patch.company = message.slice(0, 120);
-        await svc.from("leads").update(patch).eq("org_id", orgId)
-          .ilike("email", validEmail.replace(/[%_\\]/g, "\\$&"))
-          .then(() => undefined, () => undefined);
-      }
-    } else if (kind) {
-      redirect(enquiryRedirectPath(back, "unavailable"));
-    }
-  } catch (err) {
-    // redirect() throws NEXT_REDIRECT — let it through; anything else is a
-    // real failure (e.g. service client unavailable).
-    if (err && typeof err === "object" && "digest" in err &&
-        String((err as { digest?: unknown }).digest).startsWith("NEXT_REDIRECT")) throw err;
-    redirect(enquiryRedirectPath(back, "unavailable"));
-  }
-  redirect(enquiryRedirectPath(back, "sent"));
+  // Core lives in src/app/p/actions.ts (shared with the enquiry flow
+  // block); this wrapper only maps the outcome to the legacy banner
+  // redirect so existing form/contact blocks behave exactly as before.
+  const res = await submitPageEnquiry(orgId, pageId, formData);
+  redirect(enquiryRedirectPath(back,
+    res.ok ? "sent" : ((res.error ?? "unavailable") as "rate" | "fields" | "unavailable")));
 }
 
 // ---- block rendering helpers (layout/image/variant are all optional;
@@ -195,28 +226,6 @@ function imageWidthStyle(b: PageBlock): React.CSSProperties | undefined {
   return { maxWidth: `${Math.max(40, Math.min(100, w))}%`, marginInline: "auto" };
 }
 
-/** Dietary badges on menu/service items (dietary?: string[]). */
-const DIETARY: Record<string, { label: string; cls: string }> = {
-  vegan: { label: "Vegan", cls: "bg-emerald-700 text-white" },
-  vegetarian: { label: "Vegetarian", cls: "border border-emerald-700 text-emerald-800" },
-  "gluten-free": { label: "Gluten-free", cls: "bg-amber-200 text-amber-900" },
-};
-function DietaryBadges({ item }: { item: Record<string, unknown> }) {
-  const tags = strArr(item.dietary)
-    .map((d) => d.toLowerCase().replace(/[\s_]+/g, "-"))
-    .filter((d, i, a) => DIETARY[d] && a.indexOf(d) === i);
-  if (!tags.length) return null;
-  return (
-    <span className="mt-1.5 flex flex-wrap gap-1.5">
-      {tags.map((d) => (
-        <span key={d} className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${DIETARY[d].cls}`}>
-          {DIETARY[d].label}
-        </span>
-      ))}
-    </span>
-  );
-}
-
 /** Menu descs often repeat their category ("Coffee · rich...") —
  *  drop that prefix under the category heading. */
 function stripCategoryPrefix(desc: string, category: string): string {
@@ -255,69 +264,15 @@ const mapEmbedUrl = (q: string) =>
 const directionsUrl = (q: string) =>
   `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`;
 
-const inputCls =
-  "w-full rounded-xl border border-black/10 bg-white px-4 py-3 text-slate-900";
-
-/** One built-in form field (block.fields) as a real, labelled input. */
-function BuiltInField({ field }: { field: Record<string, unknown> }) {
-  const key = str(field.key) || str(field.id);
-  const type = str(field.type) || "text";
-  const label = str(field.label) || key;
-  if (!key || type === "hidden") return null;
-  const required = field.required === true;
-  const options = strArr(field.options);
-  const wrap = (control: React.ReactNode) => (
-    <label className="block text-left text-sm font-medium">
-      {label}{required && <span aria-hidden> *</span>}
-      <span className="mt-1 block">{control}</span>
-    </label>
-  );
-  if (type === "textarea" || type === "message")
-    return wrap(<textarea name={key} required={required} rows={3}
-      placeholder={str(field.placeholder)} className={inputCls} />);
-  if ((type === "dropdown" || type === "select") && options.length)
-    return wrap(
-      <select name={key} required={required} className={inputCls} defaultValue="">
-        <option value="" disabled>Choose…</option>
-        {options.map((o) => <option key={o} value={o}>{o}</option>)}
-      </select>);
-  if ((type === "radio" || type === "yes_no") && (options.length || type === "yes_no"))
-    return (
-      <fieldset className="text-left text-sm font-medium">
-        <legend>{label}{required && <span aria-hidden> *</span>}</legend>
-        <span className="mt-1 flex flex-wrap gap-4">
-          {(options.length ? options : ["Yes", "No"]).map((o) => (
-            <label key={o} className="flex items-center gap-1.5 font-normal">
-              <input type="radio" name={key} value={o} required={required} /> {o}
-            </label>
-          ))}
-        </span>
-      </fieldset>);
-  if (type === "checkbox" || type === "consent" || type === "terms")
-    return (
-      <label className="flex items-start gap-2 text-left text-sm">
-        <input type="checkbox" name={key} required={required} className="mt-0.5 h-4 w-4" />
-        <span>{label}{required && <span aria-hidden> *</span>}</span>
-      </label>);
-  const inputType =
-    type === "email" ? "email" : type === "phone" ? "tel"
-    : type === "date" ? "date" : type === "number" || type === "currency" ? "number"
-    : "text";
-  return wrap(<input name={key} type={inputType} required={required}
-    placeholder={str(field.placeholder)}
-    autoComplete={key === "name" ? "name" : key === "email" ? "email" : key === "phone" ? "tel" : undefined}
-    className={inputCls} />);
-}
-
 export default async function PublicPage({ params, searchParams }: {
   params: Promise<{ orgSlug: string; pageSlug: string }>;
-  searchParams: Promise<{ sent?: string; error?: string; subscribed?: string; nerror?: string }>;
+  searchParams: Promise<{ sent?: string; error?: string; subscribed?: string; nerror?: string; qa?: string }>;
 }) {
   const { orgSlug, pageSlug } = await params;
   const sp = await searchParams;
   const data = await loadPage(orgSlug, pageSlug);
   if (!data) notFound();
-  const { org, page, testimonials, products, connectedForm } = data;
+  const { org, page, testimonials, products, connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews } = data;
   const theme = resolveDesign(page.theme, (page as Record<string, unknown>).design as PageDesign | null);
   const blocks = ((page.blocks ?? []) as PageBlock[]).filter((b) => !b.hidden);
   // Best-effort view count (Pages-pro migration); never blocks rendering.
@@ -326,36 +281,134 @@ export default async function PublicPage({ params, searchParams }: {
     await svc.rpc("increment_page_view", { p_org_id: org.id, p_slug: pageSlug });
   } catch { /* pre-migration */ }
   const back = `/p/${orgSlug}/${pageSlug}`;
+  // Owner QA panel (?qa=1): server-side auth + workspace-owner role
+  // check. Anyone else gets a 404 — the panel's existence, the page
+  // and its submissions are not revealed to non-owners.
+  let qa: { ownerEmail: string; data: QaData } | null = null;
+  if (sp.qa === "1") {
+    const owner = await workspaceOwner(org.id);
+    if (!owner) notFound();
+    let qaData: QaData;
+    try {
+      const svc = await createServiceClient();
+      qaData = await loadQaData(svc, org.id, String(page.id), owner.userId);
+    } catch {
+      qaData = { submissions: [], matrix: [], gaps: [],
+        unavailable: "QA data could not be loaded just now — please refresh to retry." };
+    }
+    qa = { ownerEmail: owner.email, data: qaData };
+  }
   const inr = (n: number) => `₹${Number(n).toLocaleString("en-IN")}`;
   const errorMessage = enquiryErrorMessage(sp.error);
-  const hasEnquiryForm = blocks.some((b) => b.type === "form") ||
+  const hasEnquiryForm = blocks.some((b) => b.type === "form" || b.type === "enquiry") ||
     blocks.some((b) => b.type === "contact" && b.showForm === true);
+  // Duplicate-form dedupe: functional enquiry/newsletter blocks win
+  // over legacy form/contact forms for the same job (renderer below).
+  const hasEnquiryBlock = blocks.some((b) => b.type === "enquiry");
+  const hasNewsletterBlock = blocks.some((b) => b.type === "newsletter");
+  const firstBlockIdOf = (type: string) =>
+    blocks.find((b) => b.type === type)?.id;
   const hero = blocks.find((b) => b.type === "hero");
-  const whatsappPhone = str(blocks.find((b) => b.type === "whatsapp")?.phone).replace(/\D/g, "");
-  const contactPhone = str(blocks.find((b) => b.type === "contact")?.phone).replace(/[^\d+]/g, "");
-  const ctaHref = hasEnquiryForm ? "#enquire"
+  const whatsappPhone = str(blocks.find((b) =>
+    b.type === "whatsapp" || b.type === "whatsapp-cta")?.phone).replace(/\D/g, "");
+  const contactPhone = str(blocks.find((b) =>
+    b.type === "contact" || b.type === "location")?.phone).replace(/[^\d+]/g, "");
+  const ctaHref = blocks.some((b) => b.type === "enquiry") ? "#section-enquiry"
+    : hasEnquiryForm ? "#enquire"
+    : blocks.some((b) => b.type === "order") ? "#section-order"
+    : blocks.some((b) => b.type === "reservation") ? "#section-reservation"
     : whatsappPhone ? `https://wa.me/${whatsappPhone}`
     : contactPhone ? `tel:${contactPhone}` : "#enquire";
   const brand = theme.brandName || org.name || page.title;
+  const flowCtx: FlowBlockContext = {
+    orgId: org.id, pageId: String(page.id), pageUrl: back, brand,
+    theme: { bg: theme.bg, surface: theme.surface, text: theme.text,
+      muted: theme.muted, primary: theme.primary, accent: theme.accent,
+      button: theme.button, buttonText: theme.buttonText,
+      radius: theme.radius, headingFont: theme.headingFont },
+  };
+  // Live menu: inventory flow data wins; block-config items merged
+  // with live products are the fallback (never invented items).
+  const menuBlock = blocks.find((b) => b.type === "live-menu");
+  const menuCategories: MenuCategoryData[] = liveMenu ??
+    (menuBlock ? resolveMenuCategories(menuBlock as Record<string, unknown>,
+      products as never) : []);
+  const supportBlock = blocks.find((b) => b.type === "support");
+  const supportFaqs: KbFaq[] = kbFaqs.length ? kbFaqs
+    : ((Array.isArray(supportBlock?.faqs) ? supportBlock.faqs
+        : Array.isArray(supportBlock?.items) ? supportBlock.items : []) as Record<string, unknown>[])
+        .map((f) => ({ title: str(f.title) || str(f.q),
+          body: str(f.body) || str(f.a) }))
+        .filter((f) => f.title && f.body);
   const navLabels: Record<string, string> = {
     about: "About", services: "Services", pricing: "Pricing", products: "Products",
-    gallery: "Gallery", testimonials: "Reviews", faq: "FAQs", contact: "Contact",
+    gallery: "Gallery", testimonials: "Reviews", reviews: "Reviews",
+    faq: "FAQs", contact: "Contact", location: "Location",
+    "live-menu": "Menu", order: "Order", reservation: "Reserve",
+    enquiry: "Enquire", catering: "Catering", support: "Support",
   };
   // Section links in page order, first block of each type (the one that
   // gets the #section-<type> anchor), labelled by its heading if short.
   const navSeen = new Set<string>();
-  const navLinks = blocks.flatMap((b) => {
+  const navLinksRaw = blocks.flatMap((b) => {
     if (!navLabels[b.type] || navSeen.has(b.type)) return [];
     navSeen.add(b.type);
     const heading = str(b.heading);
     return [{ label: heading && heading.length <= 24 ? heading : navLabels[b.type],
       href: `#section-${b.type}` }];
   });
-  // Multi-page site nav (Studio): sibling pages stored on the hero block.
-  const siteNav = (Array.isArray(hero?.navLinks) ? hero.navLinks : [])
+  const navLinks = navLinksRaw.filter((n) =>
+    n.href !== "#section-contact" ||
+    blocks.some((b) => b.type === "contact" &&
+      (str(b.address) || str(b.phone) || str(b.email) || str(b.hours) ||
+       (b.showForm === true && !hasEnquiryBlock) ||
+       (b.newsletter === true && !hasNewsletterBlock))));
+  // Page nav config, rendered EXACTLY as configured (labels, order and
+  // hrefs): brief nav carries #section-… anchors on hero/footer;
+  // Studio multi-page nav carries sibling slugs (href "/<slug>").
+  // Anchor/external hrefs pass through verbatim; a bare "/<slug>" or
+  // slug-only entry resolves inside this workspace's public pages.
+  const footerBlock = blocks.find((b) => b.type === "footer");
+  const navConfigRaw =
+    (Array.isArray(hero?.navLinks) && hero.navLinks.length ? hero.navLinks : null) ??
+    (Array.isArray(footerBlock?.navLinks) && footerBlock.navLinks.length
+      ? footerBlock.navLinks : null) ??
+    (Array.isArray((page as Record<string, unknown>).navLinks)
+      ? (page as Record<string, unknown>).navLinks as unknown[] : []);
+  const siteNav = (navConfigRaw as unknown[])
     .filter((n): n is Record<string, unknown> => !!n && typeof n === "object")
-    .map((n) => ({ label: str(n.label), slug: str(n.slug) }))
-    .filter((n) => n.label && /^[a-z0-9][a-z0-9-]{0,79}$/.test(n.slug));
+    .flatMap((n) => {
+      const label = str(n.label);
+      const href = str(n.href) || str(n.url);
+      const slug = str(n.slug);
+      if (!label) return [];
+      if (/^(#|https:\/\/|mailto:|tel:)/.test(href))
+        return [{ label, href, current: false }];
+      const target = href.startsWith("/") ? href.slice(1) : slug;
+      if (/^[a-z0-9][a-z0-9-]{0,79}$/.test(target))
+        return [{ label, href: `/p/${orgSlug}/${target}`,
+          current: target === pageSlug }];
+      return [];
+    })
+    // No nav promise to a section that will not render (WhatsApp
+    // with no phone, contact fully deduped away, empty reviews/
+    // gallery are omitted cleanly below).
+    .filter((n) => {
+      if (n.href === "#section-whatsapp-cta") return Boolean(whatsappPhone);
+      if (n.href === "#section-contact")
+        return blocks.some((b) => b.type === "contact" &&
+          (str(b.address) || str(b.phone) || str(b.email) || str(b.hours) ||
+           (b.showForm === true && !hasEnquiryBlock) ||
+           (b.newsletter === true && !hasNewsletterBlock)));
+      if (n.href === "#section-testimonials" || n.href === "#section-reviews")
+        return approvedReviews.length > 0 || testimonials.length > 0 ||
+          blocks.some((b) => (b.type === "testimonials" || b.type === "reviews") &&
+            Array.isArray(b.items) && b.items.length > 0);
+      if (n.href === "#section-gallery")
+        return blocks.some((b) => b.type === "gallery" &&
+          Array.isArray(b.images) && b.images.length > 0);
+      return true;
+    });
   // Secondary buttons added by chat edits (buttons[1..] / secondaryCta).
   const extraButtons = (b: PageBlock) => {
     const btns = (Array.isArray(b.buttons) ? b.buttons : [])
@@ -378,7 +431,9 @@ export default async function PublicPage({ params, searchParams }: {
     <p role="alert" className="my-6 rounded-2xl bg-red-100 px-5 py-3 text-center font-medium text-red-800">{errorMessage}</p>
   ) : null;
   const newsletterBanner = sp.subscribed ? (
-    <p role="status" className="my-4 rounded-2xl bg-emerald-900 px-5 py-3 text-center font-medium text-yellow-200">✓ You are on the list — thanks for subscribing!</p>
+    <p role="status" className="my-4 rounded-2xl bg-emerald-900 px-5 py-3 text-center font-medium text-yellow-200">{sp.subscribed === "already"
+      ? "✓ You're already subscribed — no need to confirm again."
+      : "✓ Almost there — please check your email and click the confirmation link to finish subscribing."}</p>
   ) : sp.nerror ? (
     <p role="alert" className="my-4 rounded-2xl bg-red-100 px-5 py-3 text-center font-medium text-red-800">
       {sp.nerror === "rate"
@@ -389,6 +444,7 @@ export default async function PublicPage({ params, searchParams }: {
     </p>
   ) : null;
   const hasNewsletter = blocks.some((b) =>
+    b.type === "newsletter" ||
     (b.type === "form" && str(b.purpose) === "newsletter") ||
     (b.type === "contact" && b.newsletter === true));
   // Newsletter signup: email + explicit consent -> campaign subscriber
@@ -437,7 +493,11 @@ export default async function PublicPage({ params, searchParams }: {
         <span className="mt-1 block"><textarea name="message" rows={3}
           placeholder="What do you need?" className={inputCls} /></span>
       </label>
-      <button className="px-6 py-3 font-semibold sm:col-span-2"
+      <label className="flex items-start gap-2 text-left text-sm sm:col-span-2" style={{ color: theme.muted }}>
+        <input type="checkbox" name="consent" required className="mt-0.5 h-4 w-4" />
+        <span>I agree to be contacted about this enquiry on phone/WhatsApp/email.</span>
+      </label>
+      <button className="px-6 py-3 font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 sm:col-span-2"
         style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>
         Send enquiry</button>
     </form>
@@ -561,7 +621,7 @@ export default async function PublicPage({ params, searchParams }: {
             <div key={i} className="flex items-baseline justify-between gap-4 py-4">
               <span><span className="font-medium">{str(it.name)}</span>
                 {desc(it) && <span className="block text-sm" style={{ color: theme.muted }}>{desc(it)}</span>}
-                <DietaryBadges item={it} /></span>
+                <DietaryBadges dietary={strArr(it.dietary)} /></span>
               {Number(it.price) > 0 && <span className="shrink-0 font-bold" style={{ color: theme.primary }}>{inr(Number(it.price))}</span>}
             </div>))}
         </div>);
@@ -571,7 +631,7 @@ export default async function PublicPage({ params, searchParams }: {
           {items.map((it, i) => (
             <div key={i} className="rounded-3xl p-6 text-center shadow-sm" style={{ background: theme.surface }}>
               <p className="font-semibold">{str(it.name)}</p>
-              <span className="flex justify-center"><DietaryBadges item={it} /></span>
+              <span className="flex justify-center"><DietaryBadges dietary={strArr(it.dietary)} /></span>
               {Number(it.price) > 0 && <p className="mt-2 text-3xl font-bold">{inr(Number(it.price))}</p>}
               {desc(it) && <p className="mt-1 text-sm" style={{ color: theme.muted }}>{desc(it)}</p>}
               {strArr(it.features).length > 0 && (
@@ -593,7 +653,7 @@ export default async function PublicPage({ params, searchParams }: {
                 {Number(it.price) > 0 && <span className="shrink-0 font-bold" style={{ color: theme.primary }}>{inr(Number(it.price))}</span>}
               </div>
               {desc(it) && <p className="mt-1 text-sm" style={{ color: theme.muted }}>{desc(it)}</p>}
-              <DietaryBadges item={it} />
+              <DietaryBadges dietary={strArr(it.dietary)} />
               {strArr(it.features).length > 0 && (
                 <ul className="mt-2 space-y-1 text-sm" style={{ color: theme.muted }}>
                   {strArr(it.features).map((f) => <li key={f}>✓ {f}</li>)}
@@ -619,7 +679,7 @@ export default async function PublicPage({ params, searchParams }: {
                       {desc(it) && <span className="block text-sm" style={{ color: theme.muted }}>
                         {stripCategoryPrefix(desc(it), cat.name)}
                       </span>}
-                      <DietaryBadges item={it} /></span>
+                      <DietaryBadges dietary={strArr(it.dietary)} /></span>
                     {Number(it.price) > 0 && <span className="shrink-0 font-bold" style={{ color: theme.primary }}>{inr(Number(it.price))}</span>}
                   </div>))}
               </div>
@@ -636,15 +696,18 @@ export default async function PublicPage({ params, searchParams }: {
     <main id="top" style={{ background: theme.bg, color: theme.text, fontFamily: theme.bodyFont }}
       className="min-h-dvh overflow-x-clip">
       <PublicNav brand={brand}
-        links={siteNav.length
-          ? siteNav.map((n) => ({ label: n.label, href: `/p/${orgSlug}/${n.slug}`,
-              current: n.slug === pageSlug }))
-          : navLinks}
+        links={siteNav.length ? siteNav : navLinks}
         ctaLabel={str(hero?.cta) || "Enquire"} ctaHref={ctaHref}
         bg={theme.bg} text={theme.text} muted={theme.muted}
         button={theme.button} buttonText={theme.buttonText}
         radius={theme.radius} headingFont={theme.headingFont} />
+      <UtmCapture orgId={org.id} pageId={String(page.id)} />
       <div className="mx-auto max-w-5xl px-5 py-10 sm:py-14">
+        {qa && (
+          <QaPanel orgId={org.id} pageId={String(page.id)}
+            pageTitle={page.title} pageUrl={back}
+            ownerEmail={qa.ownerEmail} data={qa.data} />
+        )}
         {!hasEnquiryForm && enquiryBanner}
         {!hasNewsletter && newsletterBanner}
         <script dangerouslySetInnerHTML={{ __html:
@@ -657,6 +720,7 @@ export default async function PublicPage({ params, searchParams }: {
           "if(i.complete&&i.naturalWidth===0)hide()});" +
           ((sp.sent || sp.error || sp.subscribed || sp.nerror) ? "history.replaceState(null,'',location.pathname+location.hash)" : "")
         }} />
+        <CartProvider>
         <div className="space-y-16 sm:space-y-20">
           {blocks.map((b) => {
             const items = (Array.isArray(b.items) ? b.items : []) as Record<string, unknown>[];
@@ -692,7 +756,11 @@ export default async function PublicPage({ params, searchParams }: {
               case "services": return pricedSection(b, "services");
               case "pricing": return pricedSection(b, "pricing");
               case "gallery": {
-                const images = galleryImages(b, brand);
+                const allImages = galleryImages(b, brand);
+                const countCap = Number(b.count ?? b.maxCount ?? b.limit ??
+                  b.maxImages ?? b.imageCount);
+                const images = Number.isFinite(countCap) && countCap > 0
+                  ? allImages.slice(0, Math.floor(countCap)) : allImages;
                 if (!images.length) return null;
                 const v = VARIANTS.gallery.includes(str(b.variant)) ? str(b.variant) : "grid";
                 const tile = (img: { src: string; alt: string }, i: number, cls: string) => (
@@ -719,17 +787,24 @@ export default async function PublicPage({ params, searchParams }: {
                     </div>
                   </section>);
               }
-              case "testimonials": {
-                const blockSample = b.sample === true;
+              case "testimonials": case "reviews": {
+                // Approved REAL reviews take precedence over generated
+                // block items; block items are always sample-labelled
+                // (stars hidden) and only show when no real review
+                // exists. Invented reviews never render as real.
                 const own = items
                   .map((it) => ({ quote: str(it.quote) || str(it.text),
                     name: str(it.name) || str(it.author) || str(it.customer_name),
-                    sample: blockSample || it.sample === true,
-                    rating: Number(it.rating) > 0 ? Math.min(5, Math.round(Number(it.rating))) : 0 }))
+                    sample: true,
+                    rating: 0 }))
                   .filter((q) => q.quote);
-                const quotes = own.length ? own
-                  : testimonials.map((t) => ({ quote: t.quote, name: t.customer_name,
-                      sample: false, rating: 0 }));
+                const real = [
+                  ...approvedReviews.map((r) => ({ quote: r.quote, name: r.name,
+                    sample: false, rating: r.rating })),
+                  ...testimonials.map((t) => ({ quote: t.quote, name: t.customer_name,
+                    sample: false, rating: 0 })),
+                ].filter((q) => q.quote);
+                const quotes = real.length ? real : own;
                 if (!quotes.length) return null;
                 const v = VARIANTS.testimonials.includes(str(b.variant)) ? str(b.variant) : "quotes";
                 return (
@@ -739,9 +814,10 @@ export default async function PublicPage({ params, searchParams }: {
                         {quotes.map((q, i) => (
                           <blockquote key={i} className="py-5">
                             <p className="text-lg">“{q.quote}”</p>
-                            {q.name && <footer className="mt-1 text-sm font-semibold">— {q.name}
-                              {q.sample && <span className="ml-2 rounded-full border border-current px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide opacity-70">Sample</span>}
-                            </footer>}
+                            <footer className="mt-1 text-sm font-semibold">
+                              {q.name ? `— ${q.name}` : ""}
+                              {q.sample && <span className="ml-2 rounded-full border border-current px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide opacity-70">Sample review</span>}
+                            </footer>
                           </blockquote>))}
                       </div>
                     ) : (
@@ -752,9 +828,10 @@ export default async function PublicPage({ params, searchParams }: {
                               <p aria-label={`${q.rating} out of 5 stars`} className="text-2xl leading-none" style={{ color: theme.primary }}>
                                 {"★".repeat(q.rating)}{"☆".repeat(5 - q.rating)}</p>)}
                             <p className="mt-2">“{q.quote}”</p>
-                            {q.name && <footer className="mt-3 text-sm font-semibold">— {q.name}
+                            <footer className="mt-3 text-sm font-semibold">
+                              {q.name ? `— ${q.name}` : ""}
                               {q.sample && <span className="ml-2 rounded-full border border-current px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide opacity-70">Sample review</span>}
-                            </footer>}
+                            </footer>
                           </blockquote>))}
                       </div>
                     )}
@@ -774,17 +851,30 @@ export default async function PublicPage({ params, searchParams }: {
                       : <div className="mt-5 space-y-3">{qa}</div>}
                   </section>);
               }
-              case "products": return products.length ? (
+              case "products": {
+                const sellable = (products as {
+                  name: string; description: string | null;
+                  price_paise: number; active?: boolean | null;
+                  menu_published?: boolean | null;
+                }[]).filter((p) =>
+                  p.active !== false && p.menu_published !== false);
+                return sellable.length ? (
                 <section>{head(b, "Products")}
                   <div className="mt-6 grid gap-4 sm:grid-cols-3">
-                    {products.map((p, i) => (
+                    {sellable.slice(0, 12).map((p, i) => (
                       <div key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
                         <p className="font-semibold">{p.name}</p>
                         {p.description && <p className="mt-1 text-sm" style={{ color: theme.muted }}>{p.description}</p>}
                         <p className="mt-2 font-bold">{inr(Math.round(p.price_paise / 100))}</p>
                       </div>))}
                   </div></section>) : null;
+              }
               case "form": {
+                // Dedupe: functional enquiry/newsletter blocks win.
+                if (str(b.purpose) === "newsletter" && hasNewsletterBlock)
+                  return null;
+                if (str(b.purpose) !== "newsletter" && hasEnquiryBlock)
+                  return null;
                 formBlockCount += 1;
                 const formId = formBlockCount === 1 ? "enquire" : `enquire-${formBlockCount}`;
                 const purpose = str(b.purpose);
@@ -817,9 +907,14 @@ export default async function PublicPage({ params, searchParams }: {
                       {fields.map((f, i) => (
                         <div key={str(f.key) || str(f.id) || i}
                           className={str(f.type) === "textarea" || str(f.type) === "message" ? "sm:col-span-2" : ""}>
-                          <BuiltInField field={f} />
+                          <FieldControl field={f} />
                         </div>))}
-                      <button className="px-6 py-3 font-semibold sm:col-span-2"
+                      {!fields.some((f) => (str(f.key) || str(f.id)) === "consent") && (
+                        <label className="flex items-start gap-2 text-left text-sm sm:col-span-2" style={{ color: theme.muted }}>
+                          <input type="checkbox" name="consent" required className="mt-0.5 h-4 w-4" />
+                          <span>I agree to be contacted about this enquiry on phone/WhatsApp/email.</span>
+                        </label>)}
+                      <button className="px-6 py-3 font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 sm:col-span-2"
                         style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>
                         {str(b.cta) || "Send enquiry"}</button>
                     </form></>
@@ -836,8 +931,8 @@ export default async function PublicPage({ params, searchParams }: {
                 const phone = str(b.phone);
                 const email = str(b.email);
                 const city = str(b.city) || str(b.location);
-                const showForm = b.showForm === true;
-                const showNewsletter = b.newsletter === true;
+                const showForm = b.showForm === true && !hasEnquiryBlock;
+                const showNewsletter = b.newsletter === true && !hasNewsletterBlock;
                 if (!address && !phone && !email && !hours && !showForm && !showNewsletter)
                   return null;
                 const mapQuery = str(b.mapQuery) ||
@@ -856,7 +951,11 @@ export default async function PublicPage({ params, searchParams }: {
                         {phone}</a></p>)}
                     {email && (
                       <p>✉️ <a href={`mailto:${email}`} className="underline-offset-4 hover:underline">{email}</a></p>)}
-                    {hours && <p style={{ color: theme.muted }}>🕐 {hours}</p>}
+                    {hours && <p style={{ color: theme.muted }}>🕐 {hours}
+                      {(b.hoursPlaceholder === true ||
+                        /^Open daily · 8:00 AM – 10:00 PM$/.test(hours.trim())) &&
+                        !/to be confirmed/i.test(hours)
+                        ? " (hours to be confirmed — edit in Pages)" : ""}</p>}
                     {mapQuery && (
                       <>
                         <iframe title={`Map — ${brand}${city ? `, ${city}` : ""}`}
@@ -891,6 +990,88 @@ export default async function PublicPage({ params, searchParams }: {
                     </div>
                   </section>);
               }
+              case "live-menu": return (
+                <LiveMenuBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Our menu"} sub={str(b.sub) || undefined}
+                  categories={menuCategories}
+                  emptyText={liveMenuEmptyMessage || str(b.emptyState) || undefined}
+                  variant={str(b.variant) || undefined}
+                  orderHref={blocks.some((x) => x.type === "order")
+                    ? (str(b.orderHref) || "#section-order") : undefined} />);
+              case "order": return (
+                <OrderBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Order online"} sub={str(b.sub) || undefined}
+                  fulfillment={strArr(b.fulfillment)}
+                  razorpayConfigured={Boolean(
+                    process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET)}
+                  paymentMethods={strArr(b.payment).length ? strArr(b.payment)
+                    : strArr(b.paymentMethods)} />);
+              case "reservation": return (
+                <ReservationBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Reserve a table"}
+                  sub={str(b.sub) || undefined} />);
+              case "enquiry": return b.id !== firstBlockIdOf("enquiry") ? null : (
+                <EnquiryBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Send an enquiry"}
+                  sub={str(b.sub) || undefined}
+                  fields={(Array.isArray(b.fields) ? b.fields : [])
+                    .filter((f): f is Record<string, unknown> =>
+                      !!f && typeof f === "object")} />);
+              case "catering": return (
+                <CateringBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Catering & custom orders"}
+                  sub={str(b.sub) || undefined} />);
+              case "support": return (
+                <SupportBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Support"}
+                  sub={str(b.sub) || undefined} faqs={supportFaqs} />);
+              case "reviews-submit": return (
+                <ReviewSubmitBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Leave a review"}
+                  sub={str(b.sub) || undefined} />);
+              case "newsletter": return b.id !== firstBlockIdOf("newsletter") ? null : (
+                <NewsletterBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Join our newsletter"}
+                  sub={str(b.sub) || undefined}
+                  withName={(Array.isArray(b.fields) ? b.fields : [])
+                    .some((f) => !!f && typeof f === "object" &&
+                      String((f as Record<string, unknown>).key ??
+                        (f as Record<string, unknown>).id ?? "") === "name")} />);
+              case "whatsapp-cta": {
+                const phone = str(b.phone) || whatsappPhone;
+                // No phone: section omitted cleanly (nav filtered too).
+                if (!phone.replace(/\D/g, "")) return null;
+                const digits = phone.replace(/\D/g, "");
+                return (
+                  <>
+                    <WhatsAppCtaBlock ctx={flowCtx}
+                      heading={str(b.heading) || "Chat on WhatsApp"}
+                      sub={str(b.sub) || undefined}
+                      phone={phone}
+                      message={str(b.message) || undefined}
+                      label={str(b.label) || str(b.buttonLabel) || str(b.cta) || undefined} />
+                    <a href={`https://wa.me/${digits}${str(b.message) ? `?text=${encodeURIComponent(str(b.message))}` : ""}`}
+                      target="_blank" rel="noreferrer" aria-label="Chat on WhatsApp"
+                      className="fixed bottom-5 right-5 z-40 rounded-full bg-[#25D366] px-5 py-3 font-semibold text-white shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2">
+                      💬 WhatsApp</a>
+                  </>);
+              }
+              case "location": return (
+                <LocationBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Location & hours"}
+                  address={str(b.address) || undefined}
+                  hours={Array.isArray(b.hours) ? strArr(b.hours) : str(b.hours) || undefined}
+                  hoursPlaceholder={(b.hoursPlaceholder === true ||
+                    /^Open daily · 8:00 AM – 10:00 PM$/.test(str(b.hours).trim())) &&
+                    !/to be confirmed/i.test(str(b.hours))}
+                  phone={str(b.phone) || undefined}
+                  email={str(b.email) || undefined}
+                  city={str(b.city) || str(b.location) || undefined}
+                  mapQuery={b.showMap === false ? undefined
+                    : str(b.mapQuery) || undefined}
+                  mapEmbedUrl={b.showMap === false ? undefined
+                    : str(b.mapEmbedUrl) || undefined}
+                  directionsHref={str(b.directionsHref) || undefined} />);
               case "cta": return (
                 <section className="rounded-3xl p-8 text-center shadow sm:p-12" style={{ background: theme.primary, color: theme.accent }}>
                   <h2 className="text-2xl font-bold sm:text-3xl" style={{ fontFamily: theme.headingFont }}>
@@ -901,7 +1082,9 @@ export default async function PublicPage({ params, searchParams }: {
                     style={{ borderRadius: theme.radius }}>{str(b.cta) || "Enquire"}</a>
                   {extraButtons(b)}
                 </section>);
-              case "whatsapp": return b.phone ? (
+              case "whatsapp": return b.phone &&
+                !blocks.some((x) => x.type === "whatsapp-cta" &&
+                  (str(x.phone) || whatsappPhone)) ? (
                 <a key={b.id} href={`https://wa.me/${str(b.phone).replace(/\D/g, "")}`} target="_blank" rel="noreferrer"
                   className="fixed bottom-5 right-5 z-40 rounded-full bg-[#25D366] px-5 py-3 font-semibold text-white shadow-xl">
                   💬 WhatsApp</a>) : null;
@@ -962,6 +1145,7 @@ export default async function PublicPage({ params, searchParams }: {
             );
           })}
         </div>
+        </CartProvider>
       </div>
     </main>
   );

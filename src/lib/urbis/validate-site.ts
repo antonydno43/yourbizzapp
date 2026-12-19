@@ -47,6 +47,11 @@ export interface ValidateContext {
   knownSlugs?: string[];
   /** Gallery size the brief asked for ("6 to 8 photos"). */
   galleryCount?: { min: number; max: number } | null;
+  /** Exact functional block types the brief requested (live-menu,
+   *  order, reservation, …). Missing one is an error. */
+  requestedFlows?: string[];
+  /** Briefed nav labels, in order. Generated nav must match exactly. */
+  nav?: string[];
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -173,8 +178,10 @@ function linkIssue(
   if (h.startsWith("#")) {
     const target = h.slice(1);
     if (target === "enquire") {
-      return page.blocks.some((b) => b.type === "form" && !b.hidden)
-        ? null : "link targets #enquire but the page has no form section";
+      return page.blocks.some((b) => !b.hidden &&
+        (b.type === "form" || b.type === "enquiry" ||
+          (b.type === "contact" && b.showForm === true)))
+        ? null : "link targets #enquire but the page has no form/enquiry section";
     }
     if (target.startsWith("section-")) {
       const type = target.slice("section-".length);
@@ -184,7 +191,8 @@ function linkIssue(
     return null; // other in-page anchors are the renderer's business
   }
   // Internal page link: "/about", "about", "/p/<org>/about".
-  const slug = h.replace(/^\//, "").replace(/^p\/[^/]+\//, "").replace(/\/$/, "");
+  const slug = h.split("#")[0].replace(/^\//, "")
+    .replace(/^p\/[^/]+\//, "").replace(/\/$/, "");
   if (slug && !slugs.has(slug) && slug !== page.slug) {
     return `internal link "${href}" does not resolve to a page in this site`;
   }
@@ -196,8 +204,19 @@ function linkIssue(
 const KNOWN_TYPES = new Set([
   "hero", "about", "services", "pricing", "gallery", "testimonials",
   "faq", "contact", "form", "products", "cta", "whatsapp", "footer",
+  // Functional integration blocks (exact type strings).
+  "live-menu", "order", "reservation", "enquiry", "catering",
+  "support", "reviews-submit", "newsletter", "whatsapp-cta",
+  "location", "reviews",
 ]);
-const ITEM_TYPES = new Set(["services", "pricing", "products", "testimonials", "faq"]);
+const ITEM_TYPES = new Set(["services", "pricing", "products", "testimonials", "faq", "reviews"]);
+/** Blocks whose visible fields ARE the function. */
+const FIELD_TYPES = new Set([
+  "order", "reservation", "enquiry", "catering", "support",
+  "reviews-submit", "newsletter",
+]);
+const PLACEHOLDER_LITERAL =
+  /\[\s*(?:(?:your|my|our|the)\s+)?(?:shop|business|company|brand|store|owner|contact)?\s*(?:name|tagline|slogan|city|town|location|address|phone|email|palette|colou?rs?|fonts?)\s*\]|\[\s*[\w.+-]+@(?:email|example|domain)[^\]]*\]/i;
 
 /**
  * Validate a whole site (one or more pages). Returns issues sorted
@@ -319,7 +338,8 @@ export function validateSite(
           at("error", "placeholder-image",
             `Hero ${layout} layout has no image (renderer would show a letter tile)`);
         }
-      } else if (b.type !== "footer" && b.type !== "whatsapp" && !heading) {
+      } else if (b.type !== "footer" && b.type !== "whatsapp" &&
+          b.type !== "whatsapp-cta" && !heading) {
         at("warning", "missing-section-heading", `${b.type} section has no heading`);
       }
       if (heading) {
@@ -359,12 +379,18 @@ export function validateSite(
         if (usable.length && alts.filter(Boolean).length < usable.length) {
           at("warning", "missing-alt", "Gallery images are missing alt text");
         }
-        if (ctx.galleryCount && usable.length &&
-            (usable.length < ctx.galleryCount.min ||
-             usable.length > ctx.galleryCount.max)) {
-          at("warning", "gallery-count",
+        const wantMin = ctx.galleryCount?.min ??
+          (typeof b.minCount === "number" ? b.minCount : undefined);
+        const wantMax = ctx.galleryCount?.max ??
+          (typeof b.requestedCount === "number" ? b.requestedCount : undefined);
+        if (wantMin !== undefined && usable.length && usable.length < wantMin) {
+          at("warning", "gallery-shortfall",
             `Gallery has ${usable.length} photos; the brief asked for ` +
-            `${ctx.galleryCount.min}–${ctx.galleryCount.max}`);
+            (wantMax !== undefined && wantMax !== wantMin
+              ? `${wantMin}–${wantMax}` : `${wantMin}`));
+        } else if (wantMax !== undefined && usable.length > wantMax) {
+          at("warning", "gallery-count",
+            `Gallery has ${usable.length} photos; the brief asked for at most ${wantMax}`);
         }
         const credits = arr(b.credits).map(str);
         if (credits.length && credits.length !== usable.length) {
@@ -429,6 +455,128 @@ export function validateSite(
         at("warning", "empty-whatsapp", "WhatsApp section has no phone number (renderer hides it)");
       }
 
+      /* Functional integration blocks. */
+      if (b.type === "live-menu") {
+        if (str(b.source) !== "inventory" && str(b.binding) !== "inventory") {
+          at("error", "live-menu-unbound",
+            "Live menu is not bound to inventory (source/binding must be \"inventory\")");
+        }
+        if (arr(b.items).length) {
+          at("warning", "live-menu-hardcoded-items",
+            "Live menu carries hard-coded items — items must come from inventory at render time");
+        }
+      }
+      if (FIELD_TYPES.has(b.type)) {
+        const fields = arr(b.fields)
+          .map((f) => (f ?? {}) as Record<string, unknown>);
+        if (!fields.length) {
+          at("error", "flow-missing-fields",
+            `${b.type} block has no visible fields (the flow cannot be used)`);
+        }
+        for (const f of fields) {
+          if (!str(f.key) || !str(f.label) || !str(f.type)) {
+            at("warning", "form-field-shape",
+              `${b.type} field is missing key, label or type`);
+            break;
+          }
+        }
+        const keys = new Set(fields.map((f) => str(f.key)));
+        const need = (cond: boolean, what: string) => {
+          if (fields.length && !cond) {
+            at("warning", "flow-missing-field",
+              `${b.type} block is missing ${what}`);
+          }
+        };
+        if (b.type === "enquiry") {
+          need(keys.has("name"), "a name field");
+          need(keys.has("phone") || keys.has("email"), "a phone/email field");
+          need(keys.has("message"), "a message field");
+        }
+        if (b.type === "reservation") {
+          need(keys.has("date"), "a date field");
+          need(keys.has("time"), "a time field");
+          need(keys.has("guests") || keys.has("partySize") || keys.has("party_size"), "a guests/partySize field");
+        }
+        if (b.type === "catering") {
+          need(keys.has("eventDate") || keys.has("event_date") || keys.has("date"), "an event date field");
+          need(keys.has("guests"), "a guests field");
+        }
+        if (b.type === "support") {
+          need(keys.has("subject") || keys.has("issue"), "a subject/issue field");
+          need(keys.has("message"), "a message field");
+          if (b.tracking !== true) {
+            at("warning", "support-no-tracking",
+              "Support block does not declare ticket tracking");
+          }
+        }
+        if (b.type === "reviews-submit") {
+          need(keys.has("rating") || keys.has("stars"), "a rating/stars field");
+          need(keys.has("review") || keys.has("text") || keys.has("message"), "a review field");
+        }
+        if (b.type === "newsletter") {
+          need(fields.some((f) => str(f.key) === "email" ||
+            str(f.type) === "email"), "an email field");
+        }
+        if (b.type === "order") {
+          if (b.cart !== true) at("warning", "order-no-cart",
+            "Order block does not declare a cart");
+          if (b.checkout !== true) at("warning", "order-no-checkout",
+            "Order block does not declare checkout");
+          if (str(b.source) !== "inventory" && str(b.binding) !== "orders") {
+            at("warning", "order-unbound",
+              "Order block is not bound to inventory/orders");
+          }
+        }
+      }
+      if (b.type === "location") {
+        if (!str(b.address)) at("warning", "location-missing-address",
+          "Location block has no address");
+        else if (b.addressPlaceholder === true) {
+          at("warning", "contact-address-placeholder",
+            "Location address is still the editable placeholder — replace it with the real address");
+        }
+        if (!str(b.hours)) at("warning", "location-missing-hours",
+          "Location block has no opening hours");
+        if (!str(b.phone)) at("warning", "location-missing-phone",
+          "Location block has no phone number");
+        if (!str(b.mapQuery) && !str(b.mapEmbedUrl)) {
+          at("warning", "location-missing-map",
+            "Location block has no mapQuery/mapEmbedUrl (map cannot render)");
+        }
+      }
+      if (b.type === "whatsapp-cta") {
+        if (b.visible === false || b.hidden) {
+          at("error", "whatsapp-cta-hidden",
+            "WhatsApp click-to-chat button is not visible");
+        }
+        if (!str(b.label) && !str(b.buttonLabel) && !heading) {
+          at("warning", "whatsapp-cta-no-label",
+            "WhatsApp button has no visible label");
+        }
+        if (!str(b.phone)) {
+          at("warning", "whatsapp-cta-no-phone",
+            "WhatsApp button has no phone number yet — add it so click-to-chat opens a real chat");
+        } else if (str(b.href) && !/^https:\/\/wa\.me\//.test(str(b.href))) {
+          at("warning", "whatsapp-cta-bad-href",
+            "WhatsApp button href is not a wa.me click-to-chat link");
+        }
+      }
+      if (b.type === "reviews" && b.sample === true &&
+          !/sample/i.test(heading) &&
+          !arr(b.items).some((it) =>
+            /sample/i.test(str((it as Record<string, unknown>)?.role)))) {
+        at("warning", "reviews-sample-unlabelled",
+          "Sample reviews are not labelled as sample");
+      }
+      // Bracket placeholder slots must never render literally.
+      for (const field of ["heading", "sub", "text", "cta", "label"] as const) {
+        const value = str(b[field]);
+        if (value && PLACEHOLDER_LITERAL.test(value)) {
+          at("error", "placeholder-literal",
+            `${b.type} ${field} contains a bracket placeholder slot: "${value.slice(0, 60)}"`);
+        }
+      }
+
       // Single-image blocks: placeholder URL + missing alt.
       const image = str(b.image);
       if (image) {
@@ -490,6 +638,56 @@ export function validateSite(
             `Copy duplicates filler already used at ${first}: "${text.slice(0, 60)}…"`);
         } else seenCopy.set(key, `${slug}:${b.id}`);
       }
+    }
+  }
+
+  /* Brief-level checks: every requested flow block present (exact
+   * type), and the generated nav matching the briefed nav exactly. */
+  const home = pages.find((pg) => pg.slug === "home") ?? pages[0];
+  if (ctx.requestedFlows?.length) {
+    const present = new Set(pages.flatMap((pg) =>
+      (pg.blocks ?? []).filter((b) => !b.hidden).map((b) => b.type)));
+    const hasAnalytics = pages.some((pg) => (pg.blocks ?? []).some((b) =>
+      (b.analytics as { enabled?: unknown } | undefined)?.enabled === true));
+    for (const flow of ctx.requestedFlows) {
+      if (flow === "analytics") {
+        if (!hasAnalytics) {
+          push("error", "missing-flow-block",
+            "Brief requested analytics but no page carries an enabled analytics marker",
+            home.slug);
+        }
+        continue;
+      }
+      if (!present.has(flow)) {
+        push("error", "missing-flow-block",
+          `Brief requested a "${flow}" flow but no visible ${flow} block is placed`,
+          home.slug);
+      }
+    }
+  }
+  if (ctx.nav?.length) {
+    const navOf = (b: SiteBlockLike | undefined): string[] =>
+      arr(b?.navLinks)
+        .map((l) => str((l as Record<string, unknown>)?.label))
+        .filter(Boolean);
+    const heroNav = navOf((home.blocks ?? []).find((b) => b.type === "hero"));
+    const footerNav = navOf((home.blocks ?? []).find((b) => b.type === "footer"));
+    const generated = heroNav.length ? heroNav : footerNav;
+    const matches = (labels: string[]) =>
+      labels.length === ctx.nav!.length &&
+      labels.every((label, i) => label === ctx.nav![i]);
+    if (!generated.length) {
+      push("error", "nav-mismatch",
+        `Brief nav (${ctx.nav.join(", ")}) is missing from the generated page`,
+        home.slug);
+    } else if (!matches(generated)) {
+      push("error", "nav-mismatch",
+        `Generated nav (${generated.join(", ")}) does not match the brief nav (${ctx.nav.join(", ")})`,
+        home.slug);
+    } else if (footerNav.length && !matches(footerNav)) {
+      push("error", "nav-mismatch",
+        `Footer nav (${footerNav.join(", ")}) does not match the brief nav (${ctx.nav.join(", ")})`,
+        home.slug);
     }
   }
 
