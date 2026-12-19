@@ -1,0 +1,458 @@
+/**
+ * Urbis semantic layer — understanding beyond exact keywords.
+ *
+ * A lexicon + scoring engine (NOT transformer embeddings, no external
+ * calls): stemming, edit-distance fuzzy matching, a synonym/concept
+ * graph for entities, verbs and industries, object-of-verb proximity
+ * and modifier context. Every prompt is scored against every entity;
+ * the winner carries a confidence, and when the top two are too close
+ * the caller asks a clarifying question instead of silently guessing.
+ *
+ * Optional future plug-in: if URBIS_LLM_API_KEY is ever set in the
+ * environment, an LLM re-ranker can be layered behind
+ * `semanticEntityScores()` — the interface (ranked scores + confidence)
+ * is already the shape such a model would return. Off by default,
+ * nothing here requires a key.
+ */
+import type { UrbisEntity } from "./parser.ts";
+
+/* ---------------- text normalisation ---------------- */
+
+/** Lowercase, strip punctuation, fold common transliteration variants. */
+export function normalizeText(raw: string): string {
+  return raw.toLowerCase()
+    .replace(/[’‘]/g, "'")
+    .replace(/[^a-z0-9'+\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Light stemming: enough to fold plurals/verb forms together
+ * (tickets->ticket, bookings->book, enquiries->enquiry, creating->create).
+ * Deliberately conservative — over-stemming merges unrelated words.
+ */
+export function stem(word: string): string {
+  let w = word.toLowerCase().replace(/[^a-z]/g, "");
+  if (w.length <= 3) return w;
+  if (/ies$/.test(w) && w.length > 4) w = w.slice(0, -3) + "y";       // enquiries -> enquiry
+  else if (/(sses|shes|ches|xes|zes)$/.test(w)) w = w.slice(0, -2);    // classes -> class
+  else if (/s$/.test(w) && !/(ss|us|is)$/.test(w)) w = w.slice(0, -1); // tickets -> ticket
+  if (/ing$/.test(w) && w.length > 5) {
+    w = w.slice(0, -3);
+    if (/(.)\1$/.test(w)) w = w.slice(0, -1);                          // running -> run
+    else if (!/[aeiou][^aeiou]$/.test(w)) w += "e";                    // creating -> create
+  } else if (/ed$/.test(w) && w.length > 4) {
+    w = w.slice(0, -2);
+    if (/(.)\1$/.test(w)) w = w.slice(0, -1);
+    else if (!/[aeiou][^aeiou]$/.test(w)) w += "e";                    // created -> create
+  }
+  // Final-e folding (create/creating -> creat, invoice/invoices ->
+  // invoic). Applied to both lexicon and prompt, so it stays consistent.
+  if (/[^aeiou]e$/.test(w) && w.length >= 5) w = w.slice(0, -1);
+  return w;
+}
+
+export function tokenize(raw: string): { token: string; stemmed: string; pos: number }[] {
+  const text = normalizeText(raw);
+  const out: { token: string; stemmed: string; pos: number }[] = [];
+  for (const m of text.matchAll(/[a-z0-9][a-z0-9'-]*/g)) {
+    if (m.index === undefined) continue;
+    out.push({ token: m[0], stemmed: stem(m[0]), pos: m.index });
+  }
+  return out;
+}
+
+/** Levenshtein distance, capped early for speed. */
+export function editDistance(a: string, b: string, cap = 3): number {
+  if (Math.abs(a.length - b.length) > cap) return cap + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      rowMin = Math.min(rowMin, cur[j]);
+    }
+    if (rowMin > cap) return cap + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/* ---------------- concept graph ---------------- */
+
+interface Concept { terms: string[]; phrases?: string[]; weight?: number }
+
+/**
+ * Entity concepts: every way a user might name the thing, including
+ * Indian-English and Tamil/Hindi transliterations. Weights < 1 mark
+ * ambiguous terms whose meaning depends on modifiers (store, booking,
+ * order, customer) — context scoring resolves those.
+ */
+export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
+  ticket: {
+    phrases: ["support ticket", "support request", "help desk ticket", "service request",
+      "customer complaint", "complaint ticket", "issue ticket", "bug report"],
+    terms: ["ticket", "case", "complaint", "grievance", "issue", "problem report",
+      "pugaar", "shikayat", "samasyai"],
+  },
+  page: {
+    phrases: ["landing page", "web page", "online store", "ecommerce store", "e-commerce store",
+      "business website", "company website", "home page", "web site", "micro site"],
+    terms: ["page", "website", "webpage", "homepage", "microsite", "portal",
+      "inalayam", "websiteu", "webpageu"],
+  },
+  form: {
+    phrases: ["enquiry form", "booking form", "admission form", "registration form",
+      "application form", "feedback form", "contact form", "lead form", "order form",
+      "sign up form", "signup form", "google form", "online form", "web form"],
+    terms: ["form", "questionnaire", "survey", "application", "registration",
+      "enrolment", "enrollment", "signup", "padivam", "formu", "avedan"],
+  },
+  lead: {
+    phrases: ["sales lead", "new enquiry", "customer enquiry", "prospect lead"],
+    terms: ["lead", "prospect", "enquiry", "inquiry", "visaranai", "poochtaach"],
+  },
+  deal: {
+    phrases: ["sales deal", "sales opportunity", "business deal"],
+    terms: ["deal", "opportunity", "sale", "oppam", "sauda"],
+  },
+  contact: {
+    phrases: ["contact person", "phone contact"],
+    terms: ["contact", "thodarbu", "sampark"],
+  },
+  account: {
+    phrases: ["client company", "customer account", "company account", "business account"],
+    terms: ["account", "company", "client", "customer", "niruvanam", "graahak"],
+  },
+  task: {
+    phrases: ["to do", "follow up task", "reminder task"],
+    terms: ["task", "todo", "reminder", "velai", "kaam", "yaad"],
+  },
+  invoice: {
+    phrases: ["tax invoice", "gst invoice", "sales invoice", "payment bill"],
+    terms: ["invoice", "bill", "receipt", "rasidhu", "raseed", "billu"],
+  },
+  product: {
+    phrases: ["product item", "stock item", "catalogue item", "catalog item"],
+    terms: ["product", "item", "sku", "porul", "samaan", "vastu"],
+  },
+  employee: {
+    phrases: ["team member", "staff member", "new joinee", "new hire"],
+    terms: ["employee", "staff", "joinee", "paniyalar", "karmachari", "naukar"],
+  },
+  appointment: {
+    phrases: ["doctor appointment", "salon booking", "table booking", "slot booking",
+      "site visit", "demo session", "trial session"],
+    terms: ["appointment", "booking", "slot", "visit", "meeting",
+      "sandhippu", "mulakaat"],
+  },
+  note: { terms: ["note", "kurippu", "tippani"] },
+  module: {
+    phrases: ["custom module", "custom app", "mini app", "internal tool", "tracker app"],
+    terms: ["module", "tracker", "app"],
+  },
+  workflow: {
+    phrases: ["automation rule", "auto rule", "workflow automation", "trigger rule"],
+    terms: ["workflow", "automation", "rule", "thaaniyangi"],
+  },
+};
+
+/** Terms that are genuinely ambiguous without a modifier. */
+const AMBIGUOUS: Record<string, { entity: UrbisEntity; weight: number }[]> = {
+  store: [{ entity: "page", weight: 0.55 }, { entity: "product", weight: 0.3 }],
+  booking: [{ entity: "appointment", weight: 0.8 }],
+  order: [{ entity: "deal", weight: 0.45 }, { entity: "product", weight: 0.3 }],
+  customer: [{ entity: "account", weight: 0.7 }, { entity: "contact", weight: 0.55 }],
+  client: [{ entity: "account", weight: 0.75 }, { entity: "contact", weight: 0.5 }],
+  sale: [{ entity: "deal", weight: 0.6 }, { entity: "invoice", weight: 0.35 }],
+  application: [{ entity: "form", weight: 0.75 }, { entity: "module", weight: 0.35 }],
+  registration: [{ entity: "form", weight: 0.8 }, { entity: "appointment", weight: 0.3 }],
+  site: [{ entity: "page", weight: 0.8 }, { entity: "appointment", weight: 0.25 }],
+  visit: [{ entity: "appointment", weight: 0.65 }, { entity: "lead", weight: 0.25 }],
+  issue: [{ entity: "ticket", weight: 0.7 }],
+  problem: [{ entity: "ticket", weight: 0.55 }],
+  request: [{ entity: "ticket", weight: 0.5 }, { entity: "form", weight: 0.3 }],
+  enquiry: [{ entity: "lead", weight: 0.8 }, { entity: "form", weight: 0.35 }],
+  inquiry: [{ entity: "lead", weight: 0.8 }, { entity: "form", weight: 0.35 }],
+  app: [{ entity: "module", weight: 0.65 }, { entity: "page", weight: 0.3 }],
+  receipt: [{ entity: "invoice", weight: 0.65 }],
+  meeting: [{ entity: "appointment", weight: 0.75 }, { entity: "task", weight: 0.3 }],
+};
+
+/** Modifier words that disambiguate a neighbouring ambiguous term. */
+const MODIFIER_BOOST: [RegExp, UrbisEntity, number][] = [
+  [/\b(online|e-?commerce|web|digital|internet)\b/i, "page", 0.5],
+  [/\b(support|help ?desk|customer care|service desk)\b/i, "ticket", 0.5],
+  [/\b(stock|inventory|catalogue|catalog|price list)\b/i, "product", 0.4],
+  [/\b(doctor|clinic|salon|table|slot|chair)\b/i, "appointment", 0.35],
+  [/\b(admission|job|leave|loan)\b/i, "form", 0.35],
+];
+
+export const VERB_CONCEPTS: Record<string, string[]> = {
+  create: ["create", "make", "build", "generate", "add", "new", "set up", "setup",
+    "launch", "start", "prepare", "draft", "design", "open", "raise", "book",
+    "schedule", "register", "enrol", "enroll", "insert", "put together", "spin up",
+    // Tamil transliteration
+    "uruvakku", "uruvakkunga", "seyyu", "sey", "podu", "podunga", "thira", "thiranga",
+    "ser", "seru", "serunga", "pannu", "pannunga", "ezhudhu",
+    // Hindi transliteration
+    "banao", "bana", "bana do", "jodo", "kholo", "likho", "shuru karo", "naya"],
+  delete: ["delete", "remove", "erase", "drop", "cancel out",
+    "azhi", "azhiyu", "neekku", "neekunga", "hatao", "hata do", "mitao", "mita do"],
+  update: ["update", "change", "edit", "move", "mark", "set", "assign", "complete",
+    "finish", "close", "resolve", "maathu", "maathunga", "badlo", "badal do"],
+  search: ["find", "search", "show", "list", "display", "get", "kaattu", "kaatunga",
+    "dikhao", "dikha do", "thedu", "dhoondho"],
+};
+
+export function verbHit(prompt: string, kind: keyof typeof VERB_CONCEPTS): number {
+  const text = " " + normalizeText(prompt) + " ";
+  let best = -1;
+  for (const v of VERB_CONCEPTS[kind]) {
+    const idx = text.indexOf(" " + v + " ");
+    if (idx >= 0 && (best < 0 || idx < best)) best = idx;
+    // stemmed single-word verbs: creating/created -> create
+    if (!v.includes(" ")) {
+      for (const t of tokenize(prompt)) {
+        if (t.stemmed === stem(v) && (best < 0 || t.pos < best)) best = t.pos;
+      }
+    }
+  }
+  return best;
+}
+
+/* ---------------- industry lexicon expansion ---------------- */
+
+/**
+ * Related terms per industry key (knowledge.ts). Detection scores these
+ * too, so "teeth whitening studio" lands on clinic/dental and "kirana"
+ * on grocery even when the canonical word never appears.
+ */
+export const INDUSTRY_TERMS: Record<string, string[]> = {
+  salon: ["hair", "beauty", "bridal", "makeup", "facial", "grooming", "parlour", "parlor", "stylist", "manicure", "pedicure", "waxing", "threading", "mehendi artist"],
+  clinic: ["teeth", "dentist", "dental", "orthodontic", "braces", "doctor", "patient", "health", "medical", "physio", "skin", "dermatology", "eye", "vision", "child specialist"],
+  cafe: ["coffee", "bakery", "cake", "cakes", "pastry", "bread", "croissant", "brew", "espresso"],
+  restaurant: ["food", "biryani", "thali", "dining", "cuisine", "chef", "menu", "tiffin", "catering", "meals"],
+  gym: ["fitness", "workout", "yoga", "training", "muscle", "weight loss", "zumba", "pilates", "crossfit", "trainer"],
+  coaching: ["tuition", "classes", "course", "exam", "neet", "jee", "spoken english", "academy", "tutor"],
+  school: ["admission", "kindergarten", "playschool", "students", "campus", "cbse", "montessori"],
+  agency: ["marketing", "branding", "advertising", "seo", "social media", "digital", "creative"],
+  software: ["software", "saas", "app development", "website development", "it services", "startup"],
+  trader: ["wholesale", "retail", "distributor", "textile", "dealer", "trading", "supplies"],
+  grocery: ["kirana", "grocery", "supermarket", "vegetables", "provisions", "daily needs", "organic"],
+  realestate: ["property", "properties", "plot", "flat", "villa", "apartment", "real estate", "homes", "land"],
+  wedding: ["wedding", "bridal", "banquet", "marriage", "sangeet", "mehendi", "event planner"],
+  photography: ["photography", "photographer", "photoshoot", "videography", "portrait", "camera", "drone"],
+  repair: ["repair", "plumber", "electrician", "mechanic", "appliance", "carpenter", "pest control", "handyman", "fix"],
+  automobile: ["car", "bike", "vehicle", "tyre", "garage", "auto", "two wheeler", "car wash"],
+  hotel: ["hotel", "resort", "homestay", "travel", "tour", "holiday", "rooms", "stay"],
+  jewellery: ["jewellery", "jewelry", "gold", "diamond", "silver", "ornaments", "necklace"],
+  boutique: ["boutique", "fashion", "saree", "clothing", "tailor", "ethnic", "garments", "dress"],
+  construction: ["construction", "interior", "architect", "renovation", "contractor", "modular kitchen", "builders"],
+  finance: ["chartered accountant", "tax", "gst", "insurance", "mutual fund", "loan", "audit", "accounting"],
+};
+
+/** Score industries by lexicon overlap (stemmed, phrase-aware). */
+export function industryScores(prompt: string): { key: string; score: number; pos: number }[] {
+  const text = " " + normalizeText(prompt) + " ";
+  const stems = new Set(tokenize(prompt).map((t) => t.stemmed));
+  const out: { key: string; score: number; pos: number }[] = [];
+  for (const [key, terms] of Object.entries(INDUSTRY_TERMS)) {
+    let score = 0; let pos = Infinity;
+    for (const term of terms) {
+      const idx = text.indexOf(" " + term + " ") >= 0 ? text.indexOf(" " + term + " ")
+        : text.indexOf(" " + term) ;
+      if (idx >= 0) { score += term.includes(" ") ? 2 : 1; pos = Math.min(pos, idx); }
+      else if (!term.includes(" ") && stems.has(stem(term))) { score += 1; }
+    }
+    if (score > 0) out.push({ key, score, pos });
+  }
+  return out.sort((a, b) => b.score - a.score || a.pos - b.pos);
+}
+
+/* ---------------- entity scoring ---------------- */
+
+export interface EntityScore {
+  entity: UrbisEntity;
+  score: number;
+  /** 0..1 — winner's share of total evidence, proximity-adjusted. */
+  confidence: number;
+  matched: string[];
+  /** Character position of the strongest match (object-of-verb checks). */
+  pos: number;
+  via: "phrase" | "exact" | "stem" | "fuzzy" | "ambiguous" | "modifier";
+}
+
+/**
+ * Rank every entity the prompt plausibly refers to.
+ *
+ * Evidence, strongest first: multi-word phrase (3) > exact term (2) >
+ * stemmed term (1.6) > fuzzy typo (1, edit distance <=2 on words >=5
+ * chars) > ambiguous term (its weight) + modifier boosts. A match that
+ * sits right after the create verb (the direct object) gets a proximity
+ * bonus; a match buried later ("…for my salon website") is discounted,
+ * which is what stops context words hijacking the intent.
+ */
+export function semanticEntityScores(prompt: string): EntityScore[] {
+  const text = " " + normalizeText(prompt) + " ";
+  const tokens = tokenize(prompt);
+  const verbPos = verbHit(prompt, "create");
+  const scores = new Map<UrbisEntity, EntityScore>();
+  const add = (entity: UrbisEntity, points: number, matched: string, pos: number,
+    via: EntityScore["via"]) => {
+    // Proximity: direct object of the verb wins; late context words fade.
+    let factor = 1;
+    if (verbPos >= 0) {
+      const rel = pos - verbPos;
+      if (rel >= 0 && rel <= 14) factor = 1.6;
+      else if (rel > 30) factor = 0.55;
+      else if (rel < 0) factor = 0.8;
+    }
+    const cur = scores.get(entity);
+    const total = points * factor;
+    if (!cur) {
+      scores.set(entity, { entity, score: total, confidence: 0, matched: [matched], pos, via });
+    } else {
+      cur.score += total;
+      if (!cur.matched.includes(matched)) cur.matched.push(matched);
+      if (total > 0 && pos < cur.pos) cur.pos = pos;
+    }
+  };
+
+  // 1) Phrases (compound heads included) — strongest evidence.
+  const phraseSpans: [number, number][] = [];
+  for (const [entity, concept] of Object.entries(ENTITY_CONCEPTS) as [UrbisEntity, Concept][]) {
+    for (const phrase of concept.phrases ?? []) {
+      const idx = text.indexOf(" " + phrase + " ");
+      const at = idx >= 0 ? idx : text.indexOf(" " + phrase);
+      if (at >= 0) {
+        add(entity, 3, phrase, at, "phrase");
+        phraseSpans.push([at, at + phrase.length + 1]);
+      }
+    }
+  }
+  // Compound chains: entity words immediately before a matched phrase
+  // are its modifiers, not rival intents ("appointment booking form",
+  // "salon appointment booking form").
+  const termStems = new Set<string>();
+  for (const concept of Object.values(ENTITY_CONCEPTS))
+    for (const term of concept.terms) if (!term.includes(" ")) termStems.add(stem(term));
+  const expandedSpans = phraseSpans.map(([a, b]) => {
+    let start = a;
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      const tok = tokens[i];
+      if (tok.pos + tok.token.length + 2 >= start && tok.pos < start &&
+          (termStems.has(tok.stemmed) || AMBIGUOUS[tok.token] || AMBIGUOUS[tok.stemmed])) {
+        start = tok.pos;
+      }
+    }
+    return [start, b] as [number, number];
+  });
+  const inPhrase = (pos: number) => expandedSpans.some(([a, b]) => pos >= a && pos <= b);
+
+  // 2) Exact + stemmed terms, skipping tokens already inside a phrase
+  //    (the phrase already counted; double-counting its head would
+  //    inflate e.g. appointment inside "booking form").
+  const termIndex = new Map<string, UrbisEntity[]>();
+  for (const [entity, concept] of Object.entries(ENTITY_CONCEPTS) as [UrbisEntity, Concept][]) {
+    for (const term of concept.terms) {
+      if (term.includes(" ")) continue;
+      const key = stem(term);
+      termIndex.set(key, [...(termIndex.get(key) ?? []), entity]);
+    }
+  }
+  // Compound nouns: adjacent entity words form one concept whose LAST
+  // word is the head ("ticket form" = form, "booking page" = page,
+  // "customer complaint" = ticket). The modifier is discounted, not
+  // counted as a rival intent.
+  const entityOfToken = (tok: string, stemmed: string): boolean =>
+    Boolean(AMBIGUOUS[tok] ?? AMBIGUOUS[stemmed] ?? termIndex.get(stemmed));
+  const modifierTokens = new Set<number>();
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const a = tokens[i], b = tokens[i + 1];
+    const COMPOUND_HEADS = new Set(["form", "page", "complaint", "request", "booking", "deal", "ticket"]);
+    if (b.pos - a.pos <= a.token.length + 2 &&
+        entityOfToken(a.token, a.stemmed) && entityOfToken(b.token, b.stemmed) &&
+        COMPOUND_HEADS.has(b.stemmed) &&
+        !inPhrase(a.pos)) modifierTokens.add(i);
+  }
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const t = tokens[ti];
+    if (inPhrase(t.pos)) continue;
+    const discount = modifierTokens.has(ti) ? 0.25 : 1;
+    const amb = AMBIGUOUS[t.token] ?? AMBIGUOUS[t.stemmed];
+    if (amb) {
+      for (const a of amb) add(a.entity, a.weight * 2 * discount, t.token, t.pos, "ambiguous");
+      continue;
+    }
+    const entities = termIndex.get(t.stemmed);
+    if (entities) {
+      for (const e of entities) {
+        add(e, (t.token === t.stemmed ? 2 : 1.6) * discount, t.token, t.pos,
+          t.token === t.stemmed ? "exact" : "stem");
+      }
+      continue;
+    }
+    // 3) Fuzzy: typo tolerance on longer words ("tickt", "invoise",
+    //    "websit", "grievence"). Never fuzzy-match short words.
+    if (t.token.length >= 5) {
+      let bestEntities: UrbisEntity[] = [];
+      for (const [key, ents] of termIndex) {
+        if (key.length < 5 || key[0] !== t.stemmed[0]) continue;
+        if (editDistance(t.stemmed, key, 1) <= 1) { bestEntities = ents; break; }
+      }
+      if (bestEntities.length) {
+        for (const e of bestEntities) add(e, 1.3, t.token, t.pos, "fuzzy");
+      }
+    }
+  }
+
+  // 4) Modifier context boosts.
+  for (const [re, entity, boost] of MODIFIER_BOOST) {
+    const m = prompt.match(re);
+    if (m && scores.has(entity)) add(entity, boost, m[0].toLowerCase(), m.index ?? 0, "modifier");
+  }
+
+  // Direct-object rule: the first strong entity noun after the verb is
+  // what the user asked to create; later distinct entities are context
+  // ("create website with booking form" = page, "create form for my
+  // salon website" = form) and are discounted, never hijackers.
+  if (verbPos >= 0) {
+    const after = [...scores.values()].filter((s) => s.pos >= verbPos && s.score >= 1.2)
+      .sort((a, b) => a.pos - b.pos);
+    const anchor = after.find((s) => s.score >= 1.8);
+    if (anchor) {
+      // Boost every entity tied to the direct-object word itself —
+      // "customer" is account AND contact; boosting only one would
+      // fake certainty where the user must clarify.
+      for (const s of after) if (s.pos === anchor.pos) s.score *= 1.35;
+      for (const s of after) if (s !== anchor && s.pos > anchor.pos + 18) s.score *= 0.7;
+    }
+  }
+  const ranked = [...scores.values()].sort((a, b) => b.score - a.score || a.pos - b.pos);
+  const total = ranked.reduce((s, r) => s + r.score, 0) || 1;
+  for (const r of ranked) r.confidence = Math.min(0.98, r.score / total + (r.score >= 4 ? 0.15 : 0));
+  return ranked;
+}
+
+/**
+ * True when the top two interpretations are too close to act on —
+ * the caller must clarify with both options, never silently pick.
+ * A clear direct-object winner (score ratio) is not ambiguous even if
+ * context words also matched.
+ */
+export function isAmbiguous(ranked: EntityScore[], prompt = ""): boolean {
+  if (ranked.length < 2) return false;
+  const [top, second] = ranked;
+  if (top.score < 1.2) return true;
+  if (!(second.score >= top.score * 0.72 && top.score - second.score < 1.5)) return false;
+  // Rivalry over the SAME word ("customer" = account/contact,
+  // "application" = form/module) or an explicit choice ("form or
+  // ticket") is a coin flip. A direct object followed by context
+  // words ("ticket for website down") is not.
+  const sameWord = top.matched.some((m) => second.matched.includes(m));
+  const sameSpot = Math.abs(top.pos - second.pos) <= 2;
+  return sameWord || sameSpot || /\bor\b/i.test(prompt);
+}

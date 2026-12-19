@@ -1,1 +1,33 @@
-{"dependencies": {"@supabase/ssr": "^0.12.7", "@supabase/supabase-js": "^2.117.3", "@tailwindcss/turbopack": "^4.3.3", "next": "16.4.0", "react": "19.3.0", "react-dom": "19.3.0", "resend": "^6.32.1"}, "description": "YourBizz \u2014 the all-in-one business suite for small companies: CRM, Books, Desk, Projects, People, Forms, Campaigns and Automation under one login.", "devDependencies": {"@tailwindcss/postcss": "^4.1.0", "@types/node": "^24.0.0", "@types/react": "^19.0.0", "@types/react-dom": "^19.0.0", "tailwindcss": "^4.1.0", "typescript": "^5.9.0"}, "engines": {"node": ">=20"}, "name": "yourbizz", "private": true, "scripts": {"build": "next build", "dev": "next dev", "start": "next start", "test": "node --test tests/unit.test.ts tests/urbis-trials.test.ts tests/page-enquiry.test.ts tests/pages-canvas.test.ts tests/urbis-suggestions.test.ts tests/urbis-generation.test.ts tests/urbis-universal.test.ts", "typecheck": "tsc --noEmit"}, "version": "1.0.0"}
+{
+  "dependencies": {
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.117.3",
+    "@tailwindcss/turbopack": "^4.3.3",
+    "next": "16.4.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "resend": "^6.32.1"
+  },
+  "description": "YourBizz \u2014 the all-in-one business suite for small companies: CRM, Books, Desk, Projects, People, Forms, Campaigns and Automation under one login.",
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "yourbizz",
+  "private": true,
+  "scripts": {
+    "build": "next build",
+    "dev": "next dev",
+    "start": "next start",
+    "test": "node --test tests/unit.test.ts tests/urbis-trials.test.ts tests/page-enquiry.test.ts tests/pages-canvas.test.ts tests/urbis-suggestions.test.ts tests/urbis-generation.test.ts tests/urbis-universal.test.ts tests/urbis-semantics.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "version": "1.0.0"
+}

@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { generatePageDraft, generateGuidedPage, PAGE_THEMES, blockId, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
+import { enrichPageDraftImages } from "@/lib/urbis/images";
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 async function ctx() {
@@ -14,7 +15,7 @@ async function ctx() {
 export async function createPage(formData: FormData) {
   const { org, supabase } = await ctx();
   const title = String(formData.get("title") ?? "").trim().slice(0, 120) || org.orgName;
-  const draft = generatePageDraft(title, title);
+  const draft = await enrichPageDraftImages(generatePageDraft(title, title));
   const { data, error } = await supabase.from("pages").insert({
     org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
     blocks: draft.blocks, seo_title: title,
@@ -75,7 +76,7 @@ export async function createFromTemplate(formData: FormData) {
   const { org, supabase } = await ctx();
   const industry = String(formData.get("industry") ?? "generic");
   const title = String(formData.get("title") ?? "").trim().slice(0, 120) || org.orgName;
-  const draft = generatePageDraft(`${industry} page for ${title}`, title);
+  const draft = await enrichPageDraftImages(generatePageDraft(`${industry} page for ${title}`, title));
   const { data, error } = await supabase.from("pages").insert({
     org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
     blocks: draft.blocks, seo_title: title,
@@ -161,7 +162,7 @@ export async function createGuidedPage(prompt: string, name: string, answers: Gu
   const { org } = await ctx();
   const title = name.trim().slice(0, 120) || org.orgName;
   const context = await workspacePageContext();
-  const draft = generateGuidedPage(prompt, title, answers, context);
+  const draft = await enrichPageDraftImages(generateGuidedPage(prompt, title, answers, context));
   const r = await insertPageDraft(org.orgId, draft, title);
   return "error" in r ? { ok: false, message: r.error } : { ok: true, id: r.id };
 }

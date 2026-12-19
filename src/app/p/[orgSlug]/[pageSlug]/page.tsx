@@ -526,9 +526,17 @@ export default async function PublicPage({ params, searchParams }: {
                 <a key={b.id} href={`https://wa.me/${str(b.phone).replace(/\D/g, "")}`} target="_blank" rel="noreferrer"
                   className="fixed bottom-5 right-5 z-40 rounded-full bg-[#25D366] px-5 py-3 font-semibold text-white shadow-xl">
                   💬 WhatsApp</a>) : null;
-              case "footer": return (
+              case "footer": {
+                const credits = [...new Set(blocks.flatMap((x) => [
+                  ...(typeof x.imageCredit === "string" ? [x.imageCredit] : []),
+                  ...(Array.isArray(x.credits) ? x.credits.filter((c): c is string => typeof c === "string") : []),
+                ]))];
+                return (
                 <footer className="border-t border-black/10 pt-6 text-center text-sm" style={{ color: theme.muted }}>
-                  {str(b.text) || `© ${org.name}`} · Powered by YourBizz</footer>);
+                  {str(b.text) || `© ${org.name}`} · Powered by YourBizz
+                  {credits.length > 0 && (
+                    <span className="mt-1 block text-xs opacity-80">{credits.join(" · ")}</span>)}
+                </footer>); }
               default: return null;
             }
             })();

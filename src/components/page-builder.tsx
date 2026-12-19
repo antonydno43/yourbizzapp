@@ -847,6 +847,19 @@ export function PageBuilder({ page, publicUrl, forms = [], analytics }: {
             <p className="truncate text-sm text-emerald-800">yourbizzapp.vercel.app{publicUrl}</p>
             <p className="mt-1 line-clamp-2 text-sm text-slate-600">{seoDesc || "Add an SEO description so customers find this page."}</p>
           </div>
+          {(() => {
+            const credits = [...new Set(blocks.flatMap((b) => [
+              ...(typeof b.imageCredit === "string" ? [b.imageCredit] : []),
+              ...(Array.isArray(b.credits) ? b.credits.filter((c): c is string => typeof c === "string") : []),
+            ]))];
+            return credits.length ? (
+              <div className="rounded-2xl bg-white p-4 ring-1 ring-slate-200 sm:col-span-2">
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Photo credits (live-searched, CC-licensed)</p>
+                {credits.map((c) => <p key={c} className="mt-1 text-sm text-slate-600">{c}</p>)}
+                <p className="mt-1 text-xs text-slate-400">Shown in your page footer, as the licences require.</p>
+              </div>
+            ) : null;
+          })()}
         </div>
       )}
 

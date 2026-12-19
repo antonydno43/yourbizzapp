@@ -42,6 +42,12 @@ export interface PromptAnalysis {
   tone: ToneKey; location: string | null; audience: string | null;
   services: PromptService[]; businessNameHint: string | null;
   style: PageTheme | null; seed: number;
+  /** The business subject in the user's own words ("pet grooming van"),
+   *  even when it matches no known industry. */
+  subject: string | null;
+  knownIndustry: boolean;
+  /** Live-image search query derived from subject+variant+tone. */
+  imageQuery: string;
 }
 function hashSeed(s: string): number {
   let h = 0x811c9dc5;
@@ -79,6 +85,9 @@ const STYLE_WORDS: [PageTheme, RegExp][] = [
   ["lavender", /\blavender|purple theme\b/i], ["slate", /\bslate|grey theme|gray theme\b/i],
 ];
 const AUDIENCE_PATTERNS: [string, RegExp][] = [
+  ["pregnant women", /\b(pregnant|prenatal|expecting mothers?)\b/i],
+  ["hostel students", /\bhostel students?\b/i],
+  ["pet owners", /\b(pet owners?|dog owners?|cat owners?)\b/i],
   ["women", /\bfor (women|ladies|girls)\b|\bwomen'?s\b|\bladies\b/i],
   ["men", /\bfor men\b|\bmen'?s\b/i],
   ["children", /\bfor (kids|children)\b|\bkids\b/i],
@@ -92,6 +101,7 @@ const AUDIENCE_PATTERNS: [string, RegExp][] = [
   ["parents", /\bfor parents\b|\bparents\b/i],
   ["travellers", /\bfor (tourists|travellers|travelers)\b|\btourists\b/i],
   ["homeowners", /\bfor homeowners\b|\bhomeowners\b/i],
+  ["collectors", /\b(collectors?|enthusiasts?)\b/i],
 ];
 const DEFAULT_AUDIENCE: Record<string, string> = {
   salon:"our clients", clinic:"patients", cafe:"coffee lovers", restaurant:"food lovers",
@@ -162,23 +172,216 @@ function detectNameHint(prompt: string): string | null {
   if (forName && !CITIES.some((c) => forName[1].includes(c))) return forName[1].trim();
   return null;
 }
+
+const SUBJECT_STRIP = /\b(create|make|build|generate|design|launch|start|prepare|draft|new|a|an|the|my|our|please|website|webpage|web page|landing page|homepage|microsite|portal|online store|page|site|form|questionnaire|survey|business|company|premium|luxury|budget|affordable|modern|traditional|friendly|bold|best|top|good)\b/gi;
+/**
+ * The business subject in the user's own words. "create website for a
+ * pet grooming van" -> "pet grooming van"; "tiffin subscription for
+ * hostel students" -> "tiffin subscription". This is what lets Urbis
+ * compose for businesses outside the knowledge base instead of
+ * falling back to generic filler.
+ */
+export function extractSubject(prompt: string, businessName = ""): string | null {
+  let s = " " + prompt.toLowerCase() + " ";
+  // Goal clauses and location tails are not the subject.
+  s = s.replace(/\b(to get|to receive|for getting|so that|that gets?)\b[^.;]*/g, " ");
+  s = s.replace(/\bwith (services|prices|pricing|booking|enquiry|online booking)\b[^.;]*/g, " ");
+  const cityAlt = CITIES.map((c) => c.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  s = s.replace(new RegExp(`\\b(in|at|near)\\s+(${cityAlt})\\b`, "gi"), " ");
+  // Prefer the segment after "for" ("website for X", "page for my X").
+  const forMatch = s.match(/\bfor\s+(?:my\s+|our\s+|a\s+|an\s+|the\s+)?([^.;,]+)/);
+  let seg = forMatch ? forMatch[1] : s;
+  // Audience tail: "tiffin subscription for hostel students" (second for)
+  seg = seg.replace(/\bfor\s+.*$/, " ");
+  seg = seg.replace(/\b(booking|appointment|enquiry|inquiry|registration|admission|order|orders)\s*$/, " ");
+  seg = seg.replace(/\b(in|at|near)\s+[a-z]+(?:\s+[a-z]+)?$/, " ");
+  seg = seg.replace(SUBJECT_STRIP, " ").replace(/[^a-z\s-]/g, " ").replace(/\s+/g, " ").trim();
+  // Drop the business name itself ("website for Sri Salon" -> salon).
+  if (businessName) {
+    const nameWords = new Set(businessName.toLowerCase().split(/\s+/));
+    seg = seg.split(" ").filter((w) => !nameWords.has(w)).join(" ").trim();
+  }
+  const words = seg.split(" ").filter((w) => w.length > 1);
+  if (!words.length) return null;
+  // Keep the meaningful tail (subject nouns sit at the end).
+  return words.slice(-5).join(" ");
+}
+
+/** Image search query from analysis: subject first, then variant/tone. */
+export function buildImageQuery(a: Omit<PromptAnalysis, "imageQuery">): string {
+  const parts: string[] = [];
+  if (a.subject) parts.push(a.subject);
+  else if (a.variant) parts.push(a.variant.replace(/-/g, " "));
+  if (a.knownIndustry && a.subject && !a.subject.includes(a.industry)) parts.push(a.industry);
+  if (a.tone === "premium") parts.push("premium interior");
+  else if (a.tone === "friendly" || a.tone === "traditional") parts.push("warm welcoming");
+  else if (a.goal === "booking") parts.push("interior");
+  return [...new Set(parts.join(" ").split(/\s+/))].join(" ").slice(0, 80) || "small business interior";
+}
+
 export function analyzePrompt(prompt: string, businessName = ""): PromptAnalysis {
   const industry = detectIndustryKey(prompt);
   const ind = getIndustry(industry);
   const goal = GOAL_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? null;
   const tone = TONE_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? "neutral";
   const style = STYLE_WORDS.find(([, re]) => re.test(prompt))?.[0] ?? null;
-  return {
+  const base = {
     industry, variant: detectVariant(ind, prompt), goal, tone,
     location: detectLocation(prompt),
     audience: AUDIENCE_PATTERNS.find(([, re]) => re.test(prompt))?.[0] ?? null,
     services: parsePromptServices(prompt, ind),
     businessNameHint: detectNameHint(prompt), style,
     seed: hashSeed(`${prompt.trim().toLowerCase()}|${businessName.trim().toLowerCase()}`),
+    subject: extractSubject(prompt, businessName),
+    knownIndustry: industry !== "generic",
   };
+  return { ...base, imageQuery: buildImageQuery(base) };
 }
 export function detectIndustry(prompt: string): string { return detectIndustryKey(prompt); }
 export const INDUSTRY_KEYS = INDUSTRIES.map((i) => i.key);
+
+
+/* ---------------- unknown / subject-specific composition ---------------- */
+/**
+ * When the business is outside the knowledge base ("pet grooming van",
+ * "vintage watch repair"), Urbis composes from the prompt's own words:
+ * subject-derived services, headlines, FAQs and questions — never the
+ * generic "Basic service ₹999" filler. Known industries with a specific
+ * subject ("drone photography for weddings") blend subject copy over
+ * the industry catalogue.
+ */
+const titleCase = (s: string) => s.replace(/\b\w/g, (c) => c.toUpperCase());
+function derivedServices(subject: string, a: PromptAnalysis, rng: () => number) {
+  const S = titleCase(subject);
+  const base = a.tone === "premium" ? 1999 : a.tone === "budget" ? 299 : 799;
+  const price = (mult: number) => Math.round(base * mult / 100) * 100 - 1;
+  const aud = a.audience ?? "customers";
+  const mk = (name: string, mult: number, desc: string) =>
+    ({ name, price: price(mult), desc, features: [desc, "Transparent pricing, no hidden charges"] });
+  if (/subscription|monthly|tiffin|meal plan|dabba/.test(subject)) return [
+    mk(`${S} — trial pack`, 0.6, `Try ${subject} for a few days before committing, made fresh for ${aud}.`),
+    mk(`${S} — weekly plan`, 1.8, `A week of ${subject}, pause or skip any day on WhatsApp.`),
+    mk(`${S} — monthly plan`, 6, `Best value monthly ${subject} with priority slots and free delivery where applicable.`),
+    mk("Custom plan", 0, `Tell us your schedule and preferences; we build the ${subject} plan around you.`),
+  ].map((s) => s.name.includes("Custom") ? { ...s, price: 0 } : s);
+  if (/van|mobile|doorstep|home visit|at home/.test(subject)) return [
+    mk(`${S} at your doorstep`, 1, `We come to you — fully equipped ${subject}, no travel, no waiting.`),
+    mk(`${S} — complete package`, 1.8, `The full ${subject} experience in one visit, tailored to ${aud}.`),
+    mk(`${S} — monthly care plan`, 3.5, `Regular scheduled visits so it is always handled, priority booking included.`),
+    mk("First-visit offer", 0.7, `Introductory ${subject} visit at a special first-time price.`),
+  ];
+  if (/repair|restore|restoration|service|fix/.test(subject)) return [
+    mk("Diagnosis & honest estimate", 0.3, `We inspect first and quote clearly before any ${subject} work begins.`),
+    mk(`Standard ${subject}`, 1.2, `Careful ${subject} by experienced hands, with warranty on the work.`),
+    mk(`Premium ${subject}`, 2.5, `Detailed ${subject} for valuable pieces — documented, photographed, insured handling.`),
+    mk("Annual care plan", 2, `Scheduled maintenance so your ${subject.split(" ").slice(-2).join(" ")} stays in perfect shape.`),
+  ];
+  if (/photograph|photo|video|film|shoot|drone/.test(subject)) return [
+    mk(`${S} — half day`, 4, `Half-day ${subject} coverage with edited highlights delivered in 72 hours.`),
+    mk(`${S} — full day`, 7, `Full-day ${subject} coverage, two shooters where needed, complete edited gallery.`),
+    mk("Edited gallery + album", 2.5, `Hand-edited photos and a premium printed album of your best moments.`),
+    mk("Custom coverage", 0, `Tell us the date and venue; we quote ${subject} exactly to your plan.`),
+  ].map((s) => s.name.includes("Custom") ? { ...s, price: 0 } : s);
+  if (/studio|class|classes|yoga|training|coaching|tuition/.test(subject)) return [
+    mk("Trial session", 0, `Experience a real ${subject} session before enrolling — no obligation.`),
+    mk(`${S} — monthly membership`, 1.5, `Unlimited scheduled ${subject} sessions with personal attention.`),
+    mk(`Private ${subject} session`, 1, `One-to-one ${subject} tailored to your body, level and goals.`),
+    mk("Workshop / special batch", 2, `Focused ${subject} workshops for ${aud}, limited seats per batch.`),
+  ].map((s) => s.name.includes("Trial") ? { ...s, price: 0 } : s);
+  if (/groom|pet|dog|cat/.test(subject)) return [
+    mk("Bath & basic groom", 0.8, `Gentle bath, blow-dry, nail trim and ear cleaning for your pet.`),
+    mk(`Full ${subject}`, 1.4, `Complete ${subject} — bath, haircut, de-shedding and finishing touches.`),
+    mk("Puppy first groom", 0.7, `A calm, positive first grooming experience for young pets.`),
+    mk("Monthly care plan", 3, `Regular ${subject} visits on schedule, priority slots for members.`),
+  ];
+  return [
+    mk(`${S} consultation`, 0, `Understand your need first; honest advice and a clear estimate, free.`),
+    mk(`Standard ${subject}`, 1, `Our most chosen ${subject} option, done properly by experienced hands.`),
+    mk(`Premium ${subject}`, 2, `Priority handling and extras included for ${aud} who want the best.`),
+    mk(`${S} monthly plan`, 3.5, `Regular ${subject} on a predictable monthly plan, pause anytime.`),
+  ].map((s) => s.name.includes("consultation") ? { ...s, price: 0 } : s);
+}
+function subjectCopy(subject: string, a: PromptAnalysis) {
+  const S = titleCase(subject);
+  return {
+    headlines: [
+      `${S}, done properly at {name}`,
+      `{name} — ${subject}{location}`,
+      `Looking for ${subject}? Start here`,
+      `${S} that {audience} recommend`,
+      `Book ${subject} in minutes`,
+      `Honest ${subject}, clear prices`,
+      `Your neighbourhood ${subject} experts`,
+      `${S} without the runaround`,
+    ],
+    subs: [
+      `Specialist ${subject} for {audience}{location} — clear pricing, easy booking, work we stand behind.`,
+      `We focus on one thing, ${subject}, and do it well. Enquire in a minute; we respond within working hours.`,
+      `Transparent quotes before we begin, updates on WhatsApp, and no hidden charges — ever.`,
+      `Built on repeat customers{location}: ${subject} done right the first time.`,
+      `Tell us what you need; we will confirm slot, price and next steps before you commit.`,
+    ],
+    abouts: [
+      `{name} specialises in ${subject}. Instead of doing everything, we do this one thing properly — trained hands, honest quotes and follow-up after the job.`,
+      `Serving {audience}{location}, {name} grew by word of mouth: fair prices for ${subject}, punctual slots and work that lasts.`,
+      `When you choose {name} for ${subject}, you deal with the owner, not a call centre. That accountability shows in every job.`,
+    ],
+    faqs: [
+      [`How do I book ${subject}?`, "Use the enquiry form below or WhatsApp us — we confirm your slot and price before you commit."],
+      [`What does ${subject} cost?`, "Prices are listed on this page; your exact quote is confirmed upfront, with no hidden charges later."],
+      ["Where do you operate?", "See the contact section for our location and service areas; ask us if your area is covered."],
+      ["What payment methods do you accept?", "UPI, cards and cash, with GST invoice on request."],
+      [`Why choose {name} for ${subject}?`, "Specialist focus, transparent pricing and repeat customers who recommend us to their neighbours."],
+    ] as [string, string][],
+  };
+}
+/** Effective KB: synthetic for unknown, subject-blended for specific. */
+function effectiveIndustry(a: PromptAnalysis, rng: () => number): IndustryKB {
+  const ind = getIndustry(a.industry);
+  const subject = a.subject;
+  if (!subject) return ind;
+  const variantLabels = ind.variants.map((v) => v.label.toLowerCase());
+  const specific = (subject.split(" ").length >= 2 &&
+    !variantLabels.some((l) => l.includes(subject) || subject.includes(l)) &&
+    subject !== ind.label) ||
+    Boolean(a.audience && ["pregnant women", "hostel students", "pet owners", "collectors"].includes(a.audience));
+  if (!a.knownIndustry) {
+    const copy = subjectCopy(subject, a);
+    return {
+      ...ind, key: "generic", label: subject,
+      variants: [
+        { value: "doorstep", label: `At customer location / doorstep` },
+        { value: "studio", label: `At our place / studio` },
+        { value: "online", label: `Online / remote` },
+        { value: "subscription", label: `Subscription / recurring plan` },
+      ],
+      services: derivedServices(subject, a, rng),
+      faqs: copy.faqs, headlines: copy.headlines, subs: copy.subs, abouts: copy.abouts,
+      testimonials: [
+        { name: "Happy customer", quote: `Booked ${subject} through this page — slot confirmed on WhatsApp, work done exactly as quoted.`, role: "Verified enquiry" },
+        { name: "Regular client", quote: `We keep coming back for ${subject}. Fair price, punctual, no upselling.`, role: "Repeat customer" },
+        { name: "First-time buyer", quote: `Was unsure at first, but the clear pricing for ${subject} made it easy to try.`, role: "New customer" },
+      ],
+      themes: Object.keys(PAGE_THEMES), fonts: ["instrument", "geometric", "rounded", "serif", "display", "humanist", "condensed"],
+      layouts: ["split", "banner", "center", "left", "minimal", "grid"],
+      defaultGoal: a.goal ?? "leads",
+    };
+  }
+  if (specific) {
+    const copy = subjectCopy(subject, a);
+    const derived = derivedServices(subject, a, rng);
+    const seen = new Set(derived.map((s) => s.name.toLowerCase()));
+    return {
+      ...ind,
+      headlines: copy.headlines,
+      subs: copy.subs,
+      abouts: [...copy.abouts.slice(0, 2), ...ind.abouts],
+      faqs: [...copy.faqs.slice(0, 2), ...ind.faqs],
+      services: [...derived, ...ind.services.filter((s) => !seen.has(s.name.toLowerCase()))],
+    };
+  }
+  return ind;
+}
 
 /* ---------------- guided questions (only missing slots) ---------------- */
 export interface GuidedQuestion { id: string; question: string; options: { value: string; label: string; recommended?: boolean }[] }
@@ -192,11 +395,13 @@ const GOAL_GENERIC_LABELS: Record<GoalKey, string> = {
 };
 export function guidedQuestions(prompt: string): GuidedQuestion[] {
   const a = analyzePrompt(prompt);
-  const ind = getIndustry(a.industry);
+  const ind = effectiveIndustry(a, mulberry32(a.seed));
   const questions: GuidedQuestion[] = [];
   if (!a.variant) {
     questions.push({ id: "variant",
-      question: `What kind of ${ind.label} is this website for?`,
+      question: a.knownIndustry
+        ? `What kind of ${ind.label} is this website for?`
+        : `How will customers use your ${a.subject ?? "business"}?`,
       options: ind.variants.map((v, i) => ({ value: v.value, label: v.label, recommended: i === 0 })) });
   }
   if (!a.goal) {
@@ -234,6 +439,7 @@ export interface PageDraft {
   design: PageDesign;
   meta: { industry: string; goal: GoalKey; tone: ToneKey; layout: string; seed: number;
           variant: string | null; location: string | null; theme: PageTheme;
+          subject: string | null; knownIndustry: boolean; imageQuery: string;
           seoTitle: string; seoDescription: string };
 }
 const TONE_THEMES: Record<string, PageTheme[]> = {
@@ -286,7 +492,7 @@ function fill(template: string, ctx: { name: string; location: string | null; au
 function buildPage(prompt: string, businessName: string,
   answers: GuidedAnswers, ctx?: WorkspaceContext): PageDraft {
   const a = analyzePrompt(prompt, businessName);
-  const ind = getIndustry(a.industry);
+  const ind = effectiveIndustry(a, mulberry32(a.seed));
   const title = businessName.trim() || a.businessNameHint || ctx?.orgName || "My Business";
   const variant = answers.variant && ind.variants.some((v) => v.value === answers.variant)
     ? answers.variant : a.variant;
@@ -343,7 +549,8 @@ function buildPage(prompt: string, businessName: string,
         features: cat?.features ?? ["Transparent pricing", "No hidden charges"] };
     });
     const catalogue = ind.services.filter((s) => !promptNames.has(s.name.toLowerCase()));
-    const startAt = Math.floor(rng() * Math.min(3, catalogue.length));
+    const subjectLed = Boolean(a.subject && a.subject.split(" ").length >= 2);
+    const startAt = subjectLed ? 0 : Math.floor(rng() * Math.min(3, catalogue.length));
     const rotated = [...catalogue.slice(startAt), ...catalogue.slice(0, startAt)];
     const fillers = [...rotated.filter((s) => s.price > 0), ...rotated.filter((s) => s.price === 0)]
       .map((s) => ({ name: s.name, price: s.price, desc: s.desc,
@@ -437,6 +644,7 @@ function buildPage(prompt: string, businessName: string,
       brand: palette.primary, button: palette.primary, buttonText: palette.accent,
       radius, brandName: title },
     meta: { industry: a.industry, goal, tone, layout, seed: a.seed, variant, location, theme,
+      subject: a.subject, knownIndustry: a.knownIndustry, imageQuery: a.imageQuery,
       seoTitle: `${title}${variantLabel ? ` — ${variantLabel}` : ""}${location ? ` in ${location}` : ""}`,
       seoDescription: heroSub.slice(0, 300) },
   };
@@ -454,8 +662,9 @@ export type FormDraftField = FormFieldDef & { id: string };
 export interface FormDraft {
   name: string; headline: string; description: string;
   fields: FormDraftField[];
-  theme: { primary: string; bg: string; image?: string };
+  theme: { primary: string; bg: string; image?: string; imageCredit?: string };
   successMessage: string; purpose: string;
+  subject: string | null; imageQuery: string;
 }
 function detectFormPurpose(prompt: string): string {
   const t = prompt.toLowerCase();
@@ -502,15 +711,33 @@ export function generateFormDraft(prompt: string): FormDraft {
       extra.push({ key: "budget", label: "Your budget (₹)", type: "currency", required: false });
     if (/\b(city|area|location|address|delivery)\b/i.test(prompt) && !has("city"))
       extra.push({ key: "city", label: "Your city / area", type: "text", required: false });
+    if (a.subject && /van|mobile|doorstep|home|delivery|subscription|tiffin/.test(a.subject) && !has("city"))
+      extra.push({ key: "city", label: "Your area / locality", type: "text", required: true });
+    if (a.subject && /subscription|monthly|plan/.test(a.subject))
+      extra.push({ key: "plan", label: "Plan interested in", type: "dropdown", required: false,
+        options: ["Trial pack", "Weekly plan", "Monthly plan", "Custom plan"] });
+    if (a.subject && a.industry === "generic") {
+      const derived = derivedServices(a.subject, a, mulberry32(a.seed));
+      extra.push({ key: "service", label: "What do you need?", type: "dropdown", required: false,
+        options: [...derived.map((s) => s.name), "Other"] });
+    }
     // Insert extras before the message field so the form still ends open-ended.
     const msgIdx = fields.findIndex((f) => f.key === "message");
     fields = [...fields.slice(0, msgIdx), ...extra, ...fields.slice(msgIdx)];
   }
   const hint = a.businessNameHint;
+  const subject = a.subject;
+  const subjectName = subject && purpose === "generic-lead"
+    ? `${titleCase(subject)} Enquiry` : base.name;
   return {
-    name: base.name,
-    headline: hint && purpose !== "generic-lead" ? `${base.headline} — ${hint}` : base.headline,
-    description: base.description,
+    name: subjectName,
+    headline: purpose === "generic-lead" && subject
+      ? `Enquire about ${subject}`
+      : hint && purpose !== "generic-lead" ? `${base.headline} — ${hint}` : base.headline,
+    description: purpose === "generic-lead" && subject
+      ? `Tell us what you need for ${subject} and we will call you back within working hours with slot and price.`
+      : base.description,
+    subject, imageQuery: a.imageQuery,
     fields: fields.map((f) => ({ ...f, id: f.key })),
     theme: { primary: base.primary, bg: base.bg, image: base.image },
     successMessage: base.successMessage,

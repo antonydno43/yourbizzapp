@@ -15,6 +15,7 @@ import * as generate from "@/lib/urbis/generate";
 import { generateGuidedPage, inferFormFields, inferModuleFields, inferWorkflow, type GuidedAnswers } from "@/lib/urbis/generate";
 import { workspacePageContext, insertPageDraft } from "@/app/dashboard/pages/actions";
 import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
+import { enrichPageDraftImages, enrichFormDraftImage } from "@/lib/urbis/images";
 
 export interface UrbisPreview {
   parsed: ParsedAction;
@@ -194,6 +195,7 @@ export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
         `Create page "${name}" (draft, not published)`,
         `Sections: ${sections.join(", ")}`,
         `Theme: ${draft.theme}${draft.design ? " with generated design" : ""}`,
+        `Photos searched live for "${draft.meta.imageQuery}" (CC-licensed, credited in footer)`,
         "You review in the Pages builder, then publish",
       ];
     } else if (parsed.entity === "form") {
@@ -379,7 +381,8 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
     if (parsed.kind === "generate") {
       if (parsed.entity === "page") {
         const context = await workspacePageContext().catch(() => ({ orgName: org.orgName }));
-        const draft = generateGuidedPage(prompt, name || org.orgName, guided ?? {}, context);
+        const draft = await enrichPageDraftImages(
+          generateGuidedPage(prompt, name || org.orgName, guided ?? {}, context));
         const r = await insertPageDraft(org.orgId, draft, draft.title);
         if ("error" in r) return fail(r.error.includes("pages")
           ? "Pages need the Urbis migration applied first (20261218180000)." : r.error);
@@ -392,7 +395,10 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         // web_forms has fields+theme jsonb, success_message and
         // landing_benefits (shown under the headline); purpose rides
         // inside theme jsonb — there is no purpose column.
-        const draft = formDraftFor(prompt);
+        const rawDraft = formDraftFor(prompt);
+        const draft = rawDraft && rawDraft.theme && typeof rawDraft.theme === "object"
+          ? await enrichFormDraftImage(rawDraft as never).catch(() => rawDraft)
+          : rawDraft;
         const formName = name || draft?.name || "Enquiry form";
         const slug = `${slugify(formName)}-${Math.random().toString(36).slice(2, 6)}`;
         const fields = normalizeFormFields(

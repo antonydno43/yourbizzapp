@@ -6,6 +6,7 @@
  */
 export type UrbisEntity = "lead"|"deal"|"contact"|"account"|"task"|"invoice"|"ticket"|"product"|"employee"|"appointment"|"note"|"page"|"form"|"module"|"workflow";
 export type UrbisKind = "create"|"update"|"delete"|"search"|"report"|"generate"|"clarify"|"unknown";
+import { semanticEntityScores, isAmbiguous, type EntityScore } from "./semantics.ts";
 export interface ParsedAction {
   kind: UrbisKind; entity: UrbisEntity | null; prompt: string;
   fields: Record<string, string | number | null>;
@@ -30,11 +31,11 @@ const ENTITY_WORDS: [UrbisEntity, RegExp][] = [
   ["module", /\b(modules?|apps?|trackers?)\b/i],
   ["workflow", /\b(workflows?|automations?|rules?)\b/i],
 ];
-const CREATE = /\b(add|create|new|make|build|generate|set up|setup|insert|register|raise|book|schedule|bill|ser|seru|jodo|banao|naya|create pannu|add pannu|remind me)\b/i;
-const DELETE = /\b(delete|remove|erase|hatao|delete pannu|remove pannu)\b/i;
-const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|resolve|paid|maathu|badlo)\b/i;
+const CREATE = /\b(add|create|new|make|build|generate|set up|setup|insert|register|raise|book|schedule|bill|launch|start|prepare|draft|design|open|enrol|enroll|spin up|put together|ser|seru|serunga|jodo|banao|bana do|naya|kholo|likho|uruvakku|uruvakkunga|seyyu|podu|podunga|thira|thiranga|ezhudhu|create pannu|add pannu|remind me)\b/i;
+const DELETE = /\b(delete|remove|erase|drop|hatao|hata do|mitao|mita do|azhi|azhiyu|neekku|neekunga|delete pannu|remove pannu)\b/i;
+const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|resolve|paid|maathu|maathunga|badlo|badal do)\b/i;
 const NEGATION = /\b(don't|do not|never|dont|no need to|stop)\b[^.]*\b(delete|remove|erase|create|add|update|change)\b/i;
-const SEARCH = /\b(find|search|show|list|who|where|get|display|kaattu|dikhao)\b/i;
+const SEARCH = /\b(find|search|show|list|who|where|get|display|kaattu|kaatunga|dikhao|dikha do|thedu|dhoondho)\b/i;
 const REPORT = /\b(how many|how much|total|report|summary|overdue|pending|revenue|sales|collection|outstanding)\b/i;
 const STAGES = ["Qualification","Discovery","Needs Analysis","Proposal","Negotiation","Closed Won","Closed Lost"];
 const CITIES = ["Chennai","Mumbai","Delhi","Bengaluru","Bangalore","Hyderabad","Pune","Kolkata","Ahmedabad","Jaipur","Coimbatore","Madurai","Salem","Trichy","Kochi","Lucknow","Indore","Surat","Nagpur","Patna"];
@@ -83,7 +84,7 @@ export function extractDate(text: string, now = new Date()): string | null {
 }
 function cleanName(raw: string): string {
   return raw.replace(/\b(phone|mobile|email|from|in|at|for|with|amount|value|price|stage|priority|tomorrow|today|next|due|on|by|gst|plus|and)\b.*$/i,"")
-    .replace(/\b(lead|contact|deal|ticket|task|invoice|bill|appointment|landing page|page|website|site|form|module|workflow|automation|pannu|banao|hatao)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
+    .replace(/\b(lead|prospect|contact|deal|opportunity|ticket|case|complaint|grievance|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|landing page|page|website|webpage|homepage|microsite|portal|site|form|questionnaire|survey|application|registration|enrolment|module|tracker|workflow|automation|rule|pannu|banao|hatao|uruvakku)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
 }
 export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const prompt = promptRaw.trim().slice(0, 500);
@@ -104,13 +105,12 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const source = prompt.match(/\b(referral|website|social|advertisement|event|cold call)\b/i);
   if (source) fields.source = source[1].toLowerCase().replace(" ","_");
 
-  // Entity = the object of the create verb: the earliest entity noun at or
-  // after the verb ("create form for my salon page" = form, "create ticket
-  // on pages" = ticket, "create website with booking form" = page).
-  // Compound nouns collapse to their head ("booking form" = form,
-  // "booking page" = page). No page-word override: context words later in
-  // the sentence never hijack the intent. Verb-last phrasing ("lead add
-  // pannu", "invoice banao") falls back to the earliest entity noun.
+  // Entity understanding = semantic scoring (semantics.ts): synonym
+  // graph + stemming + fuzzy typos + object-of-verb proximity. The
+  // direct object wins; later context words are discounted, so
+  // "create form for my salon website" = form and "raise a grievance
+  // about the portal" = ticket. `scan` keeps compound heads intact for
+  // name extraction below.
   const scan = prompt
     .replace(/\b(booking|appointment|enquiry|inquiry|lead|ticket|feedback|admission|registration|contact|order|web|online)(\s+(booking|appointment))?\s+(forms?)\b/gi,
       (m, _a, _b, _c, head) => head + " ".repeat(m.length - head.length))
@@ -118,24 +118,17 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
       (m, _a, head) => head + " ".repeat(m.length - head.length))
     .replace(/\bsupport\s+(tickets?)\b/gi,
       (m, head) => head + " ".repeat(m.length - head.length));
-  const hits: { entity: UrbisEntity; pos: number }[] = [];
-  for (const [e, re] of ENTITY_WORDS) {
-    const global = new RegExp(re.source, "gi");
-    for (const m of scan.matchAll(global)) if (m.index !== undefined) hits.push({ entity: e, pos: m.index });
-  }
-  hits.sort((x, y) => x.pos - y.pos);
-  const verbPos = prompt.search(CREATE);
-  let entity: UrbisEntity | null =
-    (verbPos >= 0 ? hits.find((h) => h.pos >= verbPos) : undefined)?.entity
-    ?? hits[0]?.entity ?? null;
+  const ranked: EntityScore[] = semanticEntityScores(prompt);
+  let entity: UrbisEntity | null = ranked[0] && ranked[0].score >= 0.9 ? ranked[0].entity : null;
+  const entityConfidence = ranked[0]?.confidence ?? 0;
   if (/^\s*(when|whenever|if)\b/i.test(prompt) && /\b(send|create task|notify|whatsapp|email)\b/i.test(prompt)) entity = "workflow";
   if (/^\s*automation\s*:/i.test(prompt)) entity = "workflow";
   if (/\bremind me\b/i.test(prompt)) entity = "task";
-  // "customer" context: a person (phone / single name) is a contact;
-  // a company-ish name stays an account.
-  if (entity === "account" && /\bcustomers?\b/i.test(prompt) &&
-      (phone || !/\b(corp|ltd|limited|traders|hospital|industries|enterprises|solutions|labs|retail|stores?)\b/i.test(prompt))) {
+  // "customer" context: a phone number means a person (contact);
+  // a company-ish suffix means an account.
+  if ((entity === "account" || entity === "contact") && /\bcustomers?\b/i.test(prompt)) {
     if (phone) entity = "contact";
+    else if (/\b(corp|ltd|limited|traders|hospital|industries|enterprises|solutions|labs|retail|stores?)\b/i.test(prompt)) entity = "account";
   }
   if (NEGATION.test(prompt)) {
     return { kind: "clarify", entity, prompt, fields, targetQuery: null, confidence: 0.9,
@@ -144,7 +137,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
         options: ["Show overdue invoices", "How many hot leads?"] } };
   }
   // Two different record types in one create = ask to split (never half-do).
-  const entityHits = [...new Set(hits.map((h) => h.entity))];
+  const entityHits = ranked.filter((r) => r.score >= 1.8).map((r) => r.entity);
   if (CREATE.test(prompt) && !DELETE.test(prompt) && entityHits.length > 1 &&
       /\band\b/i.test(prompt) && !["page","form","module","workflow"].includes(entity ?? "")) {
     return { kind: "clarify", entity: null, prompt, fields, targetQuery: null, confidence: 0.6,
@@ -163,6 +156,23 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   else if (UPDATE.test(prompt)) kind = "update";
   else if (SEARCH.test(prompt)) kind = "search";
   if (kind === "create" && /\bremind me\b/i.test(prompt)) { entity = "task"; }
+  // Low-confidence interpretation: ask which of the top two was meant.
+  // Never silently act on a coin flip (confirm cards still protect the
+  // clear cases). Phone/company context already resolved customer above.
+  const customerResolved = /\bcustomers?\b/i.test(prompt) &&
+    (Boolean(phone) || /\b(corp|ltd|limited|traders|hospital|industries|enterprises|solutions|labs|retail|stores?)\b/i.test(prompt));
+  if ((kind === "create" || kind === "generate" || kind === "delete" || kind === "update") &&
+      entity && ranked.length > 1 && isAmbiguous(ranked, prompt) && !customerResolved &&
+      ranked[1].score >= 1.2 &&
+      !/^\s*(when|whenever|if|automation\s*:)\b/i.test(prompt) && !/\bremind me\b/i.test(prompt)) {
+    const [a, b] = ranked;
+    const verbWord = kind === "delete" ? "Delete" : kind === "update" ? "Update" : "Create";
+    return { kind: "clarify", entity: null, prompt, fields, targetQuery: null,
+      confidence: Math.round(entityConfidence * 100) / 100,
+      summary: `Did you mean ${a.entity} or ${b.entity}?`,
+      clarify: { question: `I understood "${a.matched[0]}" — that could be a ${a.entity} or a ${b.entity} in YourBizz. Which did you mean? I won't guess.`,
+        options: [`${verbWord} ${a.entity}`, `${verbWord} ${b.entity}`] } };
+  }
   if (!entity && (kind === "delete" || kind === "update")) {
     const who = prompt.replace(DELETE, "").replace(UPDATE, "").replace(/\b(the|a|an|please)\b/gi, "").trim();
     return { kind: "clarify", entity: null, prompt, fields, targetQuery: who || null, confidence: 0.5,
@@ -188,10 +198,10 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   }
   // Name / title extraction
   const namePatterns = [
-    new RegExp(`\\b(?:lead|enquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|staff(?: member)?|product|item|ticket|case|complaint|task|invoice|bill|appointment|booking|meeting|landing page|page|website|site|form|module|app)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
+    new RegExp(`\\b(?:lead|enquiry|inquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|staff(?: member)?|team member|joinee|product|item|sku|ticket|case|complaint|grievance|issue|support request|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|visit|meeting|landing page|page|website|webpage|homepage|microsite|portal|site|online store|form|questionnaire|survey|application|registration|enrolment|module|tracker|app|workflow|automation)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
     /\bfor\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
     /\bfrom\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
-    /\b(?:add|create|new|make|raise|book|schedule)\s+(?:a\s+|an\s+)?["']?([A-Z][A-Za-z .&'-]{1,60})/,
+    /\b(?:add|create|new|make|raise|book|schedule|build|launch|design|prepare|draft|open|uruvakku|banao)\s+(?:a\s+|an\s+|the\s+)?["']?([A-Z][A-Za-z .&'-]{1,60})/,
   ];
   let name = "";
   for (const re of namePatterns) { const m = scan.match(re); if (m) { name = cleanName(m[1]); if (name) break; } }
@@ -201,7 +211,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   if (name && (entity === "page" || entity === "module") &&
       /^(salon|gym|clinic|agency|shop|store|restaurant|cafe|bakery|school|business|company|website|page|app|tracker|module|hotel|spa|studio|booking|enquiry|appointment|feedback|admission|registration|contact|order|support)$/i.test(name)) name = "";
   if (!name && entity === "ticket") {
-    const leftover = prompt.replace(CREATE, " ").replace(/\b(a|an|the|my|for|on|in|at|ticket|case|complaint|website|site)\b/gi, " ")
+    const leftover = prompt.replace(CREATE, " ").replace(/\b(a|an|the|my|for|on|in|at|ticket|case|complaint|grievance|issue|support|request|website|site|portal)\b/gi, " ")
       .replace(/\s+/g, " ").trim();
     if (leftover) name = leftover.replace(/\b\w/g, (c) => c.toUpperCase());
   }
@@ -219,9 +229,11 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   }
   const bits = [fields.name, fields.amount?`₹${Number(fields.amount).toLocaleString("en-IN")}`:null,
     fields.phone, fields.city, fields.stage, fields.date].filter(Boolean).join(" · ");
+  if (kind === "report" && ranked[0] &&
+      ranked[0].via === "ambiguous" && ranked[0].score < 2) entity = null;
   const verb = {create:"Create",update:"Update",delete:"Delete",search:"Find",report:"Report",generate:"Generate",clarify:"",unknown:""}[kind];
   return { kind, entity, prompt, fields, targetQuery: targetQuery ? String(targetQuery).slice(0,120) : null,
-    summary: `${verb} ${entity ?? ""}${bits?": "+bits:""}`.trim(), confidence: entity?0.85:0.5 };
+    summary: `${verb} ${entity ?? ""}${bits?": "+bits:""}`.trim(), confidence: entity?Math.max(0.5, Math.round(entityConfidence*100)/100):0.5 };
 }
 // Suggestion chips are dynamic per workspace — see buildUrbisChips()
 // in ./suggestions.ts, fed by urbisChips() in urbis-actions.ts. There
