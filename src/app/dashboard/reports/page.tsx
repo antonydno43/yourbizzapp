@@ -6,6 +6,10 @@ import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/com
 import { inr, inrShort, fmtDate } from "@/lib/utils";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { addOkr, addContract } from "../batch5-actions";
+import { appAccess } from "@/lib/integration/permissions";
+import { canModuleAccess, moduleAnalytics, type AppField } from "@/lib/custom-apps/plan";
+import { modulePermissions, moduleStatus, type ModuleRow } from "@/lib/custom-apps/service";
+import Link from "next/link";
 
 export default async function ReportsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
   const params = await searchParams;
@@ -58,6 +62,37 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
   for (const a of activities ?? []) {
     actByKind.set(a.kind, (actByKind.get(a.kind) ?? 0) + 1);
   }
+  // Phase 5: published custom modules in analytics (live records only,
+  // per-entity view permission; drafts/test/sample excluded).
+  const { data: customModulesRaw } = await supabase.from("custom_modules")
+    .select("*").eq("org_id", org.orgId).order("created_at")
+    .then((r) => r, () => ({ data: null }));
+  const customModules = ((customModulesRaw ?? []) as ModuleRow[]).filter((m) =>
+    moduleStatus(m) === "published" &&
+    canModuleAccess({ permissions: modulePermissions(m), role: org.role,
+      action: "view", crmAccess: appAccess(org, "crm") }));
+  const customAnalytics: { mod: ModuleRow; total: number; lines: string[] }[] = [];
+  if (customModules.length) {
+    const { data: customRecords } = await supabase.from("custom_records")
+      .select("module_id, title, values, environment, is_sample")
+      .eq("org_id", org.orgId)
+      .in("module_id", customModules.map((m) => m.id)).limit(5000)
+      .then((r) => r, () => ({ data: null }));
+    for (const mod of customModules) {
+      const fields = (mod.fields ?? []) as AppField[];
+      const a = moduleAnalytics(fields,
+        ((customRecords ?? []) as Record<string, unknown>[])
+          .filter((r) => r.module_id === mod.id) as never);
+      const lines: string[] = [];
+      for (const f of fields) {
+        if (f.type === "select" && a.groupBy[f.key])
+          lines.push(`${f.label}: ${Object.entries(a.groupBy[f.key]).map(([k, v]) => `${k} ${v}`).join(" · ")}`);
+        if ((f.type === "currency" || f.type === "number") && a.sums[f.key])
+          lines.push(`Total ${f.label}: ${f.type === "currency" ? "₹" : ""}${a.sums[f.key].toLocaleString("en-IN")}`);
+      }
+      customAnalytics.push({ mod, total: a.total, lines });
+    }
+  }
   const openCases = (cases ?? []).filter((c) => c.status === "open" || c.status === "in_progress").length;
 
   return (
@@ -65,6 +100,25 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
       <PageHeader title="Reports" sub="Your business, measured. All figures computed live from your records." />
       <DoneErrorBanner done={params.done} error={params.error} />
       <ReportsDepth orgId={org.orgId} />
+      {customAnalytics.length > 0 && (
+        <Card className="p-5">
+          <h2 className="font-semibold text-slate-900">🧩 Custom modules &amp; apps</h2>
+          <p className="mt-1 text-xs text-slate-500">Live records only — drafts and test/sample records are excluded.</p>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {customAnalytics.map(({ mod, total, lines }) => (
+              <div key={mod.id} className="rounded-xl bg-slate-50 px-4 py-3">
+                <Link href={`/dashboard/modules/${mod.slug}`} className="font-semibold text-slate-900 hover:text-indigo-700">
+                  {mod.icon} {mod.name}
+                </Link>
+                <p className="mt-1 text-2xl font-extrabold text-slate-900">{total}</p>
+                {lines.map((line) => (
+                  <p key={line} className="text-xs text-slate-500">{line}</p>
+                ))}
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card className="p-5">

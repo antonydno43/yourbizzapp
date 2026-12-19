@@ -28,7 +28,17 @@ missing alt, placeholder/non-HTTPS images, tile-rendering hero layouts,
 duplicate slugs/SEO. Copy coherence gate in generation; style clauses are
 never treated as the business subject.
 
+## Hardening (Phase 7)
+Generate/publish/message are rate-limited per user and count toward
+the workspace daily Urbis quota (plan-aware); publish loads pages in
+one query; validation rejects unsafe/private/non-https links and
+images (incl. hero image arrays). Accessibility basics: labelled
+brief/type/follow-up inputs, status/alert banners.
+
 ## Honest limits
 Single site per project linked via `artifact_ref.pages`; collections/dynamic
 pages, drag-drop, image generation, custom domains not in this slice.
-Generation is compositional (knowledge base + prompt analysis), not an LLM.
+Images persist as verified licence-safe URLs + attribution in blocks,
+not as copied project assets. Generation is compositional (knowledge
+base + prompt analysis), not an LLM. Live publish/preview retest
+pending ram applying the Phase 1 migration.

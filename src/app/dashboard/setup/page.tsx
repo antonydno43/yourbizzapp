@@ -32,6 +32,8 @@ export default async function SetupPage() {
     ["20261218150000_checklist_state.sql", "checklist_state", "People onboarding/exit checklist state"],
     ["20261218180000_urbis_ai_pages.sql", "pages", "Urbis AI history/patterns + Pages app"],
     ["20261219140000_builder_projects.sql", "builder_projects", "Studio persistent builder projects"],
+    ["20261219150000_forms_versions.sql", "form_versions", "Forms draft/publish, versioning, CRM mapping"],
+    ["20261219160000_cross_app_events.sql", "domain_events", "Cross-app events/outbox, tool approvals, form targets"],
   ];
   const [growth, phases, phases610, phases1115, ...probeResults] = await Promise.all([
     tableExists("sequences"),
@@ -47,6 +49,12 @@ export default async function SetupPage() {
     .select("views", { head: true }).limit(1)).error;
   const pagesCanvas = !(await supabase.from("pages")
     .select("draft_blocks", { head: true }).limit(1)).error;
+  // Custom-apps adds columns, not tables — probe a column instead.
+  const customApps = !(await supabase.from("custom_modules")
+    .select("status", { head: true }).limit(1)).error;
+  // Phase 6 adds purchase_orders.source + draft status — probe column.
+  const urbisDo = !(await supabase.from("purchase_orders")
+    .select("source", { head: true }).limit(1)).error;
 
   const steps = [
     {
@@ -109,6 +117,20 @@ export default async function SetupPage() {
       detail: pagesCanvas
         ? "Draft/publish + design columns present."
         : "Run supabase/migrations/20261218210000_pages_canvas.sql in the Supabase SQL Editor.",
+    },
+    {
+      title: "Custom-apps migration (20261219170000)",
+      ok: customApps,
+      detail: customApps
+        ? "Custom-app draft/publish + test-mode columns present."
+        : "Run supabase/migrations/20261219170000_custom_apps.sql in the Supabase SQL Editor.",
+    },
+    {
+      title: "Urbis Do/Insights migration (20261219180000)",
+      ok: urbisDo,
+      detail: urbisDo
+        ? "Purchase-order drafts enabled for Urbis Do tools."
+        : "Run supabase/migrations/20261219180000_urbis_do_insights.sql in the Supabase SQL Editor (only PO drafts need it; other Do tools work without).",
     },
     {
       title: "Email via Resend",

@@ -4,6 +4,7 @@ import { inputCls } from "@/components/ui";
 import { DynamicFormFields } from "@/components/dynamic-form-fields";
 import type { FormField } from "@/lib/form-fields";
 import { submitWebForm } from "@/app/f/actions";
+import { parsePrefill } from "@/lib/forms/schema";
 
 export const dynamic = "force-dynamic";
 
@@ -18,19 +19,23 @@ export default async function WidgetPage({
   searchParams,
 }: {
   params: Promise<{ slug: string }>;
-  searchParams: Promise<{ sent?: string; error?: string }>;
+  searchParams: Promise<{ sent?: string; error?: string; [key: string]: string | string[] | undefined }>;
 }) {
   const { slug } = await params;
   const query = await searchParams;
 
-  let form: { name: string; headline: string | null; is_active: boolean; fields?: unknown; display_mode?: string; submit_label?: string | null } | null = null;
+  let form: { name: string; headline: string | null; is_active: boolean; status?: string; fields?: unknown; display_mode?: string; submit_label?: string | null } | null = null;
   try {
     const svc = await createServiceClient();
     let { data } = await svc
       .from("web_forms")
-      .select("name, headline, is_active, fields, display_mode, submit_label")
+      .select("name, headline, is_active, status, fields, display_mode, submit_label")
       .eq("slug", slug)
       .maybeSingle();
+    if (!data) {
+      ({ data } = await svc.from("web_forms")
+        .select("name, headline, is_active, fields, display_mode, submit_label").eq("slug", slug).maybeSingle() as { data: typeof data });
+    }
     if (!data) {
       ({ data } = await svc.from("web_forms")
         .select("name, headline, is_active").eq("slug", slug).maybeSingle() as { data: typeof data });
@@ -48,7 +53,7 @@ export default async function WidgetPage({
           <p className="text-xs text-indigo-100">We usually reply within a few hours.</p>
         </div>
         <div className="p-5">
-          {!form || !form.is_active ? (
+          {!form || !form.is_active || (form.status != null && form.status !== "published") ? (
             <p className="text-sm text-slate-500">This chat is currently closed.</p>
           ) : query.sent ? (
             <div className="py-4 text-center">
@@ -70,6 +75,8 @@ export default async function WidgetPage({
                   fields={form.fields as FormField[]}
                   mode={form.display_mode ?? "classic"}
                   submitLabel={form.submit_label ?? "Send message"}
+                  initialAnswers={parsePrefill(query, form.fields as FormField[])}
+                  startSlug={slug}
                 />
               ) : (
                 <>

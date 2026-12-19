@@ -73,7 +73,19 @@ export async function GET(request: Request) {
     return res.ok;
   }
 
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0, recurringExpenses: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0, recurringExpenses: 0, outboxDone: 0, outboxDead: 0 };
+
+  /* 0a) Cross-app event outbox: retry/dead-letter sweep (Phase 4).
+     Inline delivery handles the happy path; this bounded sweep is
+     what makes retries and dead-lettering real. Pre-migration the
+     table is absent and this is a no-op. */
+  {
+    const { processOutbox } = await import("@/lib/integration/events");
+    const swept = await processOutbox(svc, { limit: 100 })
+      .catch(() => ({ processed: 0, done: 0, failed: 0, dead: 0 }));
+    summary.outboxDone = swept.done;
+    summary.outboxDead = swept.dead;
+  }
 
   /* 0) Delayed workflow steps that are due */
   {

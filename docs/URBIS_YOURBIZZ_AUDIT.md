@@ -731,3 +731,17 @@ live; never print values).
    binding, custom-role permissions ignored (§4.3).
 6. **Integration**: inline workflow firing, 7 events, no outbox/Customer 360;
    cross-app journeys in spec §11 mostly do not exist as code paths yet.
+
+
+## Phase 7 addendum (2026-12-19) — outcome vs this audit
+
+Phases 1–7 are complete in code (commits 36bc023 → Phase 7);
+`docs/IMPLEMENTATION_STATUS.md` carries the §18 acceptance table.
+The audit defects in §8 are addressed: headline coherence gate +
+copy-coherence generation, verified-images-only (no letter tiles),
+follow-up chat edits as apply/discard proposals, workspace-derived
+suggestions, no invented testimonials. Remaining honest gaps are
+listed in IMPLEMENTATION_STATUS (asset-library image storage,
+external LLM/image providers off, live retest pending ram applying
+migrations 20261219140000–20261219180000 in order). This audit file
+is otherwise preserved as the Phase 0 record.

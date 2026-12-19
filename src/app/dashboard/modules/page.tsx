@@ -4,7 +4,10 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Field, inputCls, EmptyState } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
-import { createCustomModule, deleteCustomModule } from "../crm-actions";
+import { createCustomModule, deleteCustomModule, publishCustomModule } from "../crm-actions";
+import { appAccess } from "@/lib/integration/permissions";
+import { canModuleAccess } from "@/lib/custom-apps/plan";
+import { modulePermissions, moduleStatus, type ModuleRow } from "@/lib/custom-apps/service";
 import type { ModuleField } from "@/lib/crm";
 
 const TEMPLATES = [
@@ -25,16 +28,24 @@ export default async function ModulesPage({
   const supabase = await createClient();
   const manager = canManage(org.role);
   const { data: modules } = await supabase.from("custom_modules")
-    .select("id, name, slug, icon, fields, created_at")
+    .select("*")
     .eq("org_id", org.orgId).order("created_at")
     .then((r) => r, () => ({ data: null }));
-  const list = modules ?? [];
+  // Draft/archived modules are manager-only; published ones respect
+  // per-entity view permissions (Phase 5).
+  const list = ((modules ?? []) as ModuleRow[]).filter((m) =>
+    moduleStatus(m) === "published"
+      ? canModuleAccess({ permissions: modulePermissions(m), role: org.role,
+          action: "view", crmAccess: appAccess(org, "crm") })
+      : manager);
   const counts = new Map<string, number>();
   if (list.length > 0) {
     const { data: records } = await supabase.from("custom_records")
-      .select("module_id").eq("org_id", org.orgId).limit(5000)
+      .select("*").eq("org_id", org.orgId).limit(5000)
       .then((r) => r, () => ({ data: null }));
-    for (const r of records ?? []) counts.set(r.module_id, (counts.get(r.module_id) ?? 0) + 1);
+    for (const r of (records ?? []) as { module_id: string; environment?: string; is_sample?: boolean }[])
+      if (r.environment !== "test" && !r.is_sample)
+        counts.set(r.module_id, (counts.get(r.module_id) ?? 0) + 1);
   }
 
   return (
@@ -75,12 +86,30 @@ export default async function ModulesPage({
                     {mod.name}
                   </h2>
                   <p className="mt-1 text-sm text-slate-500">
-                    {counts.get(mod.id) ?? 0} records · {fields.length} fields
+                    {counts.get(mod.id) ?? 0} live records · {fields.length} fields
+                    {moduleStatus(mod) !== "published" && (
+                      <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-800">
+                        {moduleStatus(mod)} — not live
+                      </span>
+                    )}
+                    {mod.app_key && (
+                      <span className="ml-2 rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">
+                        app: {mod.app_key}
+                      </span>
+                    )}
                   </p>
                   <p className="mt-2 truncate text-xs text-slate-400">
                     {fields.map((f) => f.label).join(" · ") || "Title only"}
                   </p>
                 </Link>
+                {manager && moduleStatus(mod) === "draft" && (
+                  <form action={publishCustomModule} className="mt-3">
+                    <input type="hidden" name="module_id" value={mod.id} />
+                    <button className="rounded-lg bg-yellow-300 px-3 py-1.5 text-xs font-bold text-emerald-950">
+                      Publish module
+                    </button>
+                  </form>
+                )}
                 {manager && (
                   <form action={deleteCustomModule} className="mt-3">
                     <input type="hidden" name="module_id" value={mod.id} />

@@ -2,31 +2,53 @@
 
 import { useMemo, useRef, useState } from "react";
 import type { FormField } from "@/lib/form-fields";
+import { isFieldVisible, recall } from "@/lib/forms/schema";
 import { inputCls } from "@/components/ui";
 
 /**
  * Renders builder-defined fields on the public form: conditional
  * logic, calculations, signature pad, rating/NPS/slider, matrix,
- * ranking, subform rows, card mode (one question at a time).
+ * ranking, subform rows, card mode (one question at a time), URL
+ * prefill, hidden fields and answer recall ({{field}} in copy).
  * Answers post as ans_<fieldId>; signature as data URL in hidden input.
+ * With startSlug set, first interaction beacons a form "start" for
+ * views/starts/completions analytics (never in preview).
  */
 export function DynamicFormFields({
-  fields, mode, preview = false, submitLabel,
+  fields, mode, preview = false, submitLabel, initialAnswers, startSlug,
 }: {
   fields: FormField[];
   mode: string;
   preview?: boolean;
   submitLabel?: string | null;
+  initialAnswers?: Record<string, string>;
+  startSlug?: string;
 }) {
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [answers, setAnswers] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = { ...(initialAnswers ?? {}) };
+    for (const f of fields)
+      if (f.type === "hidden" && init[f.id] == null && f.help) init[f.id] = f.help;
+    return init;
+  });
   const [step, setStep] = useState(0);
+  const started = useRef(false);
 
-  const visible = useMemo(() => fields.filter((f) => {
-    if (!f.whenField) return true;
-    const other = answers[f.whenField] ?? "";
-    if (!f.whenEquals) return other.trim().length > 0;
-    return other.toLowerCase() === f.whenEquals.toLowerCase();
-  }), [fields, answers]);
+  function beaconStart() {
+    if (preview || !startSlug || started.current) return;
+    started.current = true;
+    try {
+      const payload = JSON.stringify({ slug: startSlug });
+      if (navigator.sendBeacon)
+        navigator.sendBeacon("/api/form-start", new Blob([payload], { type: "application/json" }));
+      else
+        void fetch("/api/form-start", { method: "POST", body: payload, keepalive: true });
+    } catch { /* analytics is best-effort */ }
+  }
+
+  const visible = useMemo(
+    () => fields.filter((f) => isFieldVisible(f, answers)),
+    [fields, answers]
+  );
 
   const pages = useMemo(() => {
     if (mode === "card") {
@@ -46,6 +68,7 @@ export function DynamicFormFields({
   const isLast = page >= pages.length - 1;
 
   function set(id: string, value: string) {
+    beaconStart();
     setAnswers((prev) => ({ ...prev, [id]: value }));
   }
 
@@ -61,22 +84,22 @@ export function DynamicFormFields({
     const label = (
       <label className="mb-1.5 block text-sm font-medium text-slate-700">
         {field.label}{field.required ? " *" : ""}
-        {field.help && field.type !== "terms" && (
-          <span className="block text-xs font-normal text-slate-400">{field.help}</span>
+        {field.help && field.type !== "terms" && field.type !== "consent" && (
+          <span className="block text-xs font-normal text-slate-400">{recall(field.help, answers, fields)}</span>
         )}
       </label>
     );
     switch (field.type) {
       case "heading":
-        return <h3 className="pt-2 text-lg font-bold text-slate-900">{field.label}</h3>;
+        return <h3 className="pt-2 text-lg font-bold text-slate-900">{recall(field.label, answers, fields)}</h3>;
       case "description":
-        return <p className="text-sm text-slate-500">{field.help || field.label}</p>;
+        return <p className="text-sm text-slate-500">{recall(field.help || field.label, answers, fields)}</p>;
       case "divider":
         return <hr className="border-slate-200" />;
       case "unique_id":
         return <p className="text-xs text-slate-400">{field.label}: auto-generated on submit</p>;
       case "hidden":
-        return <input type="hidden" name={name} value={field.help ?? ""} />;
+        return <input type="hidden" name={name} value={value || field.help || ""} />;
       case "textarea":
       case "address":
       case "subform":

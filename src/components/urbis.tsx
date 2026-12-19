@@ -85,8 +85,19 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
   }
   async function confirm() {
     if (!preview) return;
+    // Phase 6 tool flow: after picking a record, first fetch the exact
+    // approval-bound preview; Confirm then executes that proposal id.
+    if (preview.toolPending && !preview.toolRunId) {
+      if (!targetId) return;
+      setPhase("thinking");
+      const pv = await previewUrbis(preview.parsed.prompt, targetId);
+      setPreview(pv);
+      setPhase(pv.answer ? "done" : "card");
+      return;
+    }
     setPhase("thinking");
-    const r = await executeUrbis(preview.parsed.prompt, edited, targetId, guided);
+    const r = await executeUrbis(
+      preview.parsed.prompt, edited, targetId, guided, preview.toolRunId);
     setResult(r); setPhase("done");
     if (r.ok) router.refresh();
   }
@@ -114,7 +125,8 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
         </div>
       </div>
       <div className="mt-3 flex gap-2">
-        <input ref={inputRef} value={prompt} onChange={(e) => setPrompt(e.target.value)}
+        <input ref={inputRef} value={prompt} aria-label="Ask Urbis AI"
+          onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") void ask(prompt); }}
           placeholder="Ask Urbis — e.g. show overdue invoices, or create a lead…"
           className="min-w-0 flex-1 rounded-2xl border border-[#e7dfd0] bg-white px-4 py-3 text-sm outline-none focus:border-emerald-700 focus:ring-2 focus:ring-yellow-300" />
@@ -137,14 +149,14 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
         <p className="mt-3 text-xs text-slate-400">Loading suggestions from your workspace…</p>
       )}
       {phase === "thinking" && (
-        <div className="mt-4 flex items-center gap-2 text-sm text-slate-500">
+        <div role="status" aria-live="polite" className="mt-4 flex items-center gap-2 text-sm text-slate-500">
           <span className="flex gap-1">{[0,1,2].map(i=>(
             <span key={i} className="h-2 w-2 animate-bounce rounded-full bg-emerald-800" style={{animationDelay:`${i*0.15}s`}}/>))}
           </span> Urbis is understanding…
         </div>
       )}
       {preview && phase !== "thinking" && (
-        <div className={`mt-4 rounded-2xl border p-4 ${isDelete ? "border-red-300 bg-red-50" : "border-emerald-200 bg-emerald-50/60"}`}>
+        <div aria-live="polite" className={`mt-4 rounded-2xl border p-4 ${isDelete ? "border-red-300 bg-red-50" : "border-emerald-200 bg-emerald-50/60"}`}>
           {preview.answer ? (
             <>
               <p className="text-sm font-medium text-slate-900">{preview.answer}</p>
@@ -171,6 +183,13 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
               </p>
               {preview.plan && <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-700">
                 {preview.plan.map((s) => <li key={s}>{s}</li>)}</ul>}
+              {preview.answerLinks && preview.answerLinks.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {preview.answerLinks.map((l) => (
+                    <Link key={l.label + l.href} href={l.href} className="rounded-full bg-white px-3 py-1 text-xs font-medium text-emerald-900 ring-1 ring-emerald-200">{l.label} →</Link>
+                  ))}
+                </div>
+              )}
               {p?.kind === "generate" && p?.entity === "page" && !result && guidedQuestions(p.prompt).length > 0 && (
                 <div className="mt-3 space-y-3 rounded-2xl bg-white/70 p-3 ring-1 ring-emerald-100">
                   <p className="text-xs font-bold text-slate-700">A little direction first — optional, or just Confirm to skip</p>
@@ -179,7 +198,7 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
                       <p className="text-xs font-semibold text-slate-600">{q.question}</p>
                       <div className="mt-1 flex flex-wrap gap-1">
                         {q.options.map((o) => (
-                          <button key={o.value}
+                          <button key={o.value} aria-pressed={guided[q.id as keyof GuidedAnswers] === o.value}
                             onClick={() => setGuided({ ...guided, [q.id]: o.value })}
                             className={`rounded-full px-2.5 py-1 text-xs font-medium ${guided[q.id as keyof GuidedAnswers] === o.value ? "bg-emerald-900 text-yellow-200" : "border border-slate-300 bg-white"}`}>
                             {o.label}{o.recommended ? " ★" : ""}</button>
@@ -189,7 +208,7 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
                   ))}
                 </div>
               )}
-              {preview.error && <p className="mt-2 text-sm text-red-700">{preview.error}</p>}
+              {preview.error && <p role="alert" className="mt-2 text-sm text-red-700">{preview.error}</p>}
               {preview.warning && <p className="mt-2 rounded-xl bg-amber-100 px-3 py-2 text-sm font-medium text-amber-900">⚠ {preview.warning}</p>}
               {preview.matches && preview.matches.length > 0 && (
                 <div className="mt-3 space-y-1">
@@ -215,22 +234,28 @@ export function UrbisPanel({ compact = false, initial = "", autoAsk = false, exa
               )}
               {!result && (
                 <div className="mt-4 flex flex-wrap gap-2">
-                  <button onClick={() => void confirm()} disabled={!!preview.error || ((p?.kind === "update" || isDelete) && !targetId)}
+                  <button onClick={() => void confirm()} disabled={!!preview.error || ((p?.kind === "update" || isDelete || preview.toolPending) && !targetId && !preview.toolRunId)}
                     className={`rounded-xl px-4 py-2 text-sm font-semibold disabled:opacity-40 ${isDelete ? "bg-red-700 text-white" : "bg-emerald-900 text-yellow-200"}`}>
-                    {isDelete ? "Yes, delete" : "Confirm"}
+                    {isDelete ? "Yes, delete" : preview.toolPending && !preview.toolRunId ? "Preview exact action" : "Confirm"}
                   </button>
                   <button onClick={() => { setPreview(null); setPhase("idle"); inputRef.current?.focus(); }}
                     className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium">Cancel</button>
-                  <span className="self-center text-xs text-slate-500">Edit any field above before confirming — Urbis learns your corrections.</span>
+                  <span className="self-center text-xs text-slate-500">{preview.toolRunId
+                    ? "This exact preview is what will run — cancel and re-ask to change it."
+                    : "Edit any field above before confirming — Urbis learns your corrections."}</span>
                 </div>
               )}
             </>
           )}
           {result && (
             <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-              <span className={result.ok ? "font-medium text-emerald-900" : "font-medium text-red-700"}>
+              <span role="status" className={result.ok ? "font-medium text-emerald-900" : "font-medium text-red-700"}>
                 {result.ok ? "✓ " : "✕ "}{result.message}</span>
-              {result.href && result.ok && <Link href={result.href} className="font-semibold text-emerald-800 underline">Open →</Link>}
+              {result.ok && (result.links?.length
+                ? result.links.map((l) => (
+                    <Link key={l.label + l.href} href={l.href} className="font-semibold text-emerald-800 underline">{l.label} →</Link>
+                  ))
+                : result.href && <Link href={result.href} className="font-semibold text-emerald-800 underline">Open →</Link>)}
               {result.actionId && result.ok && (
                 <button onClick={async () => { const u = await undoUrbis(result.actionId!); setResult(u); router.refresh(); }}
                   className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium">Undo</button>
@@ -259,7 +284,7 @@ export function UrbisFloating() {
   }, []);
   return (
     <>
-      <button onClick={() => setOpen((v) => !v)} aria-label="Ask Urbis AI"
+      <button onClick={() => setOpen((v) => !v)} aria-label="Ask Urbis AI" aria-expanded={open}
         className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-full bg-emerald-900 py-2 pl-2 pr-4 text-sm font-semibold text-yellow-200 shadow-xl transition hover:scale-105">
         <UrbisOrb size={30} /> Ask Urbis
       </button>

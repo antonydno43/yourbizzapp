@@ -9,6 +9,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { emitSafe } from "@/lib/integration/emit";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -242,6 +243,10 @@ export async function replyToCase(caseId: string, formData: FormData) {
 export async function updateCaseFields(caseId: string, formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
+  const { data: before } = await supabase.from("cases")
+    .select("status, owner_id, contact_id")
+    .eq("id", caseId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
   const update: Record<string, unknown> = {
     status: cleanText(formData.get("status"), 20) || "open",
     priority: cleanText(formData.get("priority"), 20) || "medium",
@@ -260,6 +265,24 @@ export async function updateCaseFields(caseId: string, formData: FormData) {
     await supabase.from("cases")
       .update({ status: update.status, priority: update.priority })
       .eq("id", caseId).eq("org_id", org.orgId);
+  }
+  // Domain events via outbox (Phase 6) on actual changes only.
+  if (before && update.owner_id && update.owner_id !== before.owner_id) {
+    await emitSafe(supabase, {
+      orgId: org.orgId, eventType: "case.assigned",
+      aggregateType: "case", aggregateId: caseId, actorId: org.userId,
+      payload: { assignee_id: update.owner_id, contact_id: before.contact_id ?? null },
+    });
+  }
+  if (before && update.status !== before.status) {
+    await emitSafe(supabase, {
+      orgId: org.orgId, eventType: "case.status_changed",
+      aggregateType: "case", aggregateId: caseId, actorId: org.userId,
+      payload: {
+        status: update.status, previous_status: before.status,
+        contact_id: before.contact_id ?? null,
+      },
+    });
   }
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");

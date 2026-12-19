@@ -1,0 +1,261 @@
+/**
+ * Domain event/outbox — DB shell (Phase 4). Server-only.
+ *
+ * emitEvent() persists the event + one outbox row per consumer in the
+ * caller's workspace. processOutbox() delivers due rows (inline after
+ * emit for low latency, and from the existing daily cron as the
+ * retry/dead-letter sweeper). Delivery is at-least-once; every
+ * consumer below is idempotent:
+ *  - workflows: Automation runs are logged; re-delivery after a crash
+ *    can re-run a workflow — same semantics as today's inline fire,
+ *    now with a run log instead of silence.
+ *  - outbound_webhooks: receivers get event_id to dedupe on.
+ *  - timeline: checks its [event:<id>] marker before inserting.
+ *
+ * Pre-migration (20261219160000 not applied) emit returns null and
+ * callers fall back to their previous inline behaviour — nothing
+ * breaks, nothing double-fires.
+ */
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  EVENT_DEFS, buildEventRow, buildOutboxRows, nextOutboxState,
+  type DomainEventInput,
+} from "./events-core";
+import { fireWorkflows, type WorkflowEvent } from "@/lib/workflows";
+import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
+
+export interface EmittedEvent {
+  eventId: string;
+  correlationId: string;
+  duplicate: boolean;
+}
+
+export async function emitEvent(
+  client: SupabaseClient,
+  input: DomainEventInput
+): Promise<EmittedEvent | null> {
+  try {
+    const row = buildEventRow(input);
+    const { data, error } = await client
+      .from("domain_events").insert(row)
+      .select("id, org_id, event_type, correlation_id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+    let event = data as
+      | { id: string; org_id: string; event_type: string; correlation_id: string }
+      | null;
+    let duplicate = false;
+    if (!event) {
+      // Idempotency-key conflict → the event already exists; reuse it
+      // (outbox rows below are insert-or-ignore, so no re-delivery).
+      if (error && /duplicate|unique/i.test(error.message) && input.idempotencyKey) {
+        const { data: existing } = await client.from("domain_events")
+          .select("id, org_id, event_type, correlation_id")
+          .eq("org_id", input.orgId)
+          .eq("idempotency_key", input.idempotencyKey.slice(0, 200))
+          .maybeSingle().then((r) => r, () => ({ data: null }));
+        event = existing as typeof event;
+        duplicate = !!event;
+      }
+      if (!event) return null; // pre-migration or transient — caller falls back
+    }
+    const outbox = buildOutboxRows(event);
+    if (outbox.length) {
+      await client.from("event_outbox")
+        .upsert(outbox, { onConflict: "event_id,consumer", ignoreDuplicates: true })
+        .then(() => undefined, () => undefined);
+    }
+    return { eventId: event.id, correlationId: event.correlation_id, duplicate };
+  } catch {
+    return null;
+  }
+}
+
+/** Emit, then try immediate delivery; cron sweeps whatever remains. */
+export async function emitAndProcess(
+  svc: SupabaseClient,
+  input: DomainEventInput
+): Promise<EmittedEvent | null> {
+  const emitted = await emitEvent(svc, input);
+  if (emitted && !emitted.duplicate) {
+    await processOutbox(svc, { limit: 20, eventId: emitted.eventId })
+      .catch(() => undefined);
+  }
+  return emitted;
+}
+
+interface OutboxRow {
+  id: string; org_id: string; event_id: string; consumer: string;
+  status: string; attempts: number; max_attempts: number;
+}
+interface EventRow {
+  id: string; org_id: string; event_type: string;
+  aggregate_type: string | null; aggregate_id: string | null;
+  correlation_id: string; payload: Record<string, unknown>;
+}
+
+export async function processOutbox(
+  svc: SupabaseClient,
+  opts: { limit?: number; eventId?: string } = {}
+): Promise<{ processed: number; done: number; failed: number; dead: number }> {
+  const summary = { processed: 0, done: 0, failed: 0, dead: 0 };
+  const now = new Date();
+  let query = svc.from("event_outbox")
+    .select("id, org_id, event_id, consumer, status, attempts, max_attempts")
+    .in("status", ["pending", "failed"])
+    .lte("next_attempt_at", now.toISOString())
+    .order("next_attempt_at", { ascending: true })
+    .limit(opts.limit ?? 50);
+  if (opts.eventId) query = query.eq("event_id", opts.eventId);
+  const { data: due } = await query.then((r) => r, () => ({ data: null }));
+  if (!due?.length) return summary;
+
+  for (const row of due as OutboxRow[]) {
+    // Claim: only the processor that flips pending/failed→processing runs it.
+    const { data: claimed } = await svc.from("event_outbox")
+      .update({ status: "processing", locked_at: now.toISOString() })
+      .eq("id", row.id).eq("status", row.status)
+      .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+    if (!claimed) continue;
+    summary.processed++;
+
+    const { data: event } = await svc.from("domain_events")
+      .select("id, org_id, event_type, aggregate_type, aggregate_id, correlation_id, payload")
+      .eq("id", row.event_id).eq("org_id", row.org_id)
+      .maybeSingle().then((r) => r, () => ({ data: null }));
+
+    let ok = true;
+    let error = "";
+    let detail: Record<string, unknown> = {};
+    try {
+      if (!event) throw new Error("event row missing");
+      detail = await runConsumer(svc, row.consumer, event as EventRow);
+    } catch (e) {
+      ok = false;
+      error = e instanceof Error ? e.message : "consumer failed";
+    }
+    const attempts = row.attempts + 1;
+    const next = nextOutboxState({
+      ok, attempts, maxAttempts: row.max_attempts, now: new Date(), error,
+    });
+    await svc.from("event_outbox")
+      .update({ ...next, attempts, locked_at: null })
+      .eq("id", row.id).eq("org_id", row.org_id)
+      .then(() => undefined, () => undefined);
+    await svc.from("event_consumer_runs").insert({
+      org_id: row.org_id, outbox_id: row.id, event_id: row.event_id,
+      consumer: row.consumer, attempt: attempts,
+      status: next.status === "done" ? "done" : next.status === "dead" ? "dead" : "failed",
+      detail: ok ? detail : { error: next.last_error },
+    }).then(() => undefined, () => undefined);
+    if (next.status === "done") summary.done++;
+    else if (next.status === "dead") summary.dead++;
+    else summary.failed++;
+  }
+  return summary;
+}
+
+const AGGREGATE_TABLE: Record<string, string> = {
+  lead: "leads", contact: "contacts", account: "accounts",
+  deal: "deals", case: "cases", task: "tasks",
+  quote: "quotes", invoice: "invoices", custom_record: "custom_records",
+  pos_order: "pos_orders", pos_sale: "pos_sales", product: "products",
+  campaign: "campaigns", project: "projects",
+  purchase_order: "purchase_orders",
+};
+
+async function runConsumer(
+  svc: SupabaseClient,
+  consumer: string,
+  event: EventRow
+): Promise<Record<string, unknown>> {
+  const def = EVENT_DEFS[event.event_type];
+  if (consumer === "workflows") {
+    if (!def?.workflowEvent) return { skipped: "no workflow mapping" };
+    // Re-fetch the record org-scoped; payload alone is never trusted.
+    let record: Record<string, unknown> = { id: event.aggregate_id };
+    const table = event.aggregate_type ? AGGREGATE_TABLE[event.aggregate_type] : null;
+    if (table && event.aggregate_id) {
+      const { data } = await svc.from(table).select("*")
+        .eq("id", event.aggregate_id).eq("org_id", event.org_id)
+        .maybeSingle().then((r) => r, () => ({ data: null }));
+      if (data) record = data as Record<string, unknown>;
+    }
+    // Custom records: expose module identity + field values so
+    // Automation conditions ({field:"module_slug",equals:…}) can match.
+    if (event.aggregate_type === "custom_record") {
+      record = {
+        ...record,
+        ...((record.values as Record<string, unknown> | undefined) ?? {}),
+        module_slug: event.payload.module_slug,
+        module_name: event.payload.module_name,
+      };
+    }
+    await fireWorkflows(svc, event.org_id, def.workflowEvent as WorkflowEvent, record);
+    return { workflow_event: def.workflowEvent };
+  }
+  if (consumer === "outbound_webhooks") {
+    if (!def?.webhookEvent) return { skipped: "no webhook mapping" };
+    await fireOutboundWebhooks(event.org_id, def.webhookEvent, {
+      ...event.payload,
+      event_id: event.id,
+      correlation_id: event.correlation_id,
+    });
+    return { webhook_event: def.webhookEvent };
+  }
+  if (consumer === "timeline") {
+    const related = timelineTarget(event);
+    if (!related) return { skipped: "no timeline target" };
+    const marker = `[event:${event.id}]`;
+    const { data: prior } = await svc.from("activities").select("id")
+      .eq("org_id", event.org_id).eq("related_type", related.type)
+      .eq("related_id", related.id).ilike("body", `%${marker}%`)
+      .limit(1).maybeSingle().then((r) => r, () => ({ data: null }));
+    if (prior) return { skipped: "already on timeline" };
+    const { error } = await svc.from("activities").insert({
+      org_id: event.org_id,
+      kind: "note",
+      subject: timelineSubject(event),
+      body: `${timelineSubject(event)} ${marker}`,
+      related_type: related.type,
+      related_id: related.id,
+    }).then((r) => r, () => ({ error: { message: "insert failed" } }));
+    if (error) throw new Error(error.message);
+    return { related_type: related.type, related_id: related.id };
+  }
+  return { skipped: `unknown consumer ${consumer}` };
+}
+
+function timelineTarget(
+  event: EventRow
+): { type: string; id: string } | null {
+  const allowed = ["lead", "contact", "account", "deal", "case"];
+  if (event.aggregate_type && allowed.includes(event.aggregate_type) && event.aggregate_id)
+    return { type: event.aggregate_type, id: event.aggregate_id };
+  for (const type of allowed) {
+    const id = event.payload[`${type}_id`];
+    if (typeof id === "string" && id) return { type, id };
+  }
+  return null;
+}
+
+function timelineSubject(event: EventRow): string {
+  const p = event.payload;
+  switch (event.event_type) {
+    case "form.submitted": return `Form submitted${p.form_name ? `: ${p.form_name}` : ""}`;
+    case "lead.created": return "Lead created";
+    case "lead.qualified": return "Lead qualified — deal + follow-up created";
+    case "contact.created": return "Contact created";
+    case "deal.created": return `Deal created${p.title ? `: ${p.title}` : ""}`;
+    case "quote.created": return "Quote draft created";
+    case "quote.accepted": return "Quote accepted";
+    case "invoice.created": return `Invoice draft created${p.number ? `: ${p.number}` : ""}`;
+    case "case.created": return `Ticket created${p.subject ? `: ${p.subject}` : ""}`;
+    case "subscriber.subscribed": return "Subscribed via form (consent recorded)";
+    case "invoice.payment_recorded": return `Payment recorded${p.number ? ` for invoice ${p.number}` : ""}`;
+    case "invoice.paid": return `Invoice paid${p.number ? `: ${p.number}` : ""}`;
+    case "case.assigned": return "Ticket assigned";
+    case "case.status_changed": return `Ticket status → ${String(p.status ?? "").replace(/_/g, " ")}`;
+    case "whatsapp.message_sent": return "WhatsApp message sent (consent-checked)";
+    default: return event.event_type;
+  }
+}

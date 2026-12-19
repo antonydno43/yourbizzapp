@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { redactAuditDetail } from "./hardening";
 
 /**
  * Append-only audit log. Written with the service client by server actions
@@ -21,6 +22,6 @@ export async function logAudit(
     action: input.action,
     target_type: input.targetType,
     target_id: input.targetId ?? null,
-    detail: input.detail ?? {},
+    detail: redactAuditDetail(input.detail ?? {}),
   });
 }

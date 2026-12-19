@@ -11,7 +11,16 @@ export type WorkflowEvent =
   | "deal.won"
   | "deal.lost"
   | "case.created"
-  | "task.overdue";
+  | "task.overdue"
+  | "custom_record.created"
+  | "custom_record.updated"
+  | "pos.order_settled"
+  | "inventory.low_stock"
+  | "invoice.payment_recorded"
+  | "invoice.paid"
+  | "case.assigned"
+  | "case.status_changed"
+  | "campaign.sent";
 
 interface WorkflowRow {
   id: string;

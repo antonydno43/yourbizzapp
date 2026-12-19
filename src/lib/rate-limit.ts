@@ -54,3 +54,17 @@ export async function rateLimitRequest(
   const ip = await clientIp();
   return rateLimit(`${action}:${ip}`, limit, windowMs);
 }
+
+/**
+ * Rate-limit an authenticated action per workspace+user (Phase 7).
+ * Keying on session identity — never client-supplied ids — so one
+ * member cannot burn another workspace's budget.
+ */
+export function rateLimitActor(
+  action: string,
+  orgId: string,
+  userId: string,
+  budget: { limit: number; windowMs: number }
+): boolean {
+  return rateLimit(`${action}:${orgId}:${userId}`, budget.limit, budget.windowMs);
+}

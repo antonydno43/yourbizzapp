@@ -9,6 +9,7 @@ import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText } from "@/lib/security";
 import { runWorkflowActions } from "@/lib/workflows";
+import { emitSafe } from "@/lib/integration/emit";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -383,6 +384,13 @@ export async function settlePosOrder(formData: FormData) {
     redirect(`/dashboard/pos?order=${orderId}&error=` +
       encodeURIComponent("Bill not settled: the sale could not be recorded. The order is still open — try again."));
   }
+  // Domain event via outbox (Phase 6): POS order settled.
+  await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "pos.order_settled",
+    aggregateType: "pos_order", aggregateId: orderId,
+    actorId: org.userId, idempotencyKey: `pos-settled:${orderId}`,
+    payload: { total_paise: total, payment_mode: mode, table_name: order.table_name },
+  });
   if (order.table_id) {
     const { error: tableError } = await supabase.from("pos_tables")
       .update({ status: "free" })

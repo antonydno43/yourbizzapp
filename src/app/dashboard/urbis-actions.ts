@@ -5,17 +5,27 @@
  * log row, best-effort); execute only runs after the user's Confirm tap,
  * re-parses server-side, checks role permissions, and records undo data.
  */
-import { createClient } from "@/lib/supabase/server";
-import { getOrgContext, canDelete } from "@/lib/org";
+import { createClient, createServiceClient } from "@/lib/supabase/server";
+import { getOrgContext, canDelete, canManage } from "@/lib/org";
+import { rateLimitActor } from "@/lib/rate-limit";
+import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
+import { checkUrbisQuota } from "@/lib/urbis-quota";
+import { isValidEmail } from "@/lib/security";
 import type { ParsedAction } from "@/lib/urbis/parser";
 import { routePrompt } from "@/lib/urbis/route";
 import { buildUrbisChips, type UrbisChip, type UrbisChipContext } from "@/lib/urbis/suggestions";
 import { cache } from "react";
 import * as generate from "@/lib/urbis/generate";
-import { generateGuidedPage, inferFormFields, inferModuleFields, inferWorkflow, type GuidedAnswers } from "@/lib/urbis/generate";
+import { generateGuidedPage, inferModuleFields, inferWorkflow, type GuidedAnswers } from "@/lib/urbis/generate";
 import { workspacePageContext, insertPageDraft } from "@/app/dashboard/pages/actions";
 import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { enrichPageDraftImages, enrichFormDraftImage } from "@/lib/urbis/images";
+import { buildAiFormDraft } from "@/lib/forms/generate-draft";
+import { insertDraftForm } from "@/lib/forms/publish";
+import { mappingSummary } from "@/lib/forms/schema";
+import { routeDoPrompt, unavailableCapability, type DoRoute } from "@/lib/urbis/do-route";
+import { executeTool, planTool } from "@/lib/integration/tool-service";
+import type { OrgContext } from "@/lib/org";
 
 export interface UrbisPreview {
   parsed: ParsedAction;
@@ -25,8 +35,15 @@ export interface UrbisPreview {
   answerLinks?: { label: string; href: string }[];
   plan?: string[];
   error?: string;
+  /** Phase 6: approval-bound tool proposal awaiting Confirm. */
+  toolRunId?: string;
+  /** Phase 6: a tool prompt waiting on the duplicate picker. */
+  toolPending?: boolean;
 }
-export interface UrbisResult { ok: boolean; message: string; href?: string; actionId?: string }
+export interface UrbisResult {
+  ok: boolean; message: string; href?: string; actionId?: string;
+  links?: { label: string; href: string }[];
+}
 
 const TABLES: Record<string, { table: string; nameCol: string; href: string }> = {
   lead: { table: "leads", nameCol: "first_name", href: "/dashboard/leads" },
@@ -115,13 +132,6 @@ function formDraftFor(prompt: string): FormDraftLike | null {
   try { return (fn as (p: string) => FormDraftLike)(prompt) ?? null; }
   catch { return null; }
 }
-/** Builder/public form render by field.id; older inference used key. */
-function normalizeFormFields(fields: Record<string, unknown>[]): Record<string, unknown>[] {
-  return fields.map((f, i) => ({
-    ...f,
-    id: String(f.id ?? f.key ?? slugify(String(f.label ?? `field-${i + 1}`))),
-  }));
-}
 /**
  * A page/form prompt whose only gap is the name is not a clarify: the
  * workspace name (page) or the generated draft name (form) fills it, and
@@ -156,12 +166,286 @@ async function logAction(orgId: string, userId: string, parsed: ParsedAction, st
   } catch { return undefined; }
 }
 
-export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
+
+/* ---------- Phase 6: Do/Insights tool routing ---------- */
+
+type Db = Awaited<ReturnType<typeof createClient>>;
+interface ResolveMatch { id: string; label: string; detail?: string; href: string; score: number }
+type ResolveOutcome =
+  | { patch: Record<string, unknown> }
+  | { matches: ResolveMatch[] }
+  | { error: string };
+
+function patchFor(argKey: string, pickedId: string): Record<string, unknown> {
+  if (argKey === "person") {
+    const [kind, id] = pickedId.split(/:(.+)/).filter(Boolean);
+    return kind === "lead" ? { lead_id: id } : { contact_id: id };
+  }
+  if (argKey === "person360") {
+    const [kind, id] = pickedId.split(/:(.+)/).filter(Boolean);
+    return { kind: kind === "lead" ? "lead" : "contact", id };
+  }
+  return { [argKey]: pickedId };
+}
+
+async function resolveNamed(
+  org: OrgContext, supabase: Db,
+  resolve: NonNullable<DoRoute["resolve"]>, targetId?: string
+): Promise<ResolveOutcome> {
+  if (targetId) return { patch: patchFor(resolve.argKey, targetId) };
+  const q = resolve.query.replace(/[,()%_]/g, " ").trim();
+  if (!q) return { error: "Tell me which record — a name or number I can look up." };
+  const like = `%${q}%`;
+  const rows = async (
+    table: string, select: string, orFilter: string
+  ): Promise<Record<string, unknown>[]> => {
+    const { data } = await supabase.from(table).select(select)
+      .eq("org_id", org.orgId).or(orFilter)
+      .order("created_at", { ascending: false }).limit(20)
+      .then((r) => r, () => ({ data: null }));
+    return (data ?? []) as unknown as Record<string, unknown>[];
+  };
+  let candidates: ResolveMatch[] = [];
+  switch (resolve.kind) {
+    case "invoice": {
+      const data = await rows("invoices",
+        "id, number, customer_name, status, total_paise, amount_paid_paise, due_date, created_at",
+        `number.ilike.${like},customer_name.ilike.${like},customer_email.ilike.${like}`);
+      candidates = data.map((r) => ({
+        id: String(r.id), href: `/dashboard/books/${r.id}`,
+        label: `${r.customer_name} · ${r.number}`,
+        detail: detailText("invoice", r),
+        score: Math.min(matchScore(String(r.number), q), matchScore(String(r.customer_name), q)),
+      }));
+      break;
+    }
+    case "product": {
+      const data = await rows("products",
+        "id, name, sku, price_paise, stock_quantity, created_at",
+        `name.ilike.${like},sku.ilike.${like}`);
+      candidates = data.map((r) => ({
+        id: String(r.id), href: "/dashboard/inventory",
+        label: String(r.name),
+        detail: `${r.stock_quantity} in stock${r.sku ? ` · SKU ${r.sku}` : ""}`,
+        score: matchScore(String(r.name), q),
+      }));
+      break;
+    }
+    case "case": {
+      const data = await rows("cases",
+        "id, subject, status, priority, created_at", `subject.ilike.${like}`);
+      candidates = data.map((r) => ({
+        id: String(r.id), href: `/dashboard/cases/${r.id}`,
+        label: String(r.subject), detail: detailText("ticket", r),
+        score: matchScore(String(r.subject), q),
+      }));
+      break;
+    }
+    case "campaign": {
+      const data = await rows("campaigns",
+        "id, name, status, sent_at, created_at", `name.ilike.${like}`);
+      candidates = data.map((r) => ({
+        id: String(r.id), href: `/dashboard/campaigns/${r.id}`,
+        label: String(r.name),
+        detail: r.sent_at ? "already sent" : String(r.status),
+        score: matchScore(String(r.name), q),
+      }));
+      break;
+    }
+    case "project": {
+      const data = await rows("projects",
+        "id, name, status, created_at", `name.ilike.${like}`);
+      candidates = data.map((r) => ({
+        id: String(r.id), href: "/dashboard/projects",
+        label: String(r.name), detail: String(r.status),
+        score: matchScore(String(r.name), q),
+      }));
+      break;
+    }
+    case "lead":
+    case "person": {
+      const leadRows = await rows("leads",
+        "id, first_name, last_name, company, email, phone, status, created_at",
+        `first_name.ilike.${like},last_name.ilike.${like},company.ilike.${like},email.ilike.${like},phone.ilike.${like}`);
+      const contactRows = resolve.kind === "person"
+        ? await rows("contacts",
+            "id, first_name, last_name, email, phone, created_at",
+            `first_name.ilike.${like},last_name.ilike.${like},email.ilike.${like},phone.ilike.${like}`)
+        : [];
+      const toMatch = (r: Record<string, unknown>, kind: string): ResolveMatch => {
+        const full = [r.first_name, r.last_name && r.last_name !== "-" ? r.last_name : ""]
+          .filter(Boolean).join(" ");
+        return {
+          id: `${kind}:${r.id}`,
+          href: kind === "lead" ? `/dashboard/leads/${r.id}` : `/dashboard/contacts/${r.id}`,
+          label: `${full} (${kind})`,
+          detail: detailText(kind, r),
+          score: Math.min(matchScore(full, q),
+            matchScore(String(r.company ?? ""), q),
+            matchScore(String(r.email ?? ""), q)),
+        };
+      };
+      candidates = [
+        ...contactRows.map((r) => toMatch(r, "contact")),
+        ...leadRows.map((r) => toMatch(r, "lead")),
+      ];
+      break;
+    }
+    case "member": {
+      const { data: members } = await supabase.from("organization_members")
+        .select("profile_id, role, profiles(full_name, email)")
+        .eq("org_id", org.orgId).limit(100)
+        .then((r) => r, () => ({ data: null }));
+      const all = ((members ?? []) as unknown as Record<string, unknown>[])
+        .map((m) => {
+          const profile = m.profiles as { full_name?: string; email?: string } | null;
+          const label = profile?.full_name ?? profile?.email ?? String(m.profile_id);
+          return {
+            id: String(m.profile_id), href: "/dashboard/cases", label,
+            detail: `${m.role}${profile?.email ? ` · ${profile.email}` : ""}`,
+            score: Math.min(matchScore(label, q),
+              matchScore(profile?.email ?? "", q)),
+          };
+        })
+        .filter((c) => c.score < 9)
+        .sort((a, b) => a.score - b.score);
+      if (!all.length)
+        return { error: `No workspace member matching “${q}” — use their name or email.` };
+      if (all.length > 1 && all[0].score !== 0)
+        return { error: `Several members match “${q}” (${all.map((c) => c.label).join(", ")}) — use the exact email.` };
+      return { patch: patchFor(resolve.argKey, all[0].id) };
+    }
+  }
+  candidates = candidates.filter((c) => c.score < 9)
+    .sort((a, b) => a.score - b.score).slice(0, 8);
+  if (!candidates.length)
+    return { error: `I could not find a ${resolve.kind} matching “${q}” in this workspace. Check the name and try again.` };
+  // One exact match wins; anything else plausible goes to the picker —
+  // Urbis never guesses between records before a write/send.
+  const exact = candidates.filter((c) => c.score === 0);
+  if (candidates.length === 1 || exact.length === 1)
+    return { patch: patchFor(resolve.argKey, (exact[0] ?? candidates[0]).id) };
+  return { matches: candidates };
+}
+
+async function previewToolPrompt(
+  org: OrgContext, supabase: Db, prompt: string,
+  route: DoRoute, targetId?: string
+): Promise<UrbisPreview> {
+  const { TOOLS } = await import("@/lib/integration/tools");
+  const tool = TOOLS[route.tool];
+  const parsed: ParsedAction = {
+    kind: tool?.requiresApproval ? "update" : "report",
+    entity: null, prompt, fields: {}, targetQuery: null,
+    summary: route.summary, confidence: 0.95,
+  };
+  if (route.tool === "whatsapp.send_message" && !String(route.args.body ?? "").trim())
+    return {
+      parsed,
+      answer: "Tell me who and what to say, like: “WhatsApp Priya: your order is ready”. I only message people who opted in.",
+      answerLinks: [{ label: "WhatsApp inbox", href: "/dashboard/whatsapp" }],
+    };
+  try {
+    const args: Record<string, unknown> = { ...route.args };
+    if (route.resolve) {
+      const outcome = await resolveNamed(org, supabase, route.resolve, targetId);
+      if ("error" in outcome) return { parsed, error: outcome.error };
+      if ("matches" in outcome)
+        return {
+          parsed, toolPending: true,
+          matches: outcome.matches.map(({ score: _s, ...rest }) => rest),
+          warning: `${outcome.matches.length} records look like “${route.resolve.query}” — pick the exact one. Nothing runs until you choose and confirm the preview.`,
+        };
+      Object.assign(args, outcome.patch);
+    }
+    if (route.resolveSecond) {
+      const outcome = await resolveNamed(org, supabase, route.resolveSecond);
+      if ("error" in outcome) return { parsed, error: outcome.error };
+      if ("matches" in outcome)
+        return { parsed, error: "Several matches — be more specific." };
+      Object.assign(args, outcome.patch);
+    }
+    const plan = await planTool(org, supabase, route.tool, args);
+    if (plan.kind === "read") {
+      const result = plan.result as
+        | { summary?: string; links?: { label: string; href: string }[] }
+        | { label: string; href: string }[]
+        | Record<string, unknown>;
+      if (Array.isArray(result))
+        return {
+          parsed,
+          answer: result.length
+            ? `Found ${result.length} matching record(s):`
+            : "No matching records in this workspace.",
+          answerLinks: result.map((r) => ({ label: r.label, href: r.href })),
+        };
+      if (result && typeof result === "object" && "summary" in result) {
+        const read = result as {
+          summary?: string; links?: { label: string; href: string }[];
+        };
+        return {
+          parsed, answer: String(read.summary),
+          answerLinks: read.links ?? plan.preview.affected,
+        };
+      }
+      // Customer 360 structured profile (Phase 4 assembler).
+      const profile = result as {
+        name?: string;
+        source?: { label: string; href: string };
+        sections?: Record<string, { href: string }[]>;
+        totals?: Record<string, number>;
+      };
+      const totals = profile.totals ?? {};
+      const sectionLinks = Object.entries(profile.sections ?? {})
+        .filter(([, rows]) => rows.length)
+        .map(([app, rows]) => ({
+          label: `${app} (${rows.length})`, href: rows[0].href,
+        }));
+      return {
+        parsed,
+        answer: `${profile.name ?? "Customer"}: ` +
+          `₹${Math.round((totals.openDealPaise ?? 0) / 100).toLocaleString("en-IN")} open pipeline, ` +
+          `₹${Math.round((totals.outstandingPaise ?? 0) / 100).toLocaleString("en-IN")} outstanding, ` +
+          `${totals.openTickets ?? 0} open ticket(s), ${totals.openTasks ?? 0} open task(s).`,
+        answerLinks: [
+          ...(profile.source ? [profile.source] : []),
+          ...sectionLinks,
+        ],
+      };
+    }
+    return {
+      parsed, plan: plan.preview.summary,
+      answerLinks: plan.preview.affected,
+      toolRunId: plan.runId,
+    };
+  } catch (e) {
+    return { parsed, error: e instanceof Error ? e.message : "Could not prepare that." };
+  }
+}
+
+export async function previewUrbis(prompt: string, targetId?: string): Promise<UrbisPreview> {
+  prompt = String(prompt ?? "").slice(0, 4000);
   const org = await getOrgContext();
+  if (org && !rateLimitActor("urbis-preview", org.orgId, org.userId, RATE_BUDGETS.urbisPreview))
+    return { parsed: routePrompt(prompt).parsed, error: RATE_LIMIT_MESSAGE };
   // Universal routing: intent from the prompt only, never the surface
   // the user typed on (Pages/Forms/Desk/floating all behave the same).
   if (!org) return { parsed: routePrompt(prompt).parsed, error: "No workspace selected." };
   const supabase = await createClient();
+  // Phase 6: Do/Insights prompts route to the typed tool registry
+  // (preview/confirm/execute/verify); untested capabilities answer
+  // honestly unavailable instead of pretending.
+  const unavailable = unavailableCapability(prompt);
+  if (unavailable)
+    return {
+      parsed: {
+        kind: "report", entity: null, prompt, fields: {},
+        targetQuery: null, summary: "Not available via Urbis", confidence: 0.95,
+      },
+      answer: unavailable,
+    };
+  const doRoute = routeDoPrompt(prompt);
+  if (doRoute) return previewToolPrompt(org, supabase, prompt, doRoute, targetId);
   const parsed = resolveGenerate(routePrompt(prompt).parsed, org.orgName);
   // Learning: apply stored patterns (e.g. preferred city/stage) when missing.
   try {
@@ -176,6 +460,13 @@ export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
   } catch { /* pre-migration */ }
 
   if (parsed.kind === "report" || parsed.kind === "search") {
+    // Phase 7: legacy finance answers obey the same manager+ gate as
+    // the Phase 6 tools — a rep/viewer cannot route around it by
+    // phrasing ("total sales", "pending payments") past the router.
+    const financeAsk = /overdue|outstanding|pending.*invoice|invoice|deal|pipeline|sales|revenue/i
+      .test(parsed.prompt);
+    if (financeAsk && !canManage(org.role))
+      return { parsed, answer: "Invoice and pipeline figures are restricted to managers and above — your role cannot see them. Ask a manager, or open Books/Deals if you have access." };
     const answer = await answerQuery(org.orgId, parsed);
     await logAction(org.orgId, org.userId, parsed, "done", { answer: answer.answer });
     return { parsed, ...answer };
@@ -201,14 +492,14 @@ export async function previewUrbis(prompt: string): Promise<UrbisPreview> {
     } else if (parsed.entity === "form") {
       const draft = formDraftFor(prompt);
       if (draft?.name && !parsed.fields.name) { name = draft.name; parsed.fields.name = name; }
-      const fields = (draft?.fields?.length ? draft.fields : inferFormFields(prompt)) as Record<string, unknown>[];
+      const aiDraft = buildAiFormDraft(prompt);
       plan = [
-        `Create form "${name}"${draft?.purpose ? ` — ${draft.purpose}` : ""}`,
+        `Create form DRAFT "${name}"${draft?.purpose ? ` — ${draft.purpose}` : ""} (not published)`,
         ...(draft?.headline ? [`Headline: ${draft.headline}`] : []),
-        `Fields: ${fields.map((f) => String(f.label ?? f.key ?? f.id ?? "field")).join(", ")}`,
-        draft?.successMessage
-          ? `On submit: “${draft.successMessage}” — submissions become CRM leads`
-          : "Submissions become CRM leads",
+        `Fields: ${aiDraft.fields.map((f) => f.label).join(", ")}`,
+        ...aiDraft.assumptions.slice(1),
+        ...mappingSummary(aiDraft.fields, aiDraft.settings.crmMapping),
+        "You preview in the Forms builder, then Approve & publish to go live",
       ];
     } else if (parsed.entity === "module") {
       plan = [`Create custom module "${name}"`, `Fields: ${inferModuleFields(prompt).map((f) => f.label).join(", ")}`, "Appears under Custom modules"];
@@ -314,9 +605,31 @@ async function answerQuery(orgId: string, parsed: ParsedAction) {
   return { answer: links.length ? `Found ${links.length} matching record(s):` : `No records matching "${q}".`, answerLinks: links };
 }
 
-export async function executeUrbis(prompt: string, edited: Record<string, string>, targetId?: string, guided?: GuidedAnswers): Promise<UrbisResult> {
+export async function executeUrbis(prompt: string, edited: Record<string, string>, targetId?: string, guided?: GuidedAnswers, toolRunId?: string): Promise<UrbisResult> {
+  prompt = String(prompt ?? "").slice(0, 4000);
   const org = await getOrgContext();
   if (!org) return { ok: false, message: "No workspace selected." };
+  if (!rateLimitActor("urbis-execute", org.orgId, org.userId, RATE_BUDGETS.urbisExecute))
+    return { ok: false, message: RATE_LIMIT_MESSAGE };
+  {
+    const quota = await checkUrbisQuota(await createClient(), org);
+    if (!quota.allowed) return { ok: false, message: quota.message! };
+  }
+  // Phase 6: confirm executes the exact approval-bound proposal —
+  // permissions and consent are rechecked inside executeTool.
+  if (toolRunId) {
+    try {
+      const supabase = await createClient();
+      const svc = await createServiceClient().catch(() => null);
+      const result = await executeTool(org, supabase, svc, toolRunId);
+      return {
+        ok: true, message: result.summary,
+        href: result.links[0]?.href, links: result.links,
+      };
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message : "Execution failed." };
+    }
+  }
   if (org.role === "viewer") return { ok: false, message: "Viewers cannot make changes. Ask an admin for edit access." };
   const supabase = await createClient();
   // Same universal routing as preview — confirm executes what was shown,
@@ -349,6 +662,7 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       if (!parsed.entity || !TABLES[parsed.entity] || !targetId) return fail("Pick the exact record to delete first.");
       const meta = TABLES[parsed.entity];
       const { data: before } = await supabase.from(meta.table).select("*").eq("id", targetId).eq("org_id", org.orgId).maybeSingle();
+      if (!before) return fail(`That ${parsed.entity} was not found in this workspace — nothing was deleted.`);
       const { error } = await supabase.from(meta.table).delete().eq("id", targetId).eq("org_id", org.orgId);
       if (error) return fail(error.message);
       return done(`Deleted ${parsed.entity} "${String((before as Record<string, unknown>)?.[meta.nameCol] ?? "")}".`, meta.href,
@@ -358,12 +672,26 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       if (!parsed.entity || !TABLES[parsed.entity] || !targetId) return fail("Pick the exact record to update first.");
       const meta = TABLES[parsed.entity];
       const { data: before } = await supabase.from(meta.table).select("*").eq("id", targetId).eq("org_id", org.orgId).maybeSingle();
+      if (!before) return fail(`That ${parsed.entity} was not found in this workspace — nothing was changed.`);
       const patch: Record<string, unknown> = {};
       if (parsed.entity === "deal" && f.stage) { patch.stage = f.stage; }
-      if (f.amount && parsed.entity === "deal") patch.amount_paise = Number(f.amount) * 100;
-      if (f.amount && parsed.entity === "product") patch.price_paise = Number(f.amount) * 100;
-      if (f.phone && ["lead", "contact", "account", "employee"].includes(parsed.entity)) patch.phone = f.phone;
-      if (f.email && ["lead", "contact", "employee"].includes(parsed.entity)) patch.email = f.email;
+      if (f.amount && ["deal", "product"].includes(parsed.entity)) {
+        const amount = Number(f.amount);
+        if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000)
+          return fail("That amount does not look right — nothing was changed.");
+        if (parsed.entity === "deal") patch.amount_paise = Math.round(amount * 100);
+        else patch.price_paise = Math.round(amount * 100);
+      }
+      if (f.phone && ["lead", "contact", "account", "employee"].includes(parsed.entity)) {
+        if (String(f.phone).replace(/\D/g, "").length < 7)
+          return fail("That phone number does not look right — nothing was changed.");
+        patch.phone = String(f.phone).slice(0, 20);
+      }
+      if (f.email && ["lead", "contact", "employee"].includes(parsed.entity)) {
+        if (!isValidEmail(String(f.email)))
+          return fail("That email address does not look right — nothing was changed.");
+        patch.email = String(f.email).trim().toLowerCase();
+      }
       if (parsed.entity === "task" && /complete|finish|done|close/i.test(prompt)) patch.status = "done";
       if (parsed.entity === "invoice" && /paid/i.test(prompt)) { patch.status = "paid"; patch.paid_at = new Date().toISOString(); }
       if (parsed.entity === "ticket" && /close|resolve/i.test(prompt)) patch.status = "resolved";
@@ -390,52 +718,54 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
           { type: "delete", table: "pages", id: r.id });
       }
       if (parsed.entity === "form") {
-        // Purpose-built draft (headline/fields/theme/success) stored
-        // where the schema allows, degrading column-by-column:
-        // web_forms has fields+theme jsonb, success_message and
-        // landing_benefits (shown under the headline); purpose rides
-        // inside theme jsonb — there is no purpose column.
+        // Phase 3: AI forms are DRAFTS for review, never auto-published
+        // (previously this insert defaulted is_active=true = live).
+        // buildAiFormDraft wraps the purpose engine with conditional
+        // branches, consent, endings and the explicit CRM mapping.
         const rawDraft = formDraftFor(prompt);
-        const draft = rawDraft && rawDraft.theme && typeof rawDraft.theme === "object"
+        const enriched = rawDraft && rawDraft.theme && typeof rawDraft.theme === "object"
           ? await enrichFormDraftImage(rawDraft as never).catch(() => rawDraft)
           : rawDraft;
-        const formName = name || draft?.name || "Enquiry form";
+        const aiDraft = buildAiFormDraft(prompt);
+        const formName = name || aiDraft.name || "Enquiry form";
         const slug = `${slugify(formName)}-${Math.random().toString(36).slice(2, 6)}`;
-        const fields = normalizeFormFields(
-          (draft?.fields?.length ? draft.fields : inferFormFields(prompt)) as Record<string, unknown>[]);
         const theme: Record<string, unknown> = {
-          ...(draft?.theme && typeof draft.theme === "object" ? draft.theme as Record<string, unknown>
-            : draft?.theme ? { key: String(draft.theme) } : {}),
-          ...(draft?.purpose ? { purpose: draft.purpose } : {}),
+          ...aiDraft.theme,
+          ...((enriched as { theme?: Record<string, unknown> } | null)?.theme ?? {}),
+          purpose: aiDraft.purpose,
         };
-        const attempts: Record<string, unknown>[] = [
-          { org_id: org.orgId, name: formName, slug,
-            headline: draft?.headline || formName, fields, theme,
-            success_message: draft?.successMessage || null,
-            landing_benefits: draft?.description || null },
-          { org_id: org.orgId, name: formName, slug,
-            headline: draft?.headline || formName, fields },
-          { org_id: org.orgId, name: formName, slug, headline: formName },
-        ];
-        let lastError = "";
-        for (const row of attempts) {
-          const { data, error } = await supabase.from("web_forms").insert(row)
-            .select("id").single().then((r) => r, () => ({ data: null, error: { message: "fields" } }));
-          if (!error && data) return done(
-            `Form "${formName}" created with ${fields.length} fields.`, "/dashboard/forms",
-            { type: "delete", table: "web_forms", id: data.id });
-          lastError = error?.message ?? "Could not create the form.";
-          // Only missing-column errors degrade; real errors surface.
-          if (!/column|schema cache|PGRST204|fields|theme|success_message|landing_benefits/i.test(lastError)) break;
-        }
-        return fail(lastError);
+        const inserted = await insertDraftForm(supabase, org.orgId, {
+          name: formName, slug, headline: aiDraft.headline,
+          fields: aiDraft.fields, theme,
+          successMessage: aiDraft.successMessage,
+          description: aiDraft.description, settings: aiDraft.settings,
+        });
+        if (!inserted.ok) return fail(inserted.error);
+        return done(
+          `Form draft "${formName}" created with ${aiDraft.fields.length} fields — review the preview and Publish to go live. It is not public yet.`,
+          `/dashboard/forms/${inserted.data.id}/builder`,
+          { type: "delete", table: "web_forms", id: inserted.data.id });
       }
       if (parsed.entity === "module") {
-        const { data, error } = await supabase.from("custom_modules").insert({
-          org_id: org.orgId, name: name || "Tracker", slug: slugify(name || "tracker"), fields: inferModuleFields(prompt),
+        // Phase 5: AI-created modules are DRAFTS — never auto-live.
+        // A manager publishes from Custom modules (or builds the full
+        // app in Studio). Pre-migration fallback keeps old behaviour.
+        const fields = inferModuleFields(prompt);
+        let inserted = await supabase.from("custom_modules").insert({
+          org_id: org.orgId, name: name || "Tracker", slug: slugify(name || "tracker"),
+          fields, draft_fields: fields, status: "draft",
         }).select("id").single();
-        if (error) return fail(error.message);
-        return done(`Module "${name}" created.`, "/dashboard/modules", { type: "delete", table: "custom_modules", id: data.id });
+        if (inserted.error && /status|draft_|schema cache|column/i.test(inserted.error.message)) {
+          inserted = await supabase.from("custom_modules").insert({
+            org_id: org.orgId, name: name || "Tracker", slug: slugify(name || "tracker"), fields,
+          }).select("id").single();
+          if (inserted.error) return fail(inserted.error.message);
+          return done(`Module "${name}" created.`, "/dashboard/modules", { type: "delete", table: "custom_modules", id: inserted.data.id });
+        }
+        if (inserted.error) return fail(inserted.error.message);
+        return done(
+          `Module draft "${name}" created — it is NOT live yet. Review it in Custom modules and Publish, or build the full app in Studio.`,
+          "/dashboard/modules", { type: "delete", table: "custom_modules", id: inserted.data.id });
       }
       if (parsed.entity === "workflow") {
         const w = inferWorkflow(prompt);
@@ -568,12 +898,23 @@ export async function undoUrbis(actionId: string): Promise<UrbisResult> {
     .eq("id", actionId).eq("org_id", org.orgId).maybeSingle();
   if (!action?.undo_payload) return { ok: false, message: "Nothing to undo (or migration not applied)." };
   const undo = action.undo_payload as Record<string, unknown>;
+  // Phase 7: undo may only touch the tables Urbis itself writes, and
+  // a restored row is forced into THIS workspace — a crafted
+  // undo_payload can never aim at another table or tenant.
+  const UNDO_TABLES = new Set([...Object.values(TABLES).map((t) => t.table), "pages"]);
+  if (!UNDO_TABLES.has(String(undo.table)))
+    return { ok: false, message: "This action cannot be undone automatically." };
   let error: { message: string } | null = null;
   if (undo.type === "delete") ({ error } = await supabase.from(String(undo.table)).delete().eq("id", String(undo.id)).eq("org_id", org.orgId));
-  else if (undo.type === "update") ({ error } = await supabase.from(String(undo.table)).update(undo.prior as object).eq("id", String(undo.id)).eq("org_id", org.orgId));
-  else if (undo.type === "restore") ({ error } = await supabase.from(String(undo.table)).insert(undo.row as object));
+  else if (undo.type === "update") {
+    const prior = { ...(undo.prior as Record<string, unknown>) };
+    delete prior.org_id; delete prior.id;
+    ({ error } = await supabase.from(String(undo.table)).update(prior).eq("id", String(undo.id)).eq("org_id", org.orgId));
+  }
+  else if (undo.type === "restore") ({ error } = await supabase.from(String(undo.table)).insert({ ...(undo.row as Record<string, unknown>), org_id: org.orgId }));
+  else return { ok: false, message: "This action cannot be undone automatically." };
   if (error) return { ok: false, message: error.message };
-  await supabase.from("ai_actions").update({ status: "undone" }).eq("id", actionId);
+  await supabase.from("ai_actions").update({ status: "undone" }).eq("id", actionId).eq("org_id", org.orgId);
   return { ok: true, message: "Undone." };
 }
 

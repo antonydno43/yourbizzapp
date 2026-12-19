@@ -21,6 +21,7 @@
  * SERVER ONLY: import from server actions, never client components.
  */
 import type { PageBlock, PageDraft, FormDraft } from "./generate.ts";
+import { isPublicHttpsUrl, RATE_BUDGETS } from "../hardening.ts";
 
 export interface LiveImage {
   url: string;
@@ -74,6 +75,17 @@ function attributionFor(creator: string, licence: string, source: string): strin
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const NEGATIVE_TTL_MS = 5 * 60 * 1000;
 const cache = new Map<string, { at: number; images: LiveImage[] }>();
+let searchWindowStart = 0;
+let searchWindowCount = 0;
+/** Process-wide live-search budget; cache hits never count. */
+function imageSearchBudgetOk(now: number = Date.now()): boolean {
+  if (now - searchWindowStart >= RATE_BUDGETS.imageSearch.windowMs) {
+    searchWindowStart = now;
+    searchWindowCount = 0;
+  }
+  searchWindowCount += 1;
+  return searchWindowCount <= RATE_BUDGETS.imageSearch.limit;
+}
 export function clearImageCache() { cache.clear(); }
 
 /* ---------------- providers ---------------- */
@@ -93,7 +105,7 @@ export function parseOpenverse(json: unknown): LiveImage[] {
   const results = (json as { results?: OpenverseResult[] })?.results ?? [];
   const out: LiveImage[] = [];
   for (const r of results) {
-    if (!r.url || !r.license || !licenceAllowed(r.license)) continue;
+    if (!r.url || !isPublicHttpsUrl(r.url) || !r.license || !licenceAllowed(r.license)) continue;
     const licence = licenceLabel(r.license, r.license_version);
     out.push({
       url: r.url, title: r.title ?? "", creator: r.creator ?? "",
@@ -120,7 +132,7 @@ export function parseWikimedia(json: unknown): LiveImage[] {
   const out: LiveImage[] = [];
   for (const page of Object.values(pages)) {
     const info = page.imageinfo?.[0];
-    if (!info?.url) continue;
+    if (!info?.url || !isPublicHttpsUrl(info.thumburl ?? info.url)) continue;
     const meta = info.extmetadata ?? {};
     const licenceRaw = meta.LicenseShortName?.value ?? meta.License?.value ?? "";
     if (!licenceRaw || !licenceAllowed(licenceRaw)) continue;
@@ -178,24 +190,54 @@ function relevance(img: LiveImage, query: string): number {
  * a page bare because the network hiccuped.
  */
 export type ImageCheck = "ok" | "broken" | "unknown";
+/**
+ * Fetch following redirects MANUALLY (max 3 hops), re-validating every
+ * hop as a public https URL — a provider result or curated URL that
+ * redirects to localhost/metadata/LAN is never followed (SSRF, §15).
+ */
+async function fetchPublic(
+  url: string, init: RequestInit, fetchImpl: typeof fetch
+): Promise<Response> {
+  let current = url;
+  for (let hop = 0; hop <= 3; hop++) {
+    if (!isPublicHttpsUrl(current)) throw new Error("NON_PUBLIC_URL");
+    const res = await fetchImpl(current, { ...init, redirect: "manual" });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) return res;
+      current = new URL(location, current).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error("too many redirects");
+}
+
 async function verifyUrl(url: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<ImageCheck> {
+  if (!isPublicHttpsUrl(url)) return "broken";
   const isImage = (res: Response) =>
     (res.headers.get("content-type") ?? "image/").startsWith("image/");
   try {
-    const head = await fetchImpl(url, { method: "HEAD", signal, headers: { "User-Agent": UA } });
+    const head = await fetchPublic(url, { method: "HEAD", signal, headers: { "User-Agent": UA } }, fetchImpl);
     if (head.ok) return isImage(head) ? "ok" : "broken";
     if (head.status === 404 || head.status === 410) return "broken";
     if (head.status !== 405 && head.status !== 403) {
       return head.status >= 500 ? "unknown" : "broken";
     }
-  } catch { return "unknown"; }
+  } catch (e) {
+    // Redirecting to a private/metadata host is definitive, not a
+    // network hiccup — the URL must be pruned, never kept as unknown.
+    return e instanceof Error && e.message === "NON_PUBLIC_URL" ? "broken" : "unknown";
+  }
   try {
-    const get = await fetchImpl(url, {
+    const get = await fetchPublic(url, {
       signal, headers: { "User-Agent": UA, Range: "bytes=0-1023" },
-    });
+    }, fetchImpl);
     if (get.ok) return isImage(get) ? "ok" : "broken";
     return get.status >= 500 ? "unknown" : "broken";
-  } catch { return "unknown"; }
+  } catch (e) {
+    return e instanceof Error && e.message === "NON_PUBLIC_URL" ? "broken" : "unknown";
+  }
 }
 
 /** Placeholder/non-HTTPS URLs are never loadable gallery material. */
@@ -242,6 +284,7 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
   if (cached && Date.now() - cached.at < (cached.images.length ? CACHE_TTL_MS : NEGATIVE_TTL_MS)) {
     return cached.images.slice(0, count);
   }
+  if (!imageSearchBudgetOk()) return []; // curated fallback beats hammering providers
   const budget = opts.timeoutMs ?? 3000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), budget);

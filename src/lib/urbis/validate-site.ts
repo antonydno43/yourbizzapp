@@ -9,6 +9,8 @@
  * publish. It never mutates its input.
  */
 
+import { unsafeUrlReason } from "../hardening.ts";
+
 export interface SiteBlockLike {
   id: string;
   type: string;
@@ -159,7 +161,8 @@ function linkIssue(
 ): string | null {
   const h = href.trim();
   if (!h || h === "#") return "dead '#' / empty link";
-  if (/^(javascript|data|vbscript):/i.test(h)) return "unsafe link scheme";
+  const unsafe = unsafeUrlReason(h);
+  if (unsafe) return unsafe;
   if (/^(https?:\/\/|mailto:|tel:)/i.test(h)) {
     if (/^tel:/i.test(h) && h.replace(/\D/g, "").length < 7) return "phone link has no usable number";
     if (/^mailto:/i.test(h) && !/^mailto:[^@\s]+@[^@\s]+\.[^@\s]+$/i.test(h)) return "malformed email link";
@@ -295,6 +298,11 @@ export function validateSite(
         // image — generated data must never rely on that.
         const layout = str(b.layout);
         const heroImages = arr(b.images).map(str).filter(Boolean);
+        for (const url of heroImages) {
+          if (isPlaceholderImageUrl(url) || unsafeUrlReason(url))
+            at("error", "placeholder-image",
+              `Hero image is a placeholder or non-public/non-HTTPS URL: ${url.slice(0, 80)}`);
+        }
         if (layout === "grid" && heroImages.length < 4 && !str(b.image)) {
           at("error", "placeholder-gallery",
             "Hero grid layout has fewer than 4 images (renderer would pad with letter tiles)");
@@ -335,8 +343,8 @@ export function validateSite(
           at("error", "placeholder-gallery", "Gallery contains empty/placeholder image entries");
         }
         for (const url of usable) {
-          if (isPlaceholderImageUrl(url)) {
-            at("error", "placeholder-image", `Gallery image is a placeholder or non-HTTPS URL: ${url.slice(0, 80)}`);
+          if (isPlaceholderImageUrl(url) || unsafeUrlReason(url)) {
+            at("error", "placeholder-image", `Gallery image is a placeholder or non-public/non-HTTPS URL: ${url.slice(0, 80)}`);
           }
         }
         const alts = arr(b.alts).map(str);
@@ -362,8 +370,8 @@ export function validateSite(
       // Single-image blocks: placeholder URL + missing alt.
       const image = str(b.image);
       if (image) {
-        if (isPlaceholderImageUrl(image)) {
-          at("error", "placeholder-image", `Section image is a placeholder or non-HTTPS URL: ${image.slice(0, 80)}`);
+        if (isPlaceholderImageUrl(image) || unsafeUrlReason(image)) {
+          at("error", "placeholder-image", `Section image is a placeholder or non-public/non-HTTPS URL: ${image.slice(0, 80)}`);
         }
         if (!str(b.imageAlt) && !str(b.alt)) {
           at("warning", "missing-alt", `${b.type} image is missing alt text`);

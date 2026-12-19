@@ -23,6 +23,29 @@ import {
   applyProposalAction, buildSiteAction, discardProposalAction,
   generatePlanAction, publishSiteAction, rollbackVersionAction,
 } from "../build-actions";
+import {
+  applyFormProposalAction, discardFormProposalAction,
+  generateFormDraftAction, publishStudioFormAction,
+} from "../form-actions";
+import { DynamicFormFields } from "@/components/dynamic-form-fields";
+import {
+  draftFieldsOf, draftSettingsOf, formIdFromArtifact, formStatusOf,
+  hasUnpublishedChanges, loadForm,
+} from "@/lib/forms/publish";
+import { mappingSummary } from "@/lib/forms/schema";
+import { validateFormSchema } from "@/lib/forms/validate";
+import {
+  applyAppProposalAction, buildCustomAppDraftAction,
+  clearCustomAppSamplesAction, discardAppProposalAction,
+  generateCustomAppPlanAction, publishCustomAppAction,
+  rollbackCustomAppAction, seedCustomAppSamplesAction,
+} from "../app-actions";
+import {
+  diffSchema, planFromProject, validateAppPlan,
+} from "@/lib/custom-apps/plan";
+import {
+  loadModulesByIds, logicalSlug, moduleStatus,
+} from "@/lib/custom-apps/service";
 
 const STATUS_TONE: Record<ProjectStatus, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
   idea: "slate",
@@ -98,6 +121,34 @@ export default async function StudioProjectPage({
   const versions = versionsResult.ok ? versionsResult.data : [];
   const planState =
     typeof project.plan?.state === "string" ? project.plan.state : null;
+  const linkedFormId = formIdFromArtifact(project.artifact_ref);
+  const linkedFormResult = linkedFormId
+    ? await loadForm(supabase, org.orgId, linkedFormId)
+    : null;
+  const linkedForm = linkedFormResult?.ok ? linkedFormResult.data : null;
+  const isFormProject = project.type === "form" || linkedFormId != null;
+  const formDraftFields = linkedForm ? draftFieldsOf(linkedForm) : [];
+  const formDraftSettings = linkedForm ? draftSettingsOf(linkedForm) : null;
+  const formIssues = linkedForm
+    ? validateFormSchema(formDraftFields, formDraftSettings ?? undefined)
+    : [];
+  const appPlan = planFromProject(project.plan);
+  const isCustomAppProject =
+    project.type === "custom_app" || project.artifact_ref?.kind === "custom_app" || appPlan != null;
+  const appModuleIds = (project.artifact_ref?.module_ids ?? {}) as Record<string, string>;
+  const appModules = isCustomAppProject
+    ? await loadModulesByIds(supabase, org.orgId, Object.values(appModuleIds))
+    : [];
+  const appChanges = appPlan
+    ? diffSchema(
+        appModules.filter((m) => moduleStatus(m) === "published").map((m) => ({
+          slug: logicalSlug(m), fields: m.fields ?? [],
+          config: (m.config ?? {}) as never,
+        })),
+        appPlan.entities
+      )
+    : [];
+  const destructiveChanges = appChanges.filter((c) => c.kind === "destructive");
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -128,7 +179,14 @@ export default async function StudioProjectPage({
           </div>
         )}
         <div className="mt-4 flex flex-wrap gap-2 text-sm">
-          {project.page_id ? (
+          {linkedForm ? (
+            <Link
+              href={`/dashboard/forms/${linkedForm.id}/builder`}
+              className="rounded-lg bg-emerald-900 px-3 py-1.5 font-semibold text-yellow-200"
+            >
+              Open linked form builder
+            </Link>
+          ) : project.page_id ? (
             <Link
               href={`/dashboard/pages/${project.page_id}`}
               className="rounded-lg bg-emerald-900 px-3 py-1.5 font-semibold text-yellow-200"
@@ -137,7 +195,9 @@ export default async function StudioProjectPage({
             </Link>
           ) : (
             <span className="text-slate-500">
-              No page linked yet — when the build step creates one, it will open in the existing Pages editor.
+              {isFormProject
+                ? "No form linked yet — generate the draft below and it will open in the existing Forms builder."
+                : "No page linked yet — when the build step creates one, it will open in the existing Pages editor."}
             </span>
           )}
           {editable && project.status !== "archived" && (
@@ -157,7 +217,199 @@ export default async function StudioProjectPage({
         </div>
       </Card>
 
-      {editable && (
+      {editable && isFormProject && (
+        <Card>
+          <h3 className="font-semibold text-slate-900">Form draft → Review → Publish</h3>
+          {linkedForm ? (
+            <div className="mt-3 space-y-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong>{linkedForm.name}</strong>
+                <Badge tone={formStatusOf(linkedForm) === "published" ? "green" : "amber"}>
+                  {formStatusOf(linkedForm) === "published"
+                    ? (linkedForm.is_active ? "live" : "published · paused")
+                    : formStatusOf(linkedForm)}
+                </Badge>
+                {hasUnpublishedChanges(linkedForm) && <Badge tone="amber">unpublished draft changes</Badge>}
+                <span className="text-slate-500">/f/{linkedForm.slug}</span>
+              </div>
+              {formIssues.filter((i) => i.severity === "error").map((i) => (
+                <p key={i.code + i.message} className="rounded-lg bg-red-50 px-3 py-2 text-red-800">✕ {i.message}</p>
+              ))}
+              {formDraftSettings && (
+                <ul className="list-disc space-y-0.5 pl-5 text-slate-600">
+                  {mappingSummary(formDraftFields, formDraftSettings.crmMapping).map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              )}
+              <div className="mx-auto max-w-2xl rounded-3xl border border-slate-200 bg-white p-5">
+                <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-slate-400">
+                  Draft preview — not public until published
+                </p>
+                <DynamicFormFields
+                  fields={formDraftFields}
+                  mode={formDraftSettings?.displayMode ?? linkedForm.display_mode ?? "classic"}
+                  preview
+                  submitLabel={linkedForm.submit_label}
+                />
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2 text-sm text-slate-500">
+              No form draft yet. Generate one from your brief — fields,
+              conditional branches, endings and the CRM mapping are drafted
+              for your review. Nothing goes public until you Publish.
+              {linkedFormResult && !linkedFormResult.ok ? ` (${linkedFormResult.error})` : ""}
+            </p>
+          )}
+          <div className="mt-4 flex flex-wrap gap-2">
+            <form action={generateFormDraftAction}>
+              <input type="hidden" name="project_id" value={project.id} />
+              <button className="rounded-lg border px-3 py-1.5 text-sm font-medium">
+                {linkedForm ? "Regenerate draft from brief" : "Generate form draft"}
+              </button>
+            </form>
+            {linkedForm && (
+              <>
+                <Link href={`/dashboard/forms/${linkedForm.id}/builder`}
+                  className="rounded-lg border px-3 py-1.5 text-sm font-medium">
+                  Edit in Forms builder
+                </Link>
+                <Link href={`/dashboard/forms/${linkedForm.id}/responses`}
+                  className="rounded-lg border px-3 py-1.5 text-sm font-medium">
+                  Responses & analytics
+                </Link>
+                <form action={publishStudioFormAction}>
+                  <input type="hidden" name="project_id" value={project.id} />
+                  <button className="rounded-lg bg-yellow-300 px-3 py-1.5 text-sm font-semibold text-emerald-950">
+                    Approve &amp; publish form
+                  </button>
+                </form>
+              </>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {editable && isCustomAppProject && (
+        <Card>
+          <h3 className="font-semibold text-slate-900">
+            Custom app: Plan → Draft → Test → Publish
+          </h3>
+          {appPlan ? (
+            <div className="mt-3 space-y-3 text-sm">
+              <p className="text-slate-600">
+                <strong>{appPlan.appName}</strong> — {appPlan.purpose}
+              </p>
+              {validateAppPlan(appPlan).filter((i) => i.severity === "error").map((i) => (
+                <p key={i.message} className="rounded-lg bg-red-50 px-3 py-2 text-red-800">✕ {i.message}</p>
+              ))}
+              <ul className="space-y-2">
+                {appPlan.entities.map((e) => {
+                  const mod = appModules.find((m) => logicalSlug(m) === e.slug);
+                  return (
+                    <li key={e.slug} className="rounded-lg bg-[#faf6ec] px-3 py-2 ring-1 ring-[#e7dfd0]">
+                      <span className="font-semibold">{e.icon} {e.name}</span>{" "}
+                      {mod ? (
+                        <Badge tone={moduleStatus(mod) === "published" ? "green" : "amber"}>
+                          {moduleStatus(mod)}{moduleStatus(mod) === "published" ? ` v${mod.version ?? 1}` : ""}
+                        </Badge>
+                      ) : (
+                        <Badge tone="slate">planned only</Badge>
+                      )}{" "}
+                      {mod && (
+                        <Link href={`/dashboard/modules/${mod.slug}`} className="text-xs font-medium text-emerald-800 underline">
+                          open module
+                        </Link>
+                      )}{" "}
+                      {mod && (
+                        <Link href={`/dashboard/modules/${mod.slug}?test=1`} className="text-xs font-medium text-amber-800 underline">
+                          test mode preview
+                        </Link>
+                      )}
+                      <span className="block text-xs text-slate-500">
+                        Fields: {e.fields.map((f) => `${f.label} (${f.type}${f.required ? ", required" : ""}${f.lookupEntity ? ` → ${f.lookupEntity}` : ""})`).join(" · ")}
+                      </span>
+                      <span className="block text-xs text-slate-500">
+                        List: {e.config.views.listColumns.join(", ")} · Dashboard: {e.config.dashboard.widgets.map((w) => w.label).join(", ")}
+                        {" "}· View: {e.config.permissions.view.join("/")} · Edit: {e.config.permissions.edit.join("/")} · Delete: {e.config.permissions.delete.join("/")}
+                        {" "}· Workflow: {e.config.workflows.map((w) => `${w.trigger} → ${w.action} (installed inactive)`).join(", ")}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+              <ul className="list-disc space-y-0.5 pl-5 text-slate-600">
+                {appPlan.assumptions.map((a) => <li key={a}>{a}</li>)}
+                {appPlan.questions.map((q) => <li key={q}>❓ {q}</li>)}
+              </ul>
+              {appChanges.length > 0 && (
+                <div className="rounded-lg bg-slate-50 px-3 py-2 ring-1 ring-slate-200">
+                  <p className="font-medium text-slate-700">Changes vs live schema</p>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-5 text-slate-600">
+                    {appChanges.map((c) => (
+                      <li key={c.detail} className={c.kind === "destructive" ? "text-red-700" : ""}>
+                        {c.kind === "destructive" ? "⚠ destructive: " : ""}{c.detail}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="mt-2 text-sm text-slate-500">
+              No plan yet. Generate the plan from your brief — entities,
+              fields, relationships, views, dashboard, permissions and
+              workflows — and review it before anything is created.
+              Nothing goes live until you Publish.
+            </p>
+          )}
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <form action={generateCustomAppPlanAction}>
+              <input type="hidden" name="project_id" value={project.id} />
+              <button className="rounded-lg border px-3 py-1.5 text-sm font-medium">
+                {appPlan ? "Regenerate plan from brief" : "Generate app plan"}
+              </button>
+            </form>
+            {appPlan && (
+              <>
+                <form action={buildCustomAppDraftAction}>
+                  <input type="hidden" name="project_id" value={project.id} />
+                  <button className="rounded-lg bg-emerald-900 px-3 py-1.5 text-sm font-semibold text-yellow-200">
+                    Approve plan &amp; build draft
+                  </button>
+                </form>
+                <form action={seedCustomAppSamplesAction}>
+                  <input type="hidden" name="project_id" value={project.id} />
+                  <button className="rounded-lg border px-3 py-1.5 text-sm font-medium">
+                    Seed sample records (test only)
+                  </button>
+                </form>
+                <form action={clearCustomAppSamplesAction}>
+                  <input type="hidden" name="project_id" value={project.id} />
+                  <button className="rounded-lg border px-3 py-1.5 text-sm font-medium">
+                    Clear samples
+                  </button>
+                </form>
+                <form action={publishCustomAppAction} className="flex flex-wrap items-center gap-2">
+                  <input type="hidden" name="project_id" value={project.id} />
+                  {destructiveChanges.length > 0 && (
+                    <label className="flex items-center gap-1.5 text-sm font-medium text-red-700">
+                      <input type="checkbox" name="approve_destructive" className="h-4 w-4" />
+                      I approve these {destructiveChanges.length} destructive change(s)
+                    </label>
+                  )}
+                  <button className="rounded-lg bg-yellow-300 px-3 py-1.5 text-sm font-semibold text-emerald-950">
+                    Publish custom app
+                  </button>
+                </form>
+              </>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {editable && !isFormProject && !isCustomAppProject && (
         <Card>
           <h3 className="font-semibold text-slate-900">Plan → Build → Publish</h3>
           {(() => {
@@ -241,6 +493,34 @@ export default async function StudioProjectPage({
                     })}
                   </p>
                   <p className="mt-1 whitespace-pre-line">{m.content}</p>
+                  {editable && m.payload?.kind === "form_edit_proposal" && m.payload.state === "pending" && (
+                    <span className="mt-2 flex gap-2">
+                      <form action={applyFormProposalAction}>
+                        <input type="hidden" name="project_id" value={project.id} />
+                        <input type="hidden" name="message_id" value={m.id} />
+                        <button className="rounded-lg bg-emerald-900 px-3 py-1 text-xs font-semibold text-yellow-200">Apply to form draft</button>
+                      </form>
+                      <form action={discardFormProposalAction}>
+                        <input type="hidden" name="project_id" value={project.id} />
+                        <input type="hidden" name="message_id" value={m.id} />
+                        <button className="rounded-lg border px-3 py-1 text-xs font-medium">Discard</button>
+                      </form>
+                    </span>
+                  )}
+                  {editable && m.payload?.kind === "custom_app_edit_proposal" && m.payload.state === "pending" && (
+                    <span className="mt-2 flex gap-2">
+                      <form action={applyAppProposalAction}>
+                        <input type="hidden" name="project_id" value={project.id} />
+                        <input type="hidden" name="message_id" value={m.id} />
+                        <button className="rounded-lg bg-emerald-900 px-3 py-1 text-xs font-semibold text-yellow-200">Apply to app draft</button>
+                      </form>
+                      <form action={discardAppProposalAction}>
+                        <input type="hidden" name="project_id" value={project.id} />
+                        <input type="hidden" name="message_id" value={m.id} />
+                        <button className="rounded-lg border px-3 py-1 text-xs font-medium">Discard</button>
+                      </form>
+                    </span>
+                  )}
                   {editable && m.payload?.kind === "edit_proposal" && m.payload.state === "pending" && (
                     <span className="mt-2 flex gap-2">
                       <form action={applyProposalAction}>
@@ -306,7 +586,10 @@ export default async function StudioProjectPage({
                     {new Date(v.created_at).toLocaleString("en-IN")}
                   </p>
                   {editable && (
-                    <form action={rollbackVersionAction} className="mt-1">
+                    <form
+                      action={isCustomAppProject ? rollbackCustomAppAction : rollbackVersionAction}
+                      className="mt-1"
+                    >
                       <input type="hidden" name="project_id" value={project.id} />
                       <input type="hidden" name="version_id" value={v.id} />
                       <button className="text-xs font-medium text-emerald-800 underline">

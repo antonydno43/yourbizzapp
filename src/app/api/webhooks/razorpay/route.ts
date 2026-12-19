@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { isPaidPlanId } from "@/lib/plans";
 import { activatePlan, hmacHex, signatureMatches } from "@/lib/billing";
 import { createServiceClient } from "@/lib/supabase/server";
+import { emitAndProcess } from "@/lib/integration/events";
 
 /**
  * Razorpay webhook (payment.captured). Verified with
@@ -146,6 +147,14 @@ export async function POST(request: Request) {
           target_type: "invoice", target_id: invoiceId,
           detail: { payment_id: payment?.id ?? null },
         });
+        // Domain event via outbox (Phase 6); idempotency key dedupes
+        // webhook replays and the manual mark-paid path.
+        await emitAndProcess(svc, {
+          orgId, eventType: "invoice.paid",
+          aggregateType: "invoice", aggregateId: invoiceId,
+          idempotencyKey: `invoice-paid:${invoiceId}`,
+          payload: { total_paise: invoice.total_paise, via: "payment_link" },
+        }).catch(() => null);
       }
     }
   }

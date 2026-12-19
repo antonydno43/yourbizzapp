@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { CustomFieldsCard } from "@/components/custom-fields-card";
+import { Customer360Card } from "@/components/customer-360";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
@@ -141,6 +142,7 @@ export default async function ContactDetailPage({
           </Card>
         </div>
       </div>
+      <Customer360Card org={org} kind="contact" id={contact.id} />
     </div>
   );
 }

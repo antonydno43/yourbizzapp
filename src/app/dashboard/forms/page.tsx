@@ -4,14 +4,22 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { planById } from "@/lib/plans";
 import { UrbisPanel } from "@/components/urbis";
-import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createWebForm, toggleWebForm } from "../suite-actions";
+import { publishFormAction, archiveFormAction } from "./actions";
+import { formStatusOf, hasUnpublishedChanges, type WebFormRow } from "@/lib/forms/publish";
+import { formAnalytics } from "@/lib/forms/schema";
 import { updateFormOptions } from "../batch-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { appBaseUrl } from "@/lib/app-url";
 
-export default async function FormsPage() {
+export default async function FormsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ done?: string; error?: string }>;
+}) {
+  const query = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -31,9 +39,10 @@ export default async function FormsPage() {
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader
         title="Forms"
-        sub="Public web-to-lead forms. Every submission becomes a CRM lead — spam bots are stopped by honeypot, timing and rate-limit checks."
+        sub="Public web-to-lead forms with draft → preview → publish, versioning, and explicit CRM mapping with dedupe. Spam bots are stopped by honeypot, timing and rate-limit checks."
         action={<Badge tone="indigo">{list.length} / {limit} forms</Badge>}
       />
+      <DoneErrorBanner done={query.done} error={query.error} />
       <UrbisPanel compact />
 
       <Card className="p-5">
@@ -44,10 +53,10 @@ export default async function FormsPage() {
             <Field label="Headline shown to visitors"><input name="headline" placeholder="Get a free quote in 24 hours" maxLength={160} className={inputCls} /></Field>
             <div className="sm:col-span-2">
               <button className="w-full rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 sm:w-auto">
-                Create form
+                Create draft form
               </button>
               <p className="mt-2 text-xs text-slate-400">
-                Share the public link on your website, Instagram bio or WhatsApp status.
+                Starts as a draft — build it, preview, then Publish. Then share the public link on your website, Instagram bio or WhatsApp status.
               </p>
             </div>
           </form>
@@ -67,7 +76,13 @@ export default async function FormsPage() {
                   <h3 className="truncate font-bold text-slate-900">{f.name}</h3>
                   {f.headline && <p className="mt-0.5 truncate text-sm text-slate-500">{f.headline}</p>}
                 </div>
-                <Badge tone={f.is_active ? "green" : "slate"}>{f.is_active ? "live" : "paused"}</Badge>
+                {(() => { const st = formStatusOf(f as WebFormRow); return (
+                  <span className="flex shrink-0 flex-col items-end gap-1">
+                    <Badge tone={st === "published" ? (f.is_active ? "green" : "slate") : st === "draft" ? "amber" : "slate"}>
+                      {st === "published" ? (f.is_active ? "live" : "published · paused") : st}
+                    </Badge>
+                    {hasUnpublishedChanges(f as WebFormRow) && <Badge tone="amber">unpublished changes</Badge>}
+                  </span> ); })()}
               </div>
               <p className="mt-3 break-all rounded-lg bg-slate-50 px-3 py-2 font-mono text-xs text-slate-600">
                 /f/{f.slug}
@@ -79,13 +94,34 @@ export default async function FormsPage() {
                 <Link href={`/dashboard/forms/${f.id}/responses`} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                   Responses
                 </Link>
-                <Link href={`/f/${f.slug}`} target="_blank" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">
-                  Open public form
-                </Link>
-                {manager && (
+                {formStatusOf(f as WebFormRow) === "published" && f.is_active && (
+                  <Link href={`/f/${f.slug}`} target="_blank" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">
+                    Open public form
+                  </Link>
+                )}
+                {manager && formStatusOf(f as WebFormRow) !== "archived" &&
+                  (formStatusOf(f as WebFormRow) === "draft" || hasUnpublishedChanges(f as WebFormRow)) && (
+                  <form action={publishFormAction}>
+                    <input type="hidden" name="form_id" value={f.id} />
+                    <input type="hidden" name="return_to" value="/dashboard/forms" />
+                    <button className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800">
+                      {formStatusOf(f as WebFormRow) === "draft" ? "Approve & publish" : "Publish changes"}
+                    </button>
+                  </form>
+                )}
+                {manager && formStatusOf(f as WebFormRow) === "published" && (
                   <form action={toggleWebForm.bind(null, f.id, !f.is_active)}>
                     <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                       {f.is_active ? "Pause" : "Resume"}
+                    </button>
+                  </form>
+                )}
+                {manager && (
+                  <form action={archiveFormAction}>
+                    <input type="hidden" name="form_id" value={f.id} />
+                    <input type="hidden" name="archived" value={formStatusOf(f as WebFormRow) === "archived" ? "0" : "1"} />
+                    <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                      {formStatusOf(f as WebFormRow) === "archived" ? "Unarchive" : "Archive"}
                     </button>
                   </form>
                 )}
@@ -183,14 +219,16 @@ export default async function FormsPage() {
           <ul className="mt-3 divide-y divide-slate-100 text-sm">
             {list.map((f) => {
               const views = (f as { view_count?: number }).view_count ?? 0;
+              const starts = (f as { start_count?: number }).start_count ?? 0;
               const count = subs.filter((x) => x.form_id === f.id).length;
-              const rate = views > 0 ? Math.round((count / views) * 100) : null;
+              const funnel = formAnalytics({ views, starts, completions: count });
               return (
                 <li key={f.id} className="flex flex-wrap justify-between gap-2 py-2.5">
                   <span className="font-medium text-slate-800">{f.name}</span>
                   <span className="text-slate-500">
-                    {views} views · {count} recent submissions
-                    {rate !== null && <> · <b className="text-indigo-700">{rate}% conversion</b></>}
+                    {views} views · {starts} starts · {count} recent submissions
+                    {funnel.conversionRate !== null && <> · <b className="text-indigo-700">{funnel.conversionRate}% view→submit</b></>}
+                    {funnel.completionRate !== null && <> · {funnel.completionRate}% start→submit</>}
                   </span>
                 </li>
               );

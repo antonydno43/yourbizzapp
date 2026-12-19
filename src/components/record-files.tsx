@@ -73,6 +73,8 @@ export async function RecordFiles({
           type="file"
           name="file"
           required
+          aria-label="Choose a file to attach"
+          accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.txt,.csv,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.mp3,.mp4,.wav"
           className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
         />
         <SubmitButton pendingText="Uploading…" className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">

@@ -2,6 +2,8 @@ import Link from "next/link";
 import { CustomFieldsCard } from "@/components/custom-fields-card";
 import { RecordFiles } from "@/components/record-files";
 import { RecordTimeline } from "@/components/record-timeline";
+import { JourneyCard } from "@/components/journey-card";
+import { Customer360Card } from "@/components/customer-360";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
@@ -310,6 +312,8 @@ export default async function LeadDetailPage({
           </form>
         </Card>
       </div>
+      <JourneyCard leadId={lead.id} leadName={`${lead.first_name} ${lead.last_name}`.trim()} />
+      <Customer360Card org={org} kind="lead" id={lead.id} />
       <RecordTimeline orgId={org.orgId} relatedType="lead" relatedId={lead.id} />
       <RecordFiles orgId={org.orgId} relatedType="lead" relatedId={lead.id} back={`/dashboard/leads/${lead.id}`} />
     </div>

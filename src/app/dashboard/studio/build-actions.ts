@@ -2,7 +2,11 @@
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
-import { getOrgContext } from "@/lib/org";
+import { getOrgContext, type OrgContext } from "@/lib/org";
+import { rateLimitActor } from "@/lib/rate-limit";
+import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
+import { checkUrbisQuota } from "@/lib/urbis-quota";
+
 import {
   appendMessage, createVersion, getOrCreateThread, getProject, recordRun,
   updateProject, type StudioActor,
@@ -16,10 +20,28 @@ async function ctx() {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   return {
+    org,
     actor: { orgId: org.orgId, userId: org.userId, role: org.role } as StudioActor,
     orgName: org.orgName,
     supabase: await createClient(),
   };
+}
+
+/** Phase 7: per-user rate limit + per-workspace daily quota. */
+async function guard(
+  org: OrgContext,
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  action: string,
+  budget: { limit: number; windowMs: number },
+  projectId?: string
+): Promise<void> {
+  const fail = (message: string): never =>
+    redirect(projectId
+      ? `/dashboard/studio/${projectId}?error=${encodeURIComponent(message)}`
+      : `/dashboard/studio?error=${encodeURIComponent(message)}`);
+  if (!rateLimitActor(action, org.orgId, org.userId, budget)) fail(RATE_LIMIT_MESSAGE);
+  const quota = await checkUrbisQuota(supabase, org);
+  if (!quota.allowed) fail(quota.message!);
 }
 const friendly = (e: { message: string; code?: string }) =>
   classifyStudioError(e) === "migration_missing"
@@ -44,8 +66,9 @@ async function say(supabase: Awaited<ReturnType<typeof createClient>>, actor: St
 
 /** Phase 2 Plan: brief -> structured sitemap/theme plan for review. */
 export async function generatePlanAction(formData: FormData) {
-  const { actor, orgName, supabase } = await ctx();
+  const { org, actor, orgName, supabase } = await ctx();
   const id = String(formData.get("project_id") ?? "");
+  await guard(org, supabase, "studio-generate", RATE_BUDGETS.studioGenerate, id || undefined);
   const project = await loadProject(supabase, actor, id);
   const brief = String(project.brief?.prompt ?? project.goal ?? "");
   if (!brief) back(id, undefined, "This project has no brief to plan from.");
@@ -65,8 +88,9 @@ export async function generatePlanAction(formData: FormData) {
 
 /** Phase 2 Build: approved plan -> multi-page draft in existing Pages. */
 export async function buildSiteAction(formData: FormData) {
-  const { actor, orgName, supabase } = await ctx();
+  const { org, actor, orgName, supabase } = await ctx();
   const id = String(formData.get("project_id") ?? "");
+  await guard(org, supabase, "studio-generate", RATE_BUDGETS.studioGenerate, id || undefined);
   const project = await loadProject(supabase, actor, id);
   const plan = (project.plan?.sitePlan ?? null) as SitePlan | null;
   if (!plan) back(id, undefined, "Generate and review the plan first.");
@@ -82,16 +106,19 @@ export async function buildSiteAction(formData: FormData) {
   // Unique slugs per org; rewrite nav to final slugs.
   const base = site.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "site";
   const finalSlug = new Map<string, string>();
-  for (const p of site.pages) {
-    let slug = p.slug === "home" ? base : `${base}-${p.slug}`.slice(0, 80);
-    for (let i = 0; i < 5; i++) {
-      const { data: clash } = await supabase.from("pages").select("id")
-        .eq("org_id", actor.orgId).eq("slug", slug).maybeSingle();
-      if (!clash) break;
+  // One query for every candidate slug (no per-page N+1).
+  const candidates = site.pages.map((p) =>
+    p.slug === "home" ? base : `${base}-${p.slug}`.slice(0, 80));
+  const { data: taken } = await supabase.from("pages").select("slug")
+    .eq("org_id", actor.orgId).in("slug", candidates);
+  const takenSlugs = new Set((taken ?? []).map((r) => String(r.slug)));
+  site.pages.forEach((p, i) => {
+    let slug = candidates[i];
+    while (takenSlugs.has(slug))
       slug = `${slug.slice(0, 74)}-${Math.random().toString(36).slice(2, 6)}`;
-    }
+    takenSlugs.add(slug);
     finalSlug.set(p.slug, slug);
-  }
+  });
   const rewriteNav = (blocks: PageBlock[]) => blocks.map((b) => {
     const nav = (b as Record<string, unknown>).navLinks;
     if (!Array.isArray(nav)) return b;
@@ -136,17 +163,17 @@ export async function buildSiteAction(formData: FormData) {
 
 /** Publish: validate drafts, copy draft -> live for every project page. */
 export async function publishSiteAction(formData: FormData) {
-  const { actor, supabase } = await ctx();
+  const { org, actor, supabase } = await ctx();
   const id = String(formData.get("project_id") ?? "");
+  await guard(org, supabase, "studio-publish", RATE_BUDGETS.studioPublish, id || undefined);
   const project = await loadProject(supabase, actor, id);
   const pages = ((project.artifact_ref?.pages ?? []) as { id: string; slug: string; title: string }[]);
   if (!pages.length) back(id, undefined, "Build the draft site first.");
-  const rows: Record<string, unknown>[] = [];
-  for (const p of pages) {
-    const { data } = await supabase.from("pages").select("*")
-      .eq("org_id", actor.orgId).eq("id", p.id).maybeSingle();
-    if (data) rows.push(data as Record<string, unknown>);
-  }
+  // One query for all project pages (no per-page N+1), artifact order kept.
+  const { data: pageRows } = await supabase.from("pages").select("*")
+    .eq("org_id", actor.orgId).in("id", pages.map((p) => p.id));
+  const byId = new Map((pageRows ?? []).map((r) => [String((r as Record<string, unknown>).id), r as Record<string, unknown>]));
+  const rows = pages.map((p) => byId.get(p.id)).filter(Boolean) as Record<string, unknown>[];
   const issues = validateSite(rows.map((r) => ({
     slug: String(r.slug), title: String(r.title),
     blocks: (r.draft_blocks ?? r.blocks ?? []) as PageBlock[],

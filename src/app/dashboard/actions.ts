@@ -13,6 +13,8 @@ import { logAudit } from "@/lib/audit";
 import { planById } from "@/lib/plans";
 import { escapeHtml, isValidEmail } from "@/lib/security";
 import { isDoNotContact, DO_NOT_CONTACT_ERROR } from "@/lib/do-not-contact";
+import { createTicketCore, updateTicketStatusCore } from "@/lib/desk-ticket";
+import { emitSafe } from "@/lib/integration/emit";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -545,6 +547,18 @@ export async function updateQuoteStatus(id: string, status: string) {
   const org = await ctx();
   const supabase = await createClient();
   await supabase.from("quotes").update({ status }).eq("id", id).eq("org_id", org.orgId);
+  if (status === "accepted") {
+    // Cross-app event (Phase 4); best-effort, pre-migration no-op.
+    const svc = await createServiceClient().catch(() => null);
+    if (svc) {
+      const { emitAndProcess } = await import("@/lib/integration/events");
+      await emitAndProcess(svc, {
+        orgId: org.orgId, eventType: "quote.accepted",
+        aggregateType: "quote", aggregateId: id, actorId: org.userId,
+        idempotencyKey: `quote-accepted:${id}`, payload: {},
+      }).catch(() => undefined);
+    }
+  }
   revalidatePath("/dashboard/quotes");
 }
 
@@ -573,50 +587,43 @@ export async function createCampaign(formData: FormData) {
 export async function createCase(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const priority = ["low", "medium", "high", "urgent"]
-    .includes(String(formData.get("priority"))) ? String(formData.get("priority")) : "medium";
-  // SLA targets from the workspace policy for this priority (Desk depth).
-  const { data: policy } = await supabase.from("sla_policies")
-    .select("first_response_hours, resolution_hours")
-    .eq("org_id", org.orgId).eq("priority", priority).maybeSingle()
-    .then((r) => r, () => ({ data: null }));
-  const defaults: Record<string, { frt: number; res: number }> = {
-    urgent: { frt: 1, res: 8 }, high: { frt: 2, res: 24 },
-    medium: { frt: 4, res: 48 }, low: { frt: 8, res: 120 },
-  };
-  const frt = Number(policy?.first_response_hours ?? defaults[priority].frt);
-  const res = Number(policy?.resolution_hours ?? defaults[priority].res);
-  const base = {
-    org_id: org.orgId, owner_id: org.userId,
-    subject: String(formData.get("subject") ?? "").trim(),
-    description: String(formData.get("description") ?? "").trim() || null,
-    priority,
-    account_id: String(formData.get("account_id") ?? "") || null,
-    contact_id: String(formData.get("contact_id") ?? "") || null,
-    sla_due_at: new Date(Date.now() + res * 3600000).toISOString(),
-  };
-  const extended = {
-    ...base,
-    department_id: String(formData.get("department_id") ?? "") || null,
-    ticket_type: String(formData.get("ticket_type") ?? "question"),
+  // Shared core with the Urbis desk.create_ticket tool (SLA policy).
+  const data = await createTicketCore(supabase, {
+    orgId: org.orgId, userId: org.userId,
+    subject: String(formData.get("subject") ?? ""),
+    description: String(formData.get("description") ?? "") || null,
+    priority: String(formData.get("priority") ?? "medium"),
+    accountId: String(formData.get("account_id") ?? "") || null,
+    contactId: String(formData.get("contact_id") ?? "") || null,
+    departmentId: String(formData.get("department_id") ?? "") || null,
+    ticketType: String(formData.get("ticket_type") ?? "question"),
     channel: String(formData.get("channel") ?? "manual"),
-    category: String(formData.get("category") ?? "").trim() || null,
-    customer_email: String(formData.get("customer_email") ?? "").trim() || null,
-    first_response_due_at: new Date(Date.now() + frt * 3600000).toISOString(),
-  };
-  let { data, error } = await supabase.from("cases").insert(extended)
-    .select("id, subject, priority, owner_id").single()
-    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
-  if (error) {
-    const retry = await supabase.from("cases").insert(base)
-      .select("id, subject, priority, owner_id").single();
-    data = retry.data; error = retry.error;
-  }
-  if (error || !data) throw new Error(error?.message ?? "Could not create case.");
+    category: String(formData.get("category") ?? "") || null,
+    customerEmail: String(formData.get("customer_email") ?? "") || null,
+  });
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "case.created", targetType: "case",
-    targetId: data.id, event: "case.created", record: data as unknown as Record<string, unknown>,
+    targetId: String(data.id),
   });
+  // Domain event via outbox (Phase 6): its workflow consumer fires
+  // Automation. Only when the event could not persist (pre-migration)
+  // fall back to the legacy inline fire — never both.
+  const emitted = await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "case.created",
+    aggregateType: "case", aggregateId: String(data.id),
+    actorId: org.userId, idempotencyKey: `case-created:${data.id}`,
+    payload: {
+      subject: data.subject, priority: data.priority,
+      contact_id: data.contact_id ?? null,
+    },
+  });
+  if (!emitted) {
+    try {
+      const svc = await createServiceClient();
+      const { fireWorkflows } = await import("@/lib/workflows");
+      await fireWorkflows(svc, org.orgId, "case.created", data);
+    } catch { /* best-effort, ticket already saved */ }
+  }
   revalidatePath("/dashboard/cases");
   redirect(`/dashboard/cases/${data.id}`);
 }
@@ -624,38 +631,20 @@ export async function createCase(formData: FormData) {
 export async function updateCaseStatus(id: string, status: string) {
   const org = await ctx();
   const supabase = await createClient();
-  const { data: ticket } = await supabase.from("cases")
-    .select("subject, contact_id, first_response_at")
-    .eq("id", id).eq("org_id", org.orgId).maybeSingle();
-  await supabase.from("cases").update({
-    status,
-    ...(!ticket?.first_response_at
-      ? { first_response_at: new Date().toISOString() } : {}),
-  }).eq("id", id).eq("org_id", org.orgId)
-    .then(() => undefined, () =>
-      supabase.from("cases").update({ status })
-        .eq("id", id).eq("org_id", org.orgId).then(() => undefined, () => undefined));
-  // WhatsApp status update to the customer (opt-in respected).
-  if (ticket?.contact_id && ["resolved", "closed", "in_progress"].includes(status)) {
-    try {
-      const { data: contact } = await supabase.from("contacts")
-        .select("phone, whatsapp_opt_in").eq("id", ticket.contact_id)
-        .eq("org_id", org.orgId).maybeSingle();
-      if (contact?.phone && contact.whatsapp_opt_in !== false) {
-        const { sendWhatsApp, normalizePhone } = await import("@/lib/whatsapp");
-        const to = normalizePhone(contact.phone);
-        if (to.length >= 10) {
-          const body = `Update from ${org.orgName}: your ticket "${ticket.subject}" is now ${status.replace("_", " ")}.`;
-          const res = await sendWhatsApp({ to, body });
-          await supabase.from("whatsapp_messages").insert({
-            org_id: org.orgId, direction: "outbound", to_phone: to, body,
-            status: res.ok ? "sent" : "queued",
-            provider_message_id: res.providerId ?? null,
-            related_type: "case", related_id: id,
-          }).then(() => undefined, () => undefined);
-        }
-      }
-    } catch { /* status update already saved */ }
+  // Shared core with Urbis desk.update_ticket_status: consent-checked
+  // customer WhatsApp on resolved/closed/in_progress.
+  const result = await updateTicketStatusCore(supabase, {
+    orgId: org.orgId, orgName: org.orgName, caseId: id, status,
+  }).catch(() => null);
+  if (result && result.previousStatus !== status) {
+    await emitSafe(supabase, {
+      orgId: org.orgId, eventType: "case.status_changed",
+      aggregateType: "case", aggregateId: id, actorId: org.userId,
+      payload: {
+        status, previous_status: result.previousStatus,
+        contact_id: result.ticket.contact_id ?? null,
+      },
+    });
   }
   revalidatePath("/dashboard/cases");
 }

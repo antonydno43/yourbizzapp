@@ -20,7 +20,7 @@ export interface SuiteApp {
 export const SUITE_APPS: SuiteApp[] = [
   { id: "crm", name: "CRM", tagline: "Multiple pipelines, stage gating, cadences & forecast", href: "/dashboard/leads", icon: "leads", group: "Sales", tone: "bg-indigo-600" },
   { id: "quotes", name: "Quotes", tagline: "Proposals with line items, ready to accept", href: "/dashboard/quotes", icon: "quotes", group: "Sales", tone: "bg-violet-600" },
-  { id: "forms", name: "Forms", tagline: "40 field types, conditional logic, payments & quizzes", href: "/dashboard/forms", icon: "edit", group: "Sales", tone: "bg-cyan-600" },
+  { id: "forms", name: "Forms", tagline: "40 field types, conditional logic, draft/publish & CRM mapping", href: "/dashboard/forms", icon: "edit", group: "Sales", tone: "bg-cyan-600" },
   { id: "books", name: "Books", tagline: "GST invoices, vendor bills, TDS & GSTR-3B summary", href: "/dashboard/books", icon: "billing", group: "Finance", tone: "bg-emerald-600" },
   { id: "inventory", name: "Inventory", tagline: "Multi-warehouse stock, purchase receives & barcode labels", href: "/dashboard/inventory", icon: "products", group: "Finance", tone: "bg-teal-600" },
   { id: "desk", name: "Desk", tagline: "SLA policies, macros, agent workspace & help center", href: "/dashboard/cases", icon: "cases", group: "Service", tone: "bg-rose-600" },

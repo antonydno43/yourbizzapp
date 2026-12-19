@@ -1,0 +1,305 @@
+/**
+ * Urbis Do/Insights natural-language routing (Phase 6, spec §11-12).
+ *
+ * Pure: prompt → allowlisted tool + arguments (+ a record-resolution
+ * request when the prompt names a record instead of an id). The
+ * server resolves names org-scoped, asks the user to pick on
+ * duplicates, then runs the Phase-4 plan → preview → approval-bound
+ * confirm → execute → verify lifecycle. Prompts that match nothing
+ * here fall through to the existing parser (pages/forms/CRUD), and
+ * capabilities with no tested tool answer honestly unavailable.
+ */
+import { UNAVAILABLE_CAPABILITIES } from "../integration/tools.ts";
+
+export type ResolveKind =
+  | "invoice" | "product" | "case" | "campaign" | "project"
+  | "person" | "lead" | "member";
+
+export interface DoRoute {
+  tool: string;
+  args: Record<string, unknown>;
+  /** Named record to resolve to an id before planning. */
+  resolve?: { kind: ResolveKind; query: string; argKey: string };
+  /** Second named record (ticket assignment: case + assignee). */
+  resolveSecond?: { kind: ResolveKind; query: string; argKey: string };
+  /** Human summary for the confirm card. */
+  summary: string;
+}
+
+export function unavailableCapability(prompt: string): string | null {
+  for (const cap of UNAVAILABLE_CAPABILITIES)
+    if (cap.match.test(prompt)) return cap.reason;
+  return null;
+}
+
+const clean = (s: string) =>
+  s.replace(/[?.!]+$/g, "").replace(/\s+/g, " ").trim();
+const stripArticles = (s: string) =>
+  clean(s.replace(/^(the|a|an|my|our)\s+/i, ""));
+
+function priorityOf(t: string): string {
+  if (/\burgent\b/.test(t)) return "urgent";
+  if (/\bhigh priority\b/.test(t)) return "high";
+  if (/\blow priority\b/.test(t)) return "low";
+  return "medium";
+}
+
+const MONTHS: Record<string, string> = {
+  january: "01", february: "02", march: "03", april: "04", may: "05",
+  june: "06", july: "07", august: "08", september: "09", october: "10",
+  november: "11", december: "12",
+};
+
+export function routeDoPrompt(
+  prompt: string, now: Date = new Date()
+): DoRoute | null {
+  const raw = prompt.trim();
+  const t = raw.toLowerCase();
+  if (!raw) return null;
+  let m: RegExpMatchArray | null;
+
+  /* ---- People / payroll (extra-strict tools) ---- */
+  if (/\bpayroll\b/.test(t) &&
+      /\b(summary|total|how much|show|report|net|gross|cost)\b/.test(t)) {
+    const iso = t.match(/\b(\d{4})-(\d{2})\b/);
+    const named = Object.keys(MONTHS).find((name) => t.includes(name));
+    const year = t.match(/\b(20\d{2})\b/)?.[1] ?? String(now.getFullYear());
+    const month = iso ? `${iso[1]}-${iso[2]}`
+      : named ? `${year}-${MONTHS[named]}` : undefined;
+    return {
+      tool: "people.payroll_summary",
+      args: month ? { month } : {},
+      summary: "Payroll summary (aggregate, owner/admin only)",
+    };
+  }
+  if (/\b(headcount|how many (employees|staff|people)|who is on leave|pending leave|leave requests?|team size)\b/.test(t))
+    return {
+      tool: "people.headcount", args: {},
+      summary: "Headcount and leave summary",
+    };
+
+  /* ---- Analytics insights ---- */
+  if (!/\bhot leads?\b/.test(t) &&
+      /\b(revenue|pipeline|funnel|insights?|business summary|sales summary|deals? summary|how is (the )?business|conversion)\b/.test(t)) {
+    const focus = /\bfunnel|conversion\b/.test(t) ? "funnel"
+      : /\bpipeline|deals?\b/.test(t) && !/\brevenue\b/.test(t) ? "pipeline"
+      : /\brevenue\b/.test(t) && !/\bpipeline\b/.test(t) ? "revenue" : "all";
+    return {
+      tool: "analytics.insights", args: { focus },
+      summary: `${focus === "all" ? "Business" : focus} insights from real data`,
+    };
+  }
+
+  /* ---- POS ---- */
+  if (/\b(pos|z[ -]?report|day summary|counter sales|today'?s sales|sales today|billing summary)\b/.test(t) &&
+      !/\bcreate|add|new\b.*\b(order|table|sale)\b/.test(t)) {
+    const iso = t.match(/\b(\d{4}-\d{2}-\d{2})\b/)?.[1];
+    const yesterday = /\byesterday\b/.test(t)
+      ? new Date(now.getTime() - 86400000).toISOString().slice(0, 10)
+      : undefined;
+    return {
+      tool: "pos.day_summary",
+      args: iso || yesterday ? { date: iso ?? yesterday } : {},
+      summary: "POS day summary",
+    };
+  }
+
+  /* ---- Campaigns ---- */
+  if (/\b(send|launch|blast)\b[^.]*\bcampaign\b/.test(t) ||
+      /\bcampaign\b[^.]*\b(send|launch)\b/.test(t)) {
+    const name = stripArticles(clean(
+      raw.replace(/\b(send|launch|blast|please|now)\b/gi, " ")
+        .replace(/\bcampaign\b/i, " ")));
+    if (!name) return null; // generic parser clarifies
+    return {
+      tool: "campaigns.send", args: {},
+      resolve: { kind: "campaign", query: name, argKey: "campaign_id" },
+      summary: `Send campaign “${name}” (consent-checked, approval required)`,
+    };
+  }
+  if (/\b(campaign (stats|statistics|audience|performance)|subscribers?|segment stats|audience stats|how many subscribers)\b/.test(t)) {
+    const named = raw.match(/\bcampaign\s+(.+?)\s+(?:stats|statistics|audience|performance)\b/i);
+    return {
+      tool: "campaigns.audience_stats", args: {},
+      ...(named ? {
+        resolve: {
+          kind: "campaign" as const,
+          query: stripArticles(named[1]), argKey: "campaign_id",
+        },
+      } : {}),
+      summary: "Campaign subscriber/segment statistics",
+    };
+  }
+
+  /* ---- WhatsApp (one consent-checked message) ---- */
+  m = raw.match(/\b(?:send\s+)?whatsapp\s+(?:message\s+)?(?:to\s+)?(.+?)(?::|\bsaying\b|\bthat\b|\bmessage\b)\s*(.+)$/i)
+    || raw.match(/\bsend\s+(?:a\s+)?whatsapp\s+to\s+(.+?)\s*:\s*(.+)$/i);
+  if (m && clean(m[2])) {
+    return {
+      tool: "whatsapp.send_message",
+      args: { body: clean(m[2]) },
+      resolve: { kind: "person", query: stripArticles(m[1]), argKey: "person" },
+      summary: `WhatsApp ${stripArticles(m[1])} (consent-checked)`,
+    };
+  }
+  if (/\bwhatsapp\b/.test(t) && /\b(send|message)\b/.test(t))
+    return {
+      tool: "whatsapp.send_message", args: { body: "" },
+      resolve: { kind: "person", query: "", argKey: "person" },
+      summary: "WhatsApp message — say who and what: “WhatsApp Priya: your order is ready”",
+    };
+
+  /* ---- Desk ---- */
+  m = raw.match(/\bassign\s+(?:ticket|case)\s+(.+?)\s+to\s+(.+)$/i);
+  if (m) return {
+    tool: "desk.assign_ticket", args: {},
+    resolve: { kind: "case", query: stripArticles(m[1]), argKey: "case_id" },
+    resolveSecond: { kind: "member", query: stripArticles(m[2]), argKey: "assignee_id" },
+    summary: `Assign ticket “${stripArticles(m[1])}” to ${stripArticles(m[2])}`,
+  };
+  m = raw.match(/\b(close|resolve|reopen)\s+(?:ticket|case)\s+(.+)$/i)
+    || raw.match(/\bmark\s+(?:ticket|case)\s+(.+?)\s+(?:as\s+)?(resolved|closed|open|in progress|waiting)\b/i);
+  if (m) {
+    const verb = m[1].toLowerCase();
+    const isMark = verb !== "close" && verb !== "resolve" && verb !== "reopen";
+    const status = isMark
+      ? m[2].toLowerCase().replace(" ", "_")
+      : verb === "close" ? "closed" : verb === "resolve" ? "resolved" : "open";
+    const query = stripArticles(isMark ? m[1] : m[2]);
+    return {
+      tool: "desk.update_ticket_status", args: { status },
+      resolve: { kind: "case", query, argKey: "case_id" },
+      summary: `Mark ticket “${query}” ${status.replace("_", " ")}`,
+    };
+  }
+  if (/\b(create|open|raise|new|add)\b[^.]*\b(ticket|case|complaint)\b/.test(t)) {
+    const subject = stripArticles(clean(raw
+      .replace(/\b(create|open|raise|new|add|please)\b/gi, " ")
+      .replace(/\b(ticket|case|complaint)\b/i, " ")
+      .replace(/^(for|about|regarding|:)\s+/i, "")
+      .replace(/\b(urgent|high priority|low priority)\b/gi, " ")));
+    if (subject.length >= 3) return {
+      tool: "desk.create_ticket",
+      args: { subject, priority: priorityOf(t) },
+      summary: `Create ticket “${subject}”`,
+    };
+    return null;
+  }
+
+  /* ---- Books ---- */
+  if (/\b(reminder|remind|chase)\b/.test(t) &&
+      /\b(invoice|payment|bill)\b/.test(t) && !/\bremind me\b/.test(t)) {
+    const query = stripArticles(clean(raw
+      .replace(/\b(draft|create|send|prepare|please)\b/gi, " ")
+      .replace(/\b(payment\s+)?reminder\b/gi, " ")
+      .replace(/\b(remind|chase)\b/gi, " ")
+      .replace(/\b(for|about|on)\b/gi, " ")
+      .replace(/\binvoice\b/i, " ")));
+    if (query) return {
+      tool: "books.reminder_draft", args: {},
+      resolve: { kind: "invoice", query, argKey: "invoice_id" },
+      summary: `Draft payment reminder for “${query}” (nothing emailed)`,
+    };
+    return null;
+  }
+  if (/\b(invoices?|outstanding|overdue|owed|receivables?)\b/.test(t) &&
+      /\b(show|list|status|overdue|outstanding|how much|pending|summary|owed|receivables?)\b/.test(t) &&
+      !/\b(create|new|add|draft|make)\b/.test(t)) {
+    const filter = /\boverdue\b/.test(t) ? "overdue"
+      : /\bpaid\b/.test(t) ? "paid" : "open";
+    const named = raw.match(/\binvoice\s+(?:for\s+)?([A-Za-z0-9][\w -]{1,40})$/i);
+    const query = named && !/^(status|summary|list)$/i.test(named[1].trim())
+      ? stripArticles(named[1]) : undefined;
+    return {
+      tool: "books.invoice_status",
+      args: { filter, ...(query ? { query } : {}) },
+      summary: `${filter} invoice status from Books`,
+    };
+  }
+
+  /* ---- Inventory ---- */
+  if (/\b(purchase order|po draft|reorder)\b/.test(t) &&
+      /\b(draft|create|prepare|make|raise)\b/.test(t)) {
+    const forMatch = raw.match(/\bfor\s+(.+)$/i);
+    const query = forMatch && !/\blow[ -]?stock\b/i.test(forMatch[1])
+      ? stripArticles(forMatch[1].replace(/\b(low[ -]?stock|items?|products?)\b/gi, " "))
+      : "";
+    const qty = t.match(/\b(\d{1,6})\s*(units?|pcs|pieces)?\b/)?.[1];
+    return {
+      tool: "inventory.po_draft",
+      args: query && qty ? { qty: Number(qty) } : {},
+      ...(query ? {
+        resolve: { kind: "product" as const, query, argKey: "product_id" },
+      } : {}),
+      summary: query
+        ? `Draft purchase order for “${query}”`
+        : "Draft purchase order for all low-stock items",
+    };
+  }
+  if (/\b(low[ -]?stock|running low|reorder (alert|list|level)|stock alert)\b/.test(t))
+    return {
+      tool: "inventory.low_stock", args: {},
+      summary: "Low-stock alert list",
+    };
+  m = raw.match(/\b(?:stock|inventory)\s+(?:of|for)\s+(.+)$/i)
+    || raw.match(/\bhow many\s+(.+?)\s+(?:in stock|left|available)\b/i)
+    || raw.match(/\bcheck stock\s+(?:of\s+)?(.+)$/i);
+  if (m && stripArticles(m[1]).length >= 2) return {
+    tool: "inventory.stock_lookup",
+    args: { query: stripArticles(m[1]) },
+    summary: `Stock lookup: ${stripArticles(m[1])}`,
+  };
+
+  /* ---- Projects ---- */
+  m = raw.match(/\badd\s+task\s+(.+?)\s+to\s+(?:project\s+)?(.+)$/i)
+    || raw.match(/\bcreate\s+(?:a\s+)?task\s+(.+?)\s+(?:in|for)\s+(?:project\s+)?(.+)$/i);
+  if (m) return {
+    tool: "projects.create_task",
+    args: { title: stripArticles(m[1]), priority: priorityOf(t) },
+    resolve: { kind: "project", query: stripArticles(m[2]), argKey: "project_id" },
+    summary: `Add task “${stripArticles(m[1])}” to project “${stripArticles(m[2])}”`,
+  };
+  m = raw.match(/\b(?:add|create)\s+(?:a\s+)?milestone\s+(.+?)\s+(?:to|in|for)\s+(?:project\s+)?(.+)$/i);
+  if (m) return {
+    tool: "projects.create_milestone",
+    args: { name: stripArticles(m[1]) },
+    resolve: { kind: "project", query: stripArticles(m[2]), argKey: "project_id" },
+    summary: `Add milestone “${stripArticles(m[1])}” to project “${stripArticles(m[2])}”`,
+  };
+  if (/\b(project|projects)\b/.test(t) &&
+      /\b(status|summary|progress|how is|show|list)\b/.test(t)) {
+    const named = raw.match(/\bproject\s+(.+?)(?:\s+(?:status|summary|progress))?$/i);
+    const query = named && !/^(status|summary|progress|list)$/i.test(named[1].trim())
+      ? stripArticles(named[1].replace(/\b(status|summary|progress)\b/gi, " "))
+      : "";
+    return {
+      tool: "projects.summary", args: {},
+      ...(query ? {
+        resolve: { kind: "project" as const, query, argKey: "project_id" },
+      } : {}),
+      summary: query ? `Project summary: ${query}` : "Projects summary",
+    };
+  }
+
+  /* ---- CRM tools from Phase 4, now reachable by chat ---- */
+  m = raw.match(/\bqualify\s+(?:lead\s+)?(.+)$/i);
+  if (m && /\blead\b/.test(t)) return {
+    tool: "crm.qualify_lead", args: {},
+    resolve: { kind: "lead", query: stripArticles(m[1]), argKey: "lead_id" },
+    summary: `Qualify lead “${stripArticles(m[1])}” (deal + follow-up task)`,
+  };
+  m = raw.match(/\b(?:customer 360|360|full profile|profile)\s+(?:of|for)\s+(.+)$/i);
+  if (m) return {
+    tool: "crm.customer_360", args: {},
+    resolve: { kind: "person", query: stripArticles(m[1]), argKey: "person360" },
+    summary: `Customer 360: ${stripArticles(m[1])}`,
+  };
+  m = raw.match(/\bsearch\s+customers?\s+(?:for\s+)?(.+)$/i);
+  if (m) return {
+    tool: "crm.search_customers",
+    args: { query: stripArticles(m[1]) },
+    summary: `Search customers: ${stripArticles(m[1])}`,
+  };
+
+  return null;
+}

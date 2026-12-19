@@ -13,6 +13,8 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText, isValidEmail } from "@/lib/security";
+import { emitSafe } from "@/lib/integration/emit";
+import { uploadCheck } from "@/lib/hardening";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -33,8 +35,12 @@ export async function uploadRecordFile(formData: FormData) {
   const relatedId = cleanText(formData.get("related_id"), 60);
   const back = cleanText(formData.get("back"), 120);
   const file = formData.get("file");
-  if (!(file instanceof File) || file.size === 0) throw new Error("Choose a file to upload.");
-  if (file.size > 10 * 1024 * 1024) throw new Error("Files must be 10 MB or smaller.");
+  if (!(file instanceof File)) throw new Error("Choose a file to upload.");
+  // Phase 7: extension allowlist + canonical content type. HTML/SVG/
+  // script uploads are refused so a signed URL can never serve active
+  // content from the storage origin (stored XSS).
+  const check = uploadCheck({ name: file.name, size: file.size });
+  if (!check.ok) throw new Error(check.error);
   if (!["lead", "contact", "account", "deal", "invoice", "case", "project"].includes(relatedType)) {
     throw new Error("Invalid record type.");
   }
@@ -43,7 +49,7 @@ export async function uploadRecordFile(formData: FormData) {
   const supabase = await createClient();
   const { error: uploadError } = await supabase.storage
     .from("org-files")
-    .upload(path, file, { contentType: file.type || "application/octet-stream" });
+    .upload(path, file, { contentType: check.contentType });
   if (uploadError) throw new Error(`Upload failed: ${uploadError.message}`);
   const { error } = await supabase.from("record_files").insert({
     org_id: org.orgId,
@@ -107,6 +113,21 @@ export async function recordInvoicePayment(formData: FormData) {
     // part-payment; clear it so the next link is for the amount still due.
     ...(status === "partially_paid" ? { payment_link_id: null, payment_link_url: null } : {}),
   }).eq("id", invoiceId).eq("org_id", org.orgId);
+  // Domain events via outbox (Phase 6): payment + paid transition.
+  await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "invoice.payment_recorded",
+    aggregateType: "invoice", aggregateId: invoiceId,
+    actorId: org.userId,
+    payload: { amount_paise: amount, method, status },
+  });
+  if (status === "paid") {
+    await emitSafe(supabase, {
+      orgId: org.orgId, eventType: "invoice.paid",
+      aggregateType: "invoice", aggregateId: invoiceId,
+      actorId: org.userId, idempotencyKey: `invoice-paid:${invoiceId}`,
+      payload: { total_paise: invoice.total_paise },
+    });
+  }
   revalidatePath(`/dashboard/books/${invoiceId}`);
   revalidatePath("/dashboard/books");
   redirect(`/dashboard/books/${invoiceId}`);

@@ -5,10 +5,16 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText } from "@/lib/security";
 import { REQUIRED_FIELD_OPTIONS } from "@/lib/crm";
+import { appAccess } from "@/lib/integration/permissions";
+import { canModuleAccess } from "@/lib/custom-apps/plan";
+import {
+  createCustomRecordChecked, loadModuleBySlug, modulePermissions,
+  moduleStatus,
+} from "@/lib/custom-apps/service";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -228,42 +234,75 @@ export async function deleteCustomModule(formData: FormData) {
 export async function createCustomRecord(slug: string, formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { data: mod } = await supabase.from("custom_modules")
-    .select("id, fields").eq("org_id", org.orgId).eq("slug", slug).maybeSingle();
+  const mod = await loadModuleBySlug(supabase, org.orgId, slug);
   if (!mod) redirect("/dashboard/modules");
-  const title = cleanText(formData.get("title"), 200);
-  if (!title) redirect(`/dashboard/modules/${slug}?error=` + encodeURIComponent("Title is required."));
-  const fields = (Array.isArray(mod.fields) ? mod.fields : []) as {
-    key: string; label: string; type: string; required?: boolean;
-  }[];
+  const environment = formData.get("environment") === "test" ? "test" : "live";
+  const fields = (environment === "test" && mod!.draft_fields?.length
+    ? mod!.draft_fields : mod!.fields) ?? [];
   const values: Record<string, string | boolean> = {};
   for (const f of fields) {
     if (f.type === "checkbox") { values[f.key] = formData.get(`f_${f.key}`) === "on"; continue; }
     const v = cleanText(formData.get(`f_${f.key}`), 1000);
-    if (f.required && !v) {
-      redirect(`/dashboard/modules/${slug}?error=` +
-        encodeURIComponent(`“${f.label}” is required.`));
-    }
     if (v) values[f.key] = v;
   }
-  const { error } = await supabase.from("custom_records").insert({
-    org_id: org.orgId, module_id: mod.id, owner_id: org.userId, title, values,
-    contact_id: cleanText(formData.get("contact_id"), 60) || null,
-    account_id: cleanText(formData.get("account_id"), 60) || null,
+  const svc = await createServiceClient().catch(() => null);
+  const created = await createCustomRecordChecked(supabase, svc, {
+    orgId: org.orgId, userId: org.userId, role: org.role,
+    crmAccess: appAccess(org, "crm"),
+  }, mod!, {
+    title: cleanText(formData.get("title"), 200), values, environment,
+    contactId: cleanText(formData.get("contact_id"), 60) || null,
+    accountId: cleanText(formData.get("account_id"), 60) || null,
   });
-  if (error) throw new Error(error.message);
+  if (!created.ok)
+    redirect(`/dashboard/modules/${slug}${environment === "test" ? "?test=1&" : "?"}error=` +
+      encodeURIComponent(created.error));
   revalidatePath(`/dashboard/modules/${slug}`);
-  redirect(`/dashboard/modules/${slug}?done=` + encodeURIComponent("Record added."));
+  redirect(`/dashboard/modules/${slug}${environment === "test" ? "?test=1&" : "?"}done=` +
+    encodeURIComponent(environment === "test" ? "Test record added (not live)." : "Record added."));
 }
 
 export async function deleteCustomRecord(slug: string, formData: FormData) {
   const org = await ctx();
-  if (!canDelete(org.role)) throw new Error("No permission.");
-  const id = cleanText(formData.get("record_id"), 60);
   const supabase = await createClient();
-  await supabase.from("custom_records").delete().eq("id", id).eq("org_id", org.orgId);
+  const mod = await loadModuleBySlug(supabase, org.orgId, slug);
+  if (!mod) redirect("/dashboard/modules");
+  if (!canModuleAccess({
+    permissions: modulePermissions(mod!), role: org.role, action: "delete",
+    crmAccess: appAccess(org, "crm"),
+  })) throw new Error("Your role cannot delete these records.");
+  const id = cleanText(formData.get("record_id"), 60);
+  await supabase.from("custom_records").delete()
+    .eq("id", id).eq("org_id", org.orgId).eq("module_id", mod!.id);
   revalidatePath(`/dashboard/modules/${slug}`);
   redirect(`/dashboard/modules/${slug}?done=` + encodeURIComponent("Record deleted."));
+}
+
+/** Publish a single draft module (e.g. Urbis-created) — explicit, manager-only. */
+export async function publishCustomModule(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can publish modules.");
+  const id = cleanText(formData.get("module_id"), 60);
+  const supabase = await createClient();
+  const { data: mod } = await supabase.from("custom_modules").select("*")
+    .eq("org_id", org.orgId).eq("id", id).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!mod) redirect("/dashboard/modules?error=" + encodeURIComponent("Module not found."));
+  const row = mod as { slug: string; status?: string; draft_fields?: unknown; draft_config?: unknown; version?: number };
+  const { error } = await supabase.from("custom_modules").update({
+    status: "published",
+    ...(row.draft_fields ? { fields: row.draft_fields } : {}),
+    ...(row.draft_config && Object.keys(row.draft_config as object).length
+      ? { config: row.draft_config } : {}),
+    draft_fields: null, draft_config: {},
+    version: (row.version ?? 1) + (row.status === "published" ? 1 : 0),
+    published_at: new Date().toISOString(),
+  }).eq("org_id", org.orgId).eq("id", id);
+  if (error)
+    redirect("/dashboard/modules?error=" + encodeURIComponent(
+      "Apply migration 20261219170000_custom_apps.sql in Supabase first, then publish."));
+  revalidatePath("/dashboard/modules");
+  redirect(`/dashboard/modules/${row.slug}?done=` + encodeURIComponent("Module published — live now."));
 }
 
 /* ---------------- Playbook + deal CRM fields + territories -------- */

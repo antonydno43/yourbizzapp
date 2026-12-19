@@ -191,7 +191,7 @@ export async function cloneProject(projectId: string) {
   const [{ data: tasks }, { data: milestones }] = await Promise.all([
     supabase.from("tasks").select("title, description, priority")
       .eq("org_id", org.orgId).eq("project_id", projectId).limit(100),
-    supabase.from("project_milestones").select("title")
+    supabase.from("project_milestones").select("name, due_date")
       .eq("org_id", org.orgId).eq("project_id", projectId).limit(50)
       .then((r) => r, () => ({ data: null })),
   ]);
@@ -203,8 +203,9 @@ export async function cloneProject(projectId: string) {
   }
   if ((milestones ?? []).length > 0) {
     await supabase.from("project_milestones").insert(
-      (milestones as { title: string }[]).map((m) => ({
-        org_id: org.orgId, project_id: copy.id, title: m.title,
+      (milestones as { name: string; due_date: string | null }[]).map((m) => ({
+        org_id: org.orgId, project_id: copy.id, name: m.name,
+        due_date: m.due_date,
       }))).then(() => undefined, () => undefined);
   }
   revalidatePath("/dashboard/projects");

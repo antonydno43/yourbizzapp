@@ -1,4 +1,4 @@
-# Urbis Architecture (Phase 0–2 state, 2026-12-19)
+# Urbis Architecture (Phases 0–7 complete in code, 2026-12-19)
 
 Spec: ram's `YourBizz_Codex_Master_Prompt_v2.md` (controlling) +
 `YourBizz_Urbis_Complete_Codex_Rebuild_Spec_v2.md`. Audit:
@@ -19,6 +19,11 @@ Spec: ram's `YourBizz_Codex_Master_Prompt_v2.md` (controlling) +
   edit intents (`edit-intents.ts`), validation (`validate-site.ts`).
 - **Renderer**: allowlisted block registry only; no model-generated code.
   Public `/p/[orgSlug]/[pageSlug]`, draft vs published columns.
+- **Tools/events**: allowlisted typed registry (`src/lib/integration/`),
+  approval-bound `tool_runs`, domain event/outbox with retries +
+  dead-letter; identity never comes from arguments.
+- **Hardening**: `src/lib/hardening.ts` (SSRF-safe URL checks, upload
+  allowlist, quotas, audit redaction) + `src/lib/urbis-quota.ts`.
 
 ## Provider truthfulness (spec §3/§8)
 Default provider = local deterministic engine, no external calls, no
@@ -38,7 +43,22 @@ edit proposals (preview → Apply/Discard → version) → Validate & publish
 (draft→live copy, published version) → rollback from version timeline.
 Follow-ups load persisted project state; they never restart from scratch.
 
-## Not yet built (later phases)
-Forms slice (Phase 3), event/outbox + tool registry (Phase 4), custom app
-builder (Phase 5), Do/Insights breadth (Phase 6), hardening (Phase 7),
-image-generation provider, collections/dynamic pages, approval tokens for Do.
+## Phases 3–7 as built
+Forms slice (Phase 3, `docs/FORM_BUILDER.md`), event/outbox + typed
+tool registry with approval-bound proposals (Phase 4,
+`docs/CROSS_APP_INTEGRATIONS.md`), custom app builder (Phase 5,
+`docs/CUSTOM_APP_BUILDER.md`), Do/Insights breadth — chat routes to
+the registry, consent-gated sends, payroll/finance role gates
+(Phase 6, `docs/URBIS_DO_INSIGHTS.md`), hardening (Phase 7,
+`docs/SECURITY_AND_PERMISSIONS.md`): tenant-isolation/XSS/SSRF/upload
+test suite, per-user rate limits, plan-aware daily quotas counted
+from the audit trails, audit redaction/completeness, N+1 removal in
+Studio publish/slug paths, accessibility basics. No Phase 7
+migration was needed. Status + acceptance: `docs/IMPLEMENTATION_STATUS.md`.
+
+## Not built / partial (honest)
+Image-generation provider (licence-safe live search + attribution
+instead; images are stored as verified URLs in blocks, not copied
+into a project asset library), collections/dynamic pages, external
+LLM calls (adapter env-gated off and refusing rather than faking),
+drag-drop canvas, custom domains.

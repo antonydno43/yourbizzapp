@@ -15,6 +15,7 @@ import { getOrgContext, canManage } from "@/lib/org";
 import { planById } from "@/lib/plans";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { logAudit } from "@/lib/audit";
+import { emitSafe } from "@/lib/integration/emit";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -134,6 +135,12 @@ export async function markInvoicePaid(id: string) {
     .eq("org_id", org.orgId);
   if (error) throw new Error(error.message);
   await auditSafe(org.orgId, org.userId, "invoice.paid", "invoice", id);
+  await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "invoice.paid",
+    aggregateType: "invoice", aggregateId: id,
+    actorId: org.userId, idempotencyKey: `invoice-paid:${id}`,
+    payload: { total_paise: invoice.total_paise },
+  });
   revalidatePath("/dashboard/books");
 }
 
@@ -355,26 +362,42 @@ export async function createWebForm(formData: FormData) {
   const baseSlug =
     name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "form";
   const slug = `${org.orgSlug}-${baseSlug}-${Math.random().toString(36).slice(2, 6)}`;
-  const { data, error } = await supabase
-    .from("web_forms")
-    .insert({
-      org_id: org.orgId,
-      name,
-      slug,
-      headline: cleanText(formData.get("headline"), 160) || null,
-    })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
-  await auditSafe(org.orgId, org.userId, "form.created", "web_form", data.id);
+  // Phase 3: new forms start as drafts; Publish makes them live.
+  const headline = cleanText(formData.get("headline"), 160) || null;
+  let inserted = await supabase.from("web_forms")
+    .insert({ org_id: org.orgId, name, slug, headline, is_active: false, status: "draft" })
+    .select("id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "column" } }));
+  if (inserted.error) {
+    // Pre-migration fallback (still not live: is_active=false).
+    inserted = await supabase.from("web_forms")
+      .insert({ org_id: org.orgId, name, slug, headline, is_active: false })
+      .select("id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "insert failed" } }));
+  }
+  if (inserted.error || !inserted.data)
+    throw new Error(inserted.error?.message ?? "Could not create the form.");
+  await auditSafe(org.orgId, org.userId, "form.created", "web_form", inserted.data.id);
   revalidatePath("/dashboard/forms");
-  redirect("/dashboard/forms");
+  redirect(`/dashboard/forms/${inserted.data.id}/builder?done=` +
+    encodeURIComponent("Draft form created — build it, preview, then Publish to go live."));
 }
 
 export async function toggleWebForm(id: string, active: boolean) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can change forms.");
   const supabase = await createClient();
+  // Pause/resume only applies to published forms; a draft goes live
+  // through Publish (validation + version snapshot), never by toggle.
+  if (active) {
+    const { data: form } = await supabase.from("web_forms")
+      .select("status").eq("id", id).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    const status = (form as { status?: string } | null)?.status;
+    if (status && status !== "published")
+      redirect("/dashboard/forms?error=" + encodeURIComponent(
+        "This form is a draft — open the builder and Publish it to go live."));
+  }
   const { error } = await supabase
     .from("web_forms")
     .update({ is_active: active })
@@ -394,18 +417,33 @@ export async function adjustStock(id: string, formData: FormData) {
   const supabase = await createClient();
   const { data: product } = await supabase
     .from("products")
-    .select("stock_quantity")
+    .select("name, stock_quantity, reorder_level")
     .eq("id", id)
     .eq("org_id", org.orgId)
     .maybeSingle();
   if (!product) throw new Error("Product not found.");
-  const next = Math.max(0, (product.stock_quantity ?? 0) + delta);
+  const before = product.stock_quantity ?? 0;
+  const reorderLevel = product.reorder_level ?? 5;
+  const next = Math.max(0, before + delta);
   const { error } = await supabase
     .from("products")
     .update({ stock_quantity: next })
     .eq("id", id)
     .eq("org_id", org.orgId);
   if (error) throw new Error(error.message);
+  // Low-stock alert event only on crossing into low territory, so
+  // Automation is not spammed by every adjustment while already low.
+  if (before > reorderLevel && next <= reorderLevel) {
+    await emitSafe(supabase, {
+      orgId: org.orgId, eventType: "inventory.low_stock",
+      aggregateType: "product", aggregateId: id,
+      actorId: org.userId,
+      payload: {
+        name: product.name, stock_quantity: next,
+        reorder_level: reorderLevel,
+      },
+    });
+  }
   revalidatePath("/dashboard/inventory");
 }
 
@@ -440,84 +478,28 @@ export async function createInventoryItem(formData: FormData) {
 export async function convertQuoteToInvoice(quoteId: string) {
   const org = await ctx();
   const supabase = await createClient();
-
-  const { data: existing } = await supabase
-    .from("invoices")
-    .select("id")
-    .eq("org_id", org.orgId)
-    .eq("quote_id", quoteId)
-    .maybeSingle();
-  if (existing) redirect("/dashboard/books");
-
-  const { data: quote } = await supabase
-    .from("quotes")
-    .select("id, account_id, contact_id, discount_percent, accounts(name), contacts(first_name, last_name, email), quote_items(description, qty, unit_price_paise, product_id)")
-    .eq("id", quoteId)
-    .eq("org_id", org.orgId)
-    .maybeSingle();
-  if (!quote) throw new Error("Quote not found.");
-
-  const items = (quote.quote_items ?? []) as unknown as {
-    description: string; qty: number; unit_price_paise: number; product_id: string | null;
-  }[];
-  if (items.length === 0) throw new Error("This quote has no line items to invoice.");
-
-  const account = quote.accounts as unknown as { name: string } | null;
-  const contact = quote.contacts as unknown as
-    { first_name: string; last_name: string; email: string | null } | null;
-  const customerName =
-    account?.name ??
-    (contact ? `${contact.first_name} ${contact.last_name}`.trim() : "Customer");
-
-  const grossSubtotal = items.reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
-  const discountPercent = Math.min(90, Math.max(0,
-    Number((quote as { discount_percent?: number }).discount_percent ?? 0) || 0));
-  const subtotal = Math.round(grossSubtotal * (1 - discountPercent / 100));
-  const taxPercent = 18;
-  const tax = Math.round((subtotal * taxPercent) / 100);
-  const { count } = await supabase
-    .from("invoices")
-    .select("id", { count: "exact", head: true })
-    .eq("org_id", org.orgId);
-  const number = `INV-${String((count ?? 0) + 1).padStart(4, "0")}`;
-
-  const { data: invoice, error } = await supabase
-    .from("invoices")
-    .insert({
-      org_id: org.orgId,
-      owner_id: org.userId,
-      account_id: quote.account_id,
-      contact_id: quote.contact_id,
-      quote_id: quote.id,
-      number,
-      customer_name: customerName,
-      customer_email: contact?.email ?? null,
-      status: "sent",
-      subtotal_paise: subtotal,
-      tax_percent: taxPercent,
-      tax_paise: tax,
-      total_paise: subtotal + tax,
-      due_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
-    })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
-
-  await supabase.from("invoice_items").insert(
-    items.map((i) => ({
-      invoice_id: invoice.id,
-      product_id: i.product_id,
-      description: i.description,
-      qty: i.qty,
-      unit_price_paise: i.unit_price_paise,
-    }))
+  // Shared with the approval-bound Books tool (Phase 4); this legacy
+  // one-click path keeps its exact behaviour: invoice status "sent".
+  const { createInvoiceFromQuote } = await import(
+    "@/lib/integration/quote-invoice"
   );
-  await supabase
-    .from("quotes")
-    .update({ status: "accepted" })
-    .eq("id", quote.id)
-    .eq("org_id", org.orgId);
-  await auditSafe(org.orgId, org.userId, "invoice.created_from_quote", "invoice", invoice.id);
+  const result = await createInvoiceFromQuote(supabase, {
+    orgId: org.orgId, userId: org.userId, quoteId, status: "sent",
+  });
+  if (!result.alreadyExisted) {
+    await auditSafe(org.orgId, org.userId, "invoice.created_from_quote", "invoice", result.invoiceId);
+    const svc = await createServiceClient().catch(() => null);
+    if (svc) {
+      const { emitAndProcess } = await import("@/lib/integration/events");
+      await emitAndProcess(svc, {
+        orgId: org.orgId, eventType: "invoice.created",
+        aggregateType: "invoice", aggregateId: result.invoiceId,
+        actorId: org.userId,
+        idempotencyKey: `invoice-from-quote:${quoteId}`,
+        payload: { number: result.number, quote_id: quoteId, status: result.status },
+      }).catch(() => undefined);
+    }
+  }
   revalidatePath("/dashboard/books");
   revalidatePath(`/dashboard/quotes/${quoteId}`);
   redirect("/dashboard/books");

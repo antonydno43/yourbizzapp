@@ -7,12 +7,12 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
-import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
-import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { cleanText } from "@/lib/security";
 import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
-import { blocksToHtml, type CampaignBlock } from "@/lib/campaign-blocks";
-import { unsubscribeUrl } from "@/lib/unsubscribe";
+import type { CampaignBlock } from "@/lib/campaign-blocks";
 import { isDoNotContact } from "@/lib/do-not-contact";
+import { sendCampaignCore } from "@/lib/campaign-send";
+import { emitSafe } from "@/lib/integration/emit";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -324,86 +324,31 @@ export async function saveCampaignBlocks(campaignId: string, formData: FormData)
   redirect(`/dashboard/campaigns/${campaignId}?done=` + encodeURIComponent("Campaign saved."));
 }
 
-/** Real A/B split send to the segment (leads), suppression-checked. */
+/** Real A/B split send to the segment (leads), suppression-checked.
+ *  Core lives in lib/campaign-send.ts, shared with the Urbis
+ *  campaigns.send tool — one consent filter, one claim-then-send. */
 export async function sendCampaign(campaignId: string) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  const { data: campaign } = await supabase.from("campaigns")
-    .select("*").eq("id", campaignId).eq("org_id", org.orgId).maybeSingle()
-    .then((r) => r, () => ({ data: null }));
-  if (!campaign) redirect("/dashboard/campaigns");
-  if (campaign.sent_at) {
-    redirect(`/dashboard/campaigns/${campaignId}?error=` + encodeURIComponent(
-      "This campaign was already sent — duplicate the campaign to send again, so nobody gets it twice."));
+  const result = await sendCampaignCore(supabase, {
+    orgId: org.orgId, orgName: org.orgName, campaignId,
+  });
+  if (!result.ok) {
+    if (result.code === "not_found") redirect("/dashboard/campaigns");
+    redirect(`/dashboard/campaigns/${campaignId}?error=` +
+      encodeURIComponent(result.error));
   }
-  if (!isEmailConfigured()) {
-    redirect(`/dashboard/campaigns/${campaignId}?error=` + encodeURIComponent(
-      "Add RESEND_API_KEY + RESEND_FROM_EMAIL in Vercel to send for real."));
-  }
-  const segment = (campaign.segment ?? {}) as
-    { source?: string; status?: string; min_score?: number };
-  let leadQuery = supabase.from("leads")
-    .select("id, first_name, email, score")
-    .eq("org_id", org.orgId).not("email", "is", null).limit(1000);
-  if (segment.source) leadQuery = leadQuery.eq("source", segment.source);
-  if (segment.status) leadQuery = leadQuery.eq("status", segment.status);
-  const { data: leads } = await leadQuery;
-  const audience = (leads ?? []).filter((l) =>
-    l.email && isValidEmail(l.email) && (l.score ?? 0) >= (segment.min_score ?? 0));
-  const { data: suppressed } = await supabase.from("email_suppressions")
-    .select("email").eq("org_id", org.orgId).limit(5000)
-    .then((r) => r, () => ({ data: null }));
-  const blocked = new Set((suppressed ?? []).map((s) => s.email.toLowerCase()));
-  const { data: dncLeads } = await supabase.from("leads")
-    .select("email").eq("org_id", org.orgId).eq("do_not_contact", true)
-    .not("email", "is", null).limit(5000)
-    .then((r) => r, () => ({ data: null }));
-  for (const d of dncLeads ?? []) if (d.email) blocked.add(d.email.toLowerCase());
-  const blocks = (Array.isArray(campaign.blocks) ? campaign.blocks : []) as CampaignBlock[];
-  const baseHtml = blocks.length > 0
-    ? blocksToHtml(blocks, org.orgName)
-    : emailShell(org.orgName, `<p>${escapeHtml(campaign.name)}</p>`);
-  // Claim the send before mailing anyone: a second click/concurrent run
-  // sees sent_at set and stops instead of mailing the list twice.
-  const { data: claimed } = await supabase.from("campaigns")
-    .update({ sent_at: new Date().toISOString() })
-    .eq("id", campaignId).eq("org_id", org.orgId).is("sent_at", null)
-    .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
-  if (!claimed) {
-    redirect(`/dashboard/campaigns/${campaignId}?error=` + encodeURIComponent(
-      "This campaign is already sending or was sent — nobody gets it twice."));
-  }
-  const splitAt = Math.round(audience.length * (campaign.ab_split_percent ?? 50) / 100);
-  let sent = 0;
-  for (const [index, lead] of audience.entries()) {
-    if (blocked.has(lead.email.toLowerCase())) continue;
-    const variant = campaign.subject_b && index >= splitAt ? "b" : "a";
-    const subject = (variant === "b" ? campaign.subject_b : campaign.subject) ?? campaign.name;
-    const html = baseHtml +
-      `<p style="margin-top:24px;font-size:12px;color:#94a3b8">` +
-      `<a href="${escapeHtml(unsubscribeUrl(org.orgId, lead.email))}">Unsubscribe</a></p>`;
-    const res = await sendEmail({ to: lead.email, subject, html });
-    await supabase.from("email_logs").insert({
-      org_id: org.orgId, to_email: lead.email, subject,
-      status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
-      related_type: "campaign", related_id: campaignId,
-    }).then(() => undefined, () => undefined);
-    await supabase.from("campaign_members").insert({
-      campaign_id: campaignId, lead_id: lead.id,
-      status: res.ok ? "sent" : "bounced", variant, email: lead.email,
-    }).then(() => undefined, () => undefined);
-    if (res.ok) sent++;
-  }
-  await supabase.from("campaigns").update({
-    status: "active", sent_count: sent,
-    // Nothing delivered: release the claim so the send can be retried.
-    sent_at: sent > 0 ? new Date().toISOString() : null,
-  }).eq("id", campaignId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "campaign.sent",
+    aggregateType: "campaign", aggregateId: campaignId,
+    actorId: org.userId,
+    idempotencyKey: `campaign-sent:${campaignId}`,
+    payload: { sent: result.sent, audience: result.audience },
+  });
   revalidatePath(`/dashboard/campaigns/${campaignId}`);
   redirect(`/dashboard/campaigns/${campaignId}?done=` +
-    encodeURIComponent(`Sent to ${sent} lead(s)${campaign.subject_b ? ` — A/B split ${campaign.ab_split_percent}/${100 - campaign.ab_split_percent}` : ""}.`));
+    encodeURIComponent(`Sent to ${result.sent} lead(s).`));
 }
 
 /* ================= WHATSAPP: inbox ================= */

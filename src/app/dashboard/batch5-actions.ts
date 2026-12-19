@@ -7,6 +7,10 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText } from "@/lib/security";
+import type { FormField } from "@/lib/form-fields";
+import { validateFormSchema, formErrors } from "@/lib/forms/validate";
+import { draftSettingsOf, type WebFormRow } from "@/lib/forms/publish";
+import { emitSafe } from "@/lib/integration/emit";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -40,16 +44,24 @@ export async function createPosSale(formData: FormData) {
   const itemName = cleanText(formData.get("item_name"), 120) || "Item";
   const qty = Math.max(1, Number(formData.get("qty")) || 1);
   const pricePaise = rupees(formData, "price_rupees");
-  const { error } = await supabase.from("pos_sales").insert({
+  const paymentMode = ["cash", "upi", "card", "khata"].includes(
+    String(formData.get("payment_mode")))
+    ? String(formData.get("payment_mode")) : "cash";
+  const { data: sale, error } = await supabase.from("pos_sales").insert({
     org_id: org.orgId,
     customer_name: cleanText(formData.get("customer_name"), 120) || null,
     items_json: [{ name: itemName, qty, price_paise: pricePaise }],
     total_paise: qty * pricePaise,
-    payment_mode: ["cash", "upi", "card", "khata"].includes(
-      String(formData.get("payment_mode")))
-      ? String(formData.get("payment_mode")) : "cash",
+    payment_mode: paymentMode,
+  }).select("id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "sale failed" } }));
+  if (error || !sale) throw new Error(error?.message ?? "Sale not recorded.");
+  await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "pos.order_settled",
+    aggregateType: "pos_sale", aggregateId: String(sale.id),
+    actorId: org.userId, idempotencyKey: `pos-sale:${sale.id}`,
+    payload: { total_paise: qty * pricePaise, payment_mode: paymentMode },
   });
-  if (error) throw new Error(error.message);
   revalidatePath("/dashboard/pos");
   redirect("/dashboard/pos?done=" + encodeURIComponent("Sale recorded."));
 }
@@ -194,11 +206,33 @@ export async function saveFormBuilder(formData: FormData) {
   }
   const mode = formData.get("display_mode") === "card" ? "card" : "classic";
   const supabase = await createClient();
+  // Phase 3: builder saves go to the DRAFT (draft_fields); the live
+  // form changes only on explicit Publish, which snapshots a version.
+  const { data: current } = await supabase.from("web_forms").select("*")
+    .eq("id", formId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!current) throw new Error("Form not found in this workspace.");
+  const settings = { ...draftSettingsOf(current as WebFormRow), displayMode: mode as "classic" | "card" };
+  const errors = formErrors(validateFormSchema(fields as FormField[], settings));
+  if (errors.length && (fields as FormField[]).length > 0)
+    redirect(`/dashboard/forms/${formId}/builder?error=` +
+      encodeURIComponent(`Not saved: ${errors.map((e) => e.message).join(" ")}`));
   const { error } = await supabase.from("web_forms")
-    .update({ fields, display_mode: mode })
+    .update({ draft_fields: fields, draft_settings: settings })
     .eq("id", formId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+  if (error) {
+    // Pre-migration fallback: no draft columns yet, save live as before.
+    if (!/column|schema cache|PGRST204|draft_/i.test(error.message))
+      throw new Error(error.message);
+    const retry = await supabase.from("web_forms")
+      .update({ fields, display_mode: mode })
+      .eq("id", formId).eq("org_id", org.orgId);
+    if (retry.error) throw new Error(retry.error.message);
+    revalidatePath("/dashboard/forms");
+    redirect(`/dashboard/forms/${formId}/builder?done=` +
+      encodeURIComponent(`Form saved — ${fields.length} fields live on the public link. (Apply the forms-versions migration for draft/publish.)`));
+  }
   revalidatePath("/dashboard/forms");
   redirect(`/dashboard/forms/${formId}/builder?done=` +
-    encodeURIComponent(`Form saved — ${fields.length} fields live on the public link.`));
+    encodeURIComponent(`Draft saved — ${fields.length} fields. Review the preview, then Publish to update the public link.`));
 }

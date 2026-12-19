@@ -4,6 +4,8 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge } from "@/components/ui";
 import type { FormField } from "@/lib/form-fields";
+import { formAnalytics } from "@/lib/forms/schema";
+import { listFormVersions } from "@/lib/forms/publish";
 
 export default async function FormResponsesPage({
   params,
@@ -15,7 +17,7 @@ export default async function FormResponsesPage({
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
   const { data: form } = await supabase.from("web_forms")
-    .select("id, name, slug, fields, view_count")
+    .select("*")
     .eq("id", id).eq("org_id", org.orgId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   if (!form) redirect("/dashboard/forms");
@@ -26,7 +28,22 @@ export default async function FormResponsesPage({
     .then((r) => r, () => ({ data: null }));
   const list = submissions ?? [];
   const views = (form as { view_count?: number }).view_count ?? 0;
-  const conversion = views > 0 ? Math.round((list.length / views) * 100) : null;
+  const starts = (form as { start_count?: number }).start_count ?? 0;
+  const funnel = formAnalytics({ views, starts, completions: list.length });
+  const durations = list
+    .map((x) => (x as { duration_seconds?: number | null }).duration_seconds)
+    .filter((d): d is number => typeof d === "number" && d > 0);
+  const avgDuration = durations.length
+    ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
+    : null;
+  // Answer labels come from the version each submission answered.
+  const versionsResult = await listFormVersions(supabase, org.orgId, id);
+  const fieldsByVersion = new Map<string, FormField[]>();
+  if (versionsResult.ok)
+    for (const v of versionsResult.data) {
+      const snapFields = (v.snapshot as { fields?: FormField[] }).fields;
+      if (Array.isArray(snapFields)) fieldsByVersion.set(v.id, snapFields);
+    }
 
   const chartFields = fields.filter((f) =>
     ["dropdown", "radio", "checkboxes", "yes_no", "rating", "nps", "scale"]
@@ -36,7 +53,7 @@ export default async function FormResponsesPage({
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader
         title={`Responses: ${form.name}`}
-        sub={`${list.length} submission(s)${views ? ` · ${views} views` : ""}${conversion !== null ? ` · ${conversion}% conversion` : ""}`}
+        sub={`${list.length} submission(s) · ${views} views · ${starts} starts${funnel.conversionRate !== null ? ` · ${funnel.conversionRate}% view→submit` : ""}${funnel.completionRate !== null ? ` · ${funnel.completionRate}% start→submit` : ""}${avgDuration !== null ? ` · avg ${avgDuration}s to complete` : ""}`}
         action={
           <div className="flex gap-2">
             <a href="/api/export?entity=form_submissions"
@@ -108,12 +125,27 @@ export default async function FormResponsesPage({
                   {(sub as { score?: number | null }).score != null && (
                     <Badge tone="indigo">Score {(sub as { score?: number }).score}</Badge>
                   )}
+                  {(sub as { form_version_number?: number | null }).form_version_number != null && (
+                    <Badge tone="slate">v{(sub as { form_version_number?: number }).form_version_number}</Badge>
+                  )}
+                  {(sub as { lead_action?: string | null }).lead_action && (
+                    <Badge tone={(sub as { lead_action?: string }).lead_action === "review" ? "amber" : "green"}>
+                      lead {(sub as { lead_action?: string }).lead_action}
+                    </Badge>
+                  )}
+                  {(sub as { consent?: boolean | null }).consent != null && (
+                    <Badge tone={(sub as { consent?: boolean }).consent ? "green" : "red"}>
+                      consent {(sub as { consent?: boolean }).consent ? "yes" : "no"}
+                    </Badge>
+                  )}
                   {new Date(sub.created_at).toLocaleString("en-IN")}
                 </span>
               </div>
-              {fields.length > 0 ? (
+              {(() => { const subFields =
+                  fieldsByVersion.get((sub as { form_version_id?: string }).form_version_id ?? "") ?? fields;
+                return subFields.length > 0 ? (
                 <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
-                  {fields
+                  {subFields
                     .filter((f) => answers[f.id])
                     .map((f) => (
                       <div key={f.id} className="flex gap-2">
@@ -128,7 +160,7 @@ export default async function FormResponsesPage({
                 </dl>
               ) : (
                 sub.message && <p className="mt-1 text-sm text-slate-600">{sub.message}</p>
-              )}
+              ); })()}
             </div>
           );
         })}
