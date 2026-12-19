@@ -180,6 +180,25 @@ export default async function PublicPage({ params, searchParams }: {
     ["services", "Services"], ["pricing", "Pricing"], ["gallery", "Gallery"],
     ["testimonials", "Reviews"], ["faq", "FAQs"], ["contact", "Contact"],
   ] as const).filter(([type]) => blocks.some((b) => b.type === type));
+  // Multi-page site nav (Studio): sibling pages stored on the hero block.
+  const siteNav = (Array.isArray(hero?.navLinks) ? hero.navLinks : [])
+    .filter((n): n is Record<string, unknown> => !!n && typeof n === "object")
+    .map((n) => ({ label: str(n.label), slug: str(n.slug) }))
+    .filter((n) => n.label && /^[a-z0-9][a-z0-9-]{0,79}$/.test(n.slug));
+  // Secondary buttons added by chat edits (buttons[1..] / secondaryCta).
+  const extraButtons = (b: PageBlock) => {
+    const btns = (Array.isArray(b.buttons) ? b.buttons : [])
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+      .slice(1)
+      .map((x) => ({ label: str(x.label), href: str(x.href) }))
+      .filter((x) => x.label && /^(https:\/\/|mailto:|tel:|#|\/)/.test(x.href));
+    if (!btns.length && str(b.secondaryCta) && str(b.secondaryHref))
+      btns.push({ label: str(b.secondaryCta), href: str(b.secondaryHref) });
+    return btns.map((x) => (
+      <a key={x.label + x.href} href={x.href} className="mt-7 ml-3 inline-block border-2 px-7 py-3.5 font-semibold"
+        style={{ borderColor: theme.primary, color: theme.primary, borderRadius: theme.radius }}>{x.label}</a>
+    ));
+  };
   // Shown at the form (the #enquire anchor target); at the top only when the
   // page has no inline enquiry form to anchor to.
   const enquiryBanner = sp.sent ? (
@@ -198,9 +217,12 @@ export default async function PublicPage({ params, searchParams }: {
       {str(b.heading) || fallback}
     </h2>
   );
-  const ctaButton = (label: string) => (
-    <a href={ctaHref} className="mt-7 inline-block px-7 py-3.5 font-semibold shadow"
-      style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{label}</a>
+  const ctaButton = (label: string, b?: PageBlock) => (
+    <>
+      <a href={str(b?.ctaHref) || ctaHref} className="mt-7 inline-block px-7 py-3.5 font-semibold shadow"
+        style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{label}</a>
+      {b ? extraButtons(b) : null}
+    </>
   );
 
   const heroSection = (b: PageBlock) => {
@@ -214,7 +236,7 @@ export default async function PublicPage({ params, searchParams }: {
       </h1>);
     const sub = (cls: string, style?: React.CSSProperties) =>
       str(b.sub) ? <p className={cls} style={style}>{str(b.sub)}</p> : null;
-    const cta = ctaButton(str(b.cta) || "Enquire now");
+    const cta = ctaButton(str(b.cta) || "Enquire now", b);
     switch (layout) {
       case "left": return (
         <section>
@@ -340,7 +362,11 @@ export default async function PublicPage({ params, searchParams }: {
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-4 px-5 py-3">
           <span className="truncate text-lg font-bold" style={{ fontFamily: theme.headingFont }}>{brand}</span>
           <nav className="hidden items-center gap-5 text-sm font-medium md:flex" style={{ color: theme.muted }}>
-            {navLinks.map(([type, label]) => (
+            {siteNav.map((n) => (
+              <a key={n.slug} href={`/p/${orgSlug}/${n.slug}`} aria-current={n.slug === pageSlug ? "page" : undefined}
+                className={n.slug === pageSlug ? "font-bold underline" : "hover:underline"}>{n.label}</a>
+            ))}
+            {!siteNav.length && navLinks.map(([type, label]) => (
               <a key={type} href={`#section-${type}`} className="hover:underline">{label}</a>
             ))}
           </nav>
@@ -519,8 +545,9 @@ export default async function PublicPage({ params, searchParams }: {
                     {str(b.heading) || "Ready to start?"}
                   </h2>
                   {str(b.sub) && <p className="mt-2 opacity-90">{str(b.sub)}</p>}
-                  <a href={ctaHref} className="mt-6 inline-block bg-white px-6 py-3 font-semibold text-emerald-950"
+                  <a href={str(b.ctaHref) || ctaHref} className="mt-6 inline-block bg-white px-6 py-3 font-semibold text-emerald-950"
                     style={{ borderRadius: theme.radius }}>{str(b.cta) || "Enquire"}</a>
+                  {extraButtons(b)}
                 </section>);
               case "whatsapp": return b.phone ? (
                 <a key={b.id} href={`https://wa.me/${str(b.phone).replace(/\D/g, "")}`} target="_blank" rel="noreferrer"

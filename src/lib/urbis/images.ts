@@ -170,18 +170,62 @@ function relevance(img: LiveImage, query: string): number {
   return score;
 }
 
-async function verifyUrl(url: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<boolean> {
+/**
+ * Verification outcome. "broken" is definitive (404/410, forbidden, or
+ * a non-image response) — the browser would show the letter-tile
+ * fallback, so the URL must be pruned. "unknown" (offline, timeout,
+ * 5xx) proves nothing, so callers keep the URL rather than stripping
+ * a page bare because the network hiccuped.
+ */
+export type ImageCheck = "ok" | "broken" | "unknown";
+async function verifyUrl(url: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<ImageCheck> {
+  const isImage = (res: Response) =>
+    (res.headers.get("content-type") ?? "image/").startsWith("image/");
   try {
     const head = await fetchImpl(url, { method: "HEAD", signal, headers: { "User-Agent": UA } });
-    if (head.ok) return (head.headers.get("content-type") ?? "image/").startsWith("image/");
-    if (head.status !== 405 && head.status !== 403) return false;
-  } catch { return false; }
+    if (head.ok) return isImage(head) ? "ok" : "broken";
+    if (head.status === 404 || head.status === 410) return "broken";
+    if (head.status !== 405 && head.status !== 403) {
+      return head.status >= 500 ? "unknown" : "broken";
+    }
+  } catch { return "unknown"; }
   try {
     const get = await fetchImpl(url, {
       signal, headers: { "User-Agent": UA, Range: "bytes=0-1023" },
     });
-    return get.ok && (get.headers.get("content-type") ?? "image/").startsWith("image/");
-  } catch { return false; }
+    if (get.ok) return isImage(get) ? "ok" : "broken";
+    return get.status >= 500 ? "unknown" : "broken";
+  } catch { return "unknown"; }
+}
+
+/** Placeholder/non-HTTPS URLs are never loadable gallery material. */
+export const isPlaceholderImageUrl = (url: string): boolean =>
+  !url || !/^https:\/\//i.test(url) ||
+  /(placehold\.co|placeholder|dummyimage|loremflickr|lorempixel|picsum\.photos|fakeimg|unsplash\.source)/i.test(url);
+
+/**
+ * Verify a set of image URLs (deduped, parallel, one shared budget).
+ * Returns a Map url -> outcome; placeholder URLs are "broken" without
+ * a network call. Use before putting URLs into generated gallery/hero
+ * data — only "ok" (or, offline, "unknown" curated) URLs may ship.
+ */
+export async function verifyImageUrls(
+  urls: string[], opts: ImageSearchOptions = {},
+): Promise<Map<string, ImageCheck>> {
+  const unique = [...new Set(urls.filter(Boolean))];
+  const out = new Map<string, ImageCheck>();
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 3000);
+  try {
+    await Promise.all(unique.map(async (url) => {
+      out.set(url, isPlaceholderImageUrl(url)
+        ? "broken"
+        : opts.verify === false ? "ok"
+        : await verifyUrl(url, controller.signal, fetchImpl));
+    }));
+  } finally { clearTimeout(timer); }
+  return out;
 }
 
 /**
@@ -217,11 +261,13 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
     let chosen = ranked.slice(0, count * 2);
     if (opts.verify !== false && chosen.length) {
       const checks = await Promise.all(
-        chosen.map(async (img) => ({ img, ok: await verifyUrl(img.url, controller.signal, fetchImpl) })));
-      const verified = checks.filter((c) => c.ok).map((c) => c.img);
-      // If verification itself was cut short by the budget, keep the
-      // ranked list rather than discarding good candidates.
+        chosen.map(async (img) => ({ img, check: await verifyUrl(img.url, controller.signal, fetchImpl) })));
+      const verified = checks.filter((c) => c.check === "ok").map((c) => c.img);
       if (verified.length) chosen = verified;
+      // All definitively broken -> no live images (curated fallback
+      // beats letter tiles). All unknown (budget/offline) -> keep the
+      // ranked list rather than discarding good candidates.
+      else if (checks.every((c) => c.check === "broken")) chosen = [];
     }
     const result = chosen.slice(0, count);
     if (cache.size > 100) cache.clear();
@@ -238,33 +284,92 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
 /* ---------------- draft enrichment (fallback chain) ---------------- */
 
 /**
+ * Prune definitively-broken images from a draft so generated data
+ * never produces letter-placeholder tiles:
+ *  - gallery keeps only loadable URLs; with <2 left the gallery
+ *    section is removed entirely (the public renderer returns null
+ *    for an empty gallery, and an omitted section beats fake tiles);
+ *  - hero/about lose a broken image, and a hero whose layout needs an
+ *    image (split/banner/grid) falls back to a centred text hero.
+ * "Unknown" checks (offline/timeout) keep the URL — see ImageCheck.
+ * Returns the draft unchanged (same blocks) when nothing is broken.
+ */
+export async function pruneDraftImages(
+  draft: PageDraft, opts: ImageSearchOptions = {},
+): Promise<PageDraft> {
+  const urls: string[] = [];
+  for (const b of draft.blocks) {
+    if (typeof b.image === "string" && b.image) urls.push(b.image);
+    if (Array.isArray(b.images)) {
+      for (const u of b.images) if (typeof u === "string" && u) urls.push(u);
+    }
+  }
+  if (!urls.length) return draft;
+  const checks = await verifyImageUrls(urls, opts);
+  const broken = (url: string) => checks.get(url) === "broken";
+  if (!urls.some(broken)) return draft;
+  const blocks: PageBlock[] = [];
+  for (const b of draft.blocks) {
+    if (b.type === "gallery" && Array.isArray(b.images)) {
+      const keep = (b.images as string[])
+        .map((url, i) => ({ url, i })).filter(({ url }) => url && !broken(url));
+      if (keep.length < 2) continue; // omit gallery, never fake tiles
+      const pick = <T,>(v: unknown): T[] | undefined =>
+        Array.isArray(v) ? keep.map(({ i }) => (v as T[])[i]).filter(Boolean) : undefined;
+      blocks.push({ ...b, images: keep.map(({ url }) => url),
+        alts: pick<string>(b.alts), credits: pick<string>(b.credits) });
+      continue;
+    }
+    if (typeof b.image === "string" && b.image && broken(b.image)) {
+      const { image: _image, imageCredit: _c, ...rest } = b;
+      if (b.type === "hero" && ["split", "banner", "grid"].includes(String(b.layout))) {
+        blocks.push({ ...rest, layout: "center", align: "center", images: [] });
+      } else blocks.push(rest);
+      continue;
+    }
+    blocks.push(b);
+  }
+  return { ...draft, blocks };
+}
+
+/**
  * Replace a generated page draft's curated images with live-searched
  * ones for its subject. Attribution rides in block data
  * (`imageCredit`, gallery `credits`) and draft meta; the public page
- * footer renders it. No live results -> draft unchanged (curated set),
- * and the renderer gradient covers load failures.
+ * footer renders it. Live images are verified loadable in search;
+ * with no live results the curated set is kept but pruned of any
+ * definitively-broken URLs (gallery omitted rather than letter
+ * tiles). Offline, verification is "unknown" and curated data ships
+ * unchanged.
  */
 export async function enrichPageDraftImages(
   draft: PageDraft, opts: ImageSearchOptions = {},
 ): Promise<PageDraft & { imageSource: "live" | "curated" }> {
   const query = draft.meta.imageQuery;
   const images = await searchLiveImages(query, { count: 5, ...opts });
-  if (!images.length) return { ...draft, imageSource: "curated" };
+  if (!images.length) {
+    const pruned = await pruneDraftImages(draft, opts);
+    return { ...pruned, imageSource: "curated" };
+  }
   let cursor = 0;
   const next = () => images[cursor++ % images.length];
-  const blocks: PageBlock[] = draft.blocks.map((b) => {
+  const blocks: PageBlock[] = [];
+  for (const b of draft.blocks) {
     if (b.type === "hero" || b.type === "about") {
       const img = next();
-      return { ...b, image: img.url, imageCredit: img.attribution,
-        imageLicence: img.licence, imageSourceUrl: img.sourceUrl };
-    }
-    if (b.type === "gallery") {
+      blocks.push({ ...b, image: img.url, imageCredit: img.attribution,
+        imageLicence: img.licence, imageSourceUrl: img.sourceUrl,
+        imageAlt: img.title || b.imageAlt });
+    } else if (b.type === "gallery") {
+      // A gallery needs at least 3 distinct verified photos; fewer
+      // means omit the section instead of repeating one image.
+      if (images.length < 3) continue;
       const picks = images.slice(0, 4);
-      return { ...b, images: picks.map((i) => i.url),
-        credits: picks.map((i) => i.attribution) };
-    }
-    return b;
-  });
+      blocks.push({ ...b, images: picks.map((i) => i.url),
+        credits: picks.map((i) => i.attribution),
+        alts: picks.map((i) => i.title || String(b.heading ?? "Gallery photo")) });
+    } else blocks.push(b);
+  }
   return {
     ...draft, blocks, imageSource: "live",
     meta: { ...draft.meta,

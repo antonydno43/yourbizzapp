@@ -31,6 +31,7 @@ export default async function SetupPage() {
     ["20261216230000_depth_batch3.sql", "payroll_runs", "Depth batch 3: payroll, POS tables, workflow delays"],
     ["20261218150000_checklist_state.sql", "checklist_state", "People onboarding/exit checklist state"],
     ["20261218180000_urbis_ai_pages.sql", "pages", "Urbis AI history/patterns + Pages app"],
+    ["20261219140000_builder_projects.sql", "builder_projects", "Studio persistent builder projects"],
   ];
   const [growth, phases, phases610, phases1115, ...probeResults] = await Promise.all([
     tableExists("sequences"),
@@ -42,6 +43,10 @@ export default async function SetupPage() {
   // Forms depth adds columns, not tables — probe a column instead.
   const formsDepth = !(await supabase.from("web_forms")
     .select("closes_at", { head: true }).limit(1)).error;
+  const pagesPro = !(await supabase.from("pages")
+    .select("views", { head: true }).limit(1)).error;
+  const pagesCanvas = !(await supabase.from("pages")
+    .select("draft_blocks", { head: true }).limit(1)).error;
 
   const steps = [
     {
@@ -90,6 +95,20 @@ export default async function SetupPage() {
       detail: formsDepth
         ? "Form closes_at / submission limits present."
         : "Run supabase/migrations/20261215240000_forms_depth.sql in the Supabase SQL Editor.",
+    },
+    {
+      title: "Pages pro migration (20261218190000)",
+      ok: pagesPro,
+      detail: pagesPro
+        ? "Page views / soft-delete present."
+        : "Run supabase/migrations/20261218190000_pages_pro.sql in the Supabase SQL Editor.",
+    },
+    {
+      title: "Pages canvas migration (20261218210000)",
+      ok: pagesCanvas,
+      detail: pagesCanvas
+        ? "Draft/publish + design columns present."
+        : "Run supabase/migrations/20261218210000_pages_canvas.sql in the Supabase SQL Editor.",
     },
     {
       title: "Email via Resend",

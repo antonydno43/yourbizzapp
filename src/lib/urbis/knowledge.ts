@@ -613,6 +613,60 @@ INDUSTRIES.push(
 
 export const INDUSTRY_MAP: Record<string, IndustryKB> = Object.fromEntries(INDUSTRIES.map((i) => [i.key, i]));
 export function getIndustry(key: string): IndustryKB { return INDUSTRY_MAP[key] ?? INDUSTRY_MAP.generic; }
+
+/**
+ * Coherence vocabulary per industry: the words a headline/subject may
+ * legitimately anchor on. Used to (a) decide whether a prompt subject
+ * is a *specific* niche needing subject-led copy or just the industry
+ * restated ("photography studio" is the industry, "drone photography"
+ * is a niche), and (b) validate that generated headlines are about
+ * this business, not cross-industry slot filler. Generous on purpose:
+ * it includes the outcome words each industry's copy bank uses.
+ */
+export const INDUSTRY_KEYWORDS: Record<string, string[]> = {
+  salon: ["salon", "hair", "haircut", "beauty", "spa", "facial", "bridal", "makeup", "nails", "beard", "grooming", "glow", "glowing", "chair", "stylist", "parlour", "parlor", "barber", "keratin", "colour", "color"],
+  clinic: ["clinic", "doctor", "dental", "dentist", "health", "care", "treatment", "diagnosis", "patient", "patients", "physio", "ayurveda", "checkup", "hospital", "feel", "better"],
+  cafe: ["cafe", "coffee", "bakery", "bakes", "baked", "cake", "cakes", "croissant", "sourdough", "brews", "brew", "corner", "fresh", "dawn"],
+  restaurant: ["restaurant", "food", "biryani", "thali", "kitchen", "dine", "dining", "tiffin", "catering", "meals", "hungry", "recipes", "eat", "eats", "dhaba"],
+  gym: ["gym", "fitness", "yoga", "workout", "train", "training", "stronger", "muscle", "weight", "trainer", "crossfit", "zumba", "dance", "pilates", "progress"],
+  coaching: ["coaching", "tuition", "academy", "classes", "course", "courses", "students", "marks", "rank", "exam", "exams", "learn", "concepts", "teachers", "batch", "batches", "neet", "jee", "english"],
+  school: ["school", "children", "child", "admissions", "admission", "kindergarten", "playschool", "learn", "learning", "campus", "students", "teachers", "cbse", "icse"],
+  agency: ["agency", "marketing", "brand", "brands", "leads", "growth", "campaigns", "seo", "ads", "design", "digital", "convert", "remember", "sales", "guesswork"],
+  software: ["software", "app", "apps", "saas", "platform", "business", "operations", "billing", "erp", "crm", "spreadsheet", "screen", "product"],
+  trader: ["shop", "store", "wholesale", "retail", "stock", "prices", "trading", "textile", "distributor", "neighbourhood", "quality", "honest"],
+  grocery: ["grocery", "kirana", "vegetables", "fresh", "provisions", "supermarket", "daily", "kitchen", "farm", "organic", "delivered"],
+  realestate: ["real", "estate", "property", "properties", "plots", "plot", "flats", "flat", "apartments", "homes", "home", "villas", "titles", "verified", "address", "buy"],
+  wedding: ["wedding", "weddings", "bridal", "marriage", "banquet", "venue", "celebration", "celebrations", "photography", "planned", "dream", "day"],
+  photography: ["photography", "photo", "photos", "photographer", "portrait", "portraits", "shoot", "shoots", "studio", "moments", "frame", "frames", "light", "album", "video", "videography", "cinematography", "family", "celebration"],
+  repair: ["repair", "repairs", "plumbing", "plumber", "electrician", "appliance", "service", "fixed", "broken", "mechanic", "home", "warranty"],
+  automobile: ["car", "cars", "bike", "vehicle", "automobile", "garage", "service", "tyre", "wash", "drive", "parts"],
+  hotel: ["hotel", "resort", "homestay", "stay", "rooms", "room", "travel", "holiday", "guest", "getaway", "rest"],
+  jewellery: ["jewellery", "jewelry", "gold", "diamond", "silver", "bridal", "heirlooms", "hallmarked", "shine", "ornaments"],
+  boutique: ["boutique", "fashion", "clothing", "saree", "garments", "apparel", "wear", "collections", "collection", "ethnic", "tailor", "style"],
+  construction: ["construction", "interiors", "interior", "homes", "home", "built", "building", "renovation", "architect", "kitchen", "contractor", "living"],
+  finance: ["finance", "tax", "accounting", "gst", "ca", "chartered", "accountant", "compliance", "books", "audit", "insurance", "numbers", "finances"],
+  generic: ["business", "service", "services", "quality", "trust", "experts", "customers", "work", "prices"],
+};
+/** Keywords + label/variant/service words for an industry key. */
+export function industryKeywords(key: string): string[] {
+  const ind = getIndustry(key);
+  const out = new Set<string>(INDUSTRY_KEYWORDS[ind.key] ?? []);
+  // Service-name filler ("half day", "team", "premium") must not
+  // anchor coherence — "Great hair days" is not a photography headline.
+  const generic = new Set(["day", "half", "full", "team", "premium",
+    "standard", "basic", "custom", "session", "sessions", "package",
+    "packages", "plan", "plans", "monthly", "annual", "free", "per",
+    "with", "and", "for", "the", "our", "your", "skus"]);
+  const add = (s: string) => {
+    for (const w of s.toLowerCase().split(/[^a-z]+/)) {
+      if (w.length > 2 && !generic.has(w)) out.add(w);
+    }
+  };
+  add(ind.key); add(ind.label);
+  for (const v of ind.variants) { add(v.value); add(v.label); }
+  for (const s of ind.services) add(s.name);
+  return [...out];
+}
 /** Industry = earliest industry word in the prompt ("kirana grocery store"
  *  is grocery, "wedding photography" is wedding, "cake shop" is café). */
 export function detectIndustryKey(prompt: string): string {

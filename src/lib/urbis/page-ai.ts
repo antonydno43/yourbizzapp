@@ -3,9 +3,17 @@
  * Every function returns a NEW blocks array + human summary lines;
  * the editor shows the diff summary and only applies on confirm.
  */
-import { blockId, type PageBlock } from "./generate.ts";
+import { blockId, type PageBlock, type PageDesign, type PageTheme } from "./generate.ts";
+import { applyEditIntent, type EditIntentOptions } from "./edit-intents.ts";
 
-export interface TransformResult { blocks: PageBlock[]; summary: string[] }
+export interface TransformResult {
+  blocks: PageBlock[];
+  summary: string[];
+  /** Page-level theme/design change (colour intents) to persist. */
+  theme?: PageTheme;
+  design?: PageDesign;
+  intent?: string;
+}
 const clone = (blocks: PageBlock[]): PageBlock[] =>
   blocks.map((b) => ({ ...b, items: Array.isArray(b.items) ? (b.items as object[]).map((i) => ({ ...i })) : b.items,
     images: Array.isArray(b.images) ? [...(b.images as string[])] : b.images }));
@@ -103,15 +111,26 @@ const SECTION_TEMPLATES: Record<string, () => PageBlock> = {
   faq: () => ({ id: blockId(), type: "faq", heading: "Questions, answered",
     items: [{ q: "How do I book?", a: "Use the form below or WhatsApp us — we confirm within minutes." },
             { q: "What payment methods do you accept?", a: "UPI, cards and cash." }] }),
-  testimonials: () => ({ id: blockId(), type: "testimonials", heading: "Loved by our customers" }),
-  gallery: () => ({ id: blockId(), type: "gallery", heading: "See our work", images: [] }),
+  // No invented testimonials/prices and no placeholder gallery tiles:
+  // samples are marked as samples, gallery starts hidden until real
+  // photos are added (renderer omits empty galleries anyway).
+  testimonials: () => ({ id: blockId(), type: "testimonials", heading: "Loved by our customers",
+    items: [{ name: "Your customer", role: "Sample — replace with a real review",
+      quote: "Replace this sample with a real customer review before publishing.", rating: 5 }] }),
+  gallery: () => ({ id: blockId(), type: "gallery", heading: "See our work",
+    images: [], alts: [], hidden: true }),
   pricing: () => ({ id: blockId(), type: "pricing", heading: "Simple, honest pricing",
-    items: [{ name: "Basic", price: 999, features: ["Transparent pricing"] },
-            { name: "Standard", price: 1999, features: ["Most popular"] },
-            { name: "Premium", price: 3999, features: ["Best value"] }] }),
+    items: [{ name: "Standard", price: 0, desc: "Set your price in the editor.", features: ["Transparent pricing"] },
+            { name: "Premium", price: 0, desc: "Set your price in the editor.", features: ["Priority handling"] }] }),
   services: () => ({ id: blockId(), type: "services", heading: "Services & pricing",
-    items: [{ name: "Service", price: 999, desc: "" }] }),
-  form: () => ({ id: blockId(), type: "form", heading: "Get a callback in minutes", formSlug: "" }),
+    items: [{ name: "Your service", price: 0,
+      desc: "Describe the service and set its price in the editor." }] }),
+  form: () => ({ id: blockId(), type: "form", heading: "Get a callback in minutes",
+    formSlug: "", bound: true, binding: "inline-enquiry",
+    fields: [
+      { id: "name", key: "name", label: "Your name", type: "name", required: true },
+      { id: "phone", key: "phone", label: "Phone / WhatsApp", type: "phone", required: true },
+      { id: "message", key: "message", label: "What do you need?", type: "textarea", required: false }] }),
   contact: () => ({ id: blockId(), type: "contact", heading: "Visit or talk to us", phone: "", email: "", address: "" }),
   whatsapp: () => ({ id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone: "" }),
   cta: () => ({ id: blockId(), type: "cta", heading: "Ready to start?", sub: "Book in one tap — no advance needed.", cta: "Book your slot", align: "center", bg: "accent" }),
@@ -152,10 +171,20 @@ export function addSection(blocks: PageBlock[], type: string, afterId?: string):
  * Deterministic keyword operations; returns null when it cannot tell
  * what to do (editor then asks for a clearer instruction).
  */
-export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?: string): TransformResult | null {
+export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?: string,
+  opts: EditIntentOptions = {}): TransformResult | null {
   const t = prompt.toLowerCase();
   if (/improve (the )?copy|rewrite|better (words|copy|text)/.test(t)) return improveCopy(blocks, selectedId);
   if (/improve (the )?layout|better layout|rearrange|tidy/.test(t)) return improveLayout(blocks, selectedId);
+  // Follow-up edit intents ("add another button that opens WhatsApp",
+  // premium hero, theme, reorder, …). A clarification means the
+  // prompt was not a recognised edit — fall through to legacy ops,
+  // then null so the editor asks for a clearer instruction.
+  const edit = applyEditIntent(blocks, prompt, selectedId, opts);
+  if (!edit.needsClarification) {
+    return { blocks: edit.blocks, summary: edit.summary,
+      theme: edit.theme, design: edit.design, intent: edit.intent };
+  }
   const addMatch = t.match(/add (?:a |an |the )?(faq|pricing|gallery|testimonials?|services?|form|contact|whatsapp|cta|call to action|about|products?|hero|footer)/);
   if (addMatch) {
     const type = addMatch[1].replace(/s$/, "").replace("call to action", "cta").replace("testimonial", "testimonials");

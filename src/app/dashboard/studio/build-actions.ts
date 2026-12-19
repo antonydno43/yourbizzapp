@@ -1,0 +1,252 @@
+"use server";
+import { redirect } from "next/navigation";
+import { revalidatePath } from "next/cache";
+import { createClient } from "@/lib/supabase/server";
+import { getOrgContext } from "@/lib/org";
+import {
+  appendMessage, createVersion, getOrCreateThread, getProject, recordRun,
+  updateProject, type StudioActor,
+} from "@/lib/studio/projects";
+import { classifyStudioError, STUDIO_MIGRATION_FILE } from "@/lib/studio/types";
+import { buildSitePlan, generateSiteWithLiveImages, type SitePlan } from "@/lib/urbis/site-plan";
+import { validateSite } from "@/lib/urbis/validate-site";
+import type { PageBlock } from "@/lib/urbis/generate";
+
+async function ctx() {
+  const org = await getOrgContext();
+  if (!org) redirect("/onboarding");
+  return {
+    actor: { orgId: org.orgId, userId: org.userId, role: org.role } as StudioActor,
+    orgName: org.orgName,
+    supabase: await createClient(),
+  };
+}
+const friendly = (e: { message: string; code?: string }) =>
+  classifyStudioError(e) === "migration_missing"
+    ? `Studio tables not found yet. Apply migration ${STUDIO_MIGRATION_FILE} in Supabase, wait ~30 seconds, then try again.`
+    : e.message;
+const back = (id: string, done?: string, error?: string) =>
+  redirect(`/dashboard/studio/${id}?${done ? `done=${encodeURIComponent(done)}` : `error=${encodeURIComponent(error ?? "Something went wrong.")}`}`);
+
+async function loadProject(supabase: Awaited<ReturnType<typeof createClient>>, actor: StudioActor, id: string) {
+  const r = await getProject(supabase, actor.orgId, id);
+  if (!r.ok) redirect(`/dashboard/studio?error=${encodeURIComponent(friendly(r.error))}`);
+  if (!r.data) redirect("/dashboard/studio?error=Project not found in this workspace.");
+  return r.data;
+}
+async function say(supabase: Awaited<ReturnType<typeof createClient>>, actor: StudioActor,
+  projectId: string, content: string, payload?: Record<string, unknown>) {
+  const thread = await getOrCreateThread(supabase, actor, projectId);
+  if (thread.ok) await appendMessage(supabase, actor, {
+    projectId, threadId: thread.data.id, role: "assistant", content, payload,
+  }).catch(() => null);
+}
+
+/** Phase 2 Plan: brief -> structured sitemap/theme plan for review. */
+export async function generatePlanAction(formData: FormData) {
+  const { actor, orgName, supabase } = await ctx();
+  const id = String(formData.get("project_id") ?? "");
+  const project = await loadProject(supabase, actor, id);
+  const brief = String(project.brief?.prompt ?? project.goal ?? "");
+  if (!brief) back(id, undefined, "This project has no brief to plan from.");
+  const plan = buildSitePlan({ prompt: brief, businessName: orgName });
+  const saved = await updateProject(supabase, actor, id, {
+    plan: { state: "review", schema_version: "1.0", sitePlan: plan as unknown as Record<string, unknown> },
+    status: "needs_review",
+  });
+  if (!saved.ok) back(id, undefined, friendly(saved.error));
+  await recordRun(supabase, actor, { projectId: id, kind: "plan", status: "succeeded", provider: "urbis-local" });
+  await say(supabase, actor, id,
+    `Plan ready for ${plan.businessName}: ${plan.pages.map((p) => p.title).join(", ")} — theme ${plan.theme}. Review the sitemap below, then Approve & build. Assumptions: ${plan.assumptions.join("; ") || "none"}.`,
+    { kind: "site_plan", pages: plan.pages.map((p) => p.slug) });
+  revalidatePath(`/dashboard/studio/${id}`);
+  back(id, "Plan generated — review the sitemap, then Approve & build");
+}
+
+/** Phase 2 Build: approved plan -> multi-page draft in existing Pages. */
+export async function buildSiteAction(formData: FormData) {
+  const { actor, orgName, supabase } = await ctx();
+  const id = String(formData.get("project_id") ?? "");
+  const project = await loadProject(supabase, actor, id);
+  const plan = (project.plan?.sitePlan ?? null) as SitePlan | null;
+  if (!plan) back(id, undefined, "Generate and review the plan first.");
+  await updateProject(supabase, actor, id, { status: "building" });
+  const site = await generateSiteWithLiveImages(plan!, { orgName });
+  const issues = validateSite(site.pages.map((p) => ({ slug: p.slug, title: p.title, blocks: p.blocks, seoTitle: p.seoTitle, seoDescription: p.seoDescription })));
+  const errors = issues.filter((i) => i.severity === "error");
+  if (errors.length) {
+    await updateProject(supabase, actor, id, { status: "needs_review" });
+    await recordRun(supabase, actor, { projectId: id, kind: "validate", status: "failed", error: errors.map((e) => e.message).join("; ").slice(0, 500) });
+    back(id, undefined, `Validation blocked the build: ${errors[0].message}`);
+  }
+  // Unique slugs per org; rewrite nav to final slugs.
+  const base = site.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "site";
+  const finalSlug = new Map<string, string>();
+  for (const p of site.pages) {
+    let slug = p.slug === "home" ? base : `${base}-${p.slug}`.slice(0, 80);
+    for (let i = 0; i < 5; i++) {
+      const { data: clash } = await supabase.from("pages").select("id")
+        .eq("org_id", actor.orgId).eq("slug", slug).maybeSingle();
+      if (!clash) break;
+      slug = `${slug.slice(0, 74)}-${Math.random().toString(36).slice(2, 6)}`;
+    }
+    finalSlug.set(p.slug, slug);
+  }
+  const rewriteNav = (blocks: PageBlock[]) => blocks.map((b) => {
+    const nav = (b as Record<string, unknown>).navLinks;
+    if (!Array.isArray(nav)) return b;
+    return { ...b, navLinks: nav.map((n) => {
+      const link = n as { label: string; slug: string };
+      const slug = finalSlug.get(link.slug) ?? link.slug;
+      return { label: link.label, slug, href: `/${slug}` };
+    }) };
+  });
+  const created: { id: string; slug: string; title: string }[] = [];
+  for (const p of site.pages) {
+    const { data, error } = await supabase.from("pages").insert({
+      org_id: actor.orgId, title: `${site.businessName} — ${p.title}`.slice(0, 160),
+      slug: finalSlug.get(p.slug), theme: site.theme, blocks: [],
+      draft_blocks: rewriteNav(p.blocks), draft_design: p.design,
+      seo_title: p.seoTitle, seo_description: p.seoDescription, is_published: false,
+    }).select("id, slug, title").single();
+    if (error) {
+      await updateProject(supabase, actor, id, { status: "failed" });
+      await recordRun(supabase, actor, { projectId: id, kind: "build", status: "failed", error: error.message.slice(0, 500) });
+      back(id, undefined, `Build failed creating ${p.title}: ${error.message}. ${created.length} page(s) were created as drafts.`);
+    }
+    created.push(data as { id: string; slug: string; title: string });
+  }
+  const snapshot = { pages: site.pages.map((p, i) => ({
+    id: created[i].id, slug: created[i].slug, title: created[i].title,
+    theme: site.theme, blocks: rewriteNav(p.blocks), design: p.design })) };
+  const version = await createVersion(supabase, actor, {
+    projectId: id, snapshot, changeSummary: `Built ${created.length}-page draft site`, prompt: plan!.prompt,
+  });
+  await updateProject(supabase, actor, id, {
+    status: "needs_review", page_id: created[0]?.id ?? null,
+    artifact_ref: { kind: "website", pages: created },
+  });
+  await recordRun(supabase, actor, { projectId: id, kind: "build", status: "succeeded", provider: "urbis-local" });
+  await say(supabase, actor, id,
+    `Draft site built: ${created.map((c) => c.title).join(", ")}. Validation passed (${issues.length} warning(s)). Open the page editor to edit visually, ask me for changes here, then Publish.`,
+    { kind: "site_built", pages: created, version: version.ok ? version.data.version_number : null });
+  revalidatePath(`/dashboard/studio/${id}`);
+  back(id, `Draft site built (${created.length} pages) — review, edit, then Publish`);
+}
+
+/** Publish: validate drafts, copy draft -> live for every project page. */
+export async function publishSiteAction(formData: FormData) {
+  const { actor, supabase } = await ctx();
+  const id = String(formData.get("project_id") ?? "");
+  const project = await loadProject(supabase, actor, id);
+  const pages = ((project.artifact_ref?.pages ?? []) as { id: string; slug: string; title: string }[]);
+  if (!pages.length) back(id, undefined, "Build the draft site first.");
+  const rows: Record<string, unknown>[] = [];
+  for (const p of pages) {
+    const { data } = await supabase.from("pages").select("*")
+      .eq("org_id", actor.orgId).eq("id", p.id).maybeSingle();
+    if (data) rows.push(data as Record<string, unknown>);
+  }
+  const issues = validateSite(rows.map((r) => ({
+    slug: String(r.slug), title: String(r.title),
+    blocks: (r.draft_blocks ?? r.blocks ?? []) as PageBlock[],
+    seoTitle: String(r.seo_title ?? ""), seoDescription: String(r.seo_description ?? ""),
+  })));
+  const errors = issues.filter((i) => i.severity === "error");
+  if (errors.length) back(id, undefined, `Publish blocked by validation: ${errors[0].message}`);
+  for (const r of rows) {
+    const { error } = await supabase.from("pages").update({
+      blocks: r.draft_blocks ?? r.blocks, design: r.draft_design ?? r.design ?? {},
+      is_published: true, published_at: new Date().toISOString(),
+    }).eq("org_id", actor.orgId).eq("id", r.id as string);
+    if (error) back(id, undefined, `Publish failed for ${String(r.title)}: ${error.message}`);
+  }
+  const version = await createVersion(supabase, actor, {
+    projectId: id,
+    snapshot: { pages: rows.map((r) => ({ id: r.id, slug: r.slug, title: r.title, theme: r.theme, blocks: r.draft_blocks ?? r.blocks, design: r.draft_design ?? r.design })) },
+    changeSummary: "Published site",
+  });
+  if (version.ok) await supabase.from("builder_projects")
+    .update({ published_version_id: version.data.id, status: "published" })
+    .eq("org_id", actor.orgId).eq("id", id);
+  await recordRun(supabase, actor, { projectId: id, kind: "publish", status: "succeeded" });
+  await say(supabase, actor, id, `Published ${rows.length} page(s). They are live under your workspace Pages URLs.`,
+    { kind: "site_published", pages: pages.map((p) => p.slug) });
+  revalidatePath(`/dashboard/studio/${id}`);
+  back(id, "Site published");
+}
+
+/** Apply a pending chat edit proposal (preview -> apply, versioned). */
+export async function applyProposalAction(formData: FormData) {
+  const { actor, supabase } = await ctx();
+  const id = String(formData.get("project_id") ?? "");
+  const messageId = String(formData.get("message_id") ?? "");
+  await loadProject(supabase, actor, id);
+  const { data: msg } = await supabase.from("builder_messages").select("*")
+    .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId).maybeSingle();
+  const payload = (msg as { payload?: Record<string, unknown> } | null)?.payload;
+  if (!msg || payload?.kind !== "edit_proposal" || payload.state !== "pending")
+    back(id, undefined, "That proposal is no longer pending.");
+  const pageId = String(payload!.pageId ?? "");
+  const { error } = await supabase.from("pages").update({
+    draft_blocks: payload!.blocks,
+    ...(payload!.theme ? { theme: payload!.theme } : {}),
+    ...(payload!.design ? { draft_design: payload!.design } : {}),
+  }).eq("org_id", actor.orgId).eq("id", pageId);
+  if (error) back(id, undefined, `Could not apply: ${error.message}`);
+  await supabase.from("builder_messages").update({ payload: { ...payload, state: "applied" } })
+    .eq("org_id", actor.orgId).eq("id", messageId);
+  await createVersion(supabase, actor, {
+    projectId: id,
+    snapshot: { pages: [{ id: pageId, blocks: payload!.blocks, theme: payload!.theme ?? null }] },
+    changeSummary: (payload!.summary as string[] | undefined)?.join("; ") ?? "Chat edit",
+    prompt: String(payload!.prompt ?? ""),
+  });
+  await say(supabase, actor, id, "Applied to the draft. Publish when ready, or keep editing.",
+    { kind: "edit_applied" });
+  revalidatePath(`/dashboard/studio/${id}`);
+  back(id, "Change applied to draft");
+}
+
+export async function discardProposalAction(formData: FormData) {
+  const { actor, supabase } = await ctx();
+  const id = String(formData.get("project_id") ?? "");
+  const messageId = String(formData.get("message_id") ?? "");
+  const { data: msg } = await supabase.from("builder_messages").select("payload")
+    .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId).maybeSingle();
+  const payload = (msg as { payload?: Record<string, unknown> } | null)?.payload;
+  if (payload?.kind === "edit_proposal")
+    await supabase.from("builder_messages").update({ payload: { ...payload, state: "discarded" } })
+      .eq("org_id", actor.orgId).eq("id", messageId);
+  revalidatePath(`/dashboard/studio/${id}`);
+  back(id, "Proposal discarded — draft unchanged");
+}
+
+/** Rollback: restore a version snapshot into page drafts (new version). */
+export async function rollbackVersionAction(formData: FormData) {
+  const { actor, supabase } = await ctx();
+  const id = String(formData.get("project_id") ?? "");
+  const versionId = String(formData.get("version_id") ?? "");
+  await loadProject(supabase, actor, id);
+  const { data: version } = await supabase.from("builder_versions").select("*")
+    .eq("org_id", actor.orgId).eq("project_id", id).eq("id", versionId).maybeSingle();
+  const snapPages = ((version as { snapshot?: { pages?: Record<string, unknown>[] } } | null)
+    ?.snapshot?.pages ?? []);
+  if (!version || !snapPages.length) back(id, undefined, "That version has no page snapshot to restore.");
+  for (const p of snapPages) {
+    if (!p.id || !p.blocks) continue;
+    await supabase.from("pages").update({
+      draft_blocks: p.blocks, ...(p.theme ? { theme: p.theme } : {}),
+      ...(p.design ? { draft_design: p.design } : {}),
+    }).eq("org_id", actor.orgId).eq("id", p.id as string);
+  }
+  await createVersion(supabase, actor, {
+    projectId: id, snapshot: (version as { snapshot: Record<string, unknown> }).snapshot,
+    changeSummary: `Rolled back to v${(version as { version_number: number }).version_number}`,
+  });
+  await say(supabase, actor, id,
+    `Draft restored from v${(version as { version_number: number }).version_number}. Publish to make it live.`,
+    { kind: "rollback" });
+  revalidatePath(`/dashboard/studio/${id}`);
+  back(id, "Draft restored from version snapshot");
+}

@@ -8,8 +8,10 @@
  */
 import {
   INDUSTRIES, FORM_PURPOSES, CITIES, getIndustry, detectIndustryKey, detectVariant,
+  industryKeywords,
   unsplash, type GoalKey, type ToneKey, type IndustryKB, type FormFieldDef,
 } from "./knowledge.ts";
+import { headlineCoherence, copyGibberish } from "./validate-site.ts";
 export type { GoalKey, ToneKey };
 
 export interface PageBlock { id: string; type: string; [k: string]: unknown }
@@ -173,7 +175,7 @@ function detectNameHint(prompt: string): string | null {
   return null;
 }
 
-const SUBJECT_STRIP = /\b(create|make|build|generate|design|launch|start|prepare|draft|new|a|an|the|my|our|please|website|webpage|web page|landing page|homepage|microsite|portal|online store|page|site|form|questionnaire|survey|business|company|premium|luxury|budget|affordable|modern|traditional|friendly|bold|best|top|good)\b/gi;
+const SUBJECT_STRIP = /\b(create|make|build|generate|design|launch|start|prepare|draft|new|a|an|the|my|our|please|website|webpage|web page|landing page|homepage|microsite|portal|online store|page|site|form|questionnaire|survey|business|company|premium|luxury|budget|affordable|modern|traditional|friendly|bold|best|top|good|light|dark|bright|minimal|minimalist|elegant|theme|themes|mode|look|style|colour|colours|color|colors|palette|font|fonts|layout|and|with)\b/gi;
 /**
  * The business subject in the user's own words. "create website for a
  * pet grooming van" -> "pet grooming van"; "tiffin subscription for
@@ -193,6 +195,11 @@ export function extractSubject(prompt: string, businessName = ""): string | null
   let seg = forMatch ? forMatch[1] : s;
   // Audience tail: "tiffin subscription for hostel students" (second for)
   seg = seg.replace(/\bfor\s+.*$/, " ");
+  // Feature/style tail is never the subject: "photography studio with
+  // light and dark theme" is a photography studio — treating the theme
+  // clause as the subject produced "Your neighbourhood with light and
+  // dark theme experts". Same for "salon with online booking".
+  seg = seg.replace(/\bwith\b.*$/, " ");
   seg = seg.replace(/\b(booking|appointment|enquiry|inquiry|registration|admission|order|orders)\s*$/, " ");
   seg = seg.replace(/\b(in|at|near)\s+[a-z]+(?:\s+[a-z]+)?$/, " ");
   seg = seg.replace(SUBJECT_STRIP, " ").replace(/[^a-z\s-]/g, " ").replace(/\s+/g, " ").trim();
@@ -340,10 +347,18 @@ function effectiveIndustry(a: PromptAnalysis, rng: () => number): IndustryKB {
   const ind = getIndustry(a.industry);
   const subject = a.subject;
   if (!subject) return ind;
-  const variantLabels = ind.variants.map((v) => v.label.toLowerCase());
-  const specific = (subject.split(" ").length >= 2 &&
-    !variantLabels.some((l) => l.includes(subject) || subject.includes(l)) &&
-    subject !== ind.label) ||
+  // Specific = the subject names a niche the industry copy does not
+  // already cover ("drone photography", "vintage watch repair").
+  // Merely restating the industry ("photography studio", "hair salon")
+  // must keep the industry's own headlines/services — subject-template
+  // copy there is how cross-industry slot gibberish shipped.
+  const vocab = new Set(industryKeywords(a.industry));
+  const filler = new Set(["studio", "service", "services", "centre", "center",
+    "shop", "store", "company", "business", "expert", "experts", "online",
+    "near", "best", "top", "new", "local", "professional", "solutions"]);
+  const nicheWords = subject.split(" ").filter((w) =>
+    w.length > 2 && !vocab.has(w) && !filler.has(w));
+  const specific = (a.knownIndustry && nicheWords.length > 0) ||
     Boolean(a.audience && ["pregnant women", "hostel students", "pet owners", "collectors"].includes(a.audience));
   if (!a.knownIndustry) {
     const copy = subjectCopy(subject, a);
@@ -558,6 +573,50 @@ function buildPage(prompt: string, businessName: string,
     services = [...fromPrompt, ...fillers].slice(0, Math.max(6, fromPrompt.length));
   }
   const priced = services.filter((s) => s.price > 0);
+
+  /* Coherence gate (§32.4): every headline/sub/about must be about THIS
+   * business. Candidates are tried in seeded order; incoherent ones
+   * (template-slot gibberish, cross-industry mixing) are skipped, and
+   * a composed fallback guarantees a coherent result — generation
+   * never ships a headline the validator would reject. */
+  const coherenceCtx = {
+    businessName: title, industry: a.industry, subject: a.subject,
+    keywords: industryKeywords(a.industry),
+    serviceNames: services.map((s) => s.name),
+  };
+  const subjectLabel = a.subject ? titleCase(a.subject) : titleCase(ind.label);
+  const pickHeadline = (): string => {
+    for (const raw of rotate(ind.headlines, ind.headlines.length)) {
+      const filled = fill(raw, fctx);
+      if (headlineCoherence(filled, coherenceCtx).ok) return filled;
+    }
+    return `${subjectLabel} at ${title}${location ? ` in ${location}` : ""}`;
+  };
+  const pickCopy = (bank: string[], fallback: string, exclude = ""): string => {
+    for (const raw of rotate(bank, bank.length)) {
+      const filled = fill(raw, fctx);
+      if (filled && filled !== exclude && !copyGibberish(filled)) return filled;
+    }
+    return fallback;
+  };
+  if (copyGibberish(heroSub)) {
+    heroSub = pickCopy(ind.subs,
+      `${subjectLabel} for ${audience}${location ? ` in ${location}` : ""} — clear pricing, easy booking, work we stand behind.`);
+    if (variantLabel) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;
+  }
+  const aboutText = (() => {
+    const text = pickCopy(ind.abouts,
+      `${title} specialises in ${a.subject ?? ind.label}. Clear quotes before we begin, honest timelines, and support after — that is why customers come back and recommend us.`);
+    const explicit = answers.audience?.trim() || a.audience;
+    return explicit && !text.toLowerCase().includes(explicit.toLowerCase())
+      ? `${text} Especially for ${explicit}.` : text;
+  })();
+  const ctaSub = pickCopy(ind.subs,
+    `Tell us what you need and we will confirm price and next steps before you commit.`,
+    heroSub.replace(/^[^—]+— /, ""));
+  const imageAlt = `${subjectLabel} at ${title}${location ? ` in ${location}` : ""}`;
+  const primaryButton = { id: "btn-primary", label: cta, href: "#enquire", kind: "primary" };
+
   const formDraft = generateFormDraft(prompt);
   const images = rotate(ind.images, ind.images.length).map(unsplash);
   const phone = ctx?.phone ?? prompt.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? "";
@@ -574,15 +633,13 @@ function buildPage(prompt: string, businessName: string,
     type === "services" && ctx?.products?.length ? "What we offer" : pick(SECTION_HEADINGS[type] ?? [type]);
 
   const blocksByType: Record<string, PageBlock> = {
-    hero: { id: blockId(), type: "hero", heading: fill(pick(ind.headlines), fctx), sub: heroSub,
-      cta, layout, image: images[0], eyebrow: variantLabel ?? undefined,
+    hero: { id: blockId(), type: "hero", heading: pickHeadline(), sub: heroSub,
+      cta, ctaHref: "#enquire", buttons: [primaryButton], layout,
+      image: images[0], imageAlt, eyebrow: variantLabel ?? undefined,
       align: layout === "center" || layout === "banner" ? "center" : "left" },
     about: { id: blockId(), type: "about", heading: "About us",
-      text: (() => { const text = fill(pick(ind.abouts), fctx);
-        const explicit = answers.audience?.trim() || a.audience;
-        return explicit && !text.toLowerCase().includes(explicit.toLowerCase())
-          ? `${text} Especially for ${explicit}.` : text; })(),
-      image: images[1] ?? images[0] },
+      text: aboutText,
+      image: images[1] ?? images[0], imageAlt },
     services: { id: blockId(), type: "services", heading: headingFor("services"),
       variant: variantFor("services"), items: services },
     pricing: { id: blockId(), type: "pricing", heading: headingFor("pricing"),
@@ -591,18 +648,23 @@ function buildPage(prompt: string, businessName: string,
     products: { id: blockId(), type: "products", heading: headingFor("products"),
       variant: pick(["grid", "cards"]), items: (priced.length ? priced : services).slice(0, 6) },
     gallery: { id: blockId(), type: "gallery", heading: headingFor("gallery"),
-      images: images.slice(0, 4) },
+      images: images.slice(0, 4),
+      alts: images.slice(0, 4).map((_, i) => `${imageAlt} — photo ${i + 1}`) },
     testimonials: { id: blockId(), type: "testimonials", heading: headingFor("testimonials"),
       variant: variantFor("testimonials"),
       items: rotate(ind.testimonials, 3).map((t) => ({ ...t, rating: 5 })) },
     faq: { id: blockId(), type: "faq", heading: headingFor("faq"),
-      variant: variantFor("faq"), items: rotate(ind.faqs, 4).map(([q, ans]) => ({ q, a: ans })) },
+      variant: variantFor("faq"),
+      items: rotate(ind.faqs, 4).map(([q, ans]) =>
+        ({ q: fill(q, fctx), a: fill(ans, fctx) })) },
     form: { id: blockId(), type: "form",
       heading: goal === "booking" ? formDraft.headline
         : pick(["Send an enquiry", "Get a callback", formDraft.headline]),
-      sub: formDraft.description, formSlug: "", purpose: formDraft.purpose, fields: formDraft.fields },
+      sub: formDraft.description, formSlug: "", purpose: formDraft.purpose,
+      fields: formDraft.fields, bound: true, binding: "inline-enquiry" },
     cta: { id: blockId(), type: "cta", heading: pick(CTA_HEADINGS),
-      sub: fill(pick(ind.subs), fctx), cta },
+      sub: ctaSub, cta, ctaHref: "#enquire",
+      buttons: [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }] },
     contact: { id: blockId(), type: "contact", heading: headingFor("contact"),
       phone, email, address: ctx?.address ?? "", location: location ?? "" },
     whatsapp: { id: blockId(), type: "whatsapp", heading: "Chat on WhatsApp", phone },
@@ -655,6 +717,18 @@ export function generatePageDraft(prompt: string, businessName: string): PageDra
 export function generateGuidedPage(prompt: string, businessName: string,
   answers: GuidedAnswers = {}, ctx?: WorkspaceContext): PageDraft {
   return buildPage(prompt, businessName, answers, ctx);
+}
+
+/** Validation context for a brief — pass to validateSite() so headline
+ *  coherence is judged against this business, not in the abstract. */
+export function coherenceContextFor(prompt: string, businessName = "",
+  serviceNames: string[] = []) {
+  const a = analyzePrompt(prompt, businessName);
+  return {
+    businessName: businessName || a.businessNameHint || undefined,
+    industry: a.industry, subject: a.subject,
+    keywords: industryKeywords(a.industry), serviceNames,
+  };
 }
 
 /* ---------------- form generation ---------------- */
