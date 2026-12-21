@@ -33,6 +33,8 @@ import { uploadCheck } from "@/lib/hardening";
 import { rateLimit } from "@/lib/rate-limit";
 import { cleanText, escapeHtml, isValidEmail, looksLikeBot } from "@/lib/security";
 
+import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
+
 type Svc = SupabaseClient;
 type Row = Record<string, unknown>;
 
@@ -144,12 +146,8 @@ async function recordSubmission(
   svc: Svc, orgId: string, ids: CateringResult["ids"],
   isTest: boolean, idempotencyKey?: string
 ): Promise<void> {
-  await svc.from("domain_events").insert({
-    org_id: orgId, event_type: "page_flow.catering",
-    aggregate_type: "deal", aggregate_id: ids.dealId ?? null,
-    idempotency_key: idempotencyKey ?? null,
-    payload: { flow: "catering", ids, is_test: isTest },
-  }).then(() => undefined, () => undefined);
+  // QA/idempotency record only — domain events go via the outbox
+  // (emitFlowEvents at the call site), never page_flow.* orphans.
   await svc.from("page_flow_submissions").insert({
     org_id: orgId, flow: "catering", status: "completed",
     payload_summary: { is_test: isTest }, record_ids: ids,
@@ -161,11 +159,18 @@ async function findDeduped(
   svc: Svc, orgId: string, idempotencyKey?: string
 ): Promise<CateringResult["ids"] | null> {
   if (!idempotencyKey) return null;
-  const { data } = await svc.from("domain_events").select("payload")
+  const { data } = await svc.from("page_flow_submissions").select("record_ids")
+    .eq("org_id", orgId).eq("flow", "catering")
+    .eq("idempotency_key", idempotencyKey).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const recordIds = (data as Row | null)?.record_ids as Row | undefined;
+  if (recordIds && Object.keys(recordIds).length)
+    return recordIds as CateringResult["ids"];
+  const { data: legacy } = await svc.from("domain_events").select("payload")
     .eq("org_id", orgId).eq("idempotency_key", idempotencyKey)
     .eq("event_type", "page_flow.catering").maybeSingle()
     .then((r) => r, () => ({ data: null }));
-  const ids = (data as Row | null)?.payload as Row | undefined;
+  const ids = (legacy as Row | null)?.payload as Row | undefined;
   return ids?.ids ? (ids.ids as CateringResult["ids"]) : null;
 }
 
@@ -281,6 +286,7 @@ export async function submitCatering(
 
   /* Account (only when a company was given) + Contact upsert. */
   let accountId: string | undefined;
+  let accountCreated = false;
   const company = cleanText(payload.company, 120);
   if (company) {
     const { data } = await svc.from("accounts").select("id")
@@ -292,7 +298,7 @@ export async function submitCatering(
         org_id: orgId, name: `${tag}${company}`, type: "prospect",
       }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "insert failed" } }));
       if (error || !created) warnings.push(`Account not created (${error?.message ?? "unknown"}).`);
-      else accountId = (created as Row).id as string;
+      else { accountId = (created as Row).id as string; accountCreated = true; }
     }
   }
 
@@ -494,6 +500,27 @@ export async function submitCatering(
   if (emails.internalAlert.some((e) => !e.ok))
     warnings.push("Internal alert email failed for at least one owner/admin (in-app notification was still created).");
 
+  const emitOutcome = await emitFlowEvents(svc, orgId, isTest, [
+    flowEvent("deal.created", "deal", dealId, {
+      flow: "catering", event_type: eventType, guests,
+      amount_paise: budgetPaise, contact_id: contactId,
+      account_id: accountId ?? null, email, phone, name,
+    }),
+    quoteId ? flowEvent("quote.created", "quote", quoteId, {
+      flow: "catering", deal_id: dealId, contact_id: contactId,
+    }) : null,
+    contactCreated && contactId
+      ? flowEvent("contact.created", "contact", contactId, {
+          flow: "catering", email, phone, name,
+        })
+      : null,
+    accountCreated && accountId
+      ? flowEvent("account.created", "account", accountId, {
+          flow: "catering", name: company,
+        })
+      : null,
+  ]);
+  if (flowEmitWarning(emitOutcome)) warnings.push(flowEmitWarning(emitOutcome)!);
   await recordSubmission(svc, orgId, ids, isTest, payload.idempotencyKey);
   return { ok: true, ids, emails, warnings };
 }

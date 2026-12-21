@@ -30,12 +30,20 @@ export default async function PagePreviewPage({ params }: { params: Promise<{ id
   const row = page as Record<string, unknown>;
   const blocks = ((row.draft_blocks ?? row.blocks ?? []) as PageBlock[]);
   const design = (row.draft_design ?? row.design ?? null) as PageDesign | null;
-  const [{ data: testimonials }, { data: products }] = await Promise.all([
+  const [{ data: testimonials }, { data: products }, { data: siblings }, { data: forms }] = await Promise.all([
     supabase.from("testimonials").select("customer_name, quote")
       .eq("org_id", org.orgId).eq("approved", true).limit(6)
       .then((r) => r, () => ({ data: [] })),
     supabase.from("products").select("name, price_paise, description")
       .eq("org_id", org.orgId).eq("active", true).limit(12)
+      .then((r) => r, () => ({ data: [] })),
+    // Sibling pages (drafts too) so preview nav/buttons navigate
+    // page-to-page exactly like the published site will.
+    supabase.from("pages").select("id, slug, title")
+      .eq("org_id", org.orgId).limit(100)
+      .then((r) => r, () => ({ data: [] })),
+    supabase.from("web_forms").select("slug")
+      .eq("org_id", org.orgId).eq("is_active", true).limit(100)
       .then((r) => r, () => ({ data: [] })),
   ]);
   const live = !!row.is_published && !row.deleted_at;
@@ -66,6 +74,9 @@ export default async function PagePreviewPage({ params }: { params: Promise<{ id
           design={design}
           testimonials={(testimonials ?? []) as { customer_name: string; quote: string }[]}
           products={(products ?? []) as { name: string; price_paise: number; description: string | null }[]}
+          orgSlug={org.orgSlug} currentSlug={String(row.slug ?? "")}
+          siblings={(siblings ?? []) as { id: string; slug: string; title: string }[]}
+          formSlugs={((forms ?? []) as { slug: string }[]).map((f) => f.slug)}
         />
       </div>
     </div>

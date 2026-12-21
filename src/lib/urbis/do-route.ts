@@ -13,7 +13,7 @@ import { UNAVAILABLE_CAPABILITIES } from "../integration/tools.ts";
 
 export type ResolveKind =
   | "invoice" | "product" | "case" | "campaign" | "project"
-  | "person" | "lead" | "member";
+  | "person" | "lead" | "member" | "deal" | "quote" | "account";
 
 export interface DoRoute {
   tool: string;
@@ -42,6 +42,22 @@ function priorityOf(t: string): string {
   if (/\bhigh priority\b/.test(t)) return "high";
   if (/\blow priority\b/.test(t)) return "low";
   return "medium";
+}
+
+const slugify = (s: string) =>
+  s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
+
+/** Rupee amount in a prompt: ₹50,000 / rs 5000 / 50k / 2 lakh. */
+function amountRupees(t: string): number | null {
+  const m = t.match(/(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(k|lakh|lac)?/i)
+    || t.match(/\b([\d,]+(?:\.\d+)?)\s*(k|lakh|lac)\b/i)
+    || t.match(/\b(?:for|worth|of|at)\s+([\d,]{3,}(?:\.\d+)?)\b/i);
+  if (!m) return null;
+  let n = Number(m[1].replace(/,/g, ""));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  if (/^k$/i.test(m[2] ?? "")) n *= 1_000;
+  if (/lakh|lac/i.test(m[2] ?? "")) n *= 100_000;
+  return Math.round(n);
 }
 
 const MONTHS: Record<string, string> = {
@@ -250,6 +266,42 @@ export function routeDoPrompt(
     summary: `Stock lookup: ${stripArticles(m[1])}`,
   };
 
+  /* ---- CRM follow-up task linked to a record ---- */
+  // Plain "create task X" stays with the generic parser; the tool
+  // path is for tasks linked to a named lead/contact/account/deal.
+  m = raw.match(/\b(?:create|add|new)\s+(?:a\s+)?(?:follow[ -]?up\s+)?task\s+(.+?)\s+for\s+(lead|contact|account|deal|ticket|case)\s+(.+)$/i)
+    || raw.match(/\bfollow[ -]?up\s+(?:task\s+)?for\s+(lead|contact|account|deal)\s+(.+)$/i);
+  if (m) {
+    const isFollowUpOnly = m.length === 3;
+    const kindWord = (isFollowUpOnly ? m[1] : m[2]).toLowerCase();
+    const queryRaw = isFollowUpOnly ? m[2] : m[3];
+    const due = t.match(/\bin\s+(\d{1,3})\s+days?\b/);
+    const query = stripArticles(clean(queryRaw
+      .replace(/\bin\s+\d{1,3}\s+days?\b/gi, " ")
+      .replace(/\btomorrow\b/gi, " ")));
+    const title = isFollowUpOnly
+      ? `Follow up with ${query}`
+      : stripArticles(m[1]);
+    if (query.length >= 2 && title.length >= 2) return {
+      tool: "crm.create_task",
+      args: {
+        title,
+        ...(due ? { due_days: Number(due[1]) }
+          : /\btomorrow\b/.test(t) ? { due_days: 1 } : {}),
+      },
+      resolve: {
+        kind: kindWord === "lead" ? "lead"
+          : kindWord === "deal" ? "deal"
+          : kindWord === "account" ? "account"
+          : kindWord === "ticket" || kindWord === "case" ? "case"
+          : "person",
+        query, argKey: "related",
+      },
+      summary: `Create task “${title}” linked to ${kindWord} “${query}”`,
+    };
+  }
+
+
   /* ---- Projects ---- */
   m = raw.match(/\badd\s+task\s+(.+?)\s+to\s+(?:project\s+)?(.+)$/i)
     || raw.match(/\bcreate\s+(?:a\s+)?task\s+(.+?)\s+(?:in|for)\s+(?:project\s+)?(.+)$/i);
@@ -278,6 +330,82 @@ export function routeDoPrompt(
         resolve: { kind: "project" as const, query, argKey: "project_id" },
       } : {}),
       summary: query ? `Project summary: ${query}` : "Projects summary",
+    };
+  }
+
+  /* ---- Quotes / Books-from-quote (Phase 4 tools, now reachable) ---- */
+  // "create invoice from quote X" / "convert quote X to invoice"
+  m = raw.match(/\b(?:create|draft|make|generate)\s+(?:an?\s+)?invoice\s+(?:draft\s+)?from\s+(?:the\s+)?(?:accepted\s+)?quote\s+(.+)$/i)
+    || raw.match(/\bconvert\s+(?:the\s+)?quote\s+(.+?)\s+(?:in)?to\s+(?:an?\s+)?invoice\b/i)
+    || raw.match(/\binvoice\s+(?:draft\s+)?from\s+(?:the\s+)?(?:accepted\s+)?quote\s+(.+)$/i);
+  if (m && stripArticles(m[1]).length >= 2) return {
+    tool: "books.invoice_draft_from_quote", args: {},
+    resolve: { kind: "quote", query: stripArticles(m[1]), argKey: "quote_id" },
+    summary: `Create invoice DRAFT from quote “${stripArticles(m[1])}” (accepted quotes only, nothing sent)`,
+  };
+  // "mark quote X accepted" / "accept quote X" / "quote X accepted"
+  m = raw.match(/\bmark\s+(?:the\s+)?quote\s+(.+?)\s+(?:as\s+)?accepted\b/i)
+    || raw.match(/\baccept\s+(?:the\s+)?quote\s+(.+)$/i)
+    || raw.match(/\bquote\s+(.+?)\s+(?:is\s+)?accepted\b/i);
+  if (m && stripArticles(m[1]).length >= 2) return {
+    tool: "quotes.mark_accepted", args: {},
+    resolve: { kind: "quote", query: stripArticles(m[1]), argKey: "quote_id" },
+    summary: `Mark quote “${stripArticles(m[1])}” accepted (only if the customer said yes)`,
+  };
+  // "create quote for deal X worth 50000" — needs a named deal AND
+  // an amount; otherwise the generic parser's shallow quote applies.
+  m = raw.match(/\b(?:create|draft|make|new|prepare)\s+(?:a\s+)?(?:quote|quotation|estimate)\s+for\s+(?:the\s+)?deal\s+(.+)$/i);
+  if (m) {
+    const amount = amountRupees(t);
+    const dealQuery = stripArticles(clean(m[1]
+      .replace(/\b(?:worth|for|of|at)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s*(?:k|lakh|lac)?\b/gi, " ")
+      .replace(/[:\-]\s*$/, "")));
+    if (amount && dealQuery.length >= 2) return {
+      tool: "quotes.create_draft",
+      args: {
+        items: [{
+          description: `Quote for ${dealQuery}`, qty: 1,
+          unit_price_paise: amount * 100,
+        }],
+      },
+      resolve: { kind: "deal", query: dealQuery, argKey: "deal_id" },
+      summary: `Draft quote for deal “${dealQuery}” — ₹${amount.toLocaleString("en-IN")} before GST (not sent)`,
+    };
+    return null;
+  }
+
+  /* ---- Custom modules (Phase 5 tools, now reachable) ---- */
+  m = raw.match(/\bsearch\s+(?:custom\s+)?records?\s+in\s+(?:the\s+)?(.+?)\s+(?:module|app)\s+for\s+(.+)$/i)
+    || raw.match(/\bsearch\s+(?:the\s+)?(.+?)\s+(?:module|app)\s+records?\s+for\s+(.+)$/i);
+  if (m) return {
+    tool: "custom.search_records",
+    args: { query: stripArticles(m[2]), module_slug: slugify(stripArticles(m[1])) },
+    summary: `Search ${stripArticles(m[1])} records for “${stripArticles(m[2])}”`,
+  };
+  m = raw.match(/\bsearch\s+custom\s+records?\s+for\s+(.+)$/i);
+  if (m) return {
+    tool: "custom.search_records",
+    args: { query: stripArticles(m[1]) },
+    summary: `Search custom-module records for “${stripArticles(m[1])}”`,
+  };
+  // "add record to <module>: <title> [key=value …]"
+  m = raw.match(/\b(?:add|create|new)\s+(?:a\s+)?record\s+(?:in|to)\s+(?:the\s+)?(.+?)\s*(?:module|app)?\s*[:\-]\s*(.+)$/i)
+    || raw.match(/\b(?:add|create)\s+(?:a\s+)?(.+?)\s+(?:module|app)\s+record\s*[:\-]?\s*(.+)$/i);
+  if (m && stripArticles(m[2]).length >= 2) {
+    const values: Record<string, string> = {};
+    const title = stripArticles(clean(m[2].replace(
+      /\b([a-z][a-z0-9_]*)\s*=\s*([^,]+)/gi,
+      (_all, k: string, v: string) => {
+        values[k.toLowerCase()] = clean(v);
+        return " ";
+      })));
+    if (title.length >= 2) return {
+      tool: "custom.create_record",
+      args: {
+        module_slug: slugify(stripArticles(m[1])), title,
+        ...(Object.keys(values).length ? { values } : {}),
+      },
+      summary: `Create ${stripArticles(m[1])} record “${title}” (published modules only)`,
     };
   }
 

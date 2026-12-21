@@ -17,6 +17,28 @@ export interface PermissionContext {
 
 export type AccessLevel = "view" | "edit";
 
+/**
+ * Custom roles only store eight permission keys (team page:
+ * crm, books, inventory, desk, projects, people, marketing,
+ * analytics), while tools/entities name finer apps (quotes,
+ * campaigns, whatsapp, pages, pos…). Without this alias a custom
+ * role with marketing=none / crm=none would silently keep edit
+ * access to campaigns/quotes via Urbis. Mirrors the nav mapping in
+ * dashboard/layout.tsx (quotes→crm, forms/whatsapp/campaigns/
+ * sequences/pages→marketing); POS sales are finance → books.
+ */
+export const APP_PERMISSION_ALIASES: Record<string, string> = {
+  quotes: "crm", quote: "crm",
+  campaign: "marketing", form: "marketing", page: "marketing",
+  sequence: "marketing",
+  forms: "marketing",
+  whatsapp: "marketing",
+  campaigns: "marketing",
+  sequences: "marketing",
+  pages: "marketing",
+  pos: "books",
+};
+
 /** App ids match src/lib/apps.ts (crm, quotes, books, desk, …). */
 export function appAccess(
   ctx: PermissionContext,
@@ -24,7 +46,10 @@ export function appAccess(
 ): "none" | "view" | "edit" {
   if (ctx.role === "owner" || ctx.role === "admin") return "edit";
   let level: "none" | "view" | "edit" = ctx.role === "viewer" ? "view" : "edit";
-  const custom = ctx.customPermissions?.[app];
+  const custom = ctx.customPermissions?.[app] ??
+    (APP_PERMISSION_ALIASES[app]
+      ? ctx.customPermissions?.[APP_PERMISSION_ALIASES[app]]
+      : undefined);
   if (custom === "none") return "none";
   if (custom === "view") level = "view";
   // custom "edit" never widens a viewer.

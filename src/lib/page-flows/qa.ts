@@ -235,14 +235,41 @@ export async function listFlowSubmissions(
   }
   warnings.push("page_flow_submissions not available; listing from domain_events instead.");
 
-  let domainQuery = svc.from("domain_events")
-    .select("id, event_type, payload, created_at")
+  // Legacy page_flow.* rows plus the proper domain events flows
+  // emit now (payload.source = "page_flow", payload.flow = flow).
+  const legacyQuery = svc.from("domain_events")
+    .select("id, event_type, aggregate_type, aggregate_id, payload, created_at")
     .eq("org_id", orgId).like("event_type", "page_flow.%")
     .order("created_at", { ascending: false }).limit(limit);
+  let properQuery = svc.from("domain_events")
+    .select("id, event_type, aggregate_type, aggregate_id, payload, created_at")
+    .eq("org_id", orgId).eq("payload->>source", "page_flow")
+    .order("created_at", { ascending: false }).limit(limit);
   if (input.flow)
-    domainQuery = domainQuery.eq("event_type", `page_flow.${cleanText(input.flow, 40)}`);
-  const { data: events, error: domainError } = await domainQuery.then((r) => r,
-    () => ({ data: null, error: { message: "query failed" } }));
+    properQuery = properQuery.eq("payload->>flow", cleanText(input.flow, 40));
+  const [legacyRes, properRes] = await Promise.all([
+    legacyQuery.then((r) => r,
+      () => ({ data: null, error: { message: "query failed" } })),
+    properQuery.then((r) => r,
+      () => ({ data: null, error: { message: "query failed" } })),
+  ]);
+  const domainError = legacyRes.error && properRes.error
+    ? legacyRes.error : null;
+  const seen = new Set<string>();
+  const events = [...(properRes.data ?? []), ...(legacyRes.data ?? [])]
+    .filter((r) => {
+      const id = String((r as Row).id);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return !input.flow ||
+        cleanText(((r as Row).payload as Row | undefined)?.flow, 40) ===
+          cleanText(input.flow, 40) ||
+        String((r as Row).event_type) ===
+          `page_flow.${cleanText(input.flow, 40)}`;
+    })
+    .sort((a, b) => String((b as Row).created_at)
+      .localeCompare(String((a as Row).created_at)))
+    .slice(0, limit);
   if (domainError || !events)
     return {
       ok: false, submissions: [], source: "none", warnings,
@@ -251,7 +278,11 @@ export async function listFlowSubmissions(
   const submissions = (events as Row[])
     .map((r) => {
       const payload = (r.payload ?? {}) as Row;
-      const ids = asRecord(payload.ids);
+      const ids = Object.keys(asRecord(payload.ids)).length
+        ? asRecord(payload.ids)
+        : r.aggregate_id
+          ? { [String(r.aggregate_type ?? "record")]: r.aggregate_id }
+          : {};
       // domain_events fallback rows store ids only — no steps, email
       // statuses, links or verdict; surface that honestly as empty.
       return {

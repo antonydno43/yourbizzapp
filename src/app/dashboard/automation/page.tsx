@@ -8,25 +8,12 @@ import { createWorkflow, toggleWorkflow, deleteWorkflow } from "../actions";
 import { WorkflowForm } from "./form";
 import { installAutomationPreset } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
+// Only triggers with a real producer (see events-core): offering
+// task.overdue / invoice.overdue here created workflows that could
+// never fire. form.submitted and pos.order_created are live now.
+import { WORKFLOW_TRIGGERS } from "@/lib/integration/events-core";
 
-const EVENTS = [
-  "lead.created",
-  "deal.created",
-  "deal.stage_changed",
-  "deal.won",
-  "deal.lost",
-  "case.created",
-  "task.overdue",
-  "custom_record.created",
-  "custom_record.updated",
-  "pos.order_settled",
-  "inventory.low_stock",
-  "invoice.payment_recorded",
-  "invoice.paid",
-  "case.assigned",
-  "case.status_changed",
-  "campaign.sent",
-];
+const EVENTS = [...WORKFLOW_TRIGGERS];
 
 const PRESETS = [
   { key: "welcome_lead", title: "Welcome new leads", sub: "Email + follow-up task the moment a lead arrives" },

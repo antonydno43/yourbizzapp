@@ -7,8 +7,10 @@ import { SubmitButton } from "@/components/submit-button";
 import { createCustomModule, deleteCustomModule, publishCustomModule } from "../crm-actions";
 import { appAccess } from "@/lib/integration/permissions";
 import { canModuleAccess } from "@/lib/custom-apps/plan";
+import { groupApps, type ScreenModule } from "@/lib/custom-apps/screens";
 import { modulePermissions, moduleStatus, type ModuleRow } from "@/lib/custom-apps/service";
 import type { ModuleField } from "@/lib/crm";
+import { JustCreatedBadge } from "@/components/urbis";
 
 const TEMPLATES = [
   { icon: "🏠", name: "Properties", fields: "City|text\nPrice (₹)|number\nStatus|select|Available, Booked, Sold\nBHK|select|1, 2, 3, 4+\nVisit date|date" },
@@ -20,7 +22,7 @@ const TEMPLATES = [
 export default async function ModulesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string; updated?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -52,7 +54,7 @@ export default async function ModulesPage({
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader
         title="🧩 Custom modules"
-        sub="Your own record types — Properties, Policies, Applications, anything — like Zoho custom modules / HubSpot custom objects."
+        sub="Your custom apps and record types — each app is linked screens (home → list → detail → form), like Power Apps over your own data."
         action={
           <Link href="/dashboard/deals"
             className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
@@ -71,58 +73,88 @@ export default async function ModulesPage({
       {list.length === 0 ? (
         <Card>
           <EmptyState icon="apps" title="No custom modules yet"
-            sub="Create one below — it gets its own list, fields and records, linked to contacts and accounts." />
+            sub="Create one below — it gets its own list, fields and records, linked to contacts and accounts. Or ask Urbis AI to build a whole custom app." />
         </Card>
-      ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {list.map((mod) => {
-            const fields = (Array.isArray(mod.fields) ? mod.fields : []) as ModuleField[];
-            return (
-              <Card key={mod.id} className="group relative overflow-hidden p-5 transition hover:-translate-y-0.5 hover:shadow-lg">
-                <div aria-hidden className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400" />
-                <Link href={`/dashboard/modules/${mod.slug}`} className="block">
-                  <span className="text-3xl">{mod.icon}</span>
-                  <h2 className="mt-2 text-lg font-bold text-slate-900 group-hover:text-indigo-700">
-                    {mod.name}
-                  </h2>
-                  <p className="mt-1 text-sm text-slate-500">
-                    {counts.get(mod.id) ?? 0} live records · {fields.length} fields
-                    {moduleStatus(mod) !== "published" && (
-                      <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-800">
-                        {moduleStatus(mod)} — not live
-                      </span>
-                    )}
-                    {mod.app_key && (
-                      <span className="ml-2 rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">
-                        app: {mod.app_key}
-                      </span>
-                    )}
+      ) : (() => {
+        // Power Apps-style home: generated apps group their entity
+        // tiles under the app name; standalone modules stay separate.
+        // groupApps already applied role visibility to `list`.
+        const { apps, standalone } = groupApps(list, {
+          role: org.role, crmAccess: appAccess(org, "crm"),
+        });
+        const tile = (mod: ScreenModule) => {
+          const fields = (Array.isArray(mod.fields) ? mod.fields : []) as ModuleField[];
+          return (
+            <Card key={mod.id} className={`group relative overflow-hidden p-5 transition hover:-translate-y-0.5 hover:shadow-lg ${query.highlight === mod.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
+              <div aria-hidden className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400" />
+              <Link href={`/dashboard/modules/${mod.slug}`} data-urbis-highlight={mod.id} className="block">
+                <span className="text-3xl">{mod.icon}</span>
+                <h3 className="mt-2 flex flex-wrap items-center gap-2 text-lg font-bold text-slate-900 group-hover:text-indigo-700">
+                  {mod.name}
+                  {query.highlight === mod.id && <JustCreatedBadge updated={query.updated === "1"} />}
+                </h3>
+                <p className="mt-1 text-sm text-slate-500">
+                  {counts.get(mod.id) ?? 0} live records · {fields.length} fields
+                  {moduleStatus(mod) !== "published" && (
+                    <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-800">
+                      {moduleStatus(mod)} — not live
+                    </span>
+                  )}
+                </p>
+                <p className="mt-2 truncate text-xs text-slate-400">
+                  {fields.map((f) => f.label).join(" · ") || "Title only"}
+                </p>
+                <p className="mt-3 text-sm font-semibold text-indigo-700">
+                  Open list → detail → form
+                </p>
+              </Link>
+              {manager && moduleStatus(mod) === "draft" && (
+                <form action={publishCustomModule} className="mt-3">
+                  <input type="hidden" name="module_id" value={mod.id} />
+                  <button className="rounded-lg bg-yellow-300 px-3 py-1.5 text-xs font-bold text-emerald-950">
+                    Publish module
+                  </button>
+                </form>
+              )}
+              {manager && (
+                <form action={deleteCustomModule} className="mt-3">
+                  <input type="hidden" name="module_id" value={mod.id} />
+                  <button className="text-xs font-semibold text-red-500 hover:underline">
+                    Delete module
+                  </button>
+                </form>
+              )}
+            </Card>
+          );
+        };
+        return (
+          <div className="space-y-8">
+            {apps.map((app) => (
+              <section key={app.key} aria-label={`${app.name} app`}>
+                <div className="mb-3 flex flex-wrap items-baseline gap-x-3">
+                  <h2 className="text-xl font-bold text-slate-900">📱 {app.name}</h2>
+                  <p className="text-sm text-slate-500">
+                    {app.modules.length} linked screen(s) ·{" "}
+                    {app.modules.reduce((n, m) => n + (counts.get(m.id) ?? 0), 0)} live records
                   </p>
-                  <p className="mt-2 truncate text-xs text-slate-400">
-                    {fields.map((f) => f.label).join(" · ") || "Title only"}
-                  </p>
-                </Link>
-                {manager && moduleStatus(mod) === "draft" && (
-                  <form action={publishCustomModule} className="mt-3">
-                    <input type="hidden" name="module_id" value={mod.id} />
-                    <button className="rounded-lg bg-yellow-300 px-3 py-1.5 text-xs font-bold text-emerald-950">
-                      Publish module
-                    </button>
-                  </form>
-                )}
-                {manager && (
-                  <form action={deleteCustomModule} className="mt-3">
-                    <input type="hidden" name="module_id" value={mod.id} />
-                    <button className="text-xs font-semibold text-red-500 hover:underline">
-                      Delete module
-                    </button>
-                  </form>
-                )}
-              </Card>
-            );
-          })}
-        </div>
-      )}
+                </div>
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {app.modules.map(tile)}
+                </div>
+              </section>
+            ))}
+            {standalone.length > 0 && (
+              <section aria-label="Standalone modules">
+                {apps.length > 0 && (
+                  <h2 className="mb-3 text-xl font-bold text-slate-900">🧩 Standalone modules</h2>)}
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {standalone.map(tile)}
+                </div>
+              </section>
+            )}
+          </div>
+        );
+      })()}
 
       {manager && (
         <Card className="p-5">

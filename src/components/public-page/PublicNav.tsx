@@ -15,12 +15,16 @@ export interface PublicNavLink {
  * the visitor prefers reduced motion.
  */
 export function PublicNav({
-  brand, links, ctaLabel, ctaHref, bg, text, muted, button, buttonText, radius, headingFont,
+  brand, brandHref = "#top", links, ctaLabel, ctaHref, ctaExternal = false,
+  bg, text, muted, button, buttonText, radius, headingFont,
 }: {
   brand: string;
+  /** Site home page href on sibling pages; "#top" on the home page. */
+  brandHref?: string;
   links: PublicNavLink[];
   ctaLabel: string;
   ctaHref: string;
+  ctaExternal?: boolean;
   bg: string;
   text: string;
   muted: string;
@@ -56,7 +60,7 @@ export function PublicNav({
     <header className="sticky top-0 z-30 border-b border-black/5 backdrop-blur"
       style={{ background: `color-mix(in srgb, ${bg} 88%, transparent)`, color: text }}>
       <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-5 py-3">
-        <a href="#top" onClick={(e) => go(e, "#top")}
+        <a href={brandHref} onClick={(e) => go(e, brandHref)}
           className="min-w-0 truncate text-lg font-bold" style={{ fontFamily: headingFont }}>
           {brand}
         </a>
@@ -73,6 +77,7 @@ export function PublicNav({
         )}
         <div className="flex shrink-0 items-center gap-2">
           <a href={ctaHref} onClick={(e) => go(e, ctaHref)}
+            {...(ctaExternal ? { target: "_blank", rel: "noreferrer" } : {})}
             className="px-4 py-2.5 text-sm font-semibold shadow sm:px-5"
             style={{ background: button, color: buttonText, borderRadius: radius }}>
             {ctaLabel}

@@ -17,15 +17,34 @@ export default async function PageBuilderPage({ params, searchParams }: {
   const supabase = await createClient();
   const { data: page } = await supabase.from("pages").select("*").eq("id", id).eq("org_id", org.orgId).maybeSingle();
   if (!page) notFound();
-  const [{ data: forms }, { count: enquiries }] = await Promise.all([
+  const [{ data: forms }, { count: enquiries }, { data: siblings }, buildProject] = await Promise.all([
     supabase.from("web_forms").select("name, slug").eq("org_id", org.orgId).eq("is_active", true)
       .order("created_at", { ascending: false }).limit(50).then((r) => r, () => ({ data: [] })),
     supabase.from("leads").select("id", { count: "exact", head: true })
       .eq("org_id", org.orgId).eq("page_id", id).then((r) => r, () => ({ count: 0 })),
+    // All workspace pages (incl. this one + drafts): button link
+    // targets and the site-navigation menu in the canvas editor.
+    supabase.from("pages").select("id, slug, title, is_published")
+      .eq("org_id", org.orgId).order("created_at").limit(100)
+      .then((r) => r, () => ({ data: [] })),
+    // The Urbis build project that produced this page, if any —
+    // the canvas links back to it (history/versions live there).
+    supabase.from("builder_projects").select("id, name")
+      .eq("org_id", org.orgId).eq("page_id", id)
+      .order("created_at", { ascending: false }).limit(1).maybeSingle()
+      .then((r) => r.data ?? null, () => null),
   ]);
   return (
     <div className="w-full space-y-3">
-      <Link href="/dashboard/pages" className="text-sm font-medium text-emerald-800">← All pages</Link>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <Link href="/dashboard/pages" className="text-sm font-medium text-emerald-800">← All pages</Link>
+        {buildProject && (
+          <Link href={`/dashboard/studio/${buildProject.id}`}
+            className="inline-flex items-center gap-1 rounded-full bg-[#eef6ee] px-3 py-1 text-[13px] font-semibold text-[#0b3820] ring-1 ring-[#b9dfc2] transition hover:bg-[#dcefe0]">
+            Open build project{buildProject.name ? `: ${buildProject.name}` : ""} →
+          </Link>
+        )}
+      </div>
       <PageHeader title={page.title}
         sub={page.is_published
           ? "Live — edits autosave to draft and go public only when you Publish."
@@ -35,6 +54,7 @@ export default async function PageBuilderPage({ params, searchParams }: {
       )}
       <PageBuilder page={page} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
         forms={(forms ?? []) as { name: string; slug: string }[]}
+        siblings={(siblings ?? []) as { id: string; slug: string; title: string; is_published: boolean }[]}
         analytics={{ views: Number(page.views ?? 0), enquiries: enquiries ?? 0 }} />
     </div>
   );

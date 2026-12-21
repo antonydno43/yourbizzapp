@@ -8,8 +8,9 @@ import { bulkTaskAction } from "../batch-actions";
 import { setTaskBlocker } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { addVisitLog } from "../batch4-actions";
+import { JustCreatedBadge } from "@/components/urbis";
 
-export default async function TasksPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+export default async function TasksPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string; updated?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -70,7 +71,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
       ) : (
         <Card className="divide-y divide-slate-100">
           {open.map((t) => (
-            <div key={t.id} className="flex items-center justify-between gap-4 px-5 py-4">
+            <div key={t.id} data-urbis-highlight={t.id} className={`flex items-center justify-between gap-4 px-5 py-4 ${params.highlight === t.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
               <input type="checkbox" name="task_ids" value={t.id} form="bulk-tasks" aria-label={`Select ${t.title}`} className="h-4 w-4 shrink-0 rounded" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-slate-900">{t.title}</p>
@@ -79,6 +80,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
+                {params.highlight === t.id && <JustCreatedBadge updated={params.updated === "1"} />}
                 <Badge tone={t.priority === "urgent" ? "red" : t.priority === "high" ? "amber" : "slate"}>{t.priority}</Badge>
                 <form action={toggleTask.bind(null, t.id, true)}>
                   <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">Done ✓</button>
@@ -93,8 +95,8 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
           <h2 className="font-semibold text-slate-900">Completed ({done.length})</h2>
           <Card className="divide-y divide-slate-100 opacity-70">
             {done.map((t) => (
-              <div key={t.id} className="flex items-center justify-between px-5 py-3 text-sm">
-                <span className="line-through text-slate-500">{t.title}</span>
+              <div key={t.id} data-urbis-highlight={t.id} className={`flex items-center justify-between px-5 py-3 text-sm ${params.highlight === t.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
+                <span className="flex items-center gap-2"><span className="line-through text-slate-500">{t.title}</span>{params.highlight === t.id && <JustCreatedBadge updated={params.updated === "1"} />}</span>
                 <form action={toggleTask.bind(null, t.id, false)}>
                   <button className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">Reopen</button>
                 </form>

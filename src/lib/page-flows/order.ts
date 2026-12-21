@@ -33,6 +33,7 @@ import {
   type PublicPayloadBase, type Svc,
 } from "./common.ts";
 import { normalizeDietaryTags } from "./menu.ts";
+import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
 
 export type OrderType = "pickup" | "dine_in" | "delivery";
 export type PaymentMethod = "cod" | "cash" | "card" | "upi" | "razorpay" | "khata";
@@ -799,6 +800,32 @@ export async function submitOrder(
     relatedType: "pos_order",
     relatedId: posOrderId,
   });
+
+  // Proper domain events via outbox (workflows/webhooks/timeline),
+  // same as the POS/Books doors. Order is placed, not settled.
+  const emitOutcome = await emitFlowEvents(svc, orgId, payload.isTest === true, [
+    flowEvent("pos.order_created", "pos_order", posOrderId, {
+      flow: "order", order_number: finalOrderNumber,
+      order_type: payload.orderType, total_paise: totalPaise,
+      payment_status: paymentStatus, contact_id: contact.id,
+      email, phone: phone.e164, name,
+    }),
+    invoiceId ? flowEvent("invoice.created", "invoice", invoiceId, {
+      flow: "order", number: invoiceNumber, total_paise: totalPaise,
+      contact_id: contact.id,
+    }) : null,
+    contact.created && contact.id
+      ? flowEvent("contact.created", "contact", contact.id, {
+          flow: "order", email, phone: phone.e164, name,
+        })
+      : null,
+  ]);
+  if (emitOutcome.skippedTest)
+    log.skip("domain_events", "QA/test submission — workflows/webhooks not fired.");
+  else if (flowEmitWarning(emitOutcome))
+    log.fail("domain_events", flowEmitWarning(emitOutcome)!);
+  else if (emitOutcome.emitted)
+    log.ok("domain_events", `${emitOutcome.emitted} domain event(s) emitted via outbox.`);
 
   const partial = log.hasFailures;
   await finishSubmission(svc, claim.submissionId, {

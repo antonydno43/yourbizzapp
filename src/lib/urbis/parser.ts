@@ -4,9 +4,9 @@
  * basic Tamil/Hindi command words) into a structured action that the UI
  * shows as a confirmation card. Nothing executes from here.
  */
-export type UrbisEntity = "lead"|"deal"|"contact"|"account"|"task"|"invoice"|"ticket"|"product"|"employee"|"appointment"|"note"|"page"|"form"|"module"|"workflow";
+export type UrbisEntity = "lead"|"deal"|"contact"|"account"|"task"|"invoice"|"ticket"|"product"|"employee"|"appointment"|"note"|"page"|"form"|"module"|"workflow"|"campaign"|"project"|"quote"|"expense"|"order"|"supplier"|"sequence";
 export type UrbisKind = "create"|"update"|"delete"|"search"|"report"|"generate"|"clarify"|"unknown";
-import { semanticEntityScores, isAmbiguous, type EntityScore } from "./semantics.ts";
+import { semanticEntityScores, isAmbiguous, fuzzyVerbPos, type EntityScore } from "./semantics.ts";
 import { isPlaceholderSlot, resolveBracketSlots } from "./brief-spec.ts";
 export interface ParsedAction {
   kind: UrbisKind; entity: UrbisEntity | null; prompt: string;
@@ -31,8 +31,15 @@ const ENTITY_WORDS: [UrbisEntity, RegExp][] = [
   ["form", /\bforms?\b/i],
   ["module", /\b(modules?|apps?|trackers?)\b/i],
   ["workflow", /\b(workflows?|automations?|rules?)\b/i],
+  ["campaign", /\b(campaigns?)\b/i],
+  ["project", /\b(projects?)\b/i],
+  ["quote", /\b(quotes?|quotations?|estimates?)\b/i],
+  ["expense", /\b(expenses?|spends?)\b/i],
+  ["order", /\b(orders?)\b/i],
+  ["supplier", /\b(suppliers?|vendors?)\b/i],
+  ["sequence", /\b(sequences?|drip)\b/i],
 ];
-const CREATE = /\b(add|create|new|make|build|generate|set up|setup|insert|register|raise|book|schedule|bill|launch|start|prepare|draft|design|open|enrol|enroll|spin up|put together|ser|seru|serunga|jodo|banao|bana do|naya|kholo|likho|uruvakku|uruvakkunga|seyyu|podu|podunga|thira|thiranga|ezhudhu|create pannu|add pannu|remind me)\b/i;
+const CREATE = /\b(add|create|new|make|build|generate|set up|setup|insert|register|raise|book|schedule|bill|launch|start|prepare|draft|design|open|enrol|enroll|spin up|put together|automate|want|need|ser|seru|serunga|jodo|banao|bana do|bana|naya|kholo|likho|uruvakku|uruvakkunga|seyyu|sey|podu|podunga|thira|thiranga|ezhudhu|pannu|pannunga|create pannu|add pannu|venum|chahiye|darj karo|darj|karo|remind me)\b/i;
 const DELETE = /\b(delete|remove|erase|drop|hatao|hata do|mitao|mita do|azhi|azhiyu|neekku|neekunga|delete pannu|remove pannu)\b/i;
 const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|resolve|paid|maathu|maathunga|badlo|badal do)\b/i;
 const NEGATION = /\b(don't|do not|never|dont|no need to|stop)\b[^.]*\b(delete|remove|erase|create|add|update|change)\b/i;
@@ -42,7 +49,12 @@ const STAGES = ["Qualification","Discovery","Needs Analysis","Proposal","Negotia
 const CITIES = ["Chennai","Mumbai","Delhi","Bengaluru","Bangalore","Hyderabad","Pune","Kolkata","Ahmedabad","Jaipur","Coimbatore","Madurai","Salem","Trichy","Kochi","Lucknow","Indore","Surat","Nagpur","Patna"];
 
 export function extractAmount(text: string): number | null {
-  const t = text.toLowerCase().replace(/,/g, "");
+  // A phone number is not an amount: "+91 98765 43210" must not leak
+  // 98765 as a value. Strip phone-shaped digit runs (spaced or not)
+  // before looking for money.
+  const t = text.toLowerCase().replace(/,/g, "")
+    .replace(/(?:\+91[\s-]?)?[6-9]\d{4}[\s-]\d{5}\b/g, " ")
+    .replace(/(?<!\d)(?:\+91)?[6-9]\d{9}(?!\d)/g, " ");
   let m = t.match(/(?:₹|rs\.?|inr|rupees?)\s*([\d.]+)\s*(lakh|lakhs|lac|crore|cr|k)?/)
        || t.match(/\b([\d.]+)\s*(lakh|lakhs|lac|crore|cr|k)\b/)
        || t.match(/\b(?:amount|value|price|for|of)\s+(?:₹|rs\.?)?\s*([\d.]{3,})/);
@@ -84,8 +96,15 @@ export function extractDate(text: string, now = new Date()): string | null {
   return null;
 }
 function cleanName(raw: string): string {
-  return raw.replace(/\b(phone|mobile|email|from|in|at|for|with|amount|value|price|stage|priority|tomorrow|today|next|due|on|by|gst|plus|and)\b.*$/i,"")
-    .replace(/\b(lead|prospect|contact|deal|opportunity|ticket|case|complaint|grievance|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|landing page|page|website|webpage|homepage|microsite|portal|site|form|questionnaire|survey|application|registration|enrolment|module|tracker|workflow|automation|rule|pannu|banao|hatao|uruvakku)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
+  return raw.replace(/\b(phone|mobile|email|from|in|at|for|with|amount|value|price|budget|stage|priority|tomorrow|today|next|due|on|by|gst|plus|and)\b.*$/i,"")
+    .replace(/\b(lead|prospect|contact|deal|opportunity|ticket|case|complaint|grievance|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|landing page|page|website|webpage|homepage|microsite|portal|site|form|questionnaire|survey|application|registration|enrolment|module|tracker|workflow|automation|rule|pannu|banao|hatao|uruvakku|venum|chahiye|darj|karo|podu|ku|ke|liye)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
+}
+/** Record names keep their words ("Website Redesign" project); only
+ * trailing field phrases are cut. Page/form names use cleanName. */
+function cleanRecordName(raw: string): string {
+  return raw.replace(/\b(phone|mobile|email|budget|amount|value|price|due|tomorrow|today|next|on|by|for|with|from|in|at|gst|plus|and)\b.*$/i, "")
+    .replace(/[₹\d.,]+/g, " ").replace(/\s+/g, " ").trim()
+    .replace(/^(my|the|a|an|new)\s+/i, "").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // Actions accept 4000 chars; truncating at 500 silently dropped the
@@ -134,11 +153,14 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     prompt.length > 160 &&
     /\b(website|web\s?site|landing page|web\s?page|homepage|home page|site|page)\b/i.test(prompt) &&
     /\b(design|sections?|hero|menu|gallery|palette|colou?rs?|fonts?|typography|layout|footer|newsletter|tagline|vibe|theme|about|reviews?|testimonials?)\b/i.test(prompt) &&
-    !/^\s*(please\s+)?(create|build|make|design|generate|add|new|raise|open)\b[^.]{0,40}\b(form|ticket|lead|deal|invoice|task|contact|appointment|booking)\b/i.test(prompt);
+    !/^\s*(please\s+)?(create|build|make|design|generate|add|new|raise|open)\b[^.]{0,40}\b(form|ticket|lead|deal|invoice|task|contact|appointment|booking|campaign|project|quote|expense|order|supplier|sequence)\b/i.test(prompt);
   if (briefPage) entity = "page";
   const entityConfidence = ranked[0]?.confidence ?? 0;
   if (/^\s*(when|whenever|if)\b/i.test(prompt) && /\b(send|create task|notify|whatsapp|email)\b/i.test(prompt)) entity = "workflow";
   if (/^\s*automation\s*:/i.test(prompt)) entity = "workflow";
+  // "automate follow up when deal won" is a workflow request, not a
+  // deal — the trigger condition names the deal, the verb names the app.
+  if (/^\s*(please\s+)?automate\b/i.test(prompt)) entity = "workflow";
   if (/\bremind me\b/i.test(prompt)) entity = "task";
   // "customer" context: a phone number means a person (contact);
   // a company-ish suffix means an account.
@@ -152,26 +174,105 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
       clarify: { question: "Understood — I will not do that. Nothing was changed. What would you like instead?",
         options: ["Show overdue invoices", "How many hot leads?"] } };
   }
-  // Two different record types in one create = ask to split (never half-do).
+  // A purchase order is Inventory buying, never a sales order — the
+  // Do-router drafts POs; the generic parser must not mis-create one.
+  if (/\bpurchase orders?\b|\bpo draft\b/i.test(prompt) && CREATE.test(prompt)) {
+    return { kind: "clarify", entity: "order", prompt, fields, targetQuery: null, confidence: 0.9,
+      summary: "Purchase orders are drafted in Inventory.",
+      clarify: { question: "Purchase orders live in Inventory (buying from suppliers), separate from sales orders. I can draft one for low-stock items, or open Inventory.",
+        options: ["Draft purchase order for low stock"] } };
+  }
+  /* Verb positions: the FIRST action verb is the instruction.
+   * "show workflows" searches, "update workflow …" updates,
+   * "how many workflows" reports, "edit form … add phone field"
+   * updates — a generate-entity noun never overrides the verb, and
+   * a later verb ("…add phone field") never overrides the first. */
+  const posOf = (re: RegExp, s = prompt) => s.match(re)?.index ?? -1;
+  const minPos = (...ps: number[]) => {
+    const v = ps.filter((p) => p >= 0);
+    return v.length ? Math.min(...v) : -1;
+  };
+  const createPos = minPos(posOf(CREATE), fuzzyVerbPos(prompt, "create"),
+    // "run a survey/campaign" starts one; "run" alone is not create.
+    entity && ["form", "campaign"].includes(entity) ? posOf(/\brun\b/i) : -1);
+  const deletePos = minPos(posOf(DELETE), fuzzyVerbPos(prompt, "delete"));
+  // "set up" is create; blank it so update-"set" cannot claim it.
+  const updatePos = minPos(
+    posOf(UPDATE, prompt.replace(/\bset\s+up\b/gi, "      ")),
+    fuzzyVerbPos(prompt, "update"));
+  const searchPos = minPos(posOf(SEARCH), fuzzyVerbPos(prompt, "search"));
+  const reportStrongPos = posOf(/\b(how many|how much|total|report|summary)\b/i);
+  const reportWeakPos = posOf(/\b(overdue|pending|outstanding|revenue|sales|collection)\b/i);
+  // Industry/purpose context: a page/form naming what it is for does
+  // not need a name clarify, and a verb-less noun phrase naming one
+  // ("admission enquiry form for school", "website for women
+  // boutique") IS the request — users type the thing, not a sentence.
+  const generateContext = /\b(salon|spa|clinic|dental|doctor|hospital|gym|yoga|fitness|restaurant|cafe|bakery|school|coaching|tuition|academy|agency|marketing|software|shop|store|grocery|trader|wholesale|wedding|photograph|repair|hotel|travel|jewellery|boutique|fashion|construction|interior|finance|chartered|accountant|firm|property|real ?estate|appointment|booking|feedback|admission|enquiry|reservation|trial|application|registration|membership|intake|demo|event|workshop|job|resume|vehicle|inventory|track|business|service|product|customer|order|expense|student|patient|employee|attendance|stock|lead|sales|menu|price|pricing|ticket|support|complaint|contact)\b/i
+    .test(prompt.replace(/\b(pages?|websites?|site|forms?|modules?|apps?|workflows?|automations?)\b/gi, " "));
+
+  // Two different record types in one create = ask to split (never
+  // half-do): "create lead and deal …", "create page and form …".
+  // A direct "X and Y" join of entity heads is the tell; context
+  // after "with/for" ("landing page with enquiry form") is not.
+  const ENTITY_HEAD =
+    "(?:pages?|websites?|forms?|leads?|deals?|tickets?|tasks?|invoices?|bills?|contacts?|accounts?|products?|employees?|appointments?|campaigns?|projects?|quotes?|quotations?|expenses?|orders?|suppliers?|vendors?|sequences?|modules?|workflows?|surveys?|questionnaires?|complaints?|cases?)";
+  const joinMatch = prompt.match(new RegExp(
+    `\\b(${ENTITY_HEAD})\\s+and\\s+(?:a\\s+|an\\s+|the\\s+)?(${ENTITY_HEAD})\\b`, "i"));
   const entityHits = ranked.filter((r) => r.score >= 1.8).map((r) => r.entity);
-  if (!briefPage && CREATE.test(prompt) && !DELETE.test(prompt) && entityHits.length > 1 &&
-      /\band\b/i.test(prompt) && !["page","form","module","workflow"].includes(entity ?? "")) {
+  if (!briefPage && createPos >= 0 && deletePos < 0 && /\band\b/i.test(prompt) &&
+      (joinMatch || (entityHits.length > 1 &&
+        !["page", "form", "module", "workflow"].includes(entity ?? "")))) {
+    const pair = joinMatch
+      ? [joinMatch[1].toLowerCase().replace(/s$/, ""), joinMatch[2].toLowerCase().replace(/s$/, "")]
+      : entityHits.slice(0, 2);
     return { kind: "clarify", entity: null, prompt, fields, targetQuery: null, confidence: 0.6,
       summary: "One record at a time, please.",
-      clarify: { question: `I found ${entityHits.slice(0,2).join(" and ")} in one command. I do one record at a time so nothing is half-created — which first?`,
-        options: entityHits.slice(0,2).map((e) => `Create ${e}`) } };
+      clarify: { question: `I found ${pair.join(" and ")} in one command. I do one record at a time so nothing is half-created — which first?`,
+        options: pair.map((e) => `Create ${e}`) } };
   }
 
+  const actions = ([
+    ["delete", deletePos], ["update", updatePos], ["search", searchPos],
+    ["report", reportStrongPos], ["create", createPos],
+  ] as [string, number][]).filter(([, p]) => p >= 0)
+    .sort((a, b) => a[1] - b[1]);
+  const workflowTrigger = entity === "workflow" &&
+    /^\s*(when|whenever|if|automation\s*:|automate\b)/i.test(prompt);
   let kind: UrbisKind = "unknown";
-  if (DELETE.test(prompt) && !briefPage) kind = "delete";
-  else if (briefPage) kind = "generate";
-  else if (entity && ["page","form","module","workflow"].includes(entity) && (CREATE.test(prompt) || entity==="workflow")) kind = "generate";
-  else if (/\b(how many|how much|total)\b/i.test(prompt)) kind = "report";
-  else if (/^\s*open\s+(a\s+)?(ticket|case|complaint)\b/i.test(prompt)) kind = "create";
-  else if (REPORT.test(prompt) && !CREATE.test(prompt)) kind = "report";
-  else if (CREATE.test(prompt)) kind = "create";
-  else if (UPDATE.test(prompt)) kind = "update";
-  else if (SEARCH.test(prompt)) kind = "search";
+  if (briefPage) kind = "generate";
+  else if (actions.length) {
+    const first = actions[0][0];
+    // "show overdue invoices" / "show pending tasks" / "show deals
+    // summary" is a report, not a plain search — the report word
+    // is the request, "show" is just how they asked for it.
+    if (first === "search" &&
+        (reportWeakPos >= 0 || /\b(summary|report|total)\b/i.test(prompt)))
+      kind = "report";
+    else if (first === "create")
+      kind = entity && ["page", "form", "module", "workflow"].includes(entity)
+        ? "generate" : "create";
+    else kind = first as UrbisKind;
+    // Trigger phrasing ("when invoice paid send whatsapp") is a
+    // workflow build; "paid" there is a condition, not an update.
+    if (workflowTrigger && !["delete", "search", "report"].includes(first))
+      kind = "generate";
+  }
+  // "automation rule when invoice overdue send email": no action
+  // verb, but the workflow noun + trigger condition is the request.
+  else if (entity === "workflow") kind = "generate";
+  else if (reportWeakPos >= 0) kind = "report";
+  // Verb-less noun phrase with purpose/industry context generates;
+  // a bare "website"/"form" has no context and still clarifies.
+  else if (entity && ["page", "form"].includes(entity) && generateContext)
+    kind = "generate";
+  // "show me" / "how many" with nothing after them is junk, not a
+  // search/report — but "find Sneha" and "total sales" are real.
+  if ((kind === "search" || kind === "report") && !entity &&
+      prompt.toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/)
+        .filter(Boolean)
+        .every((w) => ["show", "list", "find", "search", "display", "how",
+          "many", "much", "me", "it", "please"].includes(w)))
+    kind = "unknown";
   if (kind === "create" && /\bremind me\b/i.test(prompt)) { entity = "task"; }
   // Low-confidence interpretation: ask which of the top two was meant.
   // Never silently act on a coin flip (confirm cards still protect the
@@ -214,9 +315,15 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
       summary:"I can create, update, delete, search and report. Try one of these:",
       clarify:{ question:"What would you like me to do?", options:["Create page","Create form","Create lead","Create deal","Show overdue invoices"] } };
   }
+  if (!fields.amount && entity && ["expense","order","quote"].includes(entity)) {
+    const tail = prompt.match(/\b(\d{2,7})\s*$/);
+    // Never the tail of a phone number ("…98765 43210").
+    if (tail && !/^[6-9]\d{9}$/.test(tail[1]) &&
+        !(phone && phone.endsWith(tail[1]))) fields.amount = +tail[1];
+  }
   // Name / title extraction
   const namePatterns = [
-    new RegExp(`\\b(?:lead|enquiry|inquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|staff(?: member)?|team member|joinee|product|item|sku|ticket|case|complaint|grievance|issue|support request|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|visit|meeting|landing page|page|website|webpage|homepage|microsite|portal|site|online store|form|questionnaire|survey|application|registration|enrolment|module|tracker|app|workflow|automation)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
+    new RegExp(`\\b(?:lead|enquiry|inquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|staff(?: member)?|team member|joinee|product|item|sku|ticket|case|complaint|grievance|issue|support request|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|visit|meeting|landing page|page|website|webpage|homepage|microsite|portal|site|online store|form|questionnaire|survey|application|registration|enrolment|module|tracker|app|workflow|automation|campaign|project|quote|quotation|estimate|expense|order|supplier|vendor|sequence)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
     /\bfor\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
     /\bfrom\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
     /\b(?:add|create|new|make|raise|book|schedule|build|launch|design|prepare|draft|open|uruvakku|banao)\s+(?:a\s+|an\s+|the\s+)?["']?([A-Z][A-Za-z .&'-]{1,60})/,
@@ -225,7 +332,10 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // Bracket placeholders ([Shop Name], [City]) are slots to fill, never
   // literal names — blank them before name extraction.
   const scanNoSlots = scan.replace(/\[[^\]]*\]/g, " ");
-  for (const re of namePatterns) { const m = scanNoSlots.match(re); if (m) { name = cleanName(m[1]); if (name) break; } }
+  const RECORD_NAME_ENTITIES = ["campaign","project","quote","expense","order","supplier","sequence"];
+  for (const re of namePatterns) { const m = scanNoSlots.match(re); if (m) {
+    name = entity && RECORD_NAME_ENTITIES.includes(entity) ? cleanRecordName(m[1]) : cleanName(m[1]);
+    if (name) break; } }
   name = name.replace(/\s+\b(called|named)\b.*$/i, "").trim();
   if (briefPage) {
     // A long brief's business name is only a real called/named/quoted
@@ -262,6 +372,51 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     name = resolvedName && !isPlaceholderSlot(resolvedName) ? resolvedName : "";
   }
   if (name && isPlaceholderSlot(name)) name = "";
+  // Name fallback: the words after the entity noun as the user typed
+  // it — typo and transliteration spellings included ("create campain
+  // Diwali offer", "mathippu podu Acme ku 40000", "shikayat darj karo
+  // login issue", "new project Mobile App Launch", where "Mobile" is
+  // part of the name, not a phone label). Primary extraction above
+  // only knows canonical entity words, so these clarified for a name
+  // the user had already given.
+  if (!name && !briefPage && (kind === "create" || kind === "generate") &&
+      entity && entity !== "task" && entity !== "workflow" &&
+      ranked[0]?.entity === entity && ranked[0].matched[0]) {
+    const matched = ranked[0].matched[0];
+    const at = prompt.toLowerCase().indexOf(matched.toLowerCase());
+    if (at >= 0) {
+      const rest = prompt.slice(at + matched.length)
+        .replace(/\[[^\]]*\]/g, " ")
+        .replace(/\b(phone|mobile|email)\s*[:+]?[\d@][\w@.+-]*/gi, " ")
+        .replace(/[₹\d.,]+/g, " ");
+      const LEAD_SKIP = new Set(["a", "an", "the", "my", "new", "for", "from",
+        "with", "named", "called", "to", "of", "uruvakku", "uruvakkunga",
+        "banao", "bana", "podu", "podunga", "darj", "karo", "jodo", "kholo",
+        "likho", "ser", "seru", "serunga", "pannu", "pannunga", "create",
+        "add", "make", "build", "launch", "start", "design", "prepare",
+        "draft", "open", "raise", "book", "schedule", "register", "venum",
+        "chahiye", "ku", "ke", "liye"]);
+      const STOP = new Set(["phone", "email", "from", "in", "at", "for",
+        "with", "budget", "amount", "value", "price", "stage", "priority",
+        "tomorrow", "today", "due", "on", "by", "gst", "plus", "and",
+        "ku", "ke", "liye", "source"]);
+      const picked: string[] = [];
+      for (const tok of rest.match(/[A-Za-z][A-Za-z&'-]*/g) ?? []) {
+        const low = tok.toLowerCase();
+        if (!picked.length && LEAD_SKIP.has(low)) continue;
+        if (STOP.has(low)) break;
+        picked.push(tok);
+        if (picked.length >= 5) break;
+      }
+      // A lone entity/context word is not a name ("create a lead from
+      // my website" still asks who the lead is).
+      if (picked.length === 1 &&
+          /^(website|page|site|form|portal|app|salon|gym|clinic|shop|store|business|company)$/i
+            .test(picked[0])) picked.length = 0;
+      if (picked.length)
+        name = picked.join(" ").replace(/\b\w/g, (c) => c.toUpperCase());
+    }
+  }
   // A lone industry/context word is not a business name ("page for my gym"
   // -> no name; the server defaults to the workspace name). Forms keep it
   // ("form for my salon" -> "Salon" is a fine form name).
@@ -276,13 +431,16 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   const targetQuery = (kind==="update"||kind==="delete"||kind==="search") ? (fields.name as string ?? prompt.replace(DELETE,"").replace(UPDATE,"").replace(SEARCH,"").trim()) : null;
   // Generate entities with an industry/purpose in the prompt don't need a
   // name clarify — the server defaults the name (workspace / purpose).
-  const generateContext = /\b(salon|spa|clinic|dental|doctor|hospital|gym|yoga|fitness|restaurant|cafe|bakery|school|coaching|tuition|academy|agency|marketing|software|shop|store|grocery|trader|wholesale|wedding|photograph|repair|hotel|travel|jewellery|boutique|fashion|construction|interior|finance|property|real ?estate|appointment|booking|feedback|admission|enquiry|reservation|trial|application|registration|vehicle|inventory|track|business|service|product|customer|order|expense|student|patient|employee|attendance|stock|lead|sales|menu|price|pricing|ticket|support|complaint)\b/i
-    .test(prompt.replace(/\b(pages?|websites?|site|forms?|modules?|apps?|workflows?|automations?)\b/gi, " "));
   if ((kind==="create"||kind==="generate") && !fields.name && entity!=="task" && entity!=="workflow" &&
       !(kind === "generate" && (generateContext || briefPage))) {
     return { kind:"clarify", entity, prompt, fields, targetQuery:null, confidence:0.5,
       summary:`What name should the ${entity} have?`,
       clarify:{ question:`What name should the ${entity} have? Reply like: create ${entity} <name>`, options:[] } };
+  }
+  if (kind === "create" && entity === "expense" && !fields.amount) {
+    return { kind: "clarify", entity, prompt, fields, targetQuery: null, confidence: 0.6,
+      summary: "How much was the expense?",
+      clarify: { question: `How much was this expense? Reply like: create expense ${fields.name ?? "office supplies"} 500`, options: [] } };
   }
   const bits = [fields.name, fields.amount?`₹${Number(fields.amount).toLocaleString("en-IN")}`:null,
     fields.phone, fields.city, fields.stage, fields.date].filter(Boolean).join(" · ");

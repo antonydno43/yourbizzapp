@@ -9,9 +9,10 @@ import { markAttendance } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { RecordFiles } from "@/components/record-files";
 import { addAsset, addAnnouncement, addHoliday, submitExpenseClaim, decideExpenseClaim } from "../batch3-actions";
+import { JustCreatedBadge } from "@/components/urbis";
 import { toggleChecklistState } from "../checklist-actions";
 
-export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; docs_employee?: string }> }) {
+export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; docs_employee?: string; highlight?: string; created?: string; updated?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -172,7 +173,7 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
               const salary = (e as { salary_paise?: number }).salary_paise ?? 0;
               const basic = (e as { basic_paise?: number }).basic_paise ?? 0;
               return (
-              <div key={e.id} className="px-5 py-4">
+              <div key={e.id} data-urbis-highlight={e.id} className={`px-5 py-4 ${params.highlight === e.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                 <div className="flex flex-wrap items-center gap-3">
                   <Avatar name={e.full_name} />
                   <div className="min-w-0 flex-1">
@@ -183,6 +184,7 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
                     </p>
                   </div>
                   {e.joined_on && <span className="hidden text-xs text-slate-400 sm:block">Joined {fmtDate(e.joined_on)}</span>}
+                  {params.highlight === e.id && <JustCreatedBadge updated={params.updated === "1"} />}
                   <Badge tone={e.status === "active" ? "green" : e.status === "on_leave" ? "amber" : "slate"}>
                     {e.status.replace("_", " ")}
                   </Badge>

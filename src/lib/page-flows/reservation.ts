@@ -27,6 +27,7 @@ import {
   type FlowEmail, type FlowOptions, type FlowResult,
   type PublicPayloadBase, type Svc,
 } from "./common.ts";
+import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
 
 export interface ReservationPayload extends PublicPayloadBase {
   name: string;
@@ -466,6 +467,32 @@ export async function submitReservation(
     relatedType: "appointment",
     relatedId: appointmentId,
   });
+
+  const emitOutcome = await emitFlowEvents(svc, orgId, payload.isTest === true, [
+    flowEvent("booking.created", "appointment", appointmentId, {
+      flow: "reservation", name, email,
+      phone: phone.e164, party_size: partySize,
+      starts_at: startsAt.toISOString(),
+      confirmation_state: confirmationState,
+      contact_id: contact.id,
+    }),
+    contact.created && contact.id
+      ? flowEvent("contact.created", "contact", contact.id, {
+          flow: "reservation", name, email, phone: phone.e164,
+        })
+      : null,
+    ids.task_id
+      ? flowEvent("task.created", "task", ids.task_id, {
+          flow: "reservation", appointment_id: appointmentId,
+        })
+      : null,
+  ]);
+  if (emitOutcome.skippedTest)
+    log.skip("domain_events", "QA/test submission — workflows/webhooks not fired.");
+  else if (flowEmitWarning(emitOutcome))
+    log.fail("domain_events", flowEmitWarning(emitOutcome)!);
+  else if (emitOutcome.emitted)
+    log.ok("domain_events", `${emitOutcome.emitted} domain event(s) emitted via outbox.`);
 
   await finishSubmission(svc, claim.submissionId, {
     status: log.hasFailures ? "partial" : "completed",

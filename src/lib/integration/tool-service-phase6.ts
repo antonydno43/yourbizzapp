@@ -247,13 +247,13 @@ export async function phase6Preview(
     case "projects.create_task": {
       const project = await loadProject(ctx, client, String(args.project_id));
       return { tool: tool.name,
-        affected: [{ label: `Project: ${project.name}`, href: "/dashboard/projects" }],
+        affected: [{ label: `Project: ${project.name}`, href: `/dashboard/projects/${project.id}` }],
         summary: [`Add ${args.priority}-priority task “${args.title}” to project “${project.name}”${args.due_date ? ` due ${args.due_date}` : ""}.`] };
     }
     case "projects.create_milestone": {
       const project = await loadProject(ctx, client, String(args.project_id));
       return { tool: tool.name,
-        affected: [{ label: `Project: ${project.name}`, href: "/dashboard/projects" }],
+        affected: [{ label: `Project: ${project.name}`, href: `/dashboard/projects/${project.id}` }],
         summary: [`Add milestone “${args.name}” to project “${project.name}”${args.due_date ? ` due ${args.due_date}` : ""}.`] };
     }
     case "projects.summary":
@@ -457,7 +457,9 @@ export async function phase6Read(
           `${s.name} (${s.status}): ${s.openTasks} open task(s)` +
           (s.overdueTasks ? `, ${s.overdueTasks} overdue` : "") +
           `, milestones ${s.milestonesDone}/${s.milestonesTotal}`).join("; ") + ".",
-        links: [{ label: "Open Projects", href: "/dashboard/projects" }],
+        links: [projects.length === 1
+          ? { label: `Project: ${projects[0].name}`, href: `/dashboard/projects/${projects[0].id}` }
+          : { label: "Open Projects", href: "/dashboard/projects" }],
         data: { projects: summaries },
       };
     }
@@ -794,7 +796,7 @@ export async function runPhase6Handler(
       if (error || !data) throw new Error(error?.message ?? "Could not create project task.");
       return {
         summary: `Task “${args.title}” added to project “${project.name}”.`,
-        links: [{ label: `Project: ${project.name}`, href: "/dashboard/projects" }],
+        links: [{ label: `Project: ${project.name}`, href: `/dashboard/projects/${project.id}` }],
         verifyTable: "tasks", verifyId: String((data as Row).id),
         events: [ev("project.task_created", "project", String(project.id),
           { task_id: (data as Row).id, title: args.title })],
@@ -811,7 +813,7 @@ export async function runPhase6Handler(
       if (error || !data) throw new Error(error?.message ?? "Could not create milestone.");
       return {
         summary: `Milestone “${args.name}” added to project “${project.name}”.`,
-        links: [{ label: `Project: ${project.name}`, href: "/dashboard/projects" }],
+        links: [{ label: `Project: ${project.name}`, href: `/dashboard/projects/${project.id}` }],
         verifyTable: "project_milestones", verifyId: String((data as Row).id),
         events: [ev("project.milestone_created", "project", String(project.id),
           { milestone_id: (data as Row).id, name: args.name })],

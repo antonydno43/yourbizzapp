@@ -19,7 +19,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   EVENT_DEFS, buildEventRow, buildOutboxRows, nextOutboxState,
-  type DomainEventInput,
+  workflowRecordFor, type DomainEventInput,
 } from "./events-core";
 import { fireWorkflows, type WorkflowEvent } from "@/lib/workflows";
 import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
@@ -60,9 +60,14 @@ export async function emitEvent(
     }
     const outbox = buildOutboxRows(event);
     if (outbox.length) {
-      await client.from("event_outbox")
+      const { error: outboxError } = await client.from("event_outbox")
         .upsert(outbox, { onConflict: "event_id,consumer", ignoreDuplicates: true })
-        .then(() => undefined, () => undefined);
+        .then((r) => r, () => ({ error: { message: "unavailable" } }));
+      // Event row without outbox rows would never reach consumers
+      // and the cron sweeper only sees outbox rows — report failure
+      // so callers fall back to their inline behaviour. A later
+      // re-emit with the same idempotency key retries the upsert.
+      if (outboxError) return null;
     }
     return { eventId: event.id, correlationId: event.correlation_id, duplicate };
   } catch {
@@ -161,6 +166,8 @@ const AGGREGATE_TABLE: Record<string, string> = {
   pos_order: "pos_orders", pos_sale: "pos_sales", product: "products",
   campaign: "campaigns", project: "projects",
   purchase_order: "purchase_orders",
+  form: "web_forms", appointment: "appointments",
+  employee: "employees",
 };
 
 async function runConsumer(
@@ -171,15 +178,31 @@ async function runConsumer(
   const def = EVENT_DEFS[event.event_type];
   if (consumer === "workflows") {
     if (!def?.workflowEvent) return { skipped: "no workflow mapping" };
-    // Re-fetch the record org-scoped; payload alone is never trusted.
-    let record: Record<string, unknown> = { id: event.aggregate_id };
+    // Re-fetch the record org-scoped; payload alone is never trusted
+    // for identity, but its facts (form_slug, module_slug, …) ride
+    // along so Automation conditions can match on them.
+    let fetched: Record<string, unknown> | null = null;
     const table = event.aggregate_type ? AGGREGATE_TABLE[event.aggregate_type] : null;
     if (table && event.aggregate_id) {
       const { data } = await svc.from(table).select("*")
         .eq("id", event.aggregate_id).eq("org_id", event.org_id)
         .maybeSingle().then((r) => r, () => ({ data: null }));
-      if (data) record = data as Record<string, unknown>;
+      if (data) fetched = data as Record<string, unknown>;
     }
+    // form.submitted: the aggregate is the form, which has no email —
+    // pull contact fields from the lead the submission created so
+    // send_email/send_whatsapp workflow actions can actually run.
+    let related: Record<string, unknown> | null = null;
+    const leadId = event.payload.lead_id;
+    if (event.event_type === "form.submitted" &&
+        typeof leadId === "string" && leadId) {
+      const { data } = await svc.from("leads")
+        .select("email, phone, first_name, last_name, company, owner_id")
+        .eq("id", leadId).eq("org_id", event.org_id)
+        .maybeSingle().then((r) => r, () => ({ data: null }));
+      if (data) related = data as Record<string, unknown>;
+    }
+    let record = workflowRecordFor(event, fetched, related);
     // Custom records: expose module identity + field values so
     // Automation conditions ({field:"module_slug",equals:…}) can match.
     if (event.aggregate_type === "custom_record") {
@@ -256,6 +279,14 @@ function timelineSubject(event: EventRow): string {
     case "case.assigned": return "Ticket assigned";
     case "case.status_changed": return `Ticket status → ${String(p.status ?? "").replace(/_/g, " ")}`;
     case "whatsapp.message_sent": return "WhatsApp message sent (consent-checked)";
+    case "deal.stage_changed": return `Deal stage → ${String(p.stage ?? "")}`;
+    case "deal.won": return "Deal won";
+    case "deal.lost": return "Deal lost";
+    case "account.created": return "Account created";
+    case "lead.updated": return "Lead updated";
+    case "contact.updated": return "Contact updated";
+    case "account.updated": return "Account updated";
+    case "deal.updated": return "Deal updated";
     default: return event.event_type;
   }
 }

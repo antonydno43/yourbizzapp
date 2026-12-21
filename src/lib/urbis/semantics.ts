@@ -66,18 +66,28 @@ export function tokenize(raw: string): { token: string; stemmed: string; pos: nu
   return out;
 }
 
-/** Levenshtein distance, capped early for speed. */
+/**
+ * Damerau (optimal-string-alignment) distance, capped early for speed.
+ * Adjacent transposition counts as ONE edit — the commonest human typo
+ * ("invioce", "qoutation", "taks", "from" for form, "cretae") is a
+ * swapped pair, and plain Levenshtein charged it as two.
+ */
 export function editDistance(a: string, b: string, cap = 3): number {
   if (Math.abs(a.length - b.length) > cap) return cap + 1;
+  let prevPrev: number[] | null = null;
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
   for (let i = 1; i <= a.length; i++) {
     const cur = [i];
     let rowMin = i;
     for (let j = 1; j <= b.length; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      let best = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (prevPrev && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1])
+        best = Math.min(best, prevPrev[j - 2] + 1); // transposed pair
+      cur[j] = best;
       rowMin = Math.min(rowMin, cur[j]);
     }
     if (rowMin > cap) return cap + 1;
+    prevPrev = prev;
     prev = cur;
   }
   return prev[b.length];
@@ -158,7 +168,37 @@ export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
   },
   workflow: {
     phrases: ["automation rule", "auto rule", "workflow automation", "trigger rule"],
-    terms: ["workflow", "automation", "rule", "thaaniyangi"],
+    terms: ["workflow", "automation", "automate", "rule", "thaaniyangi"],
+  },
+  campaign: {
+    phrases: ["marketing campaign", "email campaign", "whatsapp campaign",
+      "ad campaign", "promo campaign", "festival campaign"],
+    terms: ["campaign", "pracharam", "abhiyaan"],
+  },
+  project: {
+    phrases: ["client project", "new project"],
+    terms: ["project", "thittam", "pariyojana"],
+  },
+  quote: {
+    phrases: ["price quote", "sales quote", "cost estimate", "price estimate"],
+    terms: ["quote", "quotation", "estimate", "mathippu", "andaaz"],
+  },
+  expense: {
+    phrases: ["business expense", "office expense"],
+    terms: ["expense", "spend", "selavu", "kharcha"],
+  },
+  order: {
+    phrases: ["sales order", "customer order", "new order"],
+    terms: ["order", "aadar", "farmaish"],
+  },
+  supplier: {
+    phrases: ["raw material supplier"],
+    terms: ["supplier", "vendor", "vazhangunar", "aapoortikarta"],
+  },
+  sequence: {
+    phrases: ["email sequence", "drip campaign", "follow up sequence",
+      "nurture sequence"],
+    terms: ["sequence"],
   },
 };
 
@@ -166,7 +206,6 @@ export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
 const AMBIGUOUS: Record<string, { entity: UrbisEntity; weight: number }[]> = {
   store: [{ entity: "page", weight: 0.55 }, { entity: "product", weight: 0.3 }],
   booking: [{ entity: "appointment", weight: 0.8 }],
-  order: [{ entity: "deal", weight: 0.45 }, { entity: "product", weight: 0.3 }],
   customer: [{ entity: "account", weight: 0.7 }, { entity: "contact", weight: 0.55 }],
   client: [{ entity: "account", weight: 0.75 }, { entity: "contact", weight: 0.5 }],
   sale: [{ entity: "deal", weight: 0.6 }, { entity: "invoice", weight: 0.35 }],
@@ -197,11 +236,14 @@ export const VERB_CONCEPTS: Record<string, string[]> = {
   create: ["create", "make", "build", "generate", "add", "new", "set up", "setup",
     "launch", "start", "prepare", "draft", "design", "open", "raise", "book",
     "schedule", "register", "enrol", "enroll", "insert", "put together", "spin up",
-    // Tamil transliteration
+    "automate", "run", "want", "need",
+    // Tamil transliteration (incl. want-phrasing: "website venum" = I want a website)
     "uruvakku", "uruvakkunga", "seyyu", "sey", "podu", "podunga", "thira", "thiranga",
-    "ser", "seru", "serunga", "pannu", "pannunga", "ezhudhu",
-    // Hindi transliteration
-    "banao", "bana", "bana do", "jodo", "kholo", "likho", "shuru karo", "naya"],
+    "ser", "seru", "serunga", "pannu", "pannunga", "ezhudhu", "venum",
+    // Hindi transliteration ("website chahiye" = I want a website,
+    // "shikayat darj karo" = register a complaint)
+    "banao", "bana", "bana do", "jodo", "kholo", "likho", "shuru karo", "naya",
+    "chahiye", "darj", "darj karo", "karo"],
   delete: ["delete", "remove", "erase", "drop", "cancel out",
     "azhi", "azhiyu", "neekku", "neekunga", "hatao", "hata do", "mitao", "mita do"],
   update: ["update", "change", "edit", "move", "mark", "set", "assign", "complete",
@@ -212,15 +254,50 @@ export const VERB_CONCEPTS: Record<string, string[]> = {
 
 export function verbHit(prompt: string, kind: keyof typeof VERB_CONCEPTS): number {
   const text = " " + normalizeText(prompt) + " ";
+  const tokens = tokenize(prompt);
   let best = -1;
   for (const v of VERB_CONCEPTS[kind]) {
     const idx = text.indexOf(" " + v + " ");
     if (idx >= 0 && (best < 0 || idx < best)) best = idx;
-    // stemmed single-word verbs: creating/created -> create
+    // stemmed single-word verbs: creating/created -> create;
+    // fuzzy verbs: creat/cretae -> create (one Damerau edit, same
+    // first letter, words of 5+ so short words never blur together)
     if (!v.includes(" ")) {
-      for (const t of tokenize(prompt)) {
-        if (t.stemmed === stem(v) && (best < 0 || t.pos < best)) best = t.pos;
+      const vs = stem(v);
+      for (const t of tokens) {
+        // "booking"/"opening" are nouns here (booking form, opening
+        // hours), not the verbs book/open.
+        if (t.token === "booking" || t.token === "bookings" ||
+            t.token === "opening") continue;
+        const hit = t.stemmed === vs ||
+          (t.token.length >= 5 && vs.length >= 4 && t.stemmed[0] === vs[0] &&
+            (editDistance(t.stemmed, vs, 1) <= 1 ||
+             editDistance(t.token, v, 1) <= 1));
+        if (hit && (best < 0 || t.pos < best)) best = t.pos;
       }
+    }
+  }
+  return best;
+}
+
+/**
+ * Position of a mistyped/stemmed long verb ("creat", "cretae" ->
+ * create), or -1. Only verbs of 5+ letters: short verbs ("open",
+ * "book", "add") must be spelled right, so "opening hours" never
+ * counts as the verb "open" for kind detection.
+ */
+export function fuzzyVerbPos(prompt: string, kind: keyof typeof VERB_CONCEPTS): number {
+  let best = -1;
+  for (const v of VERB_CONCEPTS[kind]) {
+    if (v.includes(" ") || v.length < 5) continue;
+    const vs = stem(v);
+    for (const t of tokenize(prompt)) {
+      if (t.token.length < 5 || t.stemmed[0] !== vs[0]) continue;
+      // Compare against the verb AND its stem: "cretae" is one swap
+      // from "create" but two edits from its stem "creat".
+      if ((t.stemmed === vs || editDistance(t.stemmed, vs, 1) <= 1 ||
+           editDistance(t.token, v, 1) <= 1) &&
+          (best < 0 || t.pos < best)) best = t.pos;
     }
   }
   return best;
@@ -315,7 +392,12 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
     let factor = 1;
     if (verbWord >= 0) {
       const relWords = tokens.filter((t) => t.pos < pos).length - verbWord;
-      if (relWords < 0) factor = 0.85;
+      // Verb-last languages put the object BEFORE the verb:
+      // "thittam uruvakku …" (project, create), "abhiyaan banao …"
+      // (campaign, make), "lead seru Vijay". A noun hugging the verb
+      // on its left is the direct object, not background context.
+      if (relWords === -1 || relWords === -2) factor = 1.6;
+      else if (relWords < 0) factor = 0.85;
       else if (relWords <= 2) factor = 1.6; // verb + article + noun
       else if (relWords <= 5) factor = 1.15;
       else if (relWords <= 12) factor = 1;
@@ -333,16 +415,27 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
   };
 
   // 1) Phrases (compound heads included) — strongest evidence.
-  const phraseSpans: [number, number][] = [];
+  // Overlapping phrases form one compound whose LAST word is the
+  // head: "salon booking form" is a form (booking form), not an
+  // appointment (salon booking); "customer enquiry form" is a form,
+  // not a lead. The earlier, earlier-ending phrase is the modifier
+  // chain and is suppressed, not counted as a rival intent.
+  const phraseHits: { entity: UrbisEntity; phrase: string; at: number; end: number }[] = [];
   for (const [entity, concept] of Object.entries(ENTITY_CONCEPTS) as [UrbisEntity, Concept][]) {
     for (const phrase of concept.phrases ?? []) {
       const idx = text.indexOf(" " + phrase + " ");
       const at = idx >= 0 ? idx : text.indexOf(" " + phrase);
-      if (at >= 0) {
-        add(entity, 3, phrase, at, "phrase");
-        phraseSpans.push([at, at + phrase.length + 1]);
-      }
+      if (at >= 0) phraseHits.push({ entity, phrase, at, end: at + phrase.length + 1 });
     }
+  }
+  const phraseSpans: [number, number][] = [];
+  for (const hit of phraseHits) {
+    const suppressed = phraseHits.some((other) =>
+      other !== hit && other.end > hit.end &&
+      other.at < hit.end && hit.at < other.end);
+    if (suppressed) continue;
+    add(hit.entity, 3, hit.phrase, hit.at, "phrase");
+    phraseSpans.push([hit.at, hit.end]);
   }
   // Compound chains: entity words immediately before a matched phrase
   // are its modifiers, not rival intents ("appointment booking form",
@@ -411,16 +504,29 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
       }
       continue;
     }
-    // 3) Fuzzy: typo tolerance on longer words ("tickt", "invoise",
-    //    "websit", "grievence"). Never fuzzy-match short words.
-    if (t.token.length >= 5) {
+    // 3) Fuzzy: typo tolerance ("tickt", "invoise", "invioce",
+    //    "qoutation", "campain", "projct"). One Damerau edit, same
+    //    first letter, best (closest) term wins. Four-letter typos
+    //    ("taks" -> task, "from" -> form) count only in direct-object
+    //    position (right after the verb/article), where a common
+    //    word like "firm" or "will" cannot sneak in as an entity.
+    const relToVerb = verbWord >= 0 ? ti - verbWord : -99;
+    // "add taks …" (verb + noun) or "create a from …" (verb + article
+    // + noun) — but not "create enquiry from Sneha", where "from" is
+    // the preposition it appears to be.
+    const objectPosition = relToVerb === 1 ||
+      (relToVerb === 2 && /^(a|an|the)$/.test(tokens[ti - 1]?.token ?? ""));
+    if (t.token.length >= 5 || (t.token.length === 4 && objectPosition)) {
+      let bestDist = 2;
       let bestEntities: { entity: UrbisEntity; term: string }[] = [];
       for (const [key, ents] of termIndex) {
-        if (key.length < 5 || key[0] !== t.stemmed[0]) continue;
-        if (editDistance(t.stemmed, key, 1) <= 1) { bestEntities = ents; break; }
+        if (key.length < 4 || key[0] !== t.stemmed[0]) continue;
+        const d = editDistance(t.stemmed, key, 1);
+        if (d <= 1 && d < bestDist) { bestDist = d; bestEntities = ents; }
+        else if (d <= 1 && d === bestDist) bestEntities = [...bestEntities, ...ents];
       }
       if (bestEntities.length) {
-        for (const { entity: e } of bestEntities) add(e, 1.3, t.token, t.pos, "fuzzy");
+        for (const { entity: e } of bestEntities) add(e, 1.3 * discount, t.token, t.pos, "fuzzy");
       }
     }
   }
@@ -431,20 +537,27 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
     if (m && scores.has(entity)) add(entity, boost, m[0].toLowerCase(), m.index ?? 0, "modifier");
   }
 
-  // Direct-object rule: the first strong entity noun after the verb is
-  // what the user asked to create; later distinct entities are context
-  // ("create website with booking form" = page, "create form for my
-  // salon website" = form) and are discounted, never hijackers.
+  // Direct-object rule: the first strong entity noun beside the verb
+  // is what the user asked to create — after it in English ("create
+  // form for my salon website" = form), before it in Tamil/Hindi
+  // word order ("thittam uruvakku Website Redesign" = project, the
+  // website is part of its name; "abhiyaan banao Diwali sale" =
+  // campaign, sale is part of its name). Later distinct entities are
+  // context/name words and are discounted, never hijackers — even
+  // when they sit close ("create projct Website Redesign").
   if (verbPos >= 0) {
-    const after = [...scores.values()].filter((s) => s.pos >= verbPos && s.score >= 1.2)
+    const relWordsOf = (pos: number) =>
+      tokens.filter((t) => t.pos < pos).length - verbWord;
+    const near = [...scores.values()]
+      .filter((s) => s.score >= 1.2 && relWordsOf(s.pos) >= -2)
       .sort((a, b) => a.pos - b.pos);
-    const anchor = after.find((s) => s.score >= 1.8);
+    const anchor = near.find((s) => s.score >= 1.8);
     if (anchor) {
       // Boost every entity tied to the direct-object word itself —
       // "customer" is account AND contact; boosting only one would
       // fake certainty where the user must clarify.
-      for (const s of after) if (s.pos === anchor.pos) s.score *= 1.35;
-      for (const s of after) if (s !== anchor && s.pos > anchor.pos + 18) s.score *= 0.7;
+      for (const s of near) if (s.pos === anchor.pos) s.score *= 1.35;
+      for (const s of near) if (s.pos > anchor.pos + 2) s.score *= 0.7;
     }
   }
   const ranked = [...scores.values()].sort((a, b) => b.score - a.score || a.pos - b.pos);

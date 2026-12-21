@@ -28,6 +28,10 @@ import {
 import type {
   FlowBlockContext, MenuCategoryData, QaData,
 } from "@/components/page-flows/types";
+import {
+  autoSectionNav, mergeNavLinks, resolveNavLinks, resolvePageLink,
+  resolveStoredLink, type LinkContext,
+} from "@/lib/page-links";
 
 async function loadPage(orgSlug: string, pageSlug: string) {
   let supabase;
@@ -151,8 +155,20 @@ async function loadPage(orgSlug: string, pageSlug: string) {
         mode: wf.display_mode ?? "classic", submitLabel: wf.submit_label ?? null };
     }
   }
+  // Sibling pages + forms of THIS workspace: page/form links resolve
+  // only to targets that really exist and are live (dead links drop).
+  const [{ data: siblingPages }, { data: activeForms }] = await Promise.all([
+    supabase.from("pages").select("slug, title")
+      .eq("org_id", org.id).eq("is_published", true).limit(100)
+      .then((r) => r, () => ({ data: [] })),
+    supabase.from("web_forms").select("slug")
+      .eq("org_id", org.id).eq("is_active", true).limit(100)
+      .then((r) => r, () => ({ data: [] })),
+  ]);
   return { org, page, testimonials: testimonials ?? [], products: products ?? [],
-    connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews };
+    connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews,
+    siblingPages: (siblingPages ?? []) as { slug: string; title: string }[],
+    formSlugs: ((activeForms ?? []) as { slug: string }[]).map((f) => f.slug) };
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ orgSlug: string; pageSlug: string }> }): Promise<Metadata> {
@@ -272,7 +288,7 @@ export default async function PublicPage({ params, searchParams }: {
   const sp = await searchParams;
   const data = await loadPage(orgSlug, pageSlug);
   if (!data) notFound();
-  const { org, page, testimonials, products, connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews } = data;
+  const { org, page, testimonials, products, connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews, siblingPages, formSlugs } = data;
   const theme = resolveDesign(page.theme, (page as Record<string, unknown>).design as PageDesign | null);
   const blocks = ((page.blocks ?? []) as PageBlock[]).filter((b) => !b.hidden);
   // Best-effort view count (Pages-pro migration); never blocks rendering.
@@ -320,6 +336,28 @@ export default async function PublicPage({ params, searchParams }: {
     : whatsappPhone ? `https://wa.me/${whatsappPhone}`
     : contactPhone ? `tel:${contactPhone}` : "#enquire";
   const brand = theme.brandName || org.name || page.title;
+  // One resolver for nav/buttons/CTAs: page:<slug> -> sibling page,
+  // form:<slug> -> /f/<slug>, action:order|reserve|support -> section
+  // anchor, whatsapp:/tel:/https pass through; dead/unsafe drop.
+  const linkCtx: LinkContext = {
+    orgSlug, currentSlug: pageSlug,
+    pageSlugs: siblingPages.map((x) => x.slug),
+    formSlugs,
+    blockTypes: blocks.map((b) => b.type),
+  };
+  const defaultCta = resolvePageLink(ctaHref, linkCtx) ??
+    { href: "#top", kind: "anchor" as const, external: false };
+  /** A block's primary button target: explicit ctaHref, else its first
+   *  stored button, else the page default. Never a raw stored href. */
+  const blockCta = (b?: PageBlock) => {
+    if (!b) return defaultCta;
+    const direct = resolvePageLink(str(b.ctaHref), linkCtx);
+    if (direct) return direct;
+    const first = (Array.isArray(b.buttons) ? b.buttons : [])
+      .find((x): x is Record<string, unknown> => !!x && typeof x === "object");
+    return (first && resolveStoredLink(first, linkCtx)) || defaultCta;
+  };
+  const heroCta = blockCta(hero);
   const flowCtx: FlowBlockContext = {
     orgId: org.id, pageId: String(page.id), pageUrl: back, brand,
     theme: { bg: theme.bg, surface: theme.surface, text: theme.text,
@@ -340,32 +378,17 @@ export default async function PublicPage({ params, searchParams }: {
         .map((f) => ({ title: str(f.title) || str(f.q),
           body: str(f.body) || str(f.a) }))
         .filter((f) => f.title && f.body);
-  const navLabels: Record<string, string> = {
-    about: "About", services: "Services", pricing: "Pricing", products: "Products",
-    gallery: "Gallery", testimonials: "Reviews", reviews: "Reviews",
-    faq: "FAQs", contact: "Contact", location: "Location",
-    "live-menu": "Menu", order: "Order", reservation: "Reserve",
-    enquiry: "Enquire", catering: "Catering", support: "Support",
-  };
-  // Section links in page order, first block of each type (the one that
-  // gets the #section-<type> anchor), labelled by its heading if short.
-  const navSeen = new Set<string>();
-  const navLinksRaw = blocks.flatMap((b) => {
-    if (!navLabels[b.type] || navSeen.has(b.type)) return [];
-    navSeen.add(b.type);
-    const heading = str(b.heading);
-    return [{ label: heading && heading.length <= 24 ? heading : navLabels[b.type],
-      href: `#section-${b.type}` }];
-  });
-  const navLinks = navLinksRaw.filter((n) =>
+  // Automatic section anchors (About/Menu/Contact…), in page order.
+  const navLinks = autoSectionNav(blocks as Record<string, unknown>[]).filter((n) =>
     n.href !== "#section-contact" ||
     blocks.some((b) => b.type === "contact" &&
       (str(b.address) || str(b.phone) || str(b.email) || str(b.hours) ||
        (b.showForm === true && !hasEnquiryBlock) ||
        (b.newsletter === true && !hasNewsletterBlock))));
-  // Page nav config, rendered EXACTLY as configured (labels, order and
-  // hrefs): brief nav carries #section-… anchors on hero/footer;
-  // Studio multi-page nav carries sibling slugs (href "/<slug>").
+  // Stored site nav (sibling pages), rendered as configured and then
+  // MERGED with the automatic section anchors for the header — ticking
+  // one sibling in the editor never nukes About/Menu/Contact. The
+  // footer keeps the stored site menu only.
   // Anchor/external hrefs pass through verbatim; a bare "/<slug>" or
   // slug-only entry resolves inside this workspace's public pages.
   const footerBlock = blocks.find((b) => b.type === "footer");
@@ -375,21 +398,7 @@ export default async function PublicPage({ params, searchParams }: {
       ? footerBlock.navLinks : null) ??
     (Array.isArray((page as Record<string, unknown>).navLinks)
       ? (page as Record<string, unknown>).navLinks as unknown[] : []);
-  const siteNav = (navConfigRaw as unknown[])
-    .filter((n): n is Record<string, unknown> => !!n && typeof n === "object")
-    .flatMap((n) => {
-      const label = str(n.label);
-      const href = str(n.href) || str(n.url);
-      const slug = str(n.slug);
-      if (!label) return [];
-      if (/^(#|https:\/\/|mailto:|tel:)/.test(href))
-        return [{ label, href, current: false }];
-      const target = href.startsWith("/") ? href.slice(1) : slug;
-      if (/^[a-z0-9][a-z0-9-]{0,79}$/.test(target))
-        return [{ label, href: `/p/${orgSlug}/${target}`,
-          current: target === pageSlug }];
-      return [];
-    })
+  const siteNav = resolveNavLinks(navConfigRaw, linkCtx)
     // No nav promise to a section that will not render (WhatsApp
     // with no phone, contact fully deduped away, empty reviews/
     // gallery are omitted cleanly below).
@@ -409,17 +418,29 @@ export default async function PublicPage({ params, searchParams }: {
           Array.isArray(b.images) && b.images.length > 0);
       return true;
     });
+  // Brand goes to the site home page when this is a sibling page.
+  const homeSlug = siblingPages.some((x) => x.slug === "home") ? "home"
+    : siteNav.find((n) => n.kind === "page")?.href.split("/").pop();
+  const brandHref = homeSlug && homeSlug !== pageSlug
+    ? `/p/${orgSlug}/${homeSlug}` : "#top";
   // Secondary buttons added by chat edits (buttons[1..] / secondaryCta).
   const extraButtons = (b: PageBlock) => {
     const btns = (Array.isArray(b.buttons) ? b.buttons : [])
       .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
       .slice(1)
-      .map((x) => ({ label: str(x.label), href: str(x.href) }))
-      .filter((x) => x.label && /^(https:\/\/|mailto:|tel:|#|\/)/.test(x.href));
-    if (!btns.length && str(b.secondaryCta) && str(b.secondaryHref))
-      btns.push({ label: str(b.secondaryCta), href: str(b.secondaryHref) });
+      .flatMap((x) => {
+        const label = str(x.label) || str(x.text);
+        const resolved = resolveStoredLink(x, linkCtx);
+        return label && resolved ? [{ label, ...resolved }] : [];
+      });
+    if (!btns.length && str(b.secondaryCta)) {
+      const resolved = resolvePageLink(str(b.secondaryHref), linkCtx);
+      if (resolved) btns.push({ label: str(b.secondaryCta), ...resolved });
+    }
     return btns.map((x) => (
-      <a key={x.label + x.href} href={x.href} className="mt-7 ml-3 inline-block border-2 px-7 py-3.5 font-semibold"
+      <a key={x.label + x.href} href={x.href}
+        {...(x.external ? { target: "_blank", rel: "noreferrer" } : {})}
+        className="mt-7 ml-3 inline-block border-2 px-7 py-3.5 font-semibold"
         style={{ borderColor: theme.primary, color: theme.primary, borderRadius: theme.radius }}>{x.label}</a>
     ));
   };
@@ -515,13 +536,15 @@ export default async function PublicPage({ params, searchParams }: {
       {str(b.heading) || fallback}
     </h2>
   );
-  const ctaButton = (label: string, b?: PageBlock) => (
+  const ctaButton = (label: string, b?: PageBlock) => { const target = blockCta(b); return (
     <>
-      <a href={str(b?.ctaHref) || ctaHref} className="mt-7 inline-block px-7 py-3.5 font-semibold shadow"
+      <a href={target.href}
+        {...(target.external ? { target: "_blank", rel: "noreferrer" } : {})}
+        className="mt-7 inline-block px-7 py-3.5 font-semibold shadow"
         style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{label}</a>
       {b ? extraButtons(b) : null}
     </>
-  );
+  ); };
 
   const heroSection = (b: PageBlock) => {
     const image = str(b.image);
@@ -576,7 +599,7 @@ export default async function PublicPage({ params, searchParams }: {
             </h1>
             {str(b.tagline) && <p className="mt-2 text-lg font-medium" style={{ color: theme.primary }}>{str(b.tagline)}</p>}
             {sub("mt-3 text-lg", { color: theme.muted })}
-            <a href={ctaHref} className="mt-5 inline-block font-semibold underline underline-offset-4"
+            <a href={blockCta(b).href} className="mt-5 inline-block font-semibold underline underline-offset-4"
               style={{ color: theme.primary }}>{str(b.cta) || "Enquire now"} →</a>
           </div>
           {image && <PageImg src={image} alt="" label={brand} theme={theme} eager
@@ -639,7 +662,8 @@ export default async function PublicPage({ params, searchParams }: {
                   {strArr(it.features).map((f) => <li key={f}>✓ {f}</li>)}
                 </ul>)}
               {kind === "pricing" && (
-                <a href={ctaHref} className="mt-4 inline-block px-5 py-2 text-sm font-semibold"
+                <a href={(resolveStoredLink(it, linkCtx) ?? defaultCta).href}
+                  className="mt-4 inline-block px-5 py-2 text-sm font-semibold"
                   style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>Choose</a>)}
             </div>))}
         </div>);
@@ -695,9 +719,10 @@ export default async function PublicPage({ params, searchParams }: {
   return (
     <main id="top" style={{ background: theme.bg, color: theme.text, fontFamily: theme.bodyFont }}
       className="min-h-dvh overflow-x-clip">
-      <PublicNav brand={brand}
-        links={siteNav.length ? siteNav : navLinks}
-        ctaLabel={str(hero?.cta) || "Enquire"} ctaHref={ctaHref}
+      <PublicNav brand={brand} brandHref={brandHref}
+        links={mergeNavLinks(siteNav, navLinks)}
+        ctaLabel={str(hero?.cta) || "Enquire"} ctaHref={heroCta.href}
+        ctaExternal={heroCta.external}
         bg={theme.bg} text={theme.text} muted={theme.muted}
         button={theme.button} buttonText={theme.buttonText}
         radius={theme.radius} headingFont={theme.headingFont} />
@@ -996,8 +1021,7 @@ export default async function PublicPage({ params, searchParams }: {
                   categories={menuCategories}
                   emptyText={liveMenuEmptyMessage || str(b.emptyState) || undefined}
                   variant={str(b.variant) || undefined}
-                  orderHref={blocks.some((x) => x.type === "order")
-                    ? (str(b.orderHref) || "#section-order") : undefined} />);
+                  orderHref={resolvePageLink(str(b.orderHref) || "action:order", linkCtx)?.href} />);
               case "order": return (
                 <OrderBlock ctx={flowCtx}
                   heading={str(b.heading) || "Order online"} sub={str(b.sub) || undefined}
@@ -1078,7 +1102,9 @@ export default async function PublicPage({ params, searchParams }: {
                     {str(b.heading) || "Ready to start?"}
                   </h2>
                   {str(b.sub) && <p className="mt-2 opacity-90">{str(b.sub)}</p>}
-                  <a href={str(b.ctaHref) || ctaHref} className="mt-6 inline-block bg-white px-6 py-3 font-semibold text-emerald-950"
+                  <a href={blockCta(b).href}
+                    {...(blockCta(b).external ? { target: "_blank", rel: "noreferrer" } : {})}
+                    className="mt-6 inline-block bg-white px-6 py-3 font-semibold text-emerald-950"
                     style={{ borderRadius: theme.radius }}>{str(b.cta) || "Enquire"}</a>
                   {extraButtons(b)}
                 </section>);
@@ -1127,6 +1153,15 @@ export default async function PublicPage({ params, searchParams }: {
                           style={{ background: theme.surface }}>
                           <span aria-hidden className="mr-1.5">{socialIcon(x.label)}</span>{x.label}
                         </span>
+                      ))}
+                    </nav>)}
+                  {siteNav.length > 0 && (
+                    <nav aria-label="Site pages" className="mb-4 flex flex-wrap justify-center gap-x-5 gap-y-2">
+                      {siteNav.map((n) => (
+                        <a key={n.href + n.label} href={n.href}
+                          aria-current={n.current ? "page" : undefined}
+                          className={n.current ? "font-bold underline underline-offset-4" : "font-medium hover:underline underline-offset-4"}>
+                          {n.label}</a>
                       ))}
                     </nav>)}
                   {str(b.text) || `© ${org.name}`} · Powered by YourBizz

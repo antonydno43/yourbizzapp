@@ -6,6 +6,7 @@ import { getOrgContext } from "@/lib/org";
 import { generatePageDraft, generateGuidedPage, PAGE_THEMES, blockId, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
 import { enrichPageDraftImages } from "@/lib/urbis/images";
 import { titleValidationError } from "@/lib/title-validation";
+import { applyNavLinksToBlocks, sanitizeNavLinks } from "@/lib/page-links";
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 async function ctx() {
@@ -251,4 +252,52 @@ export async function publishPageDraft(id: string) {
   }
   revalidatePath("/dashboard/pages");
   return { ok: true, message: "Published — your live page is updated." };
+}
+
+/**
+ * Menu replication: put this page's site menu (navLinks) on every
+ * other page of the workspace, so visitors get the same menu
+ * everywhere. Only the navLinks config is copied — into both the
+ * draft and the live blocks, so a published sibling shows the menu
+ * immediately while its other unpublished edits stay unpublished.
+ * Pages with no hero/footer to carry a menu are skipped and counted,
+ * never given a surprise section. Org-scoped throughout.
+ */
+export async function syncSiteNavToSiblings(pageId: string, rawNav: unknown) {
+  const { org, supabase } = await ctx();
+  const { data: pages, error } = await supabase.from("pages")
+    .select("id, slug, blocks, draft_blocks")
+    .eq("org_id", org.orgId).limit(100);
+  if (error || !pages) return { ok: false, updated: 0, skipped: 0,
+    message: error?.message ?? "Could not load this workspace's pages." };
+  const rows = pages as { id: string; slug: string;
+    blocks: unknown; draft_blocks: unknown }[];
+  if (!rows.some((r) => r.id === pageId))
+    return { ok: false, updated: 0, skipped: 0, message: "Page not found in this workspace." };
+  const navLinks = sanitizeNavLinks(rawNav, rows.map((r) => r.slug));
+  if (!navLinks.length)
+    return { ok: false, updated: 0, skipped: 0,
+      message: "Tick at least one page for the menu first." };
+  let updated = 0; let skipped = 0;
+  for (const row of rows) {
+    if (row.id === pageId) continue;
+    const patch: Record<string, unknown> = {};
+    for (const key of ["blocks", "draft_blocks"] as const) {
+      const blocks = row[key];
+      if (!Array.isArray(blocks)) continue;
+      const applied = applyNavLinksToBlocks(
+        blocks as Record<string, unknown>[], navLinks);
+      if (applied.touched) patch[key] = applied.blocks;
+    }
+    if (!Object.keys(patch).length) { skipped++; continue; }
+    const { error: updateError } = await supabase.from("pages")
+      .update(patch).eq("id", row.id).eq("org_id", org.orgId);
+    if (updateError) { skipped++; continue; }
+    updated++;
+  }
+  revalidatePath("/dashboard/pages");
+  return { ok: true, updated, skipped,
+    message: `Menu applied to ${updated} other page${updated === 1 ? "" : "s"}` +
+      (skipped ? ` · ${skipped} skipped (no hero/footer section to carry it)` : "") +
+      " — published pages show it now." };
 }

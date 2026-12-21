@@ -13,6 +13,7 @@ import Link from "next/link";
 import { addCashBookEntry, addCheque, setExpenseBudget, addRecurringExpense, reconcileBankCsv } from "../batch3-actions";
 import { addInstalment, updateInvoiceCollection } from "../batch4-actions";
 import { addJournalEntry, addFixedAsset, addLoan } from "../batch5-actions";
+import { JustCreatedBadge } from "@/components/urbis";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
   draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate", partially_paid: "amber",
@@ -21,7 +22,7 @@ const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"
 export default async function BooksPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; done?: string }>;
+  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -220,7 +221,7 @@ export default async function BooksPage({
             {inv.map((i) => {
               const overdue = i.status === "sent" && i.due_date && i.due_date < today;
               return (
-                <div key={i.id} className="flex flex-wrap items-center gap-3 px-5 py-4">
+                <div key={i.id} data-urbis-highlight={i.id} className={`flex flex-wrap items-center gap-3 px-5 py-4 ${params.highlight === i.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold text-slate-900">
                       {i.number} · {i.customer_name}
@@ -231,6 +232,7 @@ export default async function BooksPage({
                       {` · GST ${i.tax_percent}% (${inr(i.tax_paise)})`}
                     </p>
                   </div>
+                  {params.highlight === i.id && <JustCreatedBadge updated={params.updated === "1"} />}
                   <span className="text-sm font-bold text-slate-900">{inr(i.total_paise)}</span>
                   <Badge tone={overdue ? "red" : STATUS_TONE[i.status] ?? "slate"}>
                     {overdue ? "overdue" : i.status}
@@ -287,11 +289,12 @@ export default async function BooksPage({
           <h2 className="border-b border-slate-100 px-5 py-4 font-semibold text-slate-900">Recent expenses</h2>
           <div className="divide-y divide-slate-100">
             {exp.map((e) => (
-              <div key={e.id} className="flex flex-wrap items-center gap-3 px-5 py-3">
+              <div key={e.id} data-urbis-highlight={e.id} className={`flex flex-wrap items-center gap-3 px-5 py-3 ${params.highlight === e.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-slate-900">{e.description}</p>
                   <p className="text-xs capitalize text-slate-500">{e.category} · {fmtDate(e.spent_on)}</p>
                 </div>
+                {params.highlight === e.id && <JustCreatedBadge updated={params.updated === "1"} />}
                 <span className="text-sm font-semibold text-slate-700">{inr(e.amount_paise)}</span>
               </div>
             ))}

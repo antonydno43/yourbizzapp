@@ -25,6 +25,8 @@ import { emailShell, sendEmail } from "@/lib/email";
 import { rateLimit } from "@/lib/rate-limit";
 import { cleanText, escapeHtml, isValidEmail, looksLikeBot } from "@/lib/security";
 
+import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
+
 type Svc = SupabaseClient;
 type Row = Record<string, unknown>;
 
@@ -106,12 +108,8 @@ async function recordSubmission(
   svc: Svc, orgId: string, ids: ReviewsResult["ids"],
   isTest: boolean, idempotencyKey?: string
 ): Promise<void> {
-  await svc.from("domain_events").insert({
-    org_id: orgId, event_type: "page_flow.reviews",
-    aggregate_type: "custom_record", aggregate_id: ids.reviewId ?? null,
-    idempotency_key: idempotencyKey ?? null,
-    payload: { flow: "reviews", ids, is_test: isTest },
-  }).then(() => undefined, () => undefined);
+  // QA/idempotency record only — domain events go via the outbox
+  // (emitFlowEvents at the call site), never page_flow.* orphans.
   await svc.from("page_flow_submissions").insert({
     org_id: orgId, flow: "reviews", status: "completed",
     payload_summary: { is_test: isTest }, record_ids: ids,
@@ -123,11 +121,18 @@ async function findDeduped(
   svc: Svc, orgId: string, idempotencyKey?: string
 ): Promise<ReviewsResult["ids"] | null> {
   if (!idempotencyKey) return null;
-  const { data } = await svc.from("domain_events").select("payload")
+  const { data } = await svc.from("page_flow_submissions").select("record_ids")
+    .eq("org_id", orgId).eq("flow", "reviews")
+    .eq("idempotency_key", idempotencyKey).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const recordIds = (data as Row | null)?.record_ids as Row | undefined;
+  if (recordIds && Object.keys(recordIds).length)
+    return recordIds as ReviewsResult["ids"];
+  const { data: legacy } = await svc.from("domain_events").select("payload")
     .eq("org_id", orgId).eq("idempotency_key", idempotencyKey)
     .eq("event_type", "page_flow.reviews").maybeSingle()
     .then((r) => r, () => ({ data: null }));
-  const payload = (data as Row | null)?.payload as Row | undefined;
+  const payload = (legacy as Row | null)?.payload as Row | undefined;
   return payload?.ids ? (payload.ids as ReviewsResult["ids"]) : null;
 }
 
@@ -311,6 +316,26 @@ export async function submitReview(
     if (!emails.ack.ok) warnings.push(`Review acknowledgement email not sent (${emails.ack.error}).`);
   }
 
+  const emitOutcome = await emitFlowEvents(svc, orgId, isTest, [
+    flowEvent("custom_record.created", "custom_record", reviewId, {
+      flow: "reviews", module_slug: REVIEWS_MODULE_SLUG,
+      module_name: "Reviews", title: `${stars}★ — ${name}`,
+      stars, status, contact_id: contactId ?? null,
+    }),
+    ids.ticketId
+      ? flowEvent("case.created", "case", ids.ticketId, {
+          flow: "reviews", subject: `Low review (${stars}★) from ${name}`,
+          priority: stars === 1 ? "high" : "medium",
+          contact_id: contactId ?? null, email: email || null, name,
+        })
+      : null,
+    contactCreated && contactId
+      ? flowEvent("contact.created", "contact", contactId, {
+          flow: "reviews", email, name,
+        })
+      : null,
+  ]);
+  if (flowEmitWarning(emitOutcome)) warnings.push(flowEmitWarning(emitOutcome)!);
   await recordSubmission(svc, orgId, ids, isTest, payload.idempotencyKey);
   return { ok: true, ids, emails, warnings, status };
 }

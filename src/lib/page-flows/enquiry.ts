@@ -31,6 +31,7 @@ import {
 } from "./common.ts";
 import { validateEnquiry } from "../page-enquiry.ts";
 import { scoreLead } from "../ai-engine.ts";
+import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
 
 export interface EnquiryPayload extends PublicPayloadBase {
   name: string;
@@ -444,6 +445,29 @@ export async function submitEnquiry(
     relatedType: "lead",
     relatedId: leadId,
   });
+
+  const emitOutcome = await emitFlowEvents(svc, orgId, payload.isTest === true, [
+    leadAction === "created"
+      ? flowEvent("lead.created", "lead", leadId, {
+          flow: "enquiry", name, email, phone: phone?.e164 ?? null,
+          company, source: "website",
+        })
+      : flowEvent("lead.updated", "lead", leadId, {
+          flow: "enquiry", name, email, phone: phone?.e164 ?? null,
+          company, source: "website", returning_enquirer: true,
+        }, `lead-updated:${leadId}:${claim.idempotencyKey}`),
+    ids.task_id
+      ? flowEvent("task.created", "task", ids.task_id, {
+          flow: "enquiry", lead_id: leadId,
+        })
+      : null,
+  ]);
+  if (emitOutcome.skippedTest)
+    log.skip("domain_events", "QA/test submission — workflows/webhooks not fired.");
+  else if (flowEmitWarning(emitOutcome))
+    log.fail("domain_events", flowEmitWarning(emitOutcome)!);
+  else if (emitOutcome.emitted)
+    log.ok("domain_events", `${emitOutcome.emitted} domain event(s) emitted via outbox.`);
 
   await finishSubmission(svc, claim.submissionId, {
     status: log.hasFailures ? "partial" : "completed",

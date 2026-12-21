@@ -56,11 +56,18 @@ test("sidebar: Urbis AI active on studio paths, rail hover-expands as overlay", 
   assert.match(sidebar, /transition-\[width\]/);
 });
 
-test("urbis confirm sends generated page/form straight to its builder", () => {
+test("urbis confirm goes directly to the destination app page", () => {
+  // Every create/update/generate (page/form builder included) lands on
+  // the server-returned record href, carrying created/updated + undo;
+  // deletes and answers stay put. Both surfaces share the helper.
   const urbis = read("src/components/urbis.tsx");
+  assert.match(urbis, /export function urbisDestination/);
+  assert.match(urbis, /kind !== "create" && kind !== "update" && kind !== "generate"/);
+  assert.match(urbis, /params\.set\("undo", result\.actionId\)/);
   assert.match(urbis, /router\.push\(dest\)/);
-  assert.match(urbis, /entity === "page"/);
-  assert.match(urbis, /entity === "form"/);
+  const console_ = read("src/components/urbis/console.tsx");
+  assert.match(console_, /urbisDestination\(r, preview\.parsed\.kind\)/);
+  assert.match(console_, /router\.push\(dest\)/);
 });
 
 test("validation rejects junk titles like \"s\" and accepts real ones", () => {

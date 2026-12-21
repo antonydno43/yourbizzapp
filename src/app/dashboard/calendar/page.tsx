@@ -5,17 +5,30 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createAppointment } from "../batch5-actions";
+import { JustCreatedBadge } from "@/components/urbis";
 
 /** Month calendar of tasks due + activities, from existing records. */
 export default async function CalendarPage({
   searchParams,
 }: {
-  searchParams: Promise<{ month?: string; done?: string; error?: string }>;
+  searchParams: Promise<{ month?: string; done?: string; error?: string; highlight?: string; created?: string; updated?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const params = await searchParams;
   const now = new Date();
+  // Arriving from Urbis (?highlight=<appointment id>): open that
+  // appointment's month so the highlighted row is actually on screen.
+  if (params.highlight && !params.month) {
+    const hlClient = await createClient();
+    const { data: hl } = await hlClient.from("appointments")
+      .select("starts_at").eq("org_id", org.orgId).eq("id", params.highlight)
+      .maybeSingle().then((r) => r, () => ({ data: null }));
+    if (hl?.starts_at) {
+      const d = new Date(hl.starts_at);
+      params.month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    }
+  }
   const [y, m] = (params.month ?? "").match(/^\d{4}-\d{2}$/)
     ? params.month!.split("-").map(Number)
     : [now.getFullYear(), now.getMonth() + 1];
@@ -149,7 +162,7 @@ export default async function CalendarPage({
         ) : (
           <ul className="mt-3 divide-y divide-slate-100 text-sm">
             {(appointments ?? []).map((a) => (
-              <li key={a.id} className="flex flex-wrap items-center gap-2 py-2.5">
+              <li key={a.id} data-urbis-highlight={a.id} className={`flex flex-wrap items-center gap-2 rounded-xl px-2 py-2.5 ${params.highlight === a.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                 <span className="min-w-0 flex-1">
                   <b className="text-slate-800">{a.customer_name}</b>
                   <span className="text-slate-500">
@@ -157,6 +170,7 @@ export default async function CalendarPage({
                     {a.phone ? ` · ${a.phone}` : ""}{a.email ? ` · ${a.email}` : ""}
                   </span>
                 </span>
+                {params.highlight === a.id && <JustCreatedBadge updated={params.updated === "1"} />}
                 <Badge tone={a.status === "booked" ? "green" : a.status === "done" ? "indigo" : "red"}>
                   {a.status.replace("_", " ")}
                 </Badge>

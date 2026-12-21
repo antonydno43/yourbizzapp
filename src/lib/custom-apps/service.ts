@@ -35,11 +35,11 @@ export interface ModuleRow {
   published_at?: string | null;
 }
 
-export const moduleStatus = (m: ModuleRow) => m.status ?? "published";
-export const logicalSlug = (m: ModuleRow) =>
+export const moduleStatus = (m: Pick<ModuleRow, "status">) => m.status ?? "published";
+export const logicalSlug = (m: Pick<ModuleRow, "config" | "draft_config" | "slug">) =>
   String((m.config as { logicalSlug?: string } | null)?.logicalSlug ??
     (m.draft_config as { logicalSlug?: string } | null)?.logicalSlug ?? m.slug);
-export const modulePermissions = (m: ModuleRow) =>
+export const modulePermissions = (m: Pick<ModuleRow, "config">) =>
   (m.config as { permissions?: EntityConfig["permissions"] } | null)?.permissions;
 
 const storedConfig = (plan: CustomAppPlan, e: AppEntity) => ({

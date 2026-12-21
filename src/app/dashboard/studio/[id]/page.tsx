@@ -311,9 +311,20 @@ export default async function StudioProjectPage({
 
       {editable && isCustomAppProject && (
         <Card>
-          <h3 className="font-semibold text-slate-900">
-            Custom app: Plan → Draft → Test → Publish
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold text-slate-900">
+              Custom app: Plan → Draft → Test → Publish
+            </h3>
+            <Link href="/dashboard/modules"
+              className="text-xs font-semibold text-emerald-800 underline">
+              Open app home (linked screens) →
+            </Link>
+          </div>
+          <p className="mt-1 text-xs text-slate-500">
+            Screens: app home tiles → list (search + filters) → record
+            detail (lookup + related records) → form (new/edit). Test mode
+            previews the same screens with sample records.
+          </p>
           {appPlan ? (
             <div className="mt-3 space-y-3 text-sm">
               <p className="text-slate-600">

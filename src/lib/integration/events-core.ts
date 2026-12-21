@@ -29,7 +29,8 @@ export interface EventDef {
 export const EVENT_DEFS: Record<string, EventDef> = {
   "form.submitted": {
     schemaVersion: 1,
-    consumers: ["outbound_webhooks", "timeline"],
+    consumers: ["workflows", "outbound_webhooks", "timeline"],
+    workflowEvent: "form.submitted",
     webhookEvent: "form.submitted",
   },
   "lead.created": {
@@ -113,7 +114,140 @@ export const EVENT_DEFS: Record<string, EventDef> = {
   },
   "project.task_created": { schemaVersion: 1, consumers: [] },
   "project.milestone_created": { schemaVersion: 1, consumers: [] },
+  // Deal lifecycle: previously fired inline only (moveDealStage), so
+  // Urbis stage moves produced no workflow/webhook/timeline at all.
+  "deal.stage_changed": {
+    schemaVersion: 1,
+    consumers: ["workflows", "timeline"],
+    workflowEvent: "deal.stage_changed",
+  },
+  "deal.won": {
+    schemaVersion: 1,
+    consumers: ["workflows", "outbound_webhooks", "timeline"],
+    workflowEvent: "deal.won",
+    webhookEvent: "deal.won",
+  },
+  "deal.lost": {
+    schemaVersion: 1,
+    consumers: ["workflows", "timeline"],
+    workflowEvent: "deal.lost",
+  },
+  // Online (page-flow) POS order placed — not settled: payment may
+  // still be pending, so pos.order_settled would be a false claim.
+  "pos.order_created": {
+    schemaVersion: 1,
+    consumers: ["workflows"],
+    workflowEvent: "pos.order_created",
+  },
+  // Generic Urbis CRUD vocabulary. Every entity Urbis can create /
+  // update / delete emits the same event shape as the app doors;
+  // consumers:[] still persists the domain_events audit row.
+  "account.created": { schemaVersion: 1, consumers: ["timeline"] },
+  "product.created": { schemaVersion: 1, consumers: [] },
+  "employee.created": { schemaVersion: 1, consumers: [] },
+  "campaign.created": { schemaVersion: 1, consumers: [] },
+  "project.created": { schemaVersion: 1, consumers: [] },
+  "expense.created": { schemaVersion: 1, consumers: [] },
+  "order.created": { schemaVersion: 1, consumers: [] },
+  "supplier.created": { schemaVersion: 1, consumers: [] },
+  "sequence.created": { schemaVersion: 1, consumers: [] },
+  "page.created": { schemaVersion: 1, consumers: [] },
+  "form.created": { schemaVersion: 1, consumers: [] },
+  "module.created": { schemaVersion: 1, consumers: [] },
+  "workflow.created": { schemaVersion: 1, consumers: [] },
+  "task.completed": { schemaVersion: 1, consumers: [] },
+  "lead.updated": { schemaVersion: 1, consumers: ["timeline"] },
+  "contact.updated": { schemaVersion: 1, consumers: ["timeline"] },
+  "account.updated": { schemaVersion: 1, consumers: ["timeline"] },
+  "deal.updated": { schemaVersion: 1, consumers: ["timeline"] },
+  "task.updated": { schemaVersion: 1, consumers: [] },
+  "invoice.updated": { schemaVersion: 1, consumers: [] },
+  "product.updated": { schemaVersion: 1, consumers: [] },
+  "employee.updated": { schemaVersion: 1, consumers: [] },
+  "appointment.updated": { schemaVersion: 1, consumers: [] },
+  "campaign.updated": { schemaVersion: 1, consumers: [] },
+  "project.updated": { schemaVersion: 1, consumers: [] },
+  "quote.updated": { schemaVersion: 1, consumers: [] },
+  "expense.updated": { schemaVersion: 1, consumers: [] },
+  "order.updated": { schemaVersion: 1, consumers: [] },
+  "supplier.updated": { schemaVersion: 1, consumers: [] },
+  "sequence.updated": { schemaVersion: 1, consumers: [] },
+  // One delete event for every entity (payload carries entity+name);
+  // no workflow trigger exists for deletes, and a timeline row on a
+  // deleted record would be an orphan, so audit-row only.
+  "record.deleted": { schemaVersion: 1, consumers: [] },
 };
+
+/**
+ * Automation triggers that actually have a producer. The Automation
+ * UI offers exactly these; anything else would create a workflow
+ * that can never fire. invoice.overdue / task.overdue have no cron
+ * producer, so they are deliberately absent (see DEAD list below).
+ */
+export const WORKFLOW_TRIGGERS = [
+  "lead.created",
+  "deal.created",
+  "deal.stage_changed",
+  "deal.won",
+  "deal.lost",
+  "case.created",
+  "form.submitted",
+  "custom_record.created",
+  "custom_record.updated",
+  "pos.order_created",
+  "pos.order_settled",
+  "inventory.low_stock",
+  "invoice.payment_recorded",
+  "invoice.paid",
+  "case.assigned",
+  "case.status_changed",
+  "campaign.sent",
+] as const;
+
+/** Triggers with no producer anywhere — never offer or create these. */
+export const DEAD_WORKFLOW_TRIGGERS = ["invoice.overdue", "task.overdue"] as const;
+
+export function isDeadWorkflowTrigger(trigger: string): boolean {
+  return (DEAD_WORKFLOW_TRIGGERS as readonly string[]).includes(trigger);
+}
+
+export function deadWorkflowTriggerError(trigger: string): string | null {
+  if (!isDeadWorkflowTrigger(trigger)) return null;
+  return `A workflow on “${trigger}” would never fire — nothing in YourBizz emits that event yet, so I have not created it. ` +
+    `Use a live trigger instead (e.g. invoice.paid, lead.created, form.submitted), or set a follow-up task from Books/Tasks.`;
+}
+
+/**
+ * Record handed to Automation for an event: payload facts first, the
+ * re-fetched aggregate row overrides them, and a related record
+ * (e.g. the lead a form submission created) only fills contact
+ * fields the aggregate lacks — so send_email/send_whatsapp actions
+ * on form.submitted have an address, exactly like lead.created.
+ */
+export function workflowRecordFor(
+  event: { aggregate_id: string | null; payload: Record<string, unknown> },
+  fetched: Record<string, unknown> | null,
+  related?: Record<string, unknown> | null
+): Record<string, unknown> {
+  const record: Record<string, unknown> = {
+    ...(related
+      ? {
+          email: related.email ?? undefined,
+          phone: related.phone ?? undefined,
+          first_name: related.first_name ?? undefined,
+          last_name: related.last_name ?? undefined,
+          company: related.company ?? undefined,
+          owner_id: related.owner_id ?? undefined,
+        }
+      : {}),
+    ...event.payload,
+    ...(fetched ?? {}),
+    id: event.aggregate_id,
+  };
+  for (const k of Object.keys(record))
+    if (record[k] === undefined) delete record[k];
+  return record;
+}
 
 export const isKnownEvent = (type: string) => type in EVENT_DEFS;
 

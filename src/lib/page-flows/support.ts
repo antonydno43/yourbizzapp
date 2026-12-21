@@ -26,6 +26,8 @@ import { uploadCheck } from "@/lib/hardening";
 import { rateLimit } from "@/lib/rate-limit";
 import { cleanText, escapeHtml, isValidEmail, looksLikeBot } from "@/lib/security";
 
+import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
+
 type Svc = SupabaseClient;
 type Row = Record<string, unknown>;
 
@@ -99,12 +101,9 @@ async function recordSubmission(
   svc: Svc, orgId: string, ids: SupportResult["ids"],
   isTest: boolean, idempotencyKey?: string
 ): Promise<void> {
-  await svc.from("domain_events").insert({
-    org_id: orgId, event_type: "page_flow.support",
-    aggregate_type: "case", aggregate_id: ids.ticketId ?? null,
-    idempotency_key: idempotencyKey ?? null,
-    payload: { flow: "support", ids, is_test: isTest },
-  }).then(() => undefined, () => undefined);
+  // QA/idempotency record only — the domain event is case.created
+  // via the outbox (emitFlowEvents at the call site), never a
+  // page_flow.* orphan row in domain_events.
   await svc.from("page_flow_submissions").insert({
     org_id: orgId, flow: "support", status: "completed",
     payload_summary: { is_test: isTest }, record_ids: ids,
@@ -116,11 +115,18 @@ async function findDeduped(
   svc: Svc, orgId: string, idempotencyKey?: string
 ): Promise<SupportResult["ids"] | null> {
   if (!idempotencyKey) return null;
-  const { data } = await svc.from("domain_events").select("payload")
+  const { data } = await svc.from("page_flow_submissions").select("record_ids")
+    .eq("org_id", orgId).eq("flow", "support")
+    .eq("idempotency_key", idempotencyKey).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const ids = (data as Row | null)?.record_ids as Row | undefined;
+  if (ids && Object.keys(ids).length) return ids as SupportResult["ids"];
+  // Legacy rows written before proper domain events existed.
+  const { data: legacy } = await svc.from("domain_events").select("payload")
     .eq("org_id", orgId).eq("idempotency_key", idempotencyKey)
     .eq("event_type", "page_flow.support").maybeSingle()
     .then((r) => r, () => ({ data: null }));
-  const payload = (data as Row | null)?.payload as Row | undefined;
+  const payload = (legacy as Row | null)?.payload as Row | undefined;
   return payload?.ids ? (payload.ids as SupportResult["ids"]) : null;
 }
 
@@ -319,6 +325,18 @@ export async function submitSupport(
   if (emails.internalAlert.some((e) => !e.ok))
     warnings.push("Internal alert email failed for at least one owner/admin (in-app notification was still created).");
 
+  const emitOutcome = await emitFlowEvents(svc, orgId, isTest, [
+    flowEvent("case.created", "case", ticketId, {
+      flow: "support", subject, priority, ticket_code: ticketCode,
+      contact_id: contactId ?? null, email, name,
+    }),
+    contactCreated && contactId
+      ? flowEvent("contact.created", "contact", contactId, {
+          flow: "support", email, name,
+        })
+      : null,
+  ]);
+  if (flowEmitWarning(emitOutcome)) warnings.push(flowEmitWarning(emitOutcome)!);
   await recordSubmission(svc, orgId, ids, isTest, payload.idempotencyKey);
   return { ok: true, ids, emails, warnings };
 }

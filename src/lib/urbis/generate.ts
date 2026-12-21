@@ -24,6 +24,14 @@ import {
 } from "./brief-spec.ts";
 export type { BriefSpec };
 export type { GoalKey, ToneKey };
+import {
+  ARCHETYPES, TONE_HERO_POOLS, TONE_THEME_POOLS, FONT_PAIRINGS,
+  TONE_FONT_MOODS, extraCopy, GOAL_CTA_BANK, SECTION_HEADING_BANK,
+  CTA_HEADING_BANK, EYEBROW_BANK, FORM_HEADING_BANK,
+  stratifiedIndex, stratifiedPick, INDUSTRY_THEME_EXTRAS,
+  INDUSTRY_FONT_EXTRAS, type Archetype,
+} from "./variety.ts";
+export { ARCHETYPES, FONT_PAIRINGS } from "./variety.ts";
 
 export interface PageBlock { id: string; type: string; [k: string]: unknown }
 let seq = 0;
@@ -59,12 +67,30 @@ export const PAGE_THEMES = {
   terracotta: { label:"Terracotta warmth", bg:"#FBF3EC", surface:"#FFFDF9", text:"#332015", muted:"#8A6A55", primary:"#C2410C", accent:"#FDE68A" },
   lavender: { label:"Soft lavender", bg:"#F6F3FC", surface:"#FFFFFF", text:"#2A2140", muted:"#6F6390", primary:"#7C3AED", accent:"#DDD6FE" },
   slate: { label:"Slate & steel", bg:"#F1F5F9", surface:"#FFFFFF", text:"#0F172A", muted:"#64748B", primary:"#0F766E", accent:"#99F6E4" },
+  forest: { label:"Forest green", bg:"#F2F7F0", surface:"#FFFFFF", text:"#14261A", muted:"#5C7263", primary:"#166534", accent:"#DCFCE7" },
+  burgundy: { label:"Burgundy", bg:"#FBF2F4", surface:"#FFFFFF", text:"#2E1218", muted:"#8A5A64", primary:"#881337", accent:"#FCE7F3" },
+  navy: { label:"Deep navy", bg:"#EEF2F9", surface:"#FFFFFF", text:"#101C33", muted:"#5B6B87", primary:"#1E3A8A", accent:"#DBEAFE" },
+  teal: { label:"Teal lagoon", bg:"#ECF8F7", surface:"#FFFFFF", text:"#0B2B2A", muted:"#4E7371", primary:"#115E59", accent:"#CCFBF1" },
+  amber: { label:"Amber glow", bg:"#FFF8E6", surface:"#FFFFFF", text:"#2B2103", muted:"#7A6A35", primary:"#B45309", accent:"#FEF3C7" },
+  mint: { label:"Fresh mint", bg:"#EFFBF3", surface:"#FFFFFF", text:"#123324", muted:"#55755F", primary:"#15803D", accent:"#BBF7D0" },
+  peach: { label:"Soft peach", bg:"#FFF4EC", surface:"#FFFDF9", text:"#331E12", muted:"#8A6A55", primary:"#9A3412", accent:"#FFEDD5" },
+  sky: { label:"Sky blue", bg:"#EFF8FF", surface:"#FFFFFF", text:"#0C2D48", muted:"#52748C", primary:"#0284C7", accent:"#E0F2FE" },
+  plum: { label:"Plum", bg:"#F8F0FA", surface:"#FFFFFF", text:"#2A1233", muted:"#72557F", primary:"#86198F", accent:"#FAE8FF" },
+  charcoal: { label:"Charcoal & gold", bg:"#17181C", surface:"#22242B", text:"#F2F2F0", muted:"#A6A8B0", primary:"#FACC15", accent:"#1C1917" },
+  sand: { label:"Warm sand", bg:"#F7F1E5", surface:"#FFFDF8", text:"#2E2A20", muted:"#7D7461", primary:"#57534E", accent:"#E7E5E4" },
+  coral: { label:"Coral pop", bg:"#FFF1EE", surface:"#FFFFFF", text:"#331612", muted:"#8C5F57", primary:"#EA580C", accent:"#FFF7ED" },
+  matcha: { label:"Matcha", bg:"#F4F7E8", surface:"#FFFFFF", text:"#232B12", muted:"#66704C", primary:"#4D7C0F", accent:"#ECFCCB" },
+  ink: { label:"Ink & sky", bg:"#0B1220", surface:"#141D30", text:"#EDF2F7", muted:"#9FB0C3", primary:"#38BDF8", accent:"#082F49" },
 } as const;
 export type PageTheme = keyof typeof PAGE_THEMES;
 const THEME_BLURB: Record<string, string> = {
   cream:"warm & friendly", dark:"dark & premium", minimal:"clean & minimal", sunshine:"bright & cheerful",
   rose:"soft blush pink", ocean:"calm blue", royal:"indigo & gold", terracotta:"earthy orange",
   lavender:"soft purple", slate:"modern grey-teal",
+  forest:"deep green", burgundy:"rich wine", navy:"deep blue", teal:"teal lagoon",
+  amber:"warm amber", mint:"fresh mint", peach:"soft peach", sky:"bright sky blue",
+  plum:"rich plum", charcoal:"charcoal & gold", sand:"warm sand", coral:"coral pop",
+  matcha:"matcha green", ink:"dark ink blue",
 };
 
 /* ---------------- prompt analysis ---------------- */
@@ -515,6 +541,9 @@ export interface PageDesign {
   /** Theme-shade variants rotated per generation (palette family kept). */
   surface?: string; muted?: string; accent?: string;
   radius?: number; brandName?: string;
+  /** Composition archetype + traits (variety.ts); buttonStyle/spacing
+   *  are already baked into button colours/radius and block padding. */
+  archetype?: string; buttonStyle?: string; spacing?: number; voice?: string;
 }
 export interface PageDraft {
   title: string; blocks: PageBlock[]; theme: PageTheme;
@@ -528,6 +557,8 @@ export interface PageDraft {
           /** Requested integration flow keys. */
           flows?: BriefFlowKey[];
           analytics?: { enabled: boolean; pageViews: boolean; conversions: boolean };
+          /** Composition archetype id/label for this generation. */
+          archetype?: string; archetypeLabel?: string; voice?: string;
           /** Honest shortfalls (gallery count, placeholder address…). */
           assumptions?: string[] };
 }
@@ -535,14 +566,6 @@ const TONE_THEMES: Record<string, PageTheme[]> = {
   premium: ["dark", "royal", "rose"], budget: ["sunshine", "cream", "ocean"],
   bold: ["dark", "terracotta", "sunshine"], traditional: ["cream", "terracotta", "rose"],
   modern: ["minimal", "slate", "ocean"], friendly: ["cream", "sunshine", "rose"],
-};
-const TONE_FONTS: Record<string, string[]> = {
-  premium: ["display", "serif"], budget: ["rounded", "geometric"], bold: ["condensed", "geometric"],
-  traditional: ["serif", "classic"], modern: ["geometric", "mono", "instrument"], friendly: ["rounded", "humanist"],
-};
-const TONE_LAYOUTS: Record<string, string[]> = {
-  premium: ["minimal", "split"], budget: ["grid", "center"], bold: ["banner", "grid"],
-  traditional: ["center", "split"], modern: ["minimal", "left"], friendly: ["center", "split"],
 };
 const GOAL_CTA_GENERIC: Record<GoalKey, string[]> = {
   booking: ["Book now", "Reserve your slot"], sales: ["See prices & order", "Shop now"],
@@ -558,7 +581,6 @@ const SECTION_HEADINGS: Record<string, string[]> = {
   products: ["Popular picks", "Our products", "Best sellers", "Shop favourites"],
   contact: ["Visit us", "Contact & timings", "Find us here", "Get in touch"],
 };
-const CTA_HEADINGS = ["Ready when you are", "Let's get started", "Your next step is easy", "Still thinking it over?"];
 
 function normalizeGoal(g?: string): GoalKey | null {
   const map: Record<string, GoalKey> = {
@@ -584,6 +606,19 @@ function fill(template: string, ctx: { name: string; location: string | null; au
  * returning an identical site. The counter (not just randomness)
  * guarantees consecutive generations actually differ. */
 let generationCounter = 0;
+/**
+ * Fresh seed for a new generation (site-plan path): time + nonce
+ * entropy in the high digits, with the generation counter encoded
+ * in the variantIndex slot (seed % 997). Consecutive calls therefore
+ * step the stratified design dimensions by one — guaranteeing the
+ * next site differs in layout/theme/copy — while the stored seed
+ * still reproduces that exact site at build time.
+ */
+export function freshGenerationSeed(): number {
+  const counter = generationCounter++;
+  const entropy = (Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0;
+  return ((entropy % 4000000) * 997 + (counter % 997)) >>> 0;
+}
 function resolveSeed(explicit: number | string | undefined, promptSeed: number):
   { seed: number; variantIndex: number } {
   if (explicit !== undefined && explicit !== null && explicit !== "") {
@@ -634,11 +669,6 @@ function buildPage(prompt: string, businessName: string,
     resolveSeed(options.seed ?? answers.seed, a.seed);
   const rng = mulberry32(hashSeed(
     `${generationSeed}|${variant ?? ""}|${goal}|${tone}|${answers.style ?? ""}`));
-  const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)];
-  const pickPreferred = <T extends string>(preferred: T[], fallback: T[]): T => {
-    const both = preferred.filter((x) => fallback.includes(x));
-    return pick(both.length ? both : preferred.length ? preferred : fallback);
-  };
   const rotate = <T,>(arr: readonly T[], n: number): T[] => {
     if (!arr.length) return [];
     const start = Math.floor(rng() * arr.length);
@@ -656,39 +686,67 @@ function buildPage(prompt: string, businessName: string,
     arr[(((variantIndex + offset) % arr.length) + arr.length) % arr.length];
 
   // Variation rotates within the brief's constraints: an explicit
-  // style/palette/font family from the brief is preserved, everything
-  // the brief left open steps through archetypes per generation.
-  const themeCandidates = (tone !== "neutral"
-    ? TONE_THEMES[tone].filter((t) => ind.themes.includes(t))
-    : ind.themes as PageTheme[]);
+  // style/palette/font from the brief is preserved exactly,
+  // everything the brief left open is stratified-sampled from the
+  // expanded pools in variety.ts. Stratified = index steps by a
+  // coprime stride per generation, so consecutive generations of
+  // the same prompt are guaranteed different layout/theme/copy
+  // (the old correlated rotation cycled with period 2-3, which is
+  // why repeats looked hardcoded). The prompt offset means
+  // different prompts start at different points in each pool.
+  const promptOffset = a.seed % 997;
+  const archetype: Archetype = stratifiedPick(
+    ARCHETYPES, variantIndex, promptOffset, 1);
+  const toneThemes = (TONE_THEME_POOLS[tone] ?? []) as PageTheme[];
+  const themePool = [...new Set(tone !== "neutral"
+    ? [...(ind.themes as PageTheme[]).filter((t) => toneThemes.includes(t)),
+       ...toneThemes]
+    : [...(ind.themes as PageTheme[]),
+       ...((INDUSTRY_THEME_EXTRAS[a.industry] ?? []) as PageTheme[])],
+  )].filter((t) => t in PAGE_THEMES);
   const theme: PageTheme =
     answers.style && answers.style in PAGE_THEMES ? (answers.style as PageTheme)
-    : a.style ?? pickRotated(
-        themeCandidates.length ? themeCandidates
-          : tone !== "neutral" ? TONE_THEMES[tone] : ind.themes as PageTheme[]);
-  const fontCandidates = tone !== "neutral"
-    ? TONE_FONTS[tone].filter((f) => ind.fonts.includes(f)) : ind.fonts;
-  const headingFont = spec.fonts.heading ?? pickRotated(
-    fontCandidates.length ? fontCandidates
-      : tone !== "neutral" ? TONE_FONTS[tone] : ind.fonts, 1);
-  const bodyFont = spec.fonts.body ??
-    (["display", "serif", "condensed", "mono"].includes(headingFont)
-      ? pickRotated(["instrument", "humanist"], 2)
-      : headingFont === "rounded" ? "humanist" : "instrument");
-  const layoutCandidates = tone !== "neutral"
-    ? TONE_LAYOUTS[tone].filter((l) => ind.layouts.includes(l)) : ind.layouts;
-  const layout = pickRotated(layoutCandidates.length ? layoutCandidates
-    : tone !== "neutral" ? TONE_LAYOUTS[tone] : ind.layouts);
-  const baseRadius = tone === "premium" || layout === "minimal" ? 10
-    : tone === "bold" ? 4 : tone === "friendly" || tone === "budget" ? 28 : 18;
-  const radius = pickRotated(
-    [baseRadius, Math.min(40, baseRadius + 10), Math.max(4, baseRadius - 8)], 1);
+    : a.style ?? stratifiedPick(themePool, variantIndex, promptOffset + 11, 7);
+  const fontMoods = TONE_FONT_MOODS[tone] ?? TONE_FONT_MOODS.neutral;
+  const headingPool = [...ind.fonts,
+    ...(INDUSTRY_FONT_EXTRAS[a.industry] ?? [])];
+  const pairingPool = FONT_PAIRINGS.filter((f) => tone !== "neutral"
+    ? fontMoods.includes(f.mood)
+    : headingPool.includes(f.heading));
+  const pairing = stratifiedPick(
+    pairingPool.length ? pairingPool : FONT_PAIRINGS,
+    variantIndex, promptOffset + 23, 5);
+  const headingFont = spec.fonts.heading ?? pairing.heading;
+  const bodyFont = spec.fonts.body ?? pairing.body;
+  const heroPool = TONE_HERO_POOLS[tone] ?? TONE_HERO_POOLS.neutral;
+  const industrySalt = [...a.industry].reduce(
+    (n, c) => n + c.charCodeAt(0), 0);
+  const layout: string = stratifiedPick(
+    heroPool, variantIndex,
+    promptOffset + industrySalt + (tone === "budget" ? 2 : 0), 1);
+  const radius = archetype.radius;
 
   const fctx = { name: title, location, audience, variant: variantLabel ?? ind.label };
-  const cta = spec.buttons[0] ?? pick(ind.ctas[goal] ?? GOAL_CTA_GENERIC[goal]);
-  const baseSub = fill(rotateFrom(ind.subs, 1, variantIndex)[0], fctx);
+  // Subject-led pages (unknown business / niche subject) already
+  // carry subject-composed copy; generic industry extras would
+  // dilute it back into template filler, so they are skipped there.
+  const subjectLedCopy = Boolean(a.subject &&
+    ind.headlines.some((h) => h.toLowerCase().includes(a.subject!)));
+  const extra = subjectLedCopy
+    ? { headlines: [], subs: [], abouts: [] } : extraCopy(a.industry);
+  const headlineBank = [...ind.headlines, ...extra.headlines];
+  const subBank = [...ind.subs, ...extra.subs];
+  const aboutBank = [...ind.abouts, ...extra.abouts];
+  const ctaBank = [...new Set([
+    ...(ind.ctas[goal] ?? []), ...GOAL_CTA_BANK[goal],
+    ...(GOAL_CTA_GENERIC[goal] ?? [])])];
+  const cta = spec.buttons[0] ??
+    stratifiedPick(ctaBank, variantIndex, promptOffset + 31, 3);
+  const subStart = stratifiedIndex(
+    variantIndex, promptOffset + 41, subBank.length, 7);
+  const baseSub = fill(subBank[subStart], fctx);
   let heroSub = spec.explicit && spec.tagline
-    ? `${spec.tagline}${spec.vibe ? ` A ${spec.vibe} ${spec.businessType ?? ind.label}` : ` ${titleCase(spec.businessType ?? ind.label)}`}${location ? ` in ${location}` : ""} — ${baseSub.charAt(0).toLowerCase()}${baseSub.slice(1)}`
+    ? `${spec.tagline}${spec.vibe ? ` A ${spec.vibe} ${spec.businessType ?? ind.label}` : ` ${titleCase(spec.businessType ?? ind.label)}`}${location ? ` in ${location}` : ""} — ${baseSub.startsWith(title) ? baseSub : baseSub.charAt(0).toLowerCase() + baseSub.slice(1)}`
     : baseSub;
   if (variantLabel && !spec.explicit) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;
   if (tone === "premium" && !spec.explicit) heroSub += " A premium experience, start to finish.";
@@ -755,7 +813,9 @@ function buildPage(prompt: string, businessName: string,
   };
   const subjectLabel = a.subject ? titleCase(a.subject) : titleCase(ind.label);
   const pickHeadline = (): string => {
-    for (const raw of rotateFrom(ind.headlines, ind.headlines.length, variantIndex)) {
+    const start = stratifiedIndex(
+      variantIndex, promptOffset + 53, headlineBank.length, 11);
+    for (const raw of rotateFrom(headlineBank, headlineBank.length, start)) {
       const filled = fill(raw, fctx);
       if (headlineCoherence(filled, coherenceCtx).ok) return filled;
     }
@@ -772,14 +832,14 @@ function buildPage(prompt: string, businessName: string,
     return fallback;
   };
   if (copyGibberish(heroSub)) {
-    heroSub = pickCopy(ind.subs,
+    heroSub = pickCopy(subBank,
       `${subjectLabel} for ${audience}${location ? ` in ${location}` : ""} — clear pricing, easy booking, work we stand behind.`);
     if (variantLabel) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;
   }
   const aboutText = (() => {
-    let text = pickCopy(ind.abouts,
+    let text = pickCopy(aboutBank,
       `${title} specialises in ${a.subject ?? ind.label}. Clear quotes before we begin, honest timelines, and support after — that is why customers come back and recommend us.`,
-      "", variantIndex);
+      "", stratifiedIndex(variantIndex, promptOffset + 67, aboutBank.length, 13));
     // Brief story/origin details belong in the about copy verbatim-ish,
     // not summarised away (bean origin for a café, founding story…).
     const sentence = (raw: string) => {
@@ -797,14 +857,16 @@ function buildPage(prompt: string, businessName: string,
     return explicit && !text.toLowerCase().includes(explicit.toLowerCase())
       ? `${text} Especially for ${explicit}.` : text;
   })();
-  const ctaSub = pickCopy(ind.subs,
+  const ctaSub = pickCopy(subBank,
     `Tell us what you need and we will confirm price and next steps before you commit.`,
-    heroSub.replace(/^[^—]+— /, ""), variantIndex + 2);
+    heroSub.replace(/^[^—]+— /, ""),
+    stratifiedIndex(variantIndex, promptOffset + 71, subBank.length, 17));
   const imageAlt = `${subjectLabel} at ${title}${location ? ` in ${location}` : ""}`;
   const primaryButton = { id: "btn-primary", label: cta, href: "#enquire", kind: "primary" };
 
   const formDraft = generateFormDraft(prompt);
-  const images = rotateFrom(ind.images, ind.images.length, variantIndex).map(unsplash);
+  const images = rotateFrom(ind.images, ind.images.length,
+    stratifiedIndex(variantIndex, promptOffset + 83, ind.images.length, 3)).map(unsplash);
   const phone = ctx?.phone ?? spec.phone ??
     prompt.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? "";
   // spec.email is a real address only — "[owner@email]" never lands here.
@@ -830,18 +892,20 @@ function buildPage(prompt: string, businessName: string,
   };
 
   const variantFor = (type: string): string => {
-    if (type === "services") return layout === "grid" ? "grid" : layout === "minimal" ? "list" : pickRotated(["cards", "grid", "list"], 3);
-    if (type === "pricing") return goal === "sales" ? pickRotated(["cards", "grid"], 4) : pickRotated(["list", "cards"], 4);
-    if (type === "testimonials") return pickRotated(["quotes", "grid", "list"], 5);
-    if (type === "faq") return pickRotated(["accordion", "open", "grid"], 6);
-    if (type === "gallery") return pickRotated(["grid", "masonry", "list"], 7);
-    return "cards";
+    const v = archetype.variants as Record<string, string>;
+    return v[type] ?? "cards";
   };
-  const headingFor = (type: string) =>
-    type === "services" && ctx?.products?.length ? "What we offer"
-    : spec.explicit && SECTION_HEADINGS[type]
-      ? SECTION_HEADINGS[type][0]
-      : pickRotated(SECTION_HEADINGS[type] ?? [type], 8);
+  const headingFor = (type: string) => {
+    if (type === "services" && ctx?.products?.length) return "What we offer";
+    const bank = SECTION_HEADING_BANK[type] ?? SECTION_HEADINGS[type] ?? [type];
+    // Briefed pages keep canonical section headings (structure is
+    // brief fidelity); open prompts rotate the expanded bank.
+    if (spec.explicit) return bank[0];
+    const salt = [...type].reduce((n, c) => n + c.charCodeAt(0), 0);
+    return fill(stratifiedPick(bank, variantIndex, promptOffset + salt, 3), fctx);
+  };
+  const eyebrow = fill(stratifiedPick(
+    EYEBROW_BANK, variantIndex, promptOffset + 97, 3), fctx);
 
   const mapsHref =
     `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
@@ -906,18 +970,26 @@ function buildPage(prompt: string, businessName: string,
       tagline: spec.tagline ?? undefined,
       cta, ctaHref: specButtons[0]?.href ?? "#enquire",
       buttons: specButtons.length ? specButtons : [primaryButton], layout,
-      image: images[0], imageAlt, eyebrow: variantLabel ?? undefined,
+      image: images[0], imageAlt, eyebrow,
+      ...(archetype.imageWidth < 100 ? { imageWidth: archetype.imageWidth } : {}),
       ...(layout === "grid" ? { images: images.slice(0, 4) } : {}),
       ...(navLinks.length ? { navLinks } : {}),
       ...(analytics ? { analytics } : {}),
       align: layout === "center" || layout === "banner" ? "center" : "left" },
     about: { id: blockId(), type: "about",
       heading: spec.sections.find((x) => x.type === "about")?.heading ?? "About us",
-      text: aboutText, variant: pickRotated(["split", "center", "list"], 9),
+      text: aboutText, variant: archetype.variants.about,
+      ...(archetype.imageWidth < 100 ? { imageWidth: archetype.imageWidth } : {}),
       image: images[1] ?? images[0], imageAlt },
     services: { id: blockId(), type: "services",
-      heading: spec.menuCategories.length ? "Our menu" : headingFor("services"),
-      variant: spec.menuCategories.length ? "list" : variantFor("services"),
+      // Categorised offerings keep the brief's own section heading
+      // ("Our treatments" / "Our programs" / "Our services"); only
+      // food businesses get "Our menu".
+      heading: spec.menuCategories.length
+        ? spec.sections.find((x) => x.type === "menu")?.heading ??
+          (foodIndustry ? "Our menu" : "Our services")
+        : headingFor("services"),
+      variant: variantFor("services"),
       ...(spec.menuCategories.length
         ? { categories: spec.menuCategories.map((c) => ({
             name: c.name,
@@ -931,11 +1003,12 @@ function buildPage(prompt: string, businessName: string,
       items: priced.map((s) => ({ name: s.name, price: s.price, desc: s.desc,
         features: s.features, ...(s.dietary ? { dietary: s.dietary } : {}) })) },
     products: { id: blockId(), type: "products", heading: headingFor("products"),
-      variant: pickRotated(["grid", "cards"], 10),
+      variant: archetype.variants.products,
       items: (priced.length ? priced : services).slice(0, 6) },
     gallery: { id: blockId(), type: "gallery",
       heading: spec.sections.find((x) => x.type === "gallery")?.heading ?? headingFor("gallery"),
       variant: variantFor("gallery"),
+      ...(archetype.imageWidth < 100 ? { imageWidth: archetype.imageWidth } : {}),
       // Brief's requested grid size ("6 to 8 photos") when it gave
       // one; live image search expands sub-topic queries to fill it
       // (images.ts), curated pool is only the fallback.
@@ -952,20 +1025,24 @@ function buildPage(prompt: string, businessName: string,
       heading: sampleReviews ? "Customer reviews (sample)" : headingFor("testimonials"),
       variant: variantFor("testimonials"),
       ...(sampleReviews ? { sample: true } : {}),
-      items: rotateFrom(ind.testimonials, 3, variantIndex).map((t) => sampleReviews
+      items: rotateFrom(ind.testimonials, 3,
+        stratifiedIndex(variantIndex, promptOffset + 101, ind.testimonials.length, 2)).map((t) => sampleReviews
         ? { ...t, rating: 5, sample: true,
             role: "Sample review — replace with a real customer review" }
         : { ...t, rating: 5 }) },
     faq: { id: blockId(), type: "faq", heading: headingFor("faq"),
       variant: variantFor("faq"),
-      items: rotateFrom(ind.faqs, 4, variantIndex).map(([q, ans]) =>
+      items: rotateFrom(ind.faqs, 4,
+        stratifiedIndex(variantIndex, promptOffset + 103, ind.faqs.length, 3)).map(([q, ans]) =>
         ({ q: fill(q, fctx), a: fill(ans, fctx) })) },
     form: { id: blockId(), type: "form",
       heading: goal === "booking" ? formDraft.headline
-        : pickRotated(["Send an enquiry", "Get a callback", formDraft.headline], 11),
+        : fill(stratifiedPick([...FORM_HEADING_BANK, formDraft.headline],
+            variantIndex, promptOffset + 107, 3), fctx),
       sub: formDraft.description, formSlug: "", purpose: formDraft.purpose,
       fields: formDraft.fields, bound: true, binding: "inline-enquiry" },
-    cta: { id: blockId(), type: "cta", heading: pickRotated(CTA_HEADINGS, 12),
+    cta: { id: blockId(), type: "cta",
+      heading: stratifiedPick(CTA_HEADING_BANK, variantIndex, promptOffset + 109, 3),
       sub: ctaSub, cta, ctaHref: "#enquire",
       buttons: [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }] },
     contact: { id: blockId(), type: "contact",
@@ -1177,10 +1254,11 @@ function buildPage(prompt: string, businessName: string,
   };
 
   const visual = ["salon","restaurant","cafe","wedding","photography","hotel","boutique","construction","realestate","gym","jewellery","cafe"].includes(a.industry);
-  const showGallery = visual || rng() < 0.6;
-  const showPricing = priced.length > 0 && (goal === "sales" || goal === "booking" || rng() < 0.75);
+  const showGallery = visual || archetype.include.gallery;
+  const showPricing = priced.length > 0 &&
+    (goal === "sales" || goal === "booking" || archetype.include.pricing);
   const showProducts = Boolean(ind.products || ctx?.products?.length) && services.length > 0;
-  const showCta = goal === "leads" || goal === "calls" || rng() < 0.55;
+  const showCta = goal === "leads" || goal === "calls" || archetype.include.cta;
   const orders: Record<GoalKey, string[]> = {
     booking: ["hero","services","form","gallery","testimonials","pricing","faq","about","cta","contact","whatsapp","footer"],
     sales: ["hero","pricing","products","services","testimonials","gallery","about","faq","form","cta","contact","whatsapp","footer"],
@@ -1191,15 +1269,23 @@ function buildPage(prompt: string, businessName: string,
   let order = orders[goal].filter((t) =>
     (t !== "gallery" || showGallery) && (t !== "pricing" || showPricing)
     && (t !== "products" || showProducts) && (t !== "cta" || showCta));
-  // Seeded middle-section variation (never hero/footer, never pricing-first for sales).
-  if (goal !== "sales" && rng() < 0.5) {
-    const i = order.indexOf("about"), j = order.indexOf("testimonials");
+  // Archetype middle-section composition (never hero/footer, never
+  // pricing-first for sales, booking form stays early): swap pairs
+  // rotate by archetype so section order itself varies visibly.
+  const swap = (x: string, y: string) => {
+    const i = order.indexOf(x), j = order.indexOf(y);
     if (i > 0 && j > 0) [order[i], order[j]] = [order[j], order[i]];
-  }
-  if (rng() < 0.4) {
-    const i = order.indexOf("faq"), j = order.indexOf("testimonials");
-    if (i > 0 && j > 0) [order[i], order[j]] = [order[j], order[i]];
-  }
+  };
+  const ORDER_SWAPS: [string, string][][] = [
+    [],
+    [["about", "testimonials"]],
+    [["faq", "testimonials"]],
+    [["about", "gallery"], ["faq", "testimonials"]],
+    [["testimonials", "gallery"]],
+    [["about", "faq"], ["gallery", "testimonials"]],
+  ];
+  if (goal !== "sales")
+    for (const [x, y] of ORDER_SWAPS[archetype.orderPattern]) swap(x, y);
   order = [...new Set(order)];
   if (spec.explicit && spec.sections.length >= 3) {
     // The brief's ordered sections ARE the page structure.
@@ -1324,12 +1410,43 @@ function buildPage(prompt: string, businessName: string,
           .map(([k, val]) => [k, stripSlots(val)]))
       : v;
   const blocks = rawBlocks.map((b) => stripSlots(b) as PageBlock);
+  // Archetype composition dressing: section spacing, tinted panels
+  // and heading alignment — all fields the renderer/builder honour
+  // (paddingY, bg, align), applied to content sections only.
+  {
+    let contentIdx = 0;
+    for (const b of blocks) {
+      if (b.type === "hero" || b.type === "footer" || b.type === "whatsapp-cta")
+        continue;
+      b.paddingY = archetype.spacing;
+      const panel =
+        archetype.panel === "alternate" && contentIdx % 2 === 1 ? "surface"
+        : archetype.panel === "surface-mid" &&
+            ["services", "live-menu", "testimonials", "reviews"].includes(b.type)
+          ? "surface"
+        : archetype.panel === "accent-mid" &&
+            ["about", "gallery", "faq"].includes(b.type) ? "accent"
+        : archetype.panel === "accent-cta" &&
+            ["cta", "newsletter", "form", "enquiry"].includes(b.type) ? "accent"
+        : undefined;
+      if (panel) b.bg = panel;
+      if (archetype.align === "center" &&
+          ["gallery", "testimonials", "reviews", "faq", "cta", "pricing"].includes(b.type))
+        b.align = "center";
+      else if (archetype.align === "mixed" &&
+          ["testimonials", "reviews", "cta"].includes(b.type))
+        b.align = "center";
+      contentIdx++;
+    }
+  }
 
   const palette = PAGE_THEMES[theme];
   // Theme shade rotates within the palette family: surface/muted/
   // accent shift a few percent per generation while the brief's
   // bg/brand anchors stay exactly as specified.
-  const shadeAmt = pickRotated([0, 0.06, -0.06, 0.12], 13);
+  const shadeAmt = stratifiedPick(
+    [0, 0.08, -0.08, 0.16, -0.14, 0.22, -0.2, 0.05],
+    variantIndex, promptOffset + 113, 3);
   const accentBase = spec.palette.find((c) => c.role === "accent")?.hex
     ?? palette.accent;
   const assumptions: string[] = [];
@@ -1379,11 +1496,24 @@ function buildPage(prompt: string, businessName: string,
   return {
     title, blocks, theme,
     design: { headingFont, bodyFont, bg: palette.bg, text: palette.text,
-      brand: palette.primary, button: palette.primary, buttonText: palette.accent,
-      surface: shadeHex(palette.surface, shadeAmt),
+      brand: palette.primary,
+      // Button style rotates solid/accent/ink (brief palette below
+      // overrides these exactly when the brief named colours).
+      button: archetype.buttonStyle === "accent" ? palette.accent
+        : archetype.buttonStyle === "ink" ? palette.text : palette.primary,
+      buttonText: archetype.buttonStyle === "accent" ? palette.primary
+        : archetype.buttonStyle === "ink" ? palette.bg : palette.accent,
+      // With a brief palette, surface/accent derive from the brief's
+      // own colours (shaded per generation) so panels stay in-family
+      // while still visibly changing between generations.
+      surface: spec.palette.length
+        ? shadeHex(spec.design.bg ?? palette.surface, shadeAmt)
+        : shadeHex(palette.surface, shadeAmt),
       muted: shadeHex(palette.muted, -shadeAmt),
       accent: shadeHex(accentBase, shadeAmt),
       radius, brandName: title,
+      archetype: archetype.id, buttonStyle: archetype.buttonStyle,
+      spacing: archetype.spacing, voice: archetype.voice,
       // Brief palette/fonts override the theme defaults.
       ...spec.design,
       ...(spec.palette.length
@@ -1398,6 +1528,8 @@ function buildPage(prompt: string, businessName: string,
       ...(spec.nav.length ? { nav: spec.nav } : {}),
       ...(spec.flows.length ? { flows: spec.flows.map((f) => f.key) } : {}),
       ...(analytics ? { analytics } : {}),
+      archetype: archetype.id, archetypeLabel: archetype.label,
+      voice: archetype.voice,
       ...(spec.explicit ? { brief: spec } : {}) },
   };
 }
@@ -1446,6 +1578,9 @@ function detectFormPurpose(prompt: string): string {
   if (/\b(school|kindergarten|playschool|pre-?school|montessori|admissions?)\b/.test(t)) return "school-admissions";
   if (/\b(coaching|tuition|demo class|course enquiry|neet|jee|spoken english|academy)\b/.test(t)) return "coaching-enquiry";
   if (/\b(event|workshop|seminar|conference|webinar|registration|register for)\b/.test(t)) return "event-registration";
+  // An order form asks WHAT to order — a bakery order form is not a
+  // table reservation just because bakeries also have tables.
+  if (/\border(s|ing)?\b/.test(t) && !/\b(reserve a table|table reservation)\b/.test(t)) return "order";
   if (/\b(restaurant|reserve a table|table reservation|dine-?in|cafe|café|bakery)\b/.test(t)) return "restaurant-reservation";
   if (/\b(gym|fitness|yoga|zumba|crossfit|free trial|trial session)\b/.test(t)) return "gym-trial";
   if (/\b(clinic|doctor|dental|dentist|patient|hospital|physio|ayurveda)\b/.test(t)) return "clinic-appointment";
@@ -1561,6 +1696,19 @@ export function inferModuleFields(prompt: string): ModuleField[] {
     { key: "role", label: "Role", type: "text", required: false },
     { key: "joining_date", label: "Joining date", type: "date", required: false },
     { key: "salary", label: "Salary (₹)", type: "number", required: false });
+  // Tracking attendance means recording it: date + present/absent,
+  // not just who the employee is.
+  if (/attendance/.test(t)) add(
+    { key: "attendance_date", label: "Attendance date", type: "date", required: false },
+    { key: "attendance_status", label: "Attendance", type: "select",
+      options: ["Present", "Absent", "Half day", "On leave", "Work from home"], required: false },
+    { key: "check_in", label: "Check-in time", type: "text", required: false },
+    { key: "check_out", label: "Check-out time", type: "text", required: false });
+  if (/leave/.test(t)) add(
+    { key: "leave_type", label: "Leave type", type: "select",
+      options: ["Casual", "Sick", "Earned", "Unpaid"], required: false },
+    { key: "leave_from", label: "Leave from", type: "date", required: false },
+    { key: "leave_to", label: "Leave to", type: "date", required: false });
   if (/order|delivery|dispatch|shipment/.test(t)) add(
     { key: "order_value", label: "Order value (₹)", type: "number", required: false },
     { key: "delivery_date", label: "Delivery date", type: "date", required: false },
@@ -1610,6 +1758,14 @@ export const FONT_CHOICES = [
   { key: "mono", label: "Tech mono", stack: "'Space Grotesk',ui-monospace,'SF Mono',monospace" },
   { key: "book", label: "Book serif", stack: "'Iowan Old Style',Palatino,Georgia,serif" },
   { key: "classic", label: "Classic sans", stack: "Arial,Helvetica,sans-serif" },
+  { key: "editorial", label: "Editorial serif", stack: "Didot,'Bodoni MT',Georgia,serif" },
+  { key: "slab", label: "Slab serif", stack: "Rockwell,'Courier Bold',Georgia,serif" },
+  { key: "grotesk", label: "Neo-grotesk", stack: "'Helvetica Neue',Helvetica,Arial,sans-serif" },
+  { key: "avenir", label: "Avenir sans", stack: "Avenir,'Segoe UI',system-ui,sans-serif" },
+  { key: "open", label: "Open sans", stack: "'Open Sans','Segoe UI',system-ui,sans-serif" },
+  { key: "lato", label: "Lato", stack: "Lato,'Segoe UI',system-ui,sans-serif" },
+  { key: "merriweather", label: "Merriweather serif", stack: "Merriweather,Georgia,serif" },
+  { key: "oswald", label: "Oswald condensed", stack: "Oswald,'Arial Narrow',Arial,sans-serif" },
 ] as const;
 export function resolveDesign(themeKey: string, design?: PageDesign | null) {
   const theme = PAGE_THEMES[(themeKey in PAGE_THEMES ? themeKey : "cream") as PageTheme];

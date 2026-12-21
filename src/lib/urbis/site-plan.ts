@@ -25,7 +25,7 @@
  * them.
  */
 import {
-  analyzePrompt, blockId, generateGuidedPage, guidedQuestions,
+  analyzePrompt, blockId, freshGenerationSeed, generateGuidedPage, guidedQuestions,
   PAGE_THEMES, type GuidedAnswers, type GuidedQuestion, type PageBlock,
   type PageDesign, type PageTheme, type WorkspaceContext,
 } from "./generate.ts";
@@ -341,8 +341,10 @@ export function buildSitePlan(
   // pages, pinned to one seed so plan and build never disagree. A
   // fresh plan for the same brief gets a fresh seed, so repeating a
   // brief varies the design instead of returning an identical site.
-  const seed = b.seed ?? answers.seed ??
-    ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+  // freshGenerationSeed encodes the generation counter so repeating
+  // the same brief steps to a visibly different design (layout /
+  // theme / copy), while the stored seed reproduces it at build.
+  const seed = b.seed ?? answers.seed ?? freshGenerationSeed();
   const draft = generateGuidedPage(b.prompt, businessName,
     { ...answers, tone: answers.tone ?? spec.tone ?? undefined },
     undefined, { seed });
@@ -578,7 +580,11 @@ export function generateSiteFromPlan(
         : [{ id: "btn-primary", label: cta, href: "#enquire", kind: "primary" }],
       layout, align: layout === "split" || layout === "left" || layout === "minimal"
         ? "left" : "center",
-      eyebrow: opts.eyebrow,
+      eyebrow: opts.eyebrow ??
+        (opts.home && typeof draftHero?.eyebrow === "string"
+          ? draftHero.eyebrow : undefined),
+      ...(typeof draftHero?.imageWidth === "number"
+        ? { imageWidth: draftHero.imageWidth } : {}),
       navLinks: plan.navLinks,
       ...(layout === "grid" && opts.image
         ? { images: verified.slice(0, 4).map((i) => i.url) } : {}),
@@ -588,7 +594,8 @@ export function generateSiteFromPlan(
   };
   const galleryBlock = (images: VerifiedImage[]): PageBlock | null =>
     images.length >= 2 ? { id: blockId(), type: "gallery",
-      heading: spec.gallery ? "Gallery" : "See our work",
+      heading: spec.gallery ? "Gallery"
+        : String(byType("gallery")?.heading ?? "See our work"),
       variant: String(byType("gallery")?.variant ?? "grid"),
       images: images.map((i) => i.url),
       alts: images.map((i, n) => i.alt || `${altFor(subjectLabel)} — photo ${n + 1}`),
@@ -600,7 +607,9 @@ export function generateSiteFromPlan(
     if (!real.length && !ctx.hasTestimonials && !spec.reviews) return null;
     if (real.length) {
       return { id: blockId(), type: "testimonials",
-        heading: "Loved by our customers", variant: "cards",
+        heading: String(byType("testimonials")?.heading ?? "Loved by our customers")
+          .replace(/ \(sample\)$/, ""),
+        variant: String(byType("testimonials")?.variant ?? "quotes"),
         items: real.slice(0, 6).map((t) => ({ ...t, rating: 5 })) };
     }
     const draftT = byType("testimonials");
@@ -637,7 +646,7 @@ export function generateSiteFromPlan(
         features: [],
         ...(Array.isArray(i.dietary) ? { dietary: i.dietary } : {}) }));
     return items.length ? { id: blockId(), type: "pricing", heading,
-      variant: "list", items } : null;
+      variant: String(byType("pricing")?.variant ?? "list"), items } : null;
   };
   const contactBlock = (): PageBlock | null => {
     const contact = byType("contact");
@@ -806,12 +815,12 @@ export function generateSiteFromPlan(
         }
         add(heroBlock(homeHeading, homeSub, { image: nextImage(), home: true,
           eyebrow: typeof draftHero?.eyebrow === "string" ? draftHero.eyebrow : undefined }));
-        add(servicesBlock("What we offer"));
+        add(servicesBlock(String(byType("services")?.heading ?? "What we offer")));
         const galleryWant = spec.galleryCount?.max ?? 4;
         add(galleryBlock(verified.slice(imgCursor, imgCursor + galleryWant)));
         imgCursor += Math.min(galleryWant, Math.max(0, verified.length - imgCursor));
         add(testimonialsBlock());
-        add(faqBlock("Questions, answered"));
+        add(faqBlock(String(byType("faq")?.heading ?? "Questions, answered")));
         add(ctaBlock());
         add(formBlock());
         break;

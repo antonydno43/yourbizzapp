@@ -12,8 +12,9 @@ import { adjustStockWithReason, createSupplier, emailSupplierPO, invoiceSalesOrd
 import { updateProductMeta, createBundle } from "../batch3-actions";
 import { addSerialUnit } from "../batch4-actions";
 import { transferStock } from "../depth2-actions";
+import { JustCreatedBadge } from "@/components/urbis";
 
-export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string; error?: string }> }) {
+export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string; error?: string; highlight?: string; created?: string; updated?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -119,7 +120,7 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
             {list.map((p) => {
               const low = (p.stock_quantity ?? 0) <= (p.reorder_level ?? 5);
               return (
-                <div key={p.id} className="flex flex-wrap items-center gap-3 px-5 py-4">
+                <div key={p.id} data-urbis-highlight={p.id} className={`flex flex-wrap items-center gap-3 px-5 py-4 ${params.highlight === p.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold text-slate-900">{p.name}</p>
                     <p className="truncate text-xs text-slate-500">
@@ -127,6 +128,7 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
                       {` · reorder at ${p.reorder_level ?? 5}`}
                     </p>
                   </div>
+                  {params.highlight === p.id && <JustCreatedBadge updated={params.updated === "1"} />}
                   <Badge tone={low ? "red" : "green"}>
                     {p.stock_quantity ?? 0} {p.unit ?? "pcs"}{low ? " · low" : ""}
                   </Badge>
@@ -238,8 +240,8 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
           ) : (
             <ul className="mt-3 divide-y divide-slate-100 text-sm">
               {(suppliers ?? []).map((sup) => (
-                <li key={sup.id} className="flex flex-wrap justify-between gap-2 py-2">
-                  <span className="font-medium text-slate-800">{sup.name}</span>
+                <li key={sup.id} data-urbis-highlight={sup.id} className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-2 py-2 ${params.highlight === sup.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
+                  <span className="flex items-center gap-2 font-medium text-slate-800">{sup.name}{params.highlight === sup.id && <JustCreatedBadge updated={params.updated === "1"} />}</span>
                   <span className="text-slate-500">{sup.email ?? sup.phone ?? ""}</span>
                 </li>
               ))}
@@ -266,10 +268,11 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
           <h2 className="font-semibold text-slate-900">Sales orders</h2>
           <ul className="mt-3 divide-y divide-slate-100 text-sm">
             {(salesOrders ?? []).map((o) => (
-              <li key={o.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+              <li key={o.id} data-urbis-highlight={o.id} className={`flex flex-wrap items-center justify-between gap-3 rounded-xl px-2 py-2.5 ${params.highlight === o.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                 <span className="text-slate-700">
                   <b>{o.customer_name}</b> · {inr(o.total_paise)} ·{" "}
                   <Badge tone={o.status === "invoiced" ? "green" : "indigo"}>{o.status}</Badge>
+                  {params.highlight === o.id && <JustCreatedBadge updated={params.updated === "1"} />}
                 </span>
                 {o.status !== "invoiced" && o.status !== "cancelled" && (
                   <form action={invoiceSalesOrder.bind(null, o.id)}>

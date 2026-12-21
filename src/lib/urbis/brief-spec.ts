@@ -321,7 +321,7 @@ const SECTION_PATTERNS: [string, RegExp, string, string][] = [
   ["hero", /\bhero\b|\bheader section\b/i, "Hero", "Headline, tagline and primary buttons"],
   ["about", /\b(about( us)?|our story|story|who we are)\b/i, "Our story", "Story and trust"],
   ["live-menu", /\b(live menu|menu (?:from|synced|linked|connected|pulled)[^.;]{0,40}\b(?:inventory|stock|products?)\b|real[- ]time menu|inventory[- ](?:linked|synced) menu)\b/i, "Our menu", "Live menu bound to inventory — items and prices update from stock, never hard-coded"],
-  ["menu", /\b(menu|price list|services( section)?|what we offer)\b/i, "Our menu", "Menu categories with items and prices"],
+  ["menu", /\b(menu|price list|services( section)?|programs?|treatments?|classes|courses|offerings|what we offer)\b/i, "Our menu", "Menu categories with items and prices"],
   ["order", /\b(online order(?:ing|s)?|order online|add to cart|shopping cart|checkout|place (?:an )?order|take orders online)\b/i, "Order online", "Cart and checkout bound to inventory/orders"],
   ["reservation", /\b(table reservations?|reserve a table|book a table|reservations?)\b/i, "Reserve a table", "Table reservation with date, time and party size"],
   ["catering", /\b(catering|custom cakes?|party orders?|bulk orders?)\b/i, "Catering & custom orders", "Catering / custom-order enquiry with event date and guests"],
@@ -356,11 +356,12 @@ const SECTION_BY_TYPE = new Map(
  * are incidental mentions, not sections.
  */
 const SECTION_LABEL =
-  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|live menu|menu|online ordering|order online|order|reserve a table|table reservation|reservation|reserve|catering|custom cakes?|support|leave a review|write a review|review submission|enquiry|whatsapp|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
+  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|live menu|menu|services|programs|treatments|online ordering|order online|order|reserve a table|table reservation|reservation|reserve|catering|custom cakes?|support|leave a review|write a review|review submission|enquiry|whatsapp|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
 
 function labelSectionType(label: string): string {
   const t = label.toLowerCase().replace(/\s+/g, " ");
   if (/^live menu/.test(t)) return "live-menu";
+  if (/^(services|programs|treatments)$/.test(t)) return "menu";
   if (/^order|online ordering/.test(t)) return "order";
   if (/^reserve|reservation|table reservation/.test(t)) return "reservation";
   if (/^catering|custom cake/.test(t)) return "catering";
@@ -485,8 +486,12 @@ function explicitCategoryList(prompt: string): string[] {
   let rest = prompt.slice(anchor.index + anchor[0].length);
   const names: string[] = [];
   for (;;) {
+    // The last category is often followed by lowercase prose —
+    // "Hair, Skin and Bridal each item with…", "Strength, Cardio and
+    // Yoga each with price" — that prose ends the list, it does not
+    // erase the category before it.
     const m = rest.match(
-      /^([A-Z][\w'’-]*(?:\s+(?:[A-Z][\w'’-]*|&)){0,3})\s*(,\s*(?:and\s+)?|\s+and\s+|\s*[.;]\s*|\s*$)/);
+      /^([A-Z][\w'’-]*(?:\s+(?:[A-Z][\w'’-]*|&)){0,3})\s*(,\s*(?:and\s+)?|\s+and\s+|\s*[.;]\s*|\s+(?=[a-z])|\s*$)/);
     if (!m) break;
     const name = m[1].replace(/\s+/g, " ").trim();
     // A capitalised section word after the list ("…, Gallery: …")
@@ -906,7 +911,17 @@ export function extractBriefSpec(prompt: string): BriefSpec {
   // sage on espresso does not. Keep the light colour when we have one.
   if (bg) design.buttonText = bg.hex;
 
-  const sections = extractSections(text);
+  // The services/menu section is only a "menu" for food businesses.
+  // A clinic has treatments, a gym has programs, a salon has
+  // services — heading them "Our menu" is template thinking.
+  const menuHeading =
+    industry === "cafe" || industry === "restaurant" ? "Our menu"
+    : industry === "clinic" || /\btreatments?\b/i.test(text) ? "Our treatments"
+    : industry === "gym" || /\bprograms?\b/i.test(text) ? "Our programs"
+    : industry === "coaching" || industry === "school" ? "Our courses"
+    : "Our services";
+  const sections = extractSections(text).map((s) =>
+    s.type === "menu" ? { ...s, heading: menuHeading } : s);
   const menuCategories = extractMenuCategories(text, industry);
 
   // Named buttons: quoted labels near "button", plus the canonical

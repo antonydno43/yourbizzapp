@@ -4,6 +4,7 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { createSequence, enrollInSequence, toggleSequence } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { JustCreatedBadge } from "@/components/urbis";
 
 /**
  * Email sequences (drip campaigns): timed steps sent by the daily
@@ -12,7 +13,7 @@ import { SubmitButton } from "@/components/submit-button";
 export default async function SequencesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; done?: string }>;
+  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -150,9 +151,9 @@ export default async function SequencesPage({
             const steps = (s.sequence_steps as unknown as unknown[] | null)?.length ?? 0;
             const enrolled = (s.sequence_enrollments as unknown as { status: string }[] | null) ?? [];
             return (
-              <Card key={s.id} className="p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <h3 className="font-bold text-slate-900">{s.name}</h3>
+              <Card key={s.id} className={`p-5 ${params.highlight === s.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
+                <div data-urbis-highlight={s.id} className="flex items-start justify-between gap-3">
+                  <h3 className="flex flex-wrap items-center gap-2 font-bold text-slate-900">{s.name}{params.highlight === s.id && <JustCreatedBadge updated={params.updated === "1"} />}</h3>
                   <Badge tone={s.status === "active" ? "green" : "slate"}>{s.status}</Badge>
                 </div>
                 <p className="mt-1 text-sm text-slate-500">

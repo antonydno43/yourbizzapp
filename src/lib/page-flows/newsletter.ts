@@ -57,6 +57,8 @@ import { rateLimit } from "@/lib/rate-limit";
 import { cleanText, escapeHtml, isValidEmail, looksLikeBot } from "@/lib/security";
 import { unsubscribeUrl } from "@/lib/unsubscribe";
 
+import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
+
 type Svc = SupabaseClient;
 type Row = Record<string, unknown>;
 
@@ -106,12 +108,8 @@ async function recordSubmission(
   svc: Svc, orgId: string, flow: string, ids: NewsletterResult["ids"],
   isTest: boolean, idempotencyKey?: string
 ): Promise<void> {
-  await svc.from("domain_events").insert({
-    org_id: orgId, event_type: `page_flow.${flow}`,
-    aggregate_type: "contact", aggregate_id: ids.contactId ?? null,
-    idempotency_key: idempotencyKey ?? null,
-    payload: { flow, ids, is_test: isTest },
-  }).then(() => undefined, () => undefined);
+  // QA/idempotency record only — domain events go via the outbox
+  // (emitFlowEvents at the call sites), never page_flow.* orphans.
   await svc.from("page_flow_submissions").insert({
     org_id: orgId, flow, status: "completed",
     payload_summary: { is_test: isTest }, record_ids: ids,
@@ -298,6 +296,15 @@ export async function requestNewsletterSignup(
       emails: { optIn }, warnings,
       error: `opt_in_email_failed: ${optIn.error ?? "unknown"}`,
     };
+  const emitOutcome = await emitFlowEvents(svc, orgId, isTest, [
+    contact.created
+      ? flowEvent("contact.created", "contact", contact.contactId, {
+          flow: "newsletter_request", email,
+          newsletter_status: "pending",
+        })
+      : null,
+  ]);
+  if (flowEmitWarning(emitOutcome)) warnings.push(flowEmitWarning(emitOutcome)!);
   await recordSubmission(svc, orgId, "newsletter_request",
     { contactId: contact.contactId }, isTest);
   return { ok: true, ids: { contactId: contact.contactId }, emails: { optIn }, warnings };
@@ -379,7 +386,6 @@ export async function confirmNewsletterSignup(
     if (!leadId)
       warnings.push("Lead row for Campaigns audience could not be created; contact is subscribed but campaign sends (leads-based) may not reach them.");
   }
-  void leadCreated;
 
   const ids: NewsletterResult["ids"] = {
     contactId: contact.contactId, leadId, segmentId,
@@ -452,6 +458,23 @@ export async function confirmNewsletterSignup(
         coupon_scheduled_at: new Date().toISOString() });
   }
 
+  const emitOutcome = await emitFlowEvents(svc, orgId, isTest, [
+    flowEvent("subscriber.subscribed", "contact", contact.contactId, {
+      flow: "newsletter_confirm", email, lead_id: leadId ?? null,
+      consent: true,
+    }, `subscriber-subscribed:${contact.contactId}`),
+    leadCreated && leadId
+      ? flowEvent("lead.created", "lead", leadId, {
+          flow: "newsletter_confirm", email, source: "website",
+        })
+      : null,
+    contact.created
+      ? flowEvent("contact.created", "contact", contact.contactId, {
+          flow: "newsletter_confirm", email,
+        })
+      : null,
+  ]);
+  if (flowEmitWarning(emitOutcome)) warnings.push(flowEmitWarning(emitOutcome)!);
   await recordSubmission(svc, orgId, "newsletter_confirm", ids, isTest);
   return {
     ok: true, ids, emails: { welcome }, warnings,

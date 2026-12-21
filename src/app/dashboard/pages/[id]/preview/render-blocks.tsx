@@ -7,12 +7,16 @@
  * so preview re-renders blocks here — simply but faithfully: same
  * resolveDesign theme/design, same block types, headings, items,
  * prices, images and CTAs. Differences from live, on purpose: the
- * enquiry form is disabled (preview must never create leads), CTA /
- * WhatsApp links are inert, and layout variants collapse to their
+ * enquiry form is disabled (preview must never create leads), layout
+ * variants collapse to their
  * closest simple form. If the public renderer is ever extracted into
  * a shared component, delete this file and use that instead.
  */
 import { resolveDesign, type PageBlock, type PageDesign } from "@/lib/urbis/generate";
+import {
+  autoSectionNav, mergeNavLinks, resolveNavLinks, resolvePageLink,
+  resolveStoredLink, type LinkContext,
+} from "@/lib/page-links";
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const strArr = (v: unknown) =>
@@ -37,11 +41,17 @@ function Img({ src, theme, label, className }: {
   );
 }
 
-export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimonials, products }: {
+export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimonials, products,
+  orgSlug = "", currentSlug = "", siblings = [], formSlugs = [] }: {
   blocks: PageBlock[]; title: string; brand: string;
   themeKey: string; design?: PageDesign | null;
   testimonials: { customer_name: string; quote: string }[];
   products: { name: string; price_paise: number; description: string | null }[];
+  /** Multi-page preview: sibling pages (drafts included) so nav and
+   *  page buttons navigate between draft previews, like the live site. */
+  orgSlug?: string; currentSlug?: string;
+  siblings?: { id: string; slug: string; title: string }[];
+  formSlugs?: string[];
 }) {
   const theme = resolveDesign(themeKey, design);
   const visible = blocks.filter((b) => !b.hidden);
@@ -51,10 +61,62 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
       {str(b.heading) || fallback}
     </h2>
   );
-  const cta = (label: string) => (
-    <span className="mt-7 inline-block cursor-default px-7 py-3.5 font-semibold shadow"
-      style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{label}</span>
-  );
+  const linkCtx: LinkContext = {
+    orgSlug, currentSlug, mode: "preview",
+    pageSlugs: siblings.map((x) => x.slug),
+    previewIdBySlug: Object.fromEntries(siblings.map((x) => [x.slug, x.id])),
+    formSlugs,
+    blockTypes: visible.map((b) => b.type),
+  };
+  const defaultCta = resolvePageLink(
+    visible.some((b) => b.type === "enquiry") ? "action:enquiry"
+    : visible.some((b) => b.type === "form") ? "#enquire"
+    : visible.some((b) => b.type === "order") ? "action:order"
+    : visible.some((b) => b.type === "reservation") ? "action:reserve"
+    : "#top", linkCtx) ?? { href: "#top", kind: "anchor" as const, external: false };
+  const blockCta = (b?: PageBlock) => {
+    if (!b) return defaultCta;
+    const direct = resolvePageLink(str(b.ctaHref), linkCtx);
+    if (direct) return direct;
+    const first = (Array.isArray(b.buttons) ? b.buttons : [])
+      .find((x): x is Record<string, unknown> => !!x && typeof x === "object");
+    return (first && resolveStoredLink(first, linkCtx)) || defaultCta;
+  };
+  const cta = (label: string, b?: PageBlock) => {
+    const target = blockCta(b);
+    return (
+    <a href={target.href}
+      {...(target.external ? { target: "_blank", rel: "noreferrer" } : {})}
+      className="mt-7 inline-block px-7 py-3.5 font-semibold shadow"
+      style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{label}</a>
+    );
+  };
+  const extraButtons = (b: PageBlock) =>
+    (Array.isArray(b.buttons) ? b.buttons : [])
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+      .slice(1)
+      .flatMap((x) => {
+        const label = str(x.label) || str(x.text);
+        const resolved = resolveStoredLink(x, linkCtx);
+        return label && resolved ? [{ label, ...resolved }] : [];
+      })
+      .map((x) => (
+        <a key={x.label + x.href} href={x.href}
+          {...(x.external ? { target: "_blank", rel: "noreferrer" } : {})}
+          className="mt-7 ml-3 inline-block border-2 px-7 py-3.5 font-semibold"
+          style={{ borderColor: theme.primary, color: theme.primary, borderRadius: theme.radius }}>{x.label}</a>
+      ));
+  const footerBlock = visible.find((b) => b.type === "footer");
+  const navConfig = (Array.isArray(hero?.navLinks) && hero.navLinks.length ? hero.navLinks : null) ??
+    (Array.isArray(footerBlock?.navLinks) && footerBlock.navLinks.length ? footerBlock.navLinks : []);
+  const siteNav = resolveNavLinks(navConfig, linkCtx);
+  // Header merges stored site pages with automatic section anchors,
+  // exactly like the live page; footer keeps the site menu only.
+  const headerNav = mergeNavLinks(siteNav,
+    autoSectionNav(visible as Record<string, unknown>[]));
+  const homeSibling = siblings.find((x) => x.slug === "home");
+  const brandHref = homeSibling && homeSibling.slug !== currentSlug
+    ? `/dashboard/pages/${homeSibling.id}/preview` : "#top";
 
   const dietaryBadges = (it: Record<string, unknown>) => {
     const tags = strArr(it.dietary);
@@ -118,19 +180,19 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
             <div aria-hidden className="absolute inset-0"
               style={{ background: "linear-gradient(to top, rgba(0,0,0,.72), rgba(0,0,0,.25) 55%, transparent)" }} />
             <div className="relative flex min-h-[380px] flex-col justify-end p-6 text-white sm:p-10">
-              {heading}{sub}<div>{cta(str(b.cta) || "Enquire now")}</div>
+              {heading}{sub}<div>{cta(str(b.cta) || "Enquire now", b)}{extraButtons(b)}</div>
             </div>
           </section>);
         if (str(b.layout) === "split" || image) return (
           <section className="grid items-center gap-10 sm:grid-cols-2">
-            <div>{heading}{sub}{cta(str(b.cta) || "Enquire now")}</div>
+            <div>{heading}{sub}{cta(str(b.cta) || "Enquire now", b)}{extraButtons(b)}</div>
             <Img src={image} theme={theme} label={brand} className="aspect-[4/3] w-full rounded-3xl shadow-lg" />
           </section>);
         return (
           <section className="text-center">
             {heading}
             {str(b.sub) && <p className="mx-auto mt-4 max-w-2xl text-lg" style={{ color: theme.muted }}>{str(b.sub)}</p>}
-            {cta(str(b.cta) || "Enquire now")}
+            {cta(str(b.cta) || "Enquire now", b)}{extraButtons(b)}
           </section>);
       }
       case "about": {
@@ -240,8 +302,11 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
             {str(b.heading) || "Ready to start?"}
           </h2>
           {str(b.sub) && <p className="mt-2 opacity-90">{str(b.sub)}</p>}
-          <span className="mt-6 inline-block cursor-default bg-white px-6 py-3 font-semibold text-emerald-950"
-            style={{ borderRadius: theme.radius }}>{str(b.cta) || "Enquire"}</span>
+          <a href={blockCta(b).href}
+            {...(blockCta(b).external ? { target: "_blank", rel: "noreferrer" } : {})}
+            className="mt-6 inline-block bg-white px-6 py-3 font-semibold text-emerald-950"
+            style={{ borderRadius: theme.radius }}>{str(b.cta) || "Enquire"}</a>
+          {extraButtons(b)}
         </section>);
       case "whatsapp": return b.phone ? (
         <p className="text-center">
@@ -252,33 +317,90 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
         </p>) : null;
       case "footer": return (
         <footer className="border-t border-black/10 pt-6 text-center text-sm" style={{ color: theme.muted }}>
+          {siteNav.length > 0 && (
+            <nav aria-label="Site pages" className="mb-4 flex flex-wrap justify-center gap-x-5 gap-y-2">
+              {siteNav.map((n) => (
+                <a key={n.href + n.label} href={n.href}
+                  aria-current={n.current ? "page" : undefined}
+                  className={n.current ? "font-bold underline underline-offset-4" : "font-medium hover:underline underline-offset-4"}>
+                  {n.label}</a>
+              ))}
+            </nav>)}
           {str(b.text) || `© ${brand}`} · Powered by YourBizz
         </footer>);
+      case "live-menu": case "order": case "reservation": case "enquiry":
+      case "catering": case "support": case "newsletter": case "reviews":
+      case "reviews-submit": case "location": case "whatsapp-cta": {
+        // Functional blocks render live-only; preview shows where the
+        // section sits so nav/action anchors land here like live.
+        const labels: Record<string, string> = {
+          "live-menu": "Menu", order: "Order online", reservation: "Reserve",
+          enquiry: "Send an enquiry", catering: "Catering", support: "Support",
+          newsletter: "Newsletter", reviews: "Reviews",
+          "reviews-submit": "Leave a review", location: "Location",
+          "whatsapp-cta": "Chat on WhatsApp",
+        };
+        return (
+          <section className="rounded-3xl p-6 shadow-sm sm:p-8" style={{ background: theme.surface }}>
+            {head(b, labels[b.type] ?? b.type)}
+            {str(b.sub) && <p className="mt-2" style={{ color: theme.muted }}>{str(b.sub)}</p>}
+            <p className="mt-3 text-sm" style={{ color: theme.muted }}>
+              Preview placeholder — this working section (real records, real
+              email) runs on the published page.</p>
+          </section>);
+      }
       default: return null;
     }
   };
 
   return (
-    <div style={{ background: theme.bg, color: theme.text, fontFamily: theme.bodyFont }}
+    <div id="top" style={{ background: theme.bg, color: theme.text, fontFamily: theme.bodyFont }}
       className="overflow-x-clip">
-      <header className="border-b border-black/5">
+      <header className="sticky top-0 z-30 border-b border-black/5 backdrop-blur"
+        style={{ background: `color-mix(in srgb, ${theme.bg} 88%, transparent)` }}>
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-4 px-5 py-3">
-          <span className="truncate text-lg font-bold" style={{ fontFamily: theme.headingFont }}>
-            {theme.brandName || brand}</span>
-          <span className="shrink-0 cursor-default px-5 py-2.5 text-sm font-semibold shadow"
+          <a href={brandHref} className="min-w-0 truncate text-lg font-bold" style={{ fontFamily: theme.headingFont }}>
+            {theme.brandName || brand}</a>
+          {headerNav.length > 0 && (
+            <nav aria-label="Site pages" className="hidden items-center gap-5 text-sm font-medium md:flex"
+              style={{ color: theme.muted }}>
+              {headerNav.map((n) => (
+                <a key={n.href + n.label} href={n.href}
+                  aria-current={n.current ? "page" : undefined}
+                  className={n.current ? "font-bold underline underline-offset-4" : "hover:underline underline-offset-4"}>
+                  {n.label}</a>
+              ))}
+            </nav>)}
+          <a href={blockCta(hero).href}
+            {...(blockCta(hero).external ? { target: "_blank", rel: "noreferrer" } : {})}
+            className="shrink-0 px-5 py-2.5 text-sm font-semibold shadow"
             style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>
             {str(hero?.cta) || "Enquire"}
-          </span>
+          </a>
         </div>
+        {headerNav.length > 0 && (
+          <nav aria-label="Site pages" className="flex flex-wrap gap-x-4 gap-y-1 border-t border-black/5 px-5 py-2 text-sm font-medium md:hidden"
+            style={{ color: theme.muted }}>
+            {headerNav.map((n) => (
+              <a key={n.href + n.label} href={n.href}
+                aria-current={n.current ? "page" : undefined}
+                className={n.current ? "font-bold underline underline-offset-4" : ""}>
+                {n.label}</a>
+            ))}
+          </nav>)}
       </header>
       <div className="mx-auto max-w-5xl px-5 py-10 sm:py-14">
         {visible.length ? (
           <div className="space-y-16 sm:space-y-20">
-            {visible.map((b) => {
+            {visible.map((b, i) => {
               const inner = render(b);
               const pad = Math.min(96, Math.max(0, Number(b.paddingY) || 0));
+              const firstOfType = visible.findIndex((x) => x.type === b.type) === i;
+              const anchorId = !firstOfType ? undefined
+                : b.type === "form" ? "enquire" : `section-${b.type}`;
               return inner ? (
-                <div key={b.id} style={pad ? { paddingTop: pad, paddingBottom: pad } : undefined}>{inner}</div>
+                <div key={b.id} id={anchorId} className="scroll-mt-24"
+                  style={pad ? { paddingTop: pad, paddingBottom: pad } : undefined}>{inner}</div>
               ) : null;
             })}
           </div>
