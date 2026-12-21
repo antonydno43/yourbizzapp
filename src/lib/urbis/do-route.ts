@@ -10,6 +10,7 @@
  * capabilities with no tested tool answer honestly unavailable.
  */
 import { UNAVAILABLE_CAPABILITIES } from "../integration/tools.ts";
+import { isBuildBrief } from "./parser.ts";
 
 export type ResolveKind =
   | "invoice" | "product" | "case" | "campaign" | "project"
@@ -27,6 +28,9 @@ export interface DoRoute {
 }
 
 export function unavailableCapability(prompt: string): string | null {
+  // A build brief mentioning an unavailable capability as one flow
+  // among many still builds; the gap is reported in the plan/QA.
+  if (isBuildBrief(prompt)) return null;
   for (const cap of UNAVAILABLE_CAPABILITIES)
     if (cap.match.test(prompt)) return cap.reason;
   return null;
@@ -72,6 +76,10 @@ export function routeDoPrompt(
   const raw = prompt.trim();
   const t = raw.toLowerCase();
   if (!raw) return null;
+  // Build intent wins: a long website/form/app brief falls through to
+  // the generation parser even when it contains funnel/campaign/
+  // ticket/whatsapp keywords as flows (Dec 21 funnel-report bug).
+  if (isBuildBrief(raw)) return null;
   let m: RegExpMatchArray | null;
 
   /* ---- People / payroll (extra-strict tools) ---- */

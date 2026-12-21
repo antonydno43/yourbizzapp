@@ -14,7 +14,7 @@ import {
 import { classifyStudioError, STUDIO_MIGRATION_FILE } from "@/lib/studio/types";
 import { buildSitePlan, generateSiteWithLiveImages, type SitePlan } from "@/lib/urbis/site-plan";
 import { validateSite } from "@/lib/urbis/validate-site";
-import type { PageBlock } from "@/lib/urbis/generate";
+import { dbSafePageTheme, isPageThemeConstraintError, pageThemeDesign, pageThemeWriteAttempts, type PageBlock } from "@/lib/urbis/generate";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -132,12 +132,22 @@ export async function buildSiteAction(formData: FormData) {
   });
   const created: { id: string; slug: string; title: string }[] = [];
   for (const p of site.pages) {
-    const { data, error } = await supabase.from("pages").insert({
+    const insertRow: Record<string, unknown> = {
       org_id: actor.orgId, title: `${site.businessName} — ${p.title}`.slice(0, 160),
       slug: finalSlug.get(p.slug), theme: site.theme, blocks: [],
-      draft_blocks: rewriteNav(p.blocks), draft_design: p.design,
+      draft_blocks: rewriteNav(p.blocks),
+      draft_design: pageThemeDesign(site.theme, p.design as Record<string, unknown>),
+      design: pageThemeDesign(site.theme, p.design as Record<string, unknown>),
       seo_title: p.seoTitle, seo_description: p.seoDescription, is_published: false,
-    }).select("id, slug, title").single();
+    };
+    let data: unknown = null; let error: { message: string } | null = null;
+    for (const attempt of pageThemeWriteAttempts(insertRow)) {
+      const r = await supabase.from("pages").insert(attempt)
+        .select("id, slug, title").single();
+      if (!r.error && r.data) { data = r.data; error = null; break; }
+      error = r.error;
+      if (!isPageThemeConstraintError(error?.message ?? "")) break;
+    }
     if (error) {
       await updateProject(supabase, actor, id, { status: "failed" });
       await recordRun(supabase, actor, { projectId: id, kind: "build", status: "failed", error: error.message.slice(0, 500) });
@@ -217,11 +227,19 @@ export async function applyProposalAction(formData: FormData) {
   if (!msg || payload?.kind !== "edit_proposal" || payload.state !== "pending")
     back(id, undefined, "That proposal is no longer pending.");
   const pageId = String(payload!.pageId ?? "");
-  const { error } = await supabase.from("pages").update({
+  const proposalPatch: Record<string, unknown> = {
     draft_blocks: payload!.blocks,
     ...(payload!.theme ? { theme: payload!.theme } : {}),
-    ...(payload!.design ? { draft_design: payload!.design } : {}),
-  }).eq("org_id", actor.orgId).eq("id", pageId);
+    ...(payload!.design ? { draft_design: payload!.theme
+      ? pageThemeDesign(payload!.theme, payload!.design as Record<string, unknown>)
+      : payload!.design } : {}),
+  };
+  let { error } = await supabase.from("pages").update(proposalPatch)
+    .eq("org_id", actor.orgId).eq("id", pageId);
+  if (error && isPageThemeConstraintError(error.message))
+    ({ error } = await supabase.from("pages")
+      .update({ ...proposalPatch, theme: dbSafePageTheme(payload!.theme) })
+      .eq("org_id", actor.orgId).eq("id", pageId));
   if (error) back(id, undefined, `Could not apply: ${error.message}`);
   await supabase.from("builder_messages").update({ payload: { ...payload, state: "applied" } })
     .eq("org_id", actor.orgId).eq("id", messageId);
@@ -264,10 +282,18 @@ export async function rollbackVersionAction(formData: FormData) {
   if (!version || !snapPages.length) back(id, undefined, "That version has no page snapshot to restore.");
   for (const p of snapPages) {
     if (!p.id || !p.blocks) continue;
-    await supabase.from("pages").update({
+    const restorePatch: Record<string, unknown> = {
       draft_blocks: p.blocks, ...(p.theme ? { theme: p.theme } : {}),
-      ...(p.design ? { draft_design: p.design } : {}),
-    }).eq("org_id", actor.orgId).eq("id", p.id as string);
+      ...(p.design ? { draft_design: p.theme
+        ? pageThemeDesign(p.theme, p.design as Record<string, unknown>)
+        : p.design } : {}),
+    };
+    const restored = await supabase.from("pages").update(restorePatch)
+      .eq("org_id", actor.orgId).eq("id", p.id as string);
+    if (restored.error && isPageThemeConstraintError(restored.error.message))
+      await supabase.from("pages")
+        .update({ ...restorePatch, theme: dbSafePageTheme(p.theme) })
+        .eq("org_id", actor.orgId).eq("id", p.id as string);
   }
   await createVersion(supabase, actor, {
     projectId: id, snapshot: (version as { snapshot: Record<string, unknown> }).snapshot,

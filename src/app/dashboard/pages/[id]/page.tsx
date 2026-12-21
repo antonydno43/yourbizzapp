@@ -5,6 +5,7 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader } from "@/components/ui";
 import { PageBuilder } from "@/components/page-builder";
 import { CreatedBanner } from "@/components/created-banner";
+import { effectivePageTheme } from "@/lib/urbis/generate";
 
 export default async function PageBuilderPage({ params, searchParams }: {
   params: Promise<{ id: string }>;
@@ -52,7 +53,7 @@ export default async function PageBuilderPage({ params, searchParams }: {
       {sp.created === "1" && (
         <CreatedBanner kind="page" undoActionId={sp.undo} listHref="/dashboard/pages" />
       )}
-      <PageBuilder page={page} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
+      <PageBuilder page={{ ...page, theme: effectivePageTheme(page.theme, ((page as Record<string, unknown>).draft_design ?? (page as Record<string, unknown>).design) as Record<string, unknown> | null) }} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
         forms={(forms ?? []) as { name: string; slug: string }[]}
         siblings={(siblings ?? []) as { id: string; slug: string; title: string; is_published: boolean }[]}
         analytics={{ views: Number(page.views ?? 0), enquiries: enquiries ?? 0 }} />

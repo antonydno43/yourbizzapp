@@ -46,6 +46,45 @@ const NEGATION = /\b(don't|do not|never|dont|no need to|stop)\b[^.]*\b(delete|re
 const SEARCH = /\b(find|search|show|list|who|where|get|display|kaattu|kaatunga|dikhao|dikha do|thedu|dhoondho)\b/i;
 const REPORT = /\b(how many|how much|total|report|summary|overdue|pending|revenue|sales|collection|outstanding)\b/i;
 const STAGES = ["Qualification","Discovery","Needs Analysis","Proposal","Negotiation","Closed Won","Closed Lost"];
+
+/**
+ * A long BUILD brief (website/page/form/app/storefront with structure:
+ * sections, nav, F1..F10 flows, TASK/ROLE headers, fields, must-create
+ * lists) is a generation request — build intent beats every report /
+ * insight / Do-tool keyword that merely appears inside it ("funnel",
+ * "campaign", "ticket", "whatsapp"…). Dec 21 live bug: ram's TASK/F1-F10
+ * storefront brief answered with a CRM funnel report because the
+ * Do-router matched "funnel" in F10 before the parser ever ran.
+ * Short questions ("show funnel", "how many leads") are NOT briefs.
+ */
+export function isBuildBrief(promptRaw: string): boolean {
+  const prompt = promptRaw.trim();
+  if (prompt.length <= 160) return false;
+  const artefact =
+    /\b(website|web\s?site|landing page|web\s?page|homepage|home page|storefront|microsite|portal|site|page|form|questionnaire|survey|app|module|tracker)\b/i
+      .test(prompt);
+  if (!artefact) return false;
+  const flowMarkers = (prompt.match(/\bF\d{1,2}\b/g) ?? []).length;
+  const structure =
+    flowMarkers >= 2 ||
+    /\b(sections?|nav|navigation|hero|footer|gallery|menu|fields?|flows?|must create|checkout|reservation|newsletter|tagline|palette|layout|design|reviews?|testimonials?|hamburger|sticky)\b/i
+      .test(prompt);
+  if (!structure) return false;
+  const buildVerb =
+    /\b(create|build|design|generate|make|launch|develop|prepare|draft|set up|spin up)\b/i
+      .test(prompt);
+  const briefHeader = /^\s*(task|role)\b/im.test(prompt) || flowMarkers >= 2;
+  if (!buildVerb && !briefHeader) return false;
+  // A report question that merely mentions a website stays a report:
+  // "show me the funnel report for our website performance this month
+  // with revenue, conversion and pipeline numbers in detail please…"
+  const head = prompt.slice(0, 120);
+  if (/^\s*(please\s+)?(show|list|how many|how much|what is|give me|report|summary)\b/i.test(head) &&
+      !/\b(create|build|design|generate|make|launch|develop)\b/i.test(head) &&
+      flowMarkers < 2)
+    return false;
+  return true;
+}
 const CITIES = ["Chennai","Mumbai","Delhi","Bengaluru","Bangalore","Hyderabad","Pune","Kolkata","Ahmedabad","Jaipur","Coimbatore","Madurai","Salem","Trichy","Kochi","Lucknow","Indore","Surat","Nagpur","Patna"];
 
 export function extractAmount(text: string): number | null {
@@ -150,9 +189,10 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // option. A form/ticket named as the direct object up front still
   // wins ("create a form for my website with sections…").
   const briefPage =
-    prompt.length > 160 &&
+    (isBuildBrief(prompt) ||
+    prompt.length > 160) &&
     /\b(website|web\s?site|landing page|web\s?page|homepage|home page|site|page)\b/i.test(prompt) &&
-    /\b(design|sections?|hero|menu|gallery|palette|colou?rs?|fonts?|typography|layout|footer|newsletter|tagline|vibe|theme|about|reviews?|testimonials?)\b/i.test(prompt) &&
+    /\b(design|sections?|hero|menu|gallery|palette|colou?rs?|fonts?|typography|layout|footer|newsletter|tagline|vibe|theme|about|reviews?|testimonials?|nav|storefront|checkout|flows?|must create)\b/i.test(prompt) &&
     !/^\s*(please\s+)?(create|build|make|design|generate|add|new|raise|open)\b[^.]{0,40}\b(form|ticket|lead|deal|invoice|task|contact|appointment|booking|campaign|project|quote|expense|order|supplier|sequence)\b/i.test(prompt);
   if (briefPage) entity = "page";
   const entityConfidence = ranked[0]?.confidence ?? 0;

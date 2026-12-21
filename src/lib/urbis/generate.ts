@@ -83,6 +83,83 @@ export const PAGE_THEMES = {
   ink: { label:"Ink & sky", bg:"#0B1220", surface:"#141D30", text:"#EDF2F7", muted:"#9FB0C3", primary:"#38BDF8", accent:"#082F49" },
 } as const;
 export type PageTheme = keyof typeof PAGE_THEMES;
+
+/* ---- pages.theme DB constraint safety ----
+ * Generation emits all 24 themes above, but the live DB check
+ * constraint may allow only the original 4 (20261218180000) or 10
+ * (20261219140000 widening) if ram has not applied the widening —
+ * a guided build then died with pages_theme_check (Dec 21 live bug).
+ * Writes try the real theme first; on a constraint error they retry
+ * with dbSafePageTheme() (nearest original-4) while the real theme
+ * key + full colour tokens ride in design/draft_design jsonb, so
+ * the rendered look is identical either way. Migration
+ * 20261221200000 widens the constraint to all 24 for good. */
+export const DB_SAFE_PAGE_THEMES = ["cream", "dark", "minimal", "sunshine"] as const;
+const DB_SAFE_FALLBACK: Record<PageTheme, (typeof DB_SAFE_PAGE_THEMES)[number]> = {
+  cream: "cream", dark: "dark", minimal: "minimal", sunshine: "sunshine",
+  rose: "cream", ocean: "minimal", royal: "minimal", terracotta: "cream",
+  lavender: "minimal", slate: "minimal", forest: "cream", burgundy: "cream",
+  navy: "minimal", teal: "minimal", amber: "sunshine", mint: "cream",
+  peach: "cream", sky: "minimal", plum: "minimal", charcoal: "dark",
+  sand: "cream", coral: "cream", matcha: "cream", ink: "dark",
+};
+export function isPageTheme(v: unknown): v is PageTheme {
+  return typeof v === "string" && v in PAGE_THEMES;
+}
+/** Nearest theme the ORIGINAL pages_theme_check accepts. */
+export function dbSafePageTheme(theme: unknown): string {
+  return isPageTheme(theme) ? DB_SAFE_FALLBACK[theme] : "cream";
+}
+export function isPageThemeConstraintError(message: string): boolean {
+  return /pages_theme_check/i.test(message);
+}
+/**
+ * Design jsonb carrying the real theme identity + colour tokens, so
+ * a page stored under a DB-safe fallback theme still renders (and
+ * re-opens in the editor) with its true colours. Existing design
+ * values (shade variants, fonts, radius…) always win.
+ */
+export function pageThemeDesign(
+  theme: unknown, design?: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const key: PageTheme = isPageTheme(theme) ? theme : "cream";
+  const t = PAGE_THEMES[key];
+  return {
+    themeKey: key,
+    bg: t.bg, surface: t.surface, text: t.text, muted: t.muted,
+    brand: t.primary, accent: t.accent,
+    button: t.primary, buttonText: t.accent,
+    ...(design ?? {}),
+    // themeKey must describe THIS theme even if a stale design rode in.
+    ...(design && isPageTheme(design.themeKey) && design.themeKey !== key
+      ? { themeKey: key } : {}),
+  };
+}
+/** True theme for a stored row: design.themeKey beats the column. */
+export function effectivePageTheme(
+  rowTheme: unknown, design?: Record<string, unknown> | null,
+): PageTheme {
+  if (design && isPageTheme(design.themeKey)) return design.themeKey;
+  return isPageTheme(rowTheme) ? rowTheme : "cream";
+}
+/**
+ * Write attempts for a pages row carrying theme (+ design /
+ * draft_design when present): real theme first, then — only needed
+ * if the DB constraint rejects it — DB-safe theme with tokens in
+ * design jsonb. Callers retry the next attempt ONLY on a
+ * pages_theme_check error, so post-migration writes stay exact.
+ */
+export function pageThemeWriteAttempts<T extends Record<string, unknown>>(row: T): T[] {
+  if (!("theme" in row) || !isPageTheme(row.theme)) return [row];
+  const safe = dbSafePageTheme(row.theme);
+  if (safe === row.theme) return [row];
+  const fallback: Record<string, unknown> = { ...row, theme: safe };
+  for (const k of ["design", "draft_design"] as const)
+    if (k in row)
+      fallback[k] = pageThemeDesign(row.theme,
+        (row[k] as Record<string, unknown> | null) ?? null);
+  return [row, fallback as T];
+}
 const THEME_BLURB: Record<string, string> = {
   cream:"warm & friendly", dark:"dark & premium", minimal:"clean & minimal", sunshine:"bright & cheerful",
   rose:"soft blush pink", ocean:"calm blue", royal:"indigo & gold", terracotta:"earthy orange",
@@ -544,6 +621,8 @@ export interface PageDesign {
   /** Composition archetype + traits (variety.ts); buttonStyle/spacing
    *  are already baked into button colours/radius and block padding. */
   archetype?: string; buttonStyle?: string; spacing?: number; voice?: string;
+  /** Real theme key when pages.theme holds a DB-safe fallback. */
+  themeKey?: string;
 }
 export interface PageDraft {
   title: string; blocks: PageBlock[]; theme: PageTheme;
@@ -1768,7 +1847,11 @@ export const FONT_CHOICES = [
   { key: "oswald", label: "Oswald condensed", stack: "Oswald,'Arial Narrow',Arial,sans-serif" },
 ] as const;
 export function resolveDesign(themeKey: string, design?: PageDesign | null) {
-  const theme = PAGE_THEMES[(themeKey in PAGE_THEMES ? themeKey : "cream") as PageTheme];
+  // design.themeKey is the true theme when the DB column had to hold
+  // a constraint-safe fallback (see dbSafePageTheme).
+  const effective = design && isPageTheme(design.themeKey) ? design.themeKey
+    : themeKey in PAGE_THEMES ? themeKey : "cream";
+  const theme = PAGE_THEMES[effective as PageTheme];
   const font = (k?: string) => FONT_CHOICES.find((f) => f.key === k)?.stack ?? FONT_CHOICES[0].stack;
   return {
     bg: design?.bg || theme.bg, surface: design?.surface || theme.surface,

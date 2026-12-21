@@ -4,6 +4,7 @@ import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import type { PageBlock, PageDesign } from "@/lib/urbis/generate";
+import { effectivePageTheme } from "@/lib/urbis/generate";
 import { PreviewBlocks } from "./render-blocks";
 
 export const metadata: Metadata = {
@@ -70,7 +71,7 @@ export default async function PagePreviewPage({ params }: { params: Promise<{ id
           blocks={blocks}
           title={String(row.title ?? "Untitled page")}
           brand={org.orgName}
-          themeKey={String(row.theme ?? "cream")}
+          themeKey={effectivePageTheme(row.theme, design as Record<string, unknown> | null)}
           design={design}
           testimonials={(testimonials ?? []) as { customer_name: string; quote: string }[]}
           products={(products ?? []) as { name: string; price_paise: number; description: string | null }[]}

@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { generatePageDraft, generateGuidedPage, PAGE_THEMES, blockId, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
+import { generatePageDraft, generateGuidedPage, PAGE_THEMES, blockId, dbSafePageTheme, effectivePageTheme, isPageThemeConstraintError, pageThemeDesign, pageThemeWriteAttempts, type GuidedAnswers, type WorkspaceContext } from "@/lib/urbis/generate";
 import { enrichPageDraftImages } from "@/lib/urbis/images";
 import { titleValidationError } from "@/lib/title-validation";
 import { applyNavLinksToBlocks, sanitizeNavLinks } from "@/lib/page-links";
@@ -15,17 +15,14 @@ async function ctx() {
   return { org, supabase: await createClient() };
 }
 export async function createPage(formData: FormData) {
-  const { org, supabase } = await ctx();
+  const { org } = await ctx();
   const title = String(formData.get("title") ?? "").trim().slice(0, 120);
   const invalid = titleValidationError(title, "page title");
   if (invalid) redirect(`/dashboard/pages?error=${encodeURIComponent(invalid)}`);
   const draft = await enrichPageDraftImages(generatePageDraft(title, title));
-  const { data, error } = await supabase.from("pages").insert({
-    org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
-    blocks: draft.blocks, seo_title: title,
-  }).select("id").single();
-  if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message.includes("pages") ? "Apply migration 20261218180000_urbis_ai_pages.sql in Supabase first." : error.message)}`);
-  redirect(`/dashboard/pages/${data.id}?created=1`);
+  const r = await insertPageDraft(org.orgId, draft, title);
+  if ("error" in r) redirect(`/dashboard/pages?error=${encodeURIComponent(r.error.includes("pages") ? "Apply migration 20261218180000_urbis_ai_pages.sql in Supabase first." : r.error)}`);
+  redirect(`/dashboard/pages/${r.id}?created=1`);
 }
 /**
  * Blank page: empty draft (no blocks) straight into the canvas, where
@@ -47,10 +44,23 @@ export async function createBlankPage(formData: FormData) {
 }
 export async function savePage(id: string, payload: { title: string; slug: string; theme: string; blocks: unknown[]; seo_title: string; seo_description: string }) {
   const { org, supabase } = await ctx();
-  const { error } = await supabase.from("pages").update({
+  const row: Record<string, unknown> = {
     title: payload.title.slice(0, 160), slug: slugify(payload.slug), theme: payload.theme,
     blocks: payload.blocks, seo_title: payload.seo_title.slice(0, 160), seo_description: payload.seo_description.slice(0, 300),
-  }).eq("id", id).eq("org_id", org.orgId);
+    design: pageThemeDesign(payload.theme),
+  };
+  let { error } = await supabase.from("pages").update(row).eq("id", id).eq("org_id", org.orgId);
+  if (error && isPageThemeConstraintError(error.message))
+    ({ error } = await supabase.from("pages")
+      .update({ ...row, theme: dbSafePageTheme(payload.theme) })
+      .eq("id", id).eq("org_id", org.orgId));
+  if (error && /design|column|schema cache|PGRST204/i.test(error.message)) {
+    // Pre-canvas schema has no design column: DB-safe theme alone.
+    const { design: _design, ...legacy } = row;
+    ({ error } = await supabase.from("pages")
+      .update({ ...legacy, theme: dbSafePageTheme(payload.theme) })
+      .eq("id", id).eq("org_id", org.orgId));
+  }
   revalidatePath("/dashboard/pages");
   return error ? { ok: false, message: error.message } : { ok: true, message: "Saved." };
 }
@@ -68,11 +78,30 @@ export async function duplicatePage(formData: FormData) {
   const { org, supabase } = await ctx();
   const { data } = await supabase.from("pages").select("*").eq("id", String(formData.get("id"))).eq("org_id", org.orgId).maybeSingle();
   if (!data) redirect("/dashboard/pages?error=Page not found in this workspace.");
-  const { data: copy, error } = await supabase.from("pages").insert({
+  const src = data as Record<string, unknown>;
+  const trueTheme = effectivePageTheme(src.theme,
+    (src.draft_design ?? src.design) as Record<string, unknown> | null);
+  const copyRow: Record<string, unknown> = {
     org_id: org.orgId, title: `${data.title} copy`, slug: `${data.slug}-copy-${Math.random().toString(36).slice(2, 5)}`,
-    theme: data.theme, blocks: (data.blocks as Record<string, unknown>[]).map((b) => ({ ...b, id: blockId() })),
+    theme: trueTheme, blocks: (data.blocks as Record<string, unknown>[]).map((b) => ({ ...b, id: blockId() })),
+    design: pageThemeDesign(trueTheme, src.design as Record<string, unknown> | null),
+    draft_design: pageThemeDesign(trueTheme, src.draft_design as Record<string, unknown> | null),
     seo_title: data.seo_title, seo_description: data.seo_description,
-  }).select("id").single();
+  };
+  let copy: { id: string } | null = null; let error: { message: string } | null = null;
+  for (const attempt of pageThemeWriteAttempts(copyRow)) {
+    const r = await supabase.from("pages").insert(attempt).select("id").single()
+      .then((x) => x, () => ({ data: null, error: { message: "design" } }));
+    if (!r.error && r.data) { copy = r.data as { id: string }; error = null; break; }
+    error = r.error;
+    if (!isPageThemeConstraintError(error?.message ?? "")) break;
+  }
+  if (!copy && error && /design|column|schema cache|PGRST204/i.test(error.message)) {
+    const { design: _d, draft_design: _dd, ...legacy } = copyRow;
+    const r = await supabase.from("pages")
+      .insert({ ...legacy, theme: dbSafePageTheme(trueTheme) }).select("id").single();
+    copy = r.data as { id: string } | null; error = r.error;
+  }
   if (error || !copy) redirect(`/dashboard/pages?error=${encodeURIComponent(error?.message ?? "Could not duplicate the page.")}`);
   // Land straight in the duplicated page's canvas, ready to edit.
   redirect(`/dashboard/pages/${copy.id}`);
@@ -98,19 +127,15 @@ export async function restorePage(formData: FormData) {
   redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : "done=Page restored (as draft)"}`);
 }
 export async function createFromTemplate(formData: FormData) {
-  const { org, supabase } = await ctx();
+  const { org } = await ctx();
   const industry = String(formData.get("industry") ?? "generic");
   const title = String(formData.get("title") ?? "").trim().slice(0, 120) || org.orgName;
   const invalid = titleValidationError(title, "page title");
   if (invalid) redirect(`/dashboard/pages?error=${encodeURIComponent(invalid)}`);
   const draft = await enrichPageDraftImages(generatePageDraft(`${industry} page for ${title}`, title));
-  const { data, error } = await supabase.from("pages").insert({
-    org_id: org.orgId, title, slug: `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`,
-    blocks: draft.blocks, seo_title: title,
-    seo_description: `${title} — services, pricing and enquiries.`,
-  }).select("id").single();
-  if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message)}`);
-  redirect(`/dashboard/pages/${data.id}?created=1`);
+  const r = await insertPageDraft(org.orgId, draft, title);
+  if ("error" in r) redirect(`/dashboard/pages?error=${encodeURIComponent(r.error)}`);
+  redirect(`/dashboard/pages/${r.id}?created=1`);
 }
 
 
@@ -158,28 +183,31 @@ export async function insertPageDraft(orgId: string, draft: PageDraftLike, title
   const supabase = await createClient();
   const theme = typeof draft.theme === "string" && PAGE_THEME_KEYS.includes(draft.theme)
     ? draft.theme : "cream";
-  const design: Record<string, unknown> = {
+  const design: Record<string, unknown> = pageThemeDesign(theme, {
     ...(draft.design ?? {}),
     ...(draft.theme && typeof draft.theme === "object" ? draft.theme as Record<string, unknown> : {}),
-  };
+  });
   const seoTitle = (draft.meta?.seoTitle ?? draft.meta?.seo_title ?? draft.meta?.title ?? title).slice(0, 160);
   const seoDescription = (draft.meta?.seoDescription ?? draft.meta?.seo_description
     ?? draft.meta?.description ?? `${title} — services, pricing and enquiries.`).slice(0, 300);
   const slug = `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`;
-  const attempts: Record<string, unknown>[] = [
-    { org_id: orgId, title, slug, theme, blocks: draft.blocks,
-      draft_blocks: draft.blocks, design, draft_design: design,
-      seo_title: seoTitle, seo_description: seoDescription },
-    { org_id: orgId, title, slug, theme, blocks: draft.blocks,
-      seo_title: seoTitle, seo_description: seoDescription },
-  ];
+  // Real theme first; DB-safe fallback (tokens in design jsonb) if
+  // pages_theme_check rejects it; legacy row if design columns are
+  // missing. Guided builds died on the constraint Dec 21 — never again.
+  const full: Record<string, unknown> = { org_id: orgId, title, slug, theme,
+    blocks: draft.blocks, draft_blocks: draft.blocks, design, draft_design: design,
+    seo_title: seoTitle, seo_description: seoDescription };
+  const legacy: Record<string, unknown> = { org_id: orgId, title, slug, theme,
+    blocks: draft.blocks, seo_title: seoTitle, seo_description: seoDescription };
+  const attempts = [...pageThemeWriteAttempts(full), ...pageThemeWriteAttempts(legacy)];
   let lastError = "Could not create the page.";
   for (const row of attempts) {
     const { data, error } = await supabase.from("pages").insert(row)
       .select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft_blocks" } }));
     if (!error && data) return { id: data.id as string };
     lastError = error?.message ?? lastError;
-    if (!/draft_blocks|draft_design|design|column|schema cache|PGRST204/i.test(lastError)) break;
+    if (!isPageThemeConstraintError(lastError) &&
+        !/draft_blocks|draft_design|design|column|schema cache|PGRST204/i.test(lastError)) break;
   }
   return { error: lastError };
 }
@@ -215,13 +243,18 @@ export async function savePageDraft(id: string, payload: PageDraftPayload) {
   const { org, supabase } = await ctx();
   const full = {
     title: payload.title.slice(0, 160), slug: slugify(payload.slug), theme: payload.theme,
-    draft_blocks: payload.blocks, draft_design: payload.design ?? {},
+    draft_blocks: payload.blocks,
+    draft_design: pageThemeDesign(payload.theme, payload.design ?? {}),
     seo_title: payload.seo_title.slice(0, 160), seo_description: payload.seo_description.slice(0, 300),
     social_image_url: payload.social_image_url?.slice(0, 500) || null,
     noindex: !!payload.noindex,
     connected_form_slug: payload.connected_form_slug?.slice(0, 120) || null,
   };
-  const { error } = await supabase.from("pages").update(full).eq("id", id).eq("org_id", org.orgId);
+  let { error } = await supabase.from("pages").update(full).eq("id", id).eq("org_id", org.orgId);
+  if (error && isPageThemeConstraintError(error.message))
+    ({ error } = await supabase.from("pages")
+      .update({ ...full, theme: dbSafePageTheme(payload.theme) })
+      .eq("id", id).eq("org_id", org.orgId));
   if (!error) { revalidatePath("/dashboard/pages"); return { ok: true, message: "Draft saved." }; }
   if (/draft_blocks|draft_design|social_image|noindex|connected_form/.test(error.message)) {
     // Pre-canvas migration: save straight to live blocks (old behaviour).
@@ -242,12 +275,18 @@ export async function publishPageDraft(id: string) {
     blocks: (row.draft_blocks as unknown[]) ?? row.blocks,
   };
   if (row.draft_design) patch.design = row.draft_design;
+  patch.theme = effectivePageTheme(row.theme,
+    (row.draft_design ?? row.design) as Record<string, unknown> | null);
   const { error } = await supabase.from("pages")
     .update({ ...patch, published_at: new Date().toISOString() })
     .eq("id", id).eq("org_id", org.orgId)
     .then((r) => r, () => ({ error: { message: "published_at" } }));
   if (error) {
-    const retry = await supabase.from("pages").update(patch).eq("id", id).eq("org_id", org.orgId);
+    let retry = await supabase.from("pages").update(patch).eq("id", id).eq("org_id", org.orgId);
+    if (retry.error && isPageThemeConstraintError(retry.error.message))
+      retry = await supabase.from("pages")
+        .update({ ...patch, theme: dbSafePageTheme(patch.theme) })
+        .eq("id", id).eq("org_id", org.orgId);
     if (retry.error) return { ok: false, message: retry.error.message };
   }
   revalidatePath("/dashboard/pages");
