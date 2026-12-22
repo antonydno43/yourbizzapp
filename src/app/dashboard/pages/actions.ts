@@ -14,6 +14,46 @@ async function ctx() {
   if (!org) redirect("/onboarding");
   return { org, supabase: await createClient() };
 }
+type Supabase = Awaited<ReturnType<typeof createClient>>;
+type DbError = { message: string; code?: string };
+/** RLS (can_edit_org) blocks rep/viewer writes as 0-row updates with
+ *  no error — every write below checks the returned row count so a
+ *  blocked save/publish/delete is never reported as success. */
+const PAGE_NO_ACCESS_MESSAGE =
+  "Nothing was changed — you don't have permission to edit pages in this workspace (ask an owner, admin or manager), or the page was deleted.";
+const isSlugCollision = (e: DbError | null | undefined) =>
+  !!e && (e.code === "23505" || /duplicate key|unique constraint/i.test(e.message));
+/** Update one page row, returning how many rows actually changed. */
+async function updatePageRow(
+  supabase: Supabase, orgId: string, id: string, row: Record<string, unknown>,
+  opts?: { excludeDeleted?: boolean },
+): Promise<{ error: DbError | null; rows: number }> {
+  const run = (excludeDeleted: boolean) => {
+    let q = supabase.from("pages").update(row).eq("id", id).eq("org_id", orgId);
+    if (excludeDeleted) q = q.is("deleted_at", null);
+    return q.select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+  };
+  let { data, error } = await run(!!opts?.excludeDeleted);
+  // Drop the deleted filter only if that column does not exist yet.
+  if (error && opts?.excludeDeleted &&
+      /deleted_at|column|schema cache|PGRST204/i.test((error as DbError).message) &&
+      !/draft_blocks|draft_design|design|social_image|noindex|connected_form|published_at/i.test((error as DbError).message))
+    ({ data, error } = await run(false));
+  return { error: error as DbError | null, rows: Array.isArray(data) ? data.length : 0 };
+}
+/** updatePageRow + one deterministic slug-collision retry (suffix
+ *  from the page id, so repeat autosaves land on the same address
+ *  instead of churning a new random slug every time). */
+async function updatePageRowSlugRetry(
+  supabase: Supabase, orgId: string, id: string, row: Record<string, unknown>,
+): Promise<{ error: DbError | null; rows: number; slugUsed?: string }> {
+  const first = await updatePageRow(supabase, orgId, id, row, { excludeDeleted: true });
+  if (!isSlugCollision(first.error) || typeof row.slug !== "string") return first;
+  const slug = `${row.slug.slice(0, 70)}-${id.replace(/-/g, "").slice(0, 4).toLowerCase()}`;
+  const retry = await updatePageRow(supabase, orgId, id, { ...row, slug }, { excludeDeleted: true });
+  return { ...retry, slugUsed: retry.error ? undefined : slug };
+}
 export async function createPage(formData: FormData) {
   const { org } = await ctx();
   const title = String(formData.get("title") ?? "").trim().slice(0, 120);
@@ -49,20 +89,22 @@ export async function savePage(id: string, payload: { title: string; slug: strin
     blocks: payload.blocks, seo_title: payload.seo_title.slice(0, 160), seo_description: payload.seo_description.slice(0, 300),
     design: pageThemeDesign(payload.theme),
   };
-  let { error } = await supabase.from("pages").update(row).eq("id", id).eq("org_id", org.orgId);
-  if (error && isPageThemeConstraintError(error.message))
-    ({ error } = await supabase.from("pages")
-      .update({ ...row, theme: dbSafePageTheme(payload.theme) })
-      .eq("id", id).eq("org_id", org.orgId));
-  if (error && /design|column|schema cache|PGRST204/i.test(error.message)) {
+  let r = await updatePageRowSlugRetry(supabase, org.orgId, id, row);
+  if (r.error && isPageThemeConstraintError(r.error.message))
+    r = await updatePageRowSlugRetry(supabase, org.orgId, id,
+      { ...row, theme: dbSafePageTheme(payload.theme) });
+  if (r.error && /design|column|schema cache|PGRST204/i.test(r.error.message)) {
     // Pre-canvas schema has no design column: DB-safe theme alone.
     const { design: _design, ...legacy } = row;
-    ({ error } = await supabase.from("pages")
-      .update({ ...legacy, theme: dbSafePageTheme(payload.theme) })
-      .eq("id", id).eq("org_id", org.orgId));
+    r = await updatePageRowSlugRetry(supabase, org.orgId, id,
+      { ...legacy, theme: dbSafePageTheme(payload.theme) });
   }
+  if (r.error) return { ok: false, message: r.error.message };
+  if (!r.rows) return { ok: false, message: PAGE_NO_ACCESS_MESSAGE };
   revalidatePath("/dashboard/pages");
-  return error ? { ok: false, message: error.message } : { ok: true, message: "Saved." };
+  return { ok: true, message: r.slugUsed
+    ? `Saved — that web address was taken, so this page uses /${r.slugUsed}.`
+    : "Saved." };
 }
 export async function togglePublish(formData: FormData) {
   const { org, supabase } = await ctx();
@@ -71,38 +113,66 @@ export async function togglePublish(formData: FormData) {
     const r = await publishPageDraft(id);
     redirect(`/dashboard/pages?${r.ok ? "done=Page published" : `error=${encodeURIComponent(r.message)}`}`);
   }
-  const { error } = await supabase.from("pages").update({ is_published: false }).eq("id", id).eq("org_id", org.orgId);
-  redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : `done=${publish ? "Page published" : "Page unpublished"}`}`);
+  const r = await updatePageRow(supabase, org.orgId, id, { is_published: false }, { excludeDeleted: true });
+  if (r.error) redirect(`/dashboard/pages?error=${encodeURIComponent(r.error.message)}`);
+  if (!r.rows) redirect(`/dashboard/pages?error=${encodeURIComponent(PAGE_NO_ACCESS_MESSAGE)}`);
+  redirect("/dashboard/pages?done=Page unpublished");
 }
 export async function duplicatePage(formData: FormData) {
   const { org, supabase } = await ctx();
   const { data } = await supabase.from("pages").select("*").eq("id", String(formData.get("id"))).eq("org_id", org.orgId).maybeSingle();
   if (!data) redirect("/dashboard/pages?error=Page not found in this workspace.");
   const src = data as Record<string, unknown>;
+  if (src.deleted_at)
+    redirect("/dashboard/pages?error=That page is deleted — restore it first, then duplicate it.");
   const trueTheme = effectivePageTheme(src.theme,
     (src.draft_design ?? src.design) as Record<string, unknown> | null);
+  // Copy the DRAFT (what the editor shows), not just the live blocks —
+  // a Studio-built unpublished page has empty live blocks and used to
+  // duplicate blank. Both copies get the draft, with fresh block ids.
+  const sourceBlocks = (Array.isArray(src.draft_blocks) ? src.draft_blocks
+    : Array.isArray(src.blocks) ? src.blocks : []) as Record<string, unknown>[];
+  const freshBlocks = () => sourceBlocks.map((b) => ({ ...b, id: blockId() }));
+  const draftCopy = freshBlocks();
+  const liveCopy = draftCopy.map((b) => ({ ...b }));
   const copyRow: Record<string, unknown> = {
-    org_id: org.orgId, title: `${data.title} copy`, slug: `${data.slug}-copy-${Math.random().toString(36).slice(2, 5)}`,
-    theme: trueTheme, blocks: (data.blocks as Record<string, unknown>[]).map((b) => ({ ...b, id: blockId() })),
+    org_id: org.orgId, title: `${String(data.title ?? "Untitled page")} copy`.slice(0, 160),
+    slug: `${String(data.slug ?? "page").slice(0, 68)}-copy-${Math.random().toString(36).slice(2, 5)}`,
+    theme: trueTheme, blocks: liveCopy, draft_blocks: draftCopy,
     design: pageThemeDesign(trueTheme, src.design as Record<string, unknown> | null),
     draft_design: pageThemeDesign(trueTheme, src.draft_design as Record<string, unknown> | null),
     seo_title: data.seo_title, seo_description: data.seo_description,
+    social_image_url: src.social_image_url ?? null,
+    noindex: !!src.noindex,
+    connected_form_slug: src.connected_form_slug ?? null,
   };
-  let copy: { id: string } | null = null; let error: { message: string } | null = null;
-  for (const attempt of pageThemeWriteAttempts(copyRow)) {
-    const r = await supabase.from("pages").insert(attempt).select("id").single()
-      .then((x) => x, () => ({ data: null, error: { message: "design" } }));
-    if (!r.error && r.data) { copy = r.data as { id: string }; error = null; break; }
-    error = r.error;
-    if (!isPageThemeConstraintError(error?.message ?? "")) break;
+  let copy: { id: string } | null = null; let error: DbError | null = null;
+  // Slug collision (23505): regenerate the suffix and retry, a few times.
+  for (let slugTry = 0; slugTry < 4 && !copy; slugTry++) {
+    if (slugTry > 0)
+      copyRow.slug = `${String(data.slug ?? "page").slice(0, 68)}-copy-${Math.random().toString(36).slice(2, 7)}`;
+    for (const attempt of pageThemeWriteAttempts(copyRow)) {
+      const r = await supabase.from("pages").insert(attempt).select("id").single()
+        .then((x) => x, () => ({ data: null, error: { message: "design" } }));
+      if (!r.error && r.data) { copy = r.data as { id: string }; error = null; break; }
+      error = r.error as DbError;
+      if (!isPageThemeConstraintError(error?.message ?? "")) break;
+    }
+    if (!copy && error && /design|draft_blocks|draft_design|social_image|noindex|connected_form|column|schema cache|PGRST204/i.test(error.message)) {
+      // Pre-canvas schema: strip the newer columns and retry once.
+      const { design: _d, draft_design: _dd, draft_blocks: _db,
+        social_image_url: _si, noindex: _ni, connected_form_slug: _cf,
+        ...legacy } = copyRow;
+      const r = await supabase.from("pages")
+        .insert({ ...legacy, theme: dbSafePageTheme(trueTheme) }).select("id").single();
+      copy = r.data as { id: string } | null; error = r.error as DbError | null;
+    }
+    if (copy || !isSlugCollision(error)) break;
   }
-  if (!copy && error && /design|column|schema cache|PGRST204/i.test(error.message)) {
-    const { design: _d, draft_design: _dd, ...legacy } = copyRow;
-    const r = await supabase.from("pages")
-      .insert({ ...legacy, theme: dbSafePageTheme(trueTheme) }).select("id").single();
-    copy = r.data as { id: string } | null; error = r.error;
-  }
-  if (error || !copy) redirect(`/dashboard/pages?error=${encodeURIComponent(error?.message ?? "Could not duplicate the page.")}`);
+  if (error || !copy) redirect(`/dashboard/pages?error=${encodeURIComponent(
+    isSlugCollision(error)
+      ? "Could not duplicate the page — its web address kept colliding. Try again."
+      : error?.message ?? "Could not duplicate the page.")}`);
   // Land straight in the duplicated page's canvas, ready to edit.
   redirect(`/dashboard/pages/${copy.id}`);
 }
@@ -110,21 +180,29 @@ export async function deletePage(formData: FormData) {
   const { org, supabase } = await ctx();
   const id = String(formData.get("id"));
   // Soft delete (undo-able) when the Pages-pro migration is applied;
-  // hard delete as pre-migration fallback.
-  const soft = await supabase.from("pages")
-    .update({ deleted_at: new Date().toISOString(), is_published: false })
-    .eq("id", id).eq("org_id", org.orgId);
-  if (soft.error) {
-    const { error } = await supabase.from("pages").delete().eq("id", id).eq("org_id", org.orgId);
-    redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : "done=Page deleted"}`);
+  // hard delete as pre-migration fallback. 0 rows = RLS blocked it —
+  // never report "deleted" for a page that is still there.
+  const soft = await updatePageRow(supabase, org.orgId, id,
+    { deleted_at: new Date().toISOString(), is_published: false });
+  if (!soft.error) {
+    if (!soft.rows) redirect(`/dashboard/pages?error=${encodeURIComponent(PAGE_NO_ACCESS_MESSAGE)}`);
+    redirect("/dashboard/pages?done=Page deleted — restore it from Recently deleted below if needed");
   }
-  redirect("/dashboard/pages?done=Page deleted — restore it from Recently deleted below if needed");
+  if (!/deleted_at|column|schema cache|PGRST204/i.test(soft.error.message))
+    redirect(`/dashboard/pages?error=${encodeURIComponent(soft.error.message)}`);
+  const { data: gone, error } = await supabase.from("pages").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  if (error) redirect(`/dashboard/pages?error=${encodeURIComponent(error.message)}`);
+  if (!gone?.length) redirect(`/dashboard/pages?error=${encodeURIComponent(PAGE_NO_ACCESS_MESSAGE)}`);
+  redirect("/dashboard/pages?done=Page deleted");
 }
 export async function restorePage(formData: FormData) {
   const { org, supabase } = await ctx();
-  const { error } = await supabase.from("pages").update({ deleted_at: null })
-    .eq("id", String(formData.get("id"))).eq("org_id", org.orgId);
-  redirect(`/dashboard/pages?${error ? `error=${encodeURIComponent(error.message)}` : "done=Page restored (as draft)"}`);
+  const r = await updatePageRow(supabase, org.orgId, String(formData.get("id")),
+    { deleted_at: null });
+  if (r.error) redirect(`/dashboard/pages?error=${encodeURIComponent(r.error.message)}`);
+  if (!r.rows) redirect(`/dashboard/pages?error=${encodeURIComponent(PAGE_NO_ACCESS_MESSAGE)}`);
+  redirect("/dashboard/pages?done=Page restored (as draft)");
 }
 export async function createFromTemplate(formData: FormData) {
   const { org } = await ctx();
@@ -190,26 +268,34 @@ export async function insertPageDraft(orgId: string, draft: PageDraftLike, title
   const seoTitle = (draft.meta?.seoTitle ?? draft.meta?.seo_title ?? draft.meta?.title ?? title).slice(0, 160);
   const seoDescription = (draft.meta?.seoDescription ?? draft.meta?.seo_description
     ?? draft.meta?.description ?? `${title} — services, pricing and enquiries.`).slice(0, 300);
-  const slug = `${slugify(title)}-${Math.random().toString(36).slice(2, 5)}`;
   // Real theme first; DB-safe fallback (tokens in design jsonb) if
   // pages_theme_check rejects it; legacy row if design columns are
   // missing. Guided builds died on the constraint Dec 21 — never again.
-  const full: Record<string, unknown> = { org_id: orgId, title, slug, theme,
-    blocks: draft.blocks, draft_blocks: draft.blocks, design, draft_design: design,
-    seo_title: seoTitle, seo_description: seoDescription };
-  const legacy: Record<string, unknown> = { org_id: orgId, title, slug, theme,
-    blocks: draft.blocks, seo_title: seoTitle, seo_description: seoDescription };
-  const attempts = [...pageThemeWriteAttempts(full), ...pageThemeWriteAttempts(legacy)];
+  // Slug collision (23505) regenerates the suffix instead of failing.
   let lastError = "Could not create the page.";
-  for (const row of attempts) {
-    const { data, error } = await supabase.from("pages").insert(row)
-      .select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft_blocks" } }));
-    if (!error && data) return { id: data.id as string };
-    lastError = error?.message ?? lastError;
-    if (!isPageThemeConstraintError(lastError) &&
-        !/draft_blocks|draft_design|design|column|schema cache|PGRST204/i.test(lastError)) break;
+  for (let slugTry = 0; slugTry < 4; slugTry++) {
+    const slug = `${slugify(title)}-${Math.random().toString(36).slice(2, slugTry ? 7 : 5)}`;
+    const full: Record<string, unknown> = { org_id: orgId, title, slug, theme,
+      blocks: draft.blocks, draft_blocks: draft.blocks, design, draft_design: design,
+      seo_title: seoTitle, seo_description: seoDescription };
+    const legacy: Record<string, unknown> = { org_id: orgId, title, slug, theme,
+      blocks: draft.blocks, seo_title: seoTitle, seo_description: seoDescription };
+    const attempts = [...pageThemeWriteAttempts(full), ...pageThemeWriteAttempts(legacy)];
+    let collided = false;
+    for (const row of attempts) {
+      const { data, error } = await supabase.from("pages").insert(row)
+        .select("id").single().then((r) => r, () => ({ data: null, error: { message: "draft_blocks" } }));
+      if (!error && data) return { id: data.id as string };
+      lastError = error?.message ?? lastError;
+      if (isSlugCollision(error as DbError | null)) { collided = true; break; }
+      if (!isPageThemeConstraintError(lastError) &&
+          !/draft_blocks|draft_design|design|column|schema cache|PGRST204/i.test(lastError)) break;
+    }
+    if (!collided) break;
   }
-  return { error: lastError };
+  return { error: isSlugCollision({ message: lastError })
+    ? "Could not create the page — its web address kept colliding. Try again."
+    : lastError };
 }
 
 /** Guided creation: prompt + answers -> draft page shaped by both. */
@@ -241,7 +327,7 @@ export interface PageDraftPayload {
 /** Autosave editor working copy — never touches the live page. */
 export async function savePageDraft(id: string, payload: PageDraftPayload) {
   const { org, supabase } = await ctx();
-  const full = {
+  const full: Record<string, unknown> = {
     title: payload.title.slice(0, 160), slug: slugify(payload.slug), theme: payload.theme,
     draft_blocks: payload.blocks,
     draft_design: pageThemeDesign(payload.theme, payload.design ?? {}),
@@ -250,18 +336,23 @@ export async function savePageDraft(id: string, payload: PageDraftPayload) {
     noindex: !!payload.noindex,
     connected_form_slug: payload.connected_form_slug?.slice(0, 120) || null,
   };
-  let { error } = await supabase.from("pages").update(full).eq("id", id).eq("org_id", org.orgId);
-  if (error && isPageThemeConstraintError(error.message))
-    ({ error } = await supabase.from("pages")
-      .update({ ...full, theme: dbSafePageTheme(payload.theme) })
-      .eq("id", id).eq("org_id", org.orgId));
-  if (!error) { revalidatePath("/dashboard/pages"); return { ok: true, message: "Draft saved." }; }
-  if (/draft_blocks|draft_design|social_image|noindex|connected_form/.test(error.message)) {
+  let r = await updatePageRowSlugRetry(supabase, org.orgId, id, full);
+  if (r.error && isPageThemeConstraintError(r.error.message))
+    r = await updatePageRowSlugRetry(supabase, org.orgId, id,
+      { ...full, theme: dbSafePageTheme(payload.theme) });
+  if (!r.error) {
+    if (!r.rows) return { ok: false, message: PAGE_NO_ACCESS_MESSAGE };
+    revalidatePath("/dashboard/pages");
+    return { ok: true, message: r.slugUsed
+      ? `Draft saved — that web address was taken, so this page uses /${r.slugUsed}.`
+      : "Draft saved." };
+  }
+  if (/draft_blocks|draft_design|social_image|noindex|connected_form/.test(r.error.message)) {
     // Pre-canvas migration: save straight to live blocks (old behaviour).
     const legacy = await savePage(id, payload);
     return { ok: legacy.ok, message: legacy.ok ? "Saved (apply Pages canvas migration for draft/publish)." : legacy.message };
   }
-  return { ok: false, message: error.message };
+  return { ok: false, message: r.error.message };
 }
 /** Publish: copy draft -> live and mark published. */
 export async function publishPageDraft(id: string) {
@@ -270,25 +361,31 @@ export async function publishPageDraft(id: string) {
     .eq("id", id).eq("org_id", org.orgId).maybeSingle();
   if (loadError || !page) return { ok: false, message: loadError?.message ?? "Page not found." };
   const row = page as Record<string, unknown>;
+  if (row.deleted_at)
+    return { ok: false, message: "This page is deleted — restore it from Recently deleted before publishing." };
+  const draftBlocks = (Array.isArray(row.draft_blocks) ? row.draft_blocks
+    : Array.isArray(row.blocks) ? row.blocks : []) as Record<string, unknown>[];
+  if (!draftBlocks.some((b) => b && !b.hidden))
+    return { ok: false, message: "Add at least one section before publishing — a blank page can't go live." };
   const patch: Record<string, unknown> = {
     is_published: true,
-    blocks: (row.draft_blocks as unknown[]) ?? row.blocks,
+    blocks: draftBlocks,
   };
   if (row.draft_design) patch.design = row.draft_design;
   patch.theme = effectivePageTheme(row.theme,
     (row.draft_design ?? row.design) as Record<string, unknown> | null);
-  const { error } = await supabase.from("pages")
-    .update({ ...patch, published_at: new Date().toISOString() })
-    .eq("id", id).eq("org_id", org.orgId)
-    .then((r) => r, () => ({ error: { message: "published_at" } }));
-  if (error) {
-    let retry = await supabase.from("pages").update(patch).eq("id", id).eq("org_id", org.orgId);
-    if (retry.error && isPageThemeConstraintError(retry.error.message))
-      retry = await supabase.from("pages")
-        .update({ ...patch, theme: dbSafePageTheme(patch.theme) })
-        .eq("id", id).eq("org_id", org.orgId);
-    if (retry.error) return { ok: false, message: retry.error.message };
+  let r = await updatePageRow(supabase, org.orgId, id,
+    { ...patch, published_at: new Date().toISOString() }, { excludeDeleted: true });
+  if (r.error) {
+    // published_at column may be missing pre-migration; theme may
+    // need the DB-safe fallback. Retry those, nothing else.
+    r = await updatePageRow(supabase, org.orgId, id, patch, { excludeDeleted: true });
+    if (r.error && isPageThemeConstraintError(r.error.message))
+      r = await updatePageRow(supabase, org.orgId, id,
+        { ...patch, theme: dbSafePageTheme(patch.theme) }, { excludeDeleted: true });
+    if (r.error) return { ok: false, message: r.error.message };
   }
+  if (!r.rows) return { ok: false, message: PAGE_NO_ACCESS_MESSAGE };
   revalidatePath("/dashboard/pages");
   return { ok: true, message: "Published — your live page is updated." };
 }
@@ -304,20 +401,28 @@ export async function publishPageDraft(id: string) {
  */
 export async function syncSiteNavToSiblings(pageId: string, rawNav: unknown) {
   const { org, supabase } = await ctx();
-  const { data: pages, error } = await supabase.from("pages")
-    .select("id, slug, blocks, draft_blocks")
+  // Deleted pages never receive the menu; fall back to the base
+  // select only when deleted_at does not exist yet.
+  let loaded = await supabase.from("pages")
+    .select("id, slug, blocks, draft_blocks, deleted_at")
     .eq("org_id", org.orgId).limit(100);
+  if (loaded.error && /deleted_at|column|schema cache|PGRST204/i.test(loaded.error.message))
+    loaded = await supabase.from("pages")
+      .select("id, slug, blocks, draft_blocks")
+      .eq("org_id", org.orgId).limit(100) as typeof loaded;
+  const { data: pages, error } = loaded;
   if (error || !pages) return { ok: false, updated: 0, skipped: 0,
     message: error?.message ?? "Could not load this workspace's pages." };
-  const rows = pages as { id: string; slug: string;
-    blocks: unknown; draft_blocks: unknown }[];
+  const rows = (pages as { id: string; slug: string;
+    blocks: unknown; draft_blocks: unknown; deleted_at?: string | null }[])
+    .filter((r) => !r.deleted_at);
   if (!rows.some((r) => r.id === pageId))
-    return { ok: false, updated: 0, skipped: 0, message: "Page not found in this workspace." };
+    return { ok: false, updated: 0, skipped: 0, message: "Page not found in this workspace (it may be deleted)." };
   const navLinks = sanitizeNavLinks(rawNav, rows.map((r) => r.slug));
   if (!navLinks.length)
     return { ok: false, updated: 0, skipped: 0,
       message: "Tick at least one page for the menu first." };
-  let updated = 0; let skipped = 0;
+  let updated = 0; let skipped = 0; let blocked = 0;
   for (const row of rows) {
     if (row.id === pageId) continue;
     const patch: Record<string, unknown> = {};
@@ -329,12 +434,14 @@ export async function syncSiteNavToSiblings(pageId: string, rawNav: unknown) {
       if (applied.touched) patch[key] = applied.blocks;
     }
     if (!Object.keys(patch).length) { skipped++; continue; }
-    const { error: updateError } = await supabase.from("pages")
-      .update(patch).eq("id", row.id).eq("org_id", org.orgId);
-    if (updateError) { skipped++; continue; }
+    const r = await updatePageRow(supabase, org.orgId, row.id, patch, { excludeDeleted: true });
+    if (r.error || !r.rows) { skipped++; blocked++; continue; }
     updated++;
   }
   revalidatePath("/dashboard/pages");
+  if (!updated && blocked)
+    return { ok: false, updated, skipped,
+      message: PAGE_NO_ACCESS_MESSAGE };
   return { ok: true, updated, skipped,
     message: `Menu applied to ${updated} other page${updated === 1 ? "" : "s"}` +
       (skipped ? ` · ${skipped} skipped (no hero/footer section to carry it)` : "") +

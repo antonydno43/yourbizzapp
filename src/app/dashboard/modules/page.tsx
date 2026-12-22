@@ -7,7 +7,7 @@ import { SubmitButton } from "@/components/submit-button";
 import { createCustomModule, deleteCustomModule, publishCustomModule } from "../crm-actions";
 import { appAccess } from "@/lib/integration/permissions";
 import { canModuleAccess } from "@/lib/custom-apps/plan";
-import { groupApps, type ScreenModule } from "@/lib/custom-apps/screens";
+import { groupApps, screenHref, type ScreenModule } from "@/lib/custom-apps/screens";
 import { modulePermissions, moduleStatus, type ModuleRow } from "@/lib/custom-apps/service";
 import type { ModuleField } from "@/lib/crm";
 import { JustCreatedBadge } from "@/components/urbis";
@@ -41,10 +41,12 @@ export default async function ModulesPage({
           action: "view", crmAccess: appAccess(org, "crm") })
       : manager);
   const counts = new Map<string, number>();
+  let fetchedRecords = 0;
   if (list.length > 0) {
     const { data: records } = await supabase.from("custom_records")
       .select("*").eq("org_id", org.orgId).limit(5000)
       .then((r) => r, () => ({ data: null }));
+    fetchedRecords = records?.length ?? 0;
     for (const r of (records ?? []) as { module_id: string; environment?: string; is_sample?: boolean }[])
       if (r.environment !== "test" && !r.is_sample)
         counts.set(r.module_id, (counts.get(r.module_id) ?? 0) + 1);
@@ -70,6 +72,13 @@ export default async function ModulesPage({
         </p>
       )}
 
+      {fetchedRecords >= 5000 && (
+        <p className="rounded-xl bg-slate-100 px-4 py-3 text-sm text-slate-600">
+          Record counts below cover the first 5,000 records fetched — open a
+          module for its own dashboard counts.
+        </p>
+      )}
+
       {list.length === 0 ? (
         <Card>
           <EmptyState icon="apps" title="No custom modules yet"
@@ -87,7 +96,7 @@ export default async function ModulesPage({
           return (
             <Card key={mod.id} className={`group relative overflow-hidden p-5 transition hover:-translate-y-0.5 hover:shadow-lg ${query.highlight === mod.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
               <div aria-hidden className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400" />
-              <Link href={`/dashboard/modules/${mod.slug}`} data-urbis-highlight={mod.id} className="block">
+              <Link href={screenHref(mod.slug, { kind: "dashboard" })} data-urbis-highlight={mod.id} className="block">
                 <span className="text-3xl">{mod.icon}</span>
                 <h3 className="mt-2 flex flex-wrap items-center gap-2 text-lg font-bold text-slate-900 group-hover:text-indigo-700">
                   {mod.name}
@@ -105,9 +114,29 @@ export default async function ModulesPage({
                   {fields.map((f) => f.label).join(" · ") || "Title only"}
                 </p>
                 <p className="mt-3 text-sm font-semibold text-indigo-700">
-                  Open list → detail → form
+                  Open dashboard →
                 </p>
               </Link>
+              <nav aria-label={`${mod.name} screens`}
+                className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-100 pt-3">
+                {([
+                  ["dashboard", "📊 Dashboard"], ["list", "☰ List"],
+                  ["new", "+ New"],
+                  ...(manager ? [["design", "🎨 Design"] as const] : []),
+                ] as const).map(([kind, label]) => (
+                  <Link key={kind}
+                    href={screenHref(mod.slug, { kind } as never)}
+                    className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:border-indigo-300 hover:text-indigo-700">
+                    {label}
+                  </Link>
+                ))}
+                {manager && (
+                  <Link href={screenHref(mod.slug, { kind: "list" }, { testMode: true })}
+                    className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
+                    🧪 Test
+                  </Link>
+                )}
+              </nav>
               {manager && moduleStatus(mod) === "draft" && (
                 <form action={publishCustomModule} className="mt-3">
                   <input type="hidden" name="module_id" value={mod.id} />
@@ -134,8 +163,11 @@ export default async function ModulesPage({
                 <div className="mb-3 flex flex-wrap items-baseline gap-x-3">
                   <h2 className="text-xl font-bold text-slate-900">📱 {app.name}</h2>
                   <p className="text-sm text-slate-500">
-                    {app.modules.length} linked screen(s) ·{" "}
+                    App home · {app.modules.length} linked entit
+                    {app.modules.length === 1 ? "y" : "ies"} ·{" "}
                     {app.modules.reduce((n, m) => n + (counts.get(m.id) ?? 0), 0)} live records
+                    {" "}· {app.modules.map((m) =>
+                      `${m.icon} ${m.name} ${counts.get(m.id) ?? 0}`).join(" · ")}
                   </p>
                 </div>
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase/server";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { rateLimitRequest } from "@/lib/rate-limit";
+import { emitAndProcess } from "@/lib/integration/events";
 
 /**
  * Email-to-record: an inbound-mail provider (Resend inbound, Mailgun,
@@ -57,5 +58,20 @@ export async function POST(request: Request) {
     related_type: match.type,
     related_id: match.id,
   }).then(() => undefined, () => undefined);
+  // No record is created here (matched contact/lead only), and no
+  // email.received workflow trigger exists — inventing one would
+  // need a workflows trigger-constraint migration. Emit the
+  // existing updated event (timeline + audit) so the inbound mail
+  // is visible cross-app; provider retries dedupe on message_id
+  // when supplied. Unmatched senders create nothing (no org can be
+  // resolved safely from a bare from-address).
+  const messageId = cleanText(body.message_id ?? body.messageId ?? body.id, 120);
+  await emitAndProcess(svc, {
+    orgId: match.orgId,
+    eventType: match.type === "contact" ? "contact.updated" : "lead.updated",
+    aggregateType: match.type, aggregateId: match.id,
+    idempotencyKey: messageId ? `inbound-email:${messageId}` : null,
+    payload: { via: "inbound_email", subject, from },
+  }).catch(() => null);
   return NextResponse.json({ ok: true, matched: true, type: match.type });
 }

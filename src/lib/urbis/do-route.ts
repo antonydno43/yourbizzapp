@@ -10,7 +10,7 @@
  * capabilities with no tested tool answer honestly unavailable.
  */
 import { UNAVAILABLE_CAPABILITIES } from "../integration/tools.ts";
-import { isBuildBrief } from "./parser.ts";
+import { honestRedirect, isBuildBrief, parsePrompt } from "./parser.ts";
 
 export type ResolveKind =
   | "invoice" | "product" | "case" | "campaign" | "project"
@@ -31,6 +31,22 @@ export function unavailableCapability(prompt: string): string | null {
   // A build brief mentioning an unavailable capability as one flow
   // among many still builds; the gap is reported in the plan/QA.
   if (isBuildBrief(prompt)) return null;
+  // Parse first: a create/generate whose object is a workflow, page
+  // or form merely MENTIONS delete/refund/payroll inside its flows.
+  const parsed = parsePrompt(prompt);
+  if ((parsed.kind === "generate" || parsed.kind === "create") &&
+      parsed.entity &&
+      ["workflow", "page", "form", "module"].includes(parsed.entity))
+    return null;
+  // Stock updates are real now (manager-gated + adjustment-logged
+  // in urbis-actions, same gate as the Inventory screen) — the
+  // registry's blanket "cannot adjust stock" no longer applies to
+  // a named product + quantity. Vague stock asks still clarify.
+  if (parsed.fields.action ||
+      (parsed.entity &&
+       ["wiki", "attendance"].includes(parsed.entity)) ||
+      (parsed.entity === "pos" && parsed.kind === "create"))
+    return null;
   for (const cap of UNAVAILABLE_CAPABILITIES)
     if (cap.match.test(prompt)) return cap.reason;
   return null;
@@ -80,6 +96,70 @@ export function routeDoPrompt(
   // the generation parser even when it contains funnel/campaign/
   // ticket/whatsapp keywords as flows (Dec 21 funnel-report bug).
   if (isBuildBrief(raw)) return null;
+  /* Parse FIRST. The Do-router used to run before the parser and
+   * hijack creates whose prompt merely contained a tool keyword:
+   * "create workflow when invoice paid send whatsapp" sent a
+   * WhatsApp, "create website with enquiry form and ticket support"
+   * created a ticket, "create automation for invoice reminder"
+   * drafted a reminder, "delete workflow invoice reminder" too.
+   * A create/generate/update/delete parse now only reaches a tool
+   * through an allowlisted EXACT tool phrase (the tool's own verb +
+   * object up front), never a keyword later in the prompt. */
+  const parsed = parsePrompt(raw);
+  // Named app actions + honest redirects are owned by the generic
+  // parser/preview, never by a keyword tool: "record payment…"
+  // is not invoice_status, "set stock…" is not stock_lookup,
+  // "create pipeline…" is not an insights report.
+  if (parsed.fields.action || honestRedirect(raw) ||
+      (parsed.entity &&
+       ["wiki", "attendance"].includes(parsed.entity)) ||
+      (parsed.entity === "pos" && parsed.kind === "create"))
+    return null;
+  const exactToolPhrase =
+    // desk.create_ticket: ticket is the direct object
+    /^\s*(please\s+)?(create|open|raise|new|add)\s+(a\s+|an\s+|the\s+)?(support\s+)?(ticket|case|complaint)\b/i.test(raw) ||
+    // desk assign/close, quotes accept/convert, invoice-from-quote
+    /^\s*(assign|close|resolve|reopen|mark)\b[^.]*\b(ticket|case|quote)\b/i.test(raw) ||
+    /^\s*accept\s+(the\s+)?quote\b/i.test(raw) ||
+    /^\s*(convert\b[^.]*\bquote\b|(?:create|draft|make|generate)\s+(an?\s+)?invoice\s+(draft\s+)?from\b|invoice\s+(draft\s+)?from\b)/i.test(raw) ||
+    // quotes.create_draft for a named deal
+    /^\s*(create|draft|make|new|prepare)\s+(a\s+)?(quote|quotation|estimate)\s+for\s+(the\s+)?deal\b/i.test(raw) ||
+    // books.reminder_draft: reminder is the direct object
+    /^\s*(please\s+)?(draft|create|send|prepare)\s+(a\s+|an\s+|the\s+)?(payment\s+)?reminder\b/i.test(raw) ||
+    /^\s*(remind|chase)\b[^.]*\b(invoice|payment|bill)\b/i.test(raw) ||
+    // inventory PO draft
+    /^\s*(draft|create|prepare|make|raise)\b[^.]{0,30}\b(purchase order|po draft|reorder)\b/i.test(raw) ||
+    // whatsapp send: the prompt STARTS with the send instruction
+    /^\s*(send\s+(a\s+)?whatsapp\b|whatsapp\s+\S)/i.test(raw) ||
+    // campaigns.send: send/blast, never launch (= create)
+    /^\s*(send|blast)\s+(the\s+|a\s+)?campaign\b/i.test(raw) ||
+    // linked follow-up / project tasks + milestones
+    /^\s*(create|add|new)\s+(a\s+)?(follow[ -]?up\s+)?task\b/i.test(raw) ||
+    /^\s*follow[ -]?up\b/i.test(raw) ||
+    /^\s*add\s+task\b/i.test(raw) ||
+    /^\s*(add|create)\s+(a\s+)?milestone\b/i.test(raw) ||
+    // custom-module records
+    /^\s*(add|create|new)\s+(a\s+)?record\b/i.test(raw) ||
+    /^\s*(add|create)\s+(a\s+)?.+\b(module|app)\s+record\b/i.test(raw) ||
+    /^\s*search\s+(custom\s+)?records?\b/i.test(raw) ||
+    /^\s*search\s+.+\b(module|app)\s+records?\b/i.test(raw) ||
+    // CRM tools with their own verbs
+    /^\s*qualify\b[^.]*\blead\b/i.test(raw) ||
+    /^\s*(customer 360|360|full profile|profile)\s+(of|for)\b/i.test(raw) ||
+    /^\s*search\s+customers?\b/i.test(raw) ||
+    // Report phrasing the parser can mis-kind ("Project Website
+    // Launch status" — launch is a create verb, status the request)
+    (/\b(stats|statistics|status|summary|progress|performance)\s*\??$/i.test(raw) &&
+      !/^\s*(create|add|new|make|build|generate|launch|update|delete|remove)\b/i.test(raw));
+  if (["create", "generate", "update", "delete"].includes(parsed.kind) &&
+      !exactToolPhrase)
+    return null;
+  // Negative guards: a workflow/automation build (or a website/page
+  // build) that mentions whatsapp/ticket/reminder as a flow never
+  // runs those tools, whatever the parse confidence.
+  const buildContext =
+    /\b(workflows?|automations?)\b/i.test(raw) ||
+    /^\s*(please\s+)?(create|build|make|design|generate|launch)\s+(a\s+|an\s+|the\s+)?(website|web\s?site|landing page|web\s?page|homepage|site|page)\b/i.test(raw);
   let m: RegExpMatchArray | null;
 
   /* ---- People / payroll (extra-strict tools) ---- */
@@ -96,7 +176,8 @@ export function routeDoPrompt(
       summary: "Payroll summary (aggregate, owner/admin only)",
     };
   }
-  if (/\b(headcount|how many (employees|staff|people)|who is on leave|pending leave|leave requests?|team size)\b/.test(t))
+  if (/\b(headcount|how many (employees|staff|people)|who is on leave|pending leave|leave requests|team size)\b/.test(t) &&
+      !/\b(create|add|new|apply|request)\b[^.]*\bleave\b/.test(t))
     return {
       tool: "people.headcount", args: {},
       summary: "Headcount and leave summary",
@@ -115,8 +196,8 @@ export function routeDoPrompt(
   }
 
   /* ---- POS ---- */
-  if (/\b(pos|z[ -]?report|day summary|counter sales|today'?s sales|sales today|billing summary)\b/.test(t) &&
-      !/\bcreate|add|new\b.*\b(order|table|sale)\b/.test(t)) {
+  if (/\b(pos|z[ -]?report|day summary|counter sales|today'?s sales|sales today|today sales|billing summary)\b/.test(t) &&
+      !/\b(create|add|new|record|start|begin|open)\b.*\b(order|table|sale|bill)\b/.test(t)) {
     const iso = t.match(/\b(\d{4}-\d{2}-\d{2})\b/)?.[1];
     const yesterday = /\byesterday\b/.test(t)
       ? new Date(now.getTime() - 86400000).toISOString().slice(0, 10)
@@ -129,10 +210,12 @@ export function routeDoPrompt(
   }
 
   /* ---- Campaigns ---- */
-  if (/\b(send|launch|blast)\b[^.]*\bcampaign\b/.test(t) ||
-      /\bcampaign\b[^.]*\b(send|launch)\b/.test(t)) {
+  // "launch campaign Diwali offer" CREATES a campaign (parser);
+  // only send/blast sends an existing one.
+  if (/\b(send|blast)\b[^.]*\bcampaign\b/.test(t) ||
+      /\bcampaign\b[^.]*\b(send|blast)\b/.test(t)) {
     const name = stripArticles(clean(
-      raw.replace(/\b(send|launch|blast|please|now)\b/gi, " ")
+      raw.replace(/\b(send|blast|please|now)\b/gi, " ")
         .replace(/\bcampaign\b/i, " ")));
     if (!name) return null; // generic parser clarifies
     return {
@@ -141,7 +224,8 @@ export function routeDoPrompt(
       summary: `Send campaign “${name}” (consent-checked, approval required)`,
     };
   }
-  if (/\b(campaign (stats|statistics|audience|performance)|subscribers?|segment stats|audience stats|how many subscribers)\b/.test(t)) {
+  if (!/\b(create|add|new|launch|make)\b[^.]*\bcampaign\b/.test(t) &&
+      /\b(campaign\b[^.]*\b(stats|statistics|audience|performance)|subscribers?|segment stats|audience stats|how many subscribers)\b/.test(t)) {
     const named = raw.match(/\bcampaign\s+(.+?)\s+(?:stats|statistics|audience|performance)\b/i);
     return {
       tool: "campaigns.audience_stats", args: {},
@@ -156,6 +240,9 @@ export function routeDoPrompt(
   }
 
   /* ---- WhatsApp (one consent-checked message) ---- */
+  if (buildContext && !/^\s*(send\s+(a\s+)?whatsapp\b|whatsapp\s+\S)/i.test(raw)) {
+    // fall through: the build parser owns this prompt
+  } else {
   m = raw.match(/\b(?:send\s+)?whatsapp\s+(?:message\s+)?(?:to\s+)?(.+?)(?::|\bsaying\b|\bthat\b|\bmessage\b)\s*(.+)$/i)
     || raw.match(/\bsend\s+(?:a\s+)?whatsapp\s+to\s+(.+?)\s*:\s*(.+)$/i);
   if (m && clean(m[2])) {
@@ -173,6 +260,7 @@ export function routeDoPrompt(
       summary: "WhatsApp message — say who and what: “WhatsApp Priya: your order is ready”",
     };
 
+  }
   /* ---- Desk ---- */
   m = raw.match(/\bassign\s+(?:ticket|case)\s+(.+?)\s+to\s+(.+)$/i);
   if (m) return {
@@ -196,7 +284,8 @@ export function routeDoPrompt(
       summary: `Mark ticket “${query}” ${status.replace("_", " ")}`,
     };
   }
-  if (/\b(create|open|raise|new|add)\b[^.]*\b(ticket|case|complaint)\b/.test(t)) {
+  if (!buildContext &&
+      /^\s*(please\s+)?(create|open|raise|new|add)\s+(a\s+|an\s+|the\s+)?(support\s+)?(ticket|case|complaint)\b/i.test(raw)) {
     const subject = stripArticles(clean(raw
       .replace(/\b(create|open|raise|new|add|please)\b/gi, " ")
       .replace(/\b(ticket|case|complaint)\b/i, " ")
@@ -211,7 +300,7 @@ export function routeDoPrompt(
   }
 
   /* ---- Books ---- */
-  if (/\b(reminder|remind|chase)\b/.test(t) &&
+  if (!buildContext && /\b(reminder|remind|chase)\b/.test(t) &&
       /\b(invoice|payment|bill)\b/.test(t) && !/\bremind me\b/.test(t)) {
     const query = stripArticles(clean(raw
       .replace(/\b(draft|create|send|prepare|please)\b/gi, " ")
@@ -226,7 +315,9 @@ export function routeDoPrompt(
     };
     return null;
   }
-  if (/\b(invoices?|outstanding|overdue|owed|receivables?)\b/.test(t) &&
+  // Invoice branch requires an invoice noun (or outstanding/owed/
+  // receivables): bare "overdue tasks" is a task report, not Books.
+  if (/\b(invoices?|bills?|outstanding|owed|receivables?)\b/.test(t) &&
       /\b(show|list|status|overdue|outstanding|how much|pending|summary|owed|receivables?)\b/.test(t) &&
       !/\b(create|new|add|draft|make)\b/.test(t)) {
     const filter = /\boverdue\b/.test(t) ? "overdue"

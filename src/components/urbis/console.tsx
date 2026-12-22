@@ -19,11 +19,16 @@ import {
   type UrbisResult,
   type UrbisPendingClarify,
 } from "@/app/dashboard/urbis-actions";
-import { guidedQuestions, type GuidedAnswers } from "@/lib/urbis/generate";
+import type { GuidedAnswers } from "@/lib/urbis/generate";
+import type { GuidedSlot } from "@/lib/urbis/questions";
 import { AutoGrowTextarea } from "@/components/auto-grow-textarea";
 import { Icon, type IconName } from "@/components/icons";
 import { UrbisOrb } from "./orb";
-import { urbisDestination, announceUrbisArrival, urbisResultLinks } from "../urbis";
+import {
+  urbisDestination, announceUrbisArrival, urbisResultLinks,
+  urbisEditedFields, urbisConfirmBlocked, urbisQuestionSlots,
+  GuidedQuestionFlow, type GuidedAnswerMap,
+} from "../urbis";
 import { UrbisCapabilities } from "./capabilities";
 
 export interface UrbisConsoleChip {
@@ -46,7 +51,10 @@ interface Turn {
   preview?: UrbisPreview;
   edited: Record<string, string>;
   targetId?: string;
-  guided: GuidedAnswers;
+  guided: GuidedAnswerMap;
+  /** Question slots frozen at first preview — answers re-preview
+   *  with merged fields; the flow must not shrink mid-answer. */
+  questionSlots?: GuidedSlot[];
   result?: UrbisResult;
   errorMessage?: string;
   /** True while Confirm is executing (button locks, card stays visible). */
@@ -163,7 +171,7 @@ export function UrbisConsole({
     setNotice(null);
     setTurns((ts) => [
       ...ts,
-      { id, prompt: raw, status: "thinking", edited: {}, guided: {} },
+      { id, prompt: raw, status: "thinking", edited: {}, guided: {}, questionSlots: [] },
     ]);
     setPrompt("");
     try {
@@ -173,10 +181,7 @@ export function UrbisConsole({
       const pv = await previewUrbis(raw, undefined, {
         pending: opts && "pending" in opts ? opts.pending : pendingClarify,
       });
-      const edited: Record<string, string> = {};
-      for (const [k, v] of Object.entries(pv.parsed.fields)) {
-        if (v != null) edited[k] = String(v);
-      }
+      const edited = urbisEditedFields(pv);
       setPendingClarify(pv.pending ?? null);
       patchTurn(id, {
         preview: pv,
@@ -184,6 +189,7 @@ export function UrbisConsole({
         executePrompt: pv.effectivePrompt ?? raw,
         pending: pv.pending,
         targetId: pv.matches?.length === 1 ? pv.matches[0].id : undefined,
+        questionSlots: pv.answer ? [] : urbisQuestionSlots(pv.parsed),
         status: pv.answer ? "done" : "card",
       });
     } catch {
@@ -219,7 +225,7 @@ export function UrbisConsole({
         turn.executePrompt ?? turn.prompt,
         turn.edited,
         turn.targetId,
-        turn.guided,
+        turn.guided as GuidedAnswers,
         preview.toolRunId,
         // Exactly the previewed draft (seed + guided baked in).
         preview.pinned,
@@ -256,7 +262,7 @@ export function UrbisConsole({
    * the plan and pinned draft on the card always include them —
    * Confirm then builds exactly what the card shows.
    */
-  async function refreshPreview(turn: Turn, guided: GuidedAnswers) {
+  async function refreshPreview(turn: Turn, guided: GuidedAnswerMap) {
     const preview = turn.preview;
     if (!preview || turn.result) return;
     const seq = (refreshSeq.current.get(turn.id) ?? 0) + 1;
@@ -265,13 +271,17 @@ export function UrbisConsole({
     try {
       const pv = await previewUrbis(
         turn.executePrompt ?? turn.prompt, undefined, {
-          guided,
+          guided: guided as GuidedAnswers,
           seed: preview.pinned?.seed,
           nameOverride: turn.edited.name?.trim() || undefined,
         });
       if (refreshSeq.current.get(turn.id) !== seq) return;
+      const filled = { ...turn.edited };
+      for (const [k, v] of Object.entries(urbisEditedFields(pv)))
+        if (!filled[k]?.trim() && v.trim()) filled[k] = v;
       patchTurn(turn.id, {
         preview: pv, refreshing: false, previewStale: false,
+        edited: filled,
         executePrompt: pv.effectivePrompt ?? turn.executePrompt,
       });
     } catch {
@@ -563,20 +573,18 @@ function TurnView({
   onConfirm: () => void;
   onCancel: () => void;
   onPatch: (patch: Partial<Turn>) => void;
-  onGuided: (guided: GuidedAnswers) => void;
+  onGuided: (guided: GuidedAnswerMap) => void;
   onUndo: (actionId: string) => void;
 }) {
   const preview = turn.preview;
   const p = preview?.parsed;
   const isDelete = p?.kind === "delete";
   const meta = KIND_META[p?.kind ?? "unknown"] ?? KIND_META.unknown;
-  const needsTarget =
-    !!preview &&
-    (p?.kind === "update" || isDelete || preview.toolPending) &&
-    !turn.targetId &&
-    !preview.toolRunId;
+  const blockedReason = preview
+    ? urbisConfirmBlocked(preview, turn.edited, turn.targetId)
+    : null;
   const confirmDisabled =
-    !!preview?.error || needsTarget || turn.confirming || confirmBlocked ||
+    !!blockedReason || turn.confirming || confirmBlocked ||
     turn.refreshing || turn.previewStale || turn.status !== "card";
 
   return (
@@ -680,6 +688,35 @@ function TurnView({
                       </button>
                     ))}
                   </div>
+                  {(p.awaiting === "amount" || p.awaiting === "date") && !turn.result && (
+                    <div className="mt-3">
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                        {Object.entries(turn.edited).map(([k, v]) => (
+                          <label key={k} className="text-xs font-semibold capitalize text-[#5d5546]">
+                            {k.replace(/_/g, " ")}
+                            <input
+                              value={v}
+                              inputMode={k === "amount" ? "numeric" : undefined}
+                              placeholder={k === "amount" ? "e.g. 5000" : k === "date" ? "YYYY-MM-DD" : ""}
+                              onChange={(e) => onPatch({ edited: { ...turn.edited, [k]: e.target.value } })}
+                              className="mt-1 w-full rounded-xl border border-[#e7dfd0] bg-white px-2.5 py-1.5 text-sm font-normal normal-case text-[#1b1c19] outline-none transition focus:border-[#176b3a] focus:ring-2 focus:ring-[#ffd964]/60"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onConfirm}
+                        disabled={confirmDisabled}
+                        className="mt-3 inline-flex items-center gap-2 rounded-full bg-[#0b3820] px-5 py-2.5 text-sm font-bold text-[#ffd964] shadow-sm transition hover:bg-[#12572f] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Icon name="check" className="h-4 w-4" /> Confirm
+                      </button>
+                      {blockedReason && (
+                        <span className="ml-2 text-xs text-[#a89a7d]">{blockedReason}</span>
+                      )}
+                    </div>
+                  )}
                   <p className="mt-3 flex flex-wrap items-center gap-3 text-xs text-[#a89a7d]">
                     <span>Or type your answer in the prompt box above — Urbis remembers this question.</span>
                     <button
@@ -743,64 +780,15 @@ function TurnView({
                     )}
                     <AnswerLinks links={preview.answerLinks} />
 
-                    {p?.kind === "generate" &&
-                      p?.entity === "page" &&
-                      !turn.result &&
-                      guidedQuestions(p.prompt).length > 0 && (
-                        <div className="space-y-3.5 rounded-2xl bg-[#faf6ec] p-3.5 ring-1 ring-[#e7dfd0] sm:p-4">
-                          <p className="text-xs font-bold uppercase tracking-wide text-[#7d7260]">
-                            A little direction first — optional, or just Confirm
-                            {turn.refreshing ? " · updating preview…" : ""}
-                          </p>
-                          {guidedQuestions(p.prompt).map((q) => (
-                            <div key={q.id}>
-                              <p className="text-sm font-semibold text-[#2e2a22]">{q.question}</p>
-                              <div className="mt-1.5 flex flex-wrap gap-1.5">
-                                {q.options.map((o) => {
-                                  const selected =
-                                    turn.guided[q.id as keyof GuidedAnswers] === o.value;
-                                  return (
-                                    <button
-                                      key={o.value}
-                                      type="button"
-                                      aria-pressed={selected}
-                                      disabled={turn.refreshing}
-                                      onClick={() =>
-                                        onGuided({ ...turn.guided, [q.id]: o.value })
-                                      }
-                                      className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition active:scale-[0.98] ${
-                                        selected
-                                          ? "bg-[#0b3820] text-[#ffd964]"
-                                          : "border border-[#d8cdb6] bg-white text-[#453f33] hover:border-[#176b3a]"
-                                      }`}
-                                    >
-                                      {o.label}
-                                      {o.recommended ? " ★" : ""}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                              {q.freeText && (
-                                <input
-                                  type="text"
-                                  aria-label={q.question}
-                                  placeholder="…or type your own answer"
-                                  value={(() => {
-                                    const v = String(turn.guided[q.id as keyof GuidedAnswers] ?? "");
-                                    return q.options.some((o) => o.value === v) ? "" : v;
-                                  })()}
-                                  onChange={(e) =>
-                                    onPatch({
-                                      guided: { ...turn.guided, [q.id]: e.target.value },
-                                    })
-                                  }
-                                  onBlur={() => onGuided(turn.guided)}
-                                  className="mt-2 w-full rounded-xl border border-[#e7dfd0] bg-white px-3 py-2 text-sm outline-none transition focus:border-[#176b3a] focus:ring-2 focus:ring-[#ffd964]/60 sm:max-w-sm"
-                                />
-                              )}
-                            </div>
-                          ))}
-                        </div>
+                    {!turn.result &&
+                      (turn.questionSlots?.length ?? 0) > 0 &&
+                      !preview.toolRunId && (
+                        <GuidedQuestionFlow
+                          slots={turn.questionSlots!}
+                          answers={turn.guided}
+                          refreshing={turn.refreshing}
+                          onAnswers={onGuided}
+                        />
                       )}
 
                     {preview.error && (
@@ -946,8 +934,8 @@ function TurnView({
                             ? "Another card is confirming — one at a time, so nothing is created twice."
                             : turn.refreshing
                               ? "Updating the preview with your direction…"
-                              : needsTarget
-                            ? "Pick the exact record above to continue — Urbis never guesses between duplicates."
+                              : blockedReason
+                            ? blockedReason
                             : preview.toolRunId
                               ? "This exact preview is what will run — cancel and re-ask to change it."
                               : "Edit any field above before confirming — Urbis learns your corrections."}

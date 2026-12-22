@@ -108,15 +108,21 @@ export async function emailSupplierPO(formData: FormData) {
   const org = await ctx();
   const poId = cleanText(formData.get("po_id"), 60);
   const supplierEmail = cleanText(formData.get("supplier_email"), 254);
-  if (!isValidEmail(supplierEmail)) throw new Error("Enter a valid supplier email.");
+  if (!isValidEmail(supplierEmail)) {
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(
+      "Enter a valid supplier email. No purchase order was emailed."));
+  }
   if (!isEmailConfigured()) {
-    redirect("/dashboard/inventory?done=" + encodeURIComponent(
-      "Add RESEND_API_KEY and RESEND_FROM_EMAIL in Vercel to email suppliers."));
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(
+      "Email is not configured — add RESEND_API_KEY and RESEND_FROM_EMAIL in Vercel to email suppliers. No purchase order was emailed."));
   }
   const supabase = await createClient();
   const { data: po } = await supabase.from("purchase_orders")
     .select("*").eq("id", poId).eq("org_id", org.orgId).maybeSingle();
-  if (!po) throw new Error("Purchase order not found.");
+  if (!po) {
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(
+      "Purchase order not found. Nothing was emailed."));
+  }
   const items = Array.isArray(po.items) ? po.items as { name: string; qty: number }[] : [];
   const subject = `Purchase order from ${org.orgName} — ${inr(po.total_paise)}`;
   const body = `
@@ -125,8 +131,12 @@ export async function emailSupplierPO(formData: FormData) {
     <ul>${items.map((i) => `<li>${escapeHtml(i.name)} × ${i.qty}</li>`).join("")}</ul>
     <p>Order value: <b>${inr(po.total_paise)}</b>. Please confirm availability and delivery date.</p>`;
   const res = await sendEmail({ to: supplierEmail, subject, html: emailShell(subject, body) });
+  if (!res.ok) {
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(
+      `Purchase order was NOT emailed to ${supplierEmail}: ${res.error ?? "unknown error"}`));
+  }
   redirect("/dashboard/inventory?done=" + encodeURIComponent(
-    res.ok ? `Purchase order emailed to ${supplierEmail}.` : `Email failed: ${res.error}`));
+    `Purchase order emailed to ${supplierEmail}.`));
 }
 
 /* H17/H19: ticket auto-assign + merge */

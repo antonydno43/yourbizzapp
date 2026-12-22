@@ -2,13 +2,14 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { CampaignsDepth } from "@/components/depth2/campaigns-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDate, fmtDateTime, inrShort } from "@/lib/utils";
-import { createCampaign } from "../actions";
+import { createCampaign, deleteCampaign, duplicateCampaign } from "../actions";
 import { createEmailTemplate, scheduleMessage, addSegment, addSocialDraft } from "../batch4-actions";
 import { subjectScore, spamWordsIn } from "@/lib/quality";
 
-export default async function CampaignsPage() {
+export default async function CampaignsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -34,6 +35,7 @@ export default async function CampaignsPage() {
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Campaigns" sub="Email, WhatsApp, social and event campaigns." />
+      <DoneErrorBanner done={params.done} error={params.error} />
       <CampaignsDepth orgId={org.orgId} />
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New campaign</h2>
@@ -82,6 +84,18 @@ export default async function CampaignsPage() {
               <p className="mt-3 text-xs text-slate-400">
                 {(c.campaign_members as unknown as { count: number }[] | null)?.[0]?.count ?? 0} members
               </p>
+              <div className="mt-3 flex flex-wrap items-start gap-2">
+                <form action={duplicateCampaign.bind(null, c.id)}>
+                  <button className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Duplicate</button>
+                </form>
+                <details>
+                  <summary className="cursor-pointer rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100">Delete</summary>
+                  <form action={deleteCampaign.bind(null, c.id)} className="mt-2">
+                    <p className="text-sm text-slate-600">Are you sure? This permanently deletes “{c.name}” and its member list.</p>
+                    <button className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, delete campaign</button>
+                  </form>
+                </details>
+              </div>
             </Card>
           ))}
         </div>

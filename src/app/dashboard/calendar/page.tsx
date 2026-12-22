@@ -5,6 +5,7 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { createAppointment } from "../batch5-actions";
+import { updateAppointment, cancelAppointment } from "../actions";
 import { JustCreatedBadge } from "@/components/urbis";
 
 /** Month calendar of tasks due + activities, from existing records. */
@@ -174,6 +175,29 @@ export default async function CalendarPage({
                 <Badge tone={a.status === "booked" ? "green" : a.status === "done" ? "indigo" : "red"}>
                   {a.status.replace("_", " ")}
                 </Badge>
+                <details className="w-full">
+                  <summary className="cursor-pointer text-xs font-semibold text-indigo-700">Edit appointment</summary>
+                  <form action={updateAppointment.bind(null, a.id)} className="mt-2 grid gap-2 sm:grid-cols-2">
+                    <input name="customer_name" required defaultValue={a.customer_name} aria-label="Customer" className={inputCls} />
+                    <input name="phone" defaultValue={a.phone ?? ""} placeholder="Phone" aria-label="Phone" className={inputCls} />
+                    <input name="email" type="email" defaultValue={a.email ?? ""} placeholder="Email" aria-label="Email" className={inputCls} />
+                    <input name="service" defaultValue={a.service ?? ""} placeholder="Service" aria-label="Service" className={inputCls} />
+                    <input name="starts_at" type="datetime-local" required defaultValue={a.starts_at.slice(0, 16)} aria-label="When" className={inputCls} />
+                    <select name="status" defaultValue={a.status} aria-label="Status" className={inputCls}>
+                      {["booked", "done", "no_show", "cancelled"].map((x) => <option key={x} value={x}>{x.replace("_", " ")}</option>)}
+                    </select>
+                    <button className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700">Save appointment</button>
+                  </form>
+                  {a.status !== "cancelled" && (
+                    <details className="mt-2">
+                      <summary className="cursor-pointer text-xs font-semibold text-red-600">Cancel appointment</summary>
+                      <form action={cancelAppointment.bind(null, a.id)} className="mt-2">
+                        <p className="text-sm text-slate-600">Cancel {a.customer_name}&apos;s appointment? It stays listed as cancelled.</p>
+                        <button className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, cancel appointment</button>
+                      </form>
+                    </details>
+                  )}
+                </details>
               </li>
             ))}
           </ul>

@@ -15,9 +15,14 @@
  * ./plan — tiles/screens a role cannot view never render.
  */
 import {
-  canModuleAccess, isLiveRecord, recordMatchesQuery,
-  type AppField, type EntityPermissions,
+  canModuleAccess, fieldKey, isLiveRecord, recordMatchesQuery,
+  FIELD_TYPES,
+  type AppField, type EntityPermissions, type FieldType,
 } from "./plan.ts";
+import {
+  evaluateExpression, evaluateFormula, parseFormula, validateExpression,
+  type Expr,
+} from "./expressions.ts";
 
 export interface ScreenModule {
   id: string;
@@ -26,8 +31,8 @@ export interface ScreenModule {
   icon: string;
   status?: string | null;
   app_key?: string | null;
-  fields?: AppField[] | null;
-  draft_fields?: AppField[] | null;
+  fields?: ScreenField[] | null;
+  draft_fields?: ScreenField[] | null;
   config?: Record<string, unknown> | null;
   draft_config?: Record<string, unknown> | null;
   version?: number | null;
@@ -116,16 +121,20 @@ export function siblingModules(
 
 export type Screen =
   | { kind: "list" }
+  | { kind: "dashboard" }
+  | { kind: "design" }
   | { kind: "detail"; recordId: string }
   | { kind: "edit"; recordId: string }
   | { kind: "new" };
 
 export function parseScreen(params: {
-  record?: string; edit?: string; new?: string;
+  record?: string; edit?: string; new?: string; screen?: string;
 }): Screen {
   if (params.edit) return { kind: "edit", recordId: params.edit };
   if (params.record) return { kind: "detail", recordId: params.record };
   if (params.new === "1") return { kind: "new" };
+  if (params.screen === "dashboard") return { kind: "dashboard" };
+  if (params.screen === "design") return { kind: "design" };
   return { kind: "list" };
 }
 
@@ -137,6 +146,8 @@ export function screenHref(
   if (screen.kind === "detail") q.set("record", screen.recordId);
   if (screen.kind === "edit") q.set("edit", screen.recordId);
   if (screen.kind === "new") q.set("new", "1");
+  if (screen.kind === "dashboard") q.set("screen", "dashboard");
+  if (screen.kind === "design") q.set("screen", "design");
   const qs = q.toString();
   return `/dashboard/modules/${slug}${qs ? `?${qs}` : ""}`;
 }
@@ -146,20 +157,23 @@ export function screenHref(
 export interface ListQuery { q?: string; filters?: Record<string, string> }
 
 /** Select fields become filter dropdowns on the list screen. */
-export const filterableFields = (fields: AppField[]) =>
-  fields.filter((f) => f.type === "select" && (f.options?.length ?? 0) > 0);
+export const filterableFields = (fields: ScreenField[]) =>
+  fields.filter((f) => ["select", "multi-select", "multiselect"].includes(String(f.type)) &&
+    (f.options?.length ?? 0) > 0);
 
 /** Search (title + values) AND every chosen select filter must match.
  *  Unknown filter keys/values are ignored, never error the list. */
 export function filterRecords<T extends ScreenRecord>(
-  records: T[], fields: AppField[], query: ListQuery,
+  records: T[], fields: ScreenField[], query: ListQuery,
 ): T[] {
   const allowed = new Map(filterableFields(fields).map((f) => [f.key, f]));
   const active = Object.entries(query.filters ?? {})
     .filter(([key, value]) => value && allowed.get(key)?.options?.includes(value));
   return records.filter((r) =>
     recordMatchesQuery(r, query.q ?? "") &&
-    active.every(([key, value]) => String(r.values?.[key] ?? "") === value));
+    active.every(([key, value]) => Array.isArray(r.values?.[key])
+      ? (r.values[key] as unknown[]).map(String).includes(value)
+      : String(r.values?.[key] ?? "") === value));
 }
 
 /** Records belonging to the current environment (live vs test). */
@@ -170,7 +184,7 @@ export const environmentRecords = <T extends ScreenRecord>(
 /* ---------------- detail: lookup links + related records ---------------- */
 
 export interface LookupLink {
-  field: AppField;
+  field: ScreenField;
   recordId: string;
   targetModule: ScreenModule | null;
   /** Detail-screen href, or null when the target module is unknown /
@@ -179,7 +193,7 @@ export interface LookupLink {
 }
 
 export function lookupLinks(
-  record: ScreenRecord, fields: AppField[], modules: ScreenModule[],
+  record: ScreenRecord, fields: ScreenField[], modules: ScreenModule[],
   actor: Actor, opts: { testMode?: boolean } = {},
 ): LookupLink[] {
   const byLogical = new Map(modules.map((m) => [logicalSlugOf(m), m]));
@@ -198,7 +212,7 @@ export function lookupLinks(
 
 export interface RelatedGroup {
   module: ScreenModule;
-  field: AppField;
+  field: ScreenField;
   records: ScreenRecord[];
 }
 
@@ -228,4 +242,483 @@ export function relatedRecords(
     }
   }
   return groups;
+}
+
+
+/* ---------------- extended fields: computed / visibility / defaults ----------------
+ * Canonical stored shape (engine, plan.ts/expressions.ts):
+ *   { type: "computed", formula: "price * qty" }
+ *   { visibleIf: { op: "eq", left: { ref: "$field.status" },
+ *                  right: { value: "Paid" } } }
+ *   { defaultValue: "…" }
+ * Reads are defensive about older/alias shapes (computed/expression
+ * formula keys, {field,op,value} visibility, default/default_value,
+ * "multiselect") so rows authored anywhere render the same. */
+
+export type VisibilityOp =
+  | "eq" | "ne" | "gt" | "gte" | "lt" | "lte"
+  | "contains" | "startsWith" | "empty" | "not_empty";
+
+export interface VisibilityRule { field: string; op: VisibilityOp; value: string }
+
+export interface ScreenField extends Omit<AppField, "type" | "visibleIf" | "defaultValue"> {
+  type: FieldType | "multiselect" | (string & {});
+  visibleIf?: unknown;
+  visible_if?: unknown;
+  showIf?: unknown;
+  visibility?: unknown;
+  defaultValue?: unknown;
+  default?: unknown;
+  default_value?: unknown;
+  computed?: unknown;
+  expression?: string | null;
+  computedFormula?: string | null;
+  unique?: boolean;
+  visibleRoles?: string[];
+  visible_roles?: string[];
+}
+
+const asRecord = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v)
+    ? v as Record<string, unknown> : null;
+
+/** Normalised type: aliases collapse to the plan.ts spelling. */
+export const screenFieldType = (f: ScreenField): string =>
+  ({ multiselect: "multi-select", multi_select: "multi-select",
+     calculated: "computed", formula: "computed",
+     member: "user", assignee: "user" } as Record<string, string>)[String(f.type)]
+  ?? String(f.type);
+
+export function fieldComputedFormula(f: ScreenField): string {
+  const c = asRecord(f.computed);
+  const raw = f.formula ?? f.expression ?? f.computedFormula ??
+    (typeof f.computed === "string" ? f.computed : c?.formula ?? c?.expression);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+export const isComputedField = (f: ScreenField) =>
+  screenFieldType(f) === "computed" || !!fieldComputedFormula(f);
+
+export function fieldDefault(
+  f: ScreenField,
+): string | boolean | string[] | undefined {
+  const raw = f.defaultValue ?? f.default ?? f.default_value;
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === "string" && raw !== "") return raw;
+  if (Array.isArray(raw)) {
+    const list = raw.map((v) => String(v)).filter(Boolean);
+    return list.length ? list : undefined;
+  }
+  return undefined;
+}
+
+const OPS: Record<string, VisibilityOp> = {
+  eq: "eq", "=": "eq", "==": "eq", equals: "eq", is: "eq",
+  ne: "ne", neq: "ne", "!=": "ne", "<>": "ne", not_equals: "ne",
+  gt: "gt", ">": "gt", gte: "gte", ">=": "gte",
+  lt: "lt", "<": "lt", lte: "lte", "<=": "lte",
+  contains: "contains", includes: "contains", startsWith: "startsWith",
+  empty: "empty", is_empty: "empty", isBlank: "empty",
+  not_empty: "not_empty", is_not_empty: "not_empty", filled: "not_empty",
+};
+
+/**
+ * The simple rule behind a field's visibility, when it has one the
+ * visual builder can edit: a single comparison / isBlank against a
+ * sibling field (engine Expr AST), or a legacy {field,op,value}.
+ * Complex expressions (and/or/not, $user refs) return null — the
+ * editor preserves those untouched instead of flattening them.
+ */
+export function fieldVisibility(f: ScreenField): VisibilityRule | null {
+  const raw = f.visibleIf ?? f.visible_if ?? f.showIf ?? f.visibility;
+  const r = asRecord(raw);
+  if (!r) return null;
+  if (typeof r.op === "string" && ("left" in r || "arg" in r)) {
+    // Engine Expr AST.
+    if (r.op === "isBlank" || (r.op === "not" && asRecord(r.arg)?.op === "isBlank")) {
+      const inner = r.op === "not" ? asRecord(r.arg)! : r;
+      const ref = asRecord(inner.arg)?.ref;
+      const m = typeof ref === "string" && ref.match(/^\$field\.([a-z][a-z0-9_]*)$/);
+      return m ? { field: m[1], op: r.op === "not" ? "not_empty" : "empty", value: "" }
+        : null;
+    }
+    const op = OPS[r.op];
+    const ref = asRecord(r.left)?.ref;
+    const right = asRecord(r.right);
+    const m = typeof ref === "string" && ref.match(/^\$field\.([a-z][a-z0-9_]*)$/);
+    if (!op || !m || !right || !("value" in right)) return null;
+    return { field: m[1], op, value: right.value == null ? "" : String(right.value) };
+  }
+  const field = r.field ?? r.key ?? r.fieldKey;
+  const op = OPS[String(r.op ?? r.operator ?? "eq")];
+  if (typeof field !== "string" || !field || !op) return null;
+  const value = r.value ?? r.equals ?? "";
+  return { field, op, value: value == null ? "" : String(value) };
+}
+
+/** True when a stored visibility expression exists but is more than
+ *  the simple builder can represent (editor must preserve it). */
+export const hasAdvancedVisibility = (f: ScreenField): boolean =>
+  !!(f.visibleIf ?? f.visible_if ?? f.showIf ?? f.visibility) &&
+  !fieldVisibility(f);
+
+/** Simple rule → canonical engine Expr AST. */
+export function visibilityToExpr(rule: VisibilityRule): Expr {
+  const left = { ref: `$field.${rule.field}` };
+  if (rule.op === "empty") return { op: "isBlank", arg: left };
+  if (rule.op === "not_empty")
+    return { op: "not", arg: { op: "isBlank", arg: left } };
+  const numeric = rule.value.trim() !== "" && Number.isFinite(Number(rule.value)) &&
+    ["gt", "gte", "lt", "lte"].includes(rule.op);
+  return {
+    op: rule.op === "ne" ? "neq" : rule.op,
+    left, right: { value: numeric ? Number(rule.value) : rule.value },
+  } as Expr;
+}
+
+export function isFieldVisible(
+  f: ScreenField, values: Record<string, unknown>,
+  user?: { role?: string; id?: string; email?: string },
+): boolean {
+  const raw = f.visibleIf ?? f.visible_if ?? f.showIf ?? f.visibility;
+  if (!raw) return true;
+  const rule = fieldVisibility(f);
+  if (rule) {
+    if (rule.field === f.key) return true;
+    // Evaluate through the engine so form/detail/server agree exactly.
+    return evaluateExpression(visibilityToExpr(rule),
+      { field: values, this: values, user });
+  }
+  // Advanced/malformed expression: engine semantics (fail closed).
+  return evaluateExpression(raw as Expr, { field: values, this: values, user });
+}
+
+/** Computed value via the engine formula parser (null = blank). */
+export const evaluateComputed = (
+  formula: string, values: Record<string, unknown>,
+): number | null => evaluateFormula(formula, values);
+
+export const formulaReferences = (formula: string): string[] => {
+  const parsed = parseFormula(formula);
+  return "error" in parsed ? [] : parsed.refs;
+};
+export const formulaError = (formula: string): string | null => {
+  const parsed = parseFormula(formula);
+  return "error" in parsed ? parsed.error : null;
+};
+
+/** Stored values + defaults (when asked) + live computed values. */
+export function resolveRecordValues(
+  fields: ScreenField[], values: Record<string, unknown> | null | undefined,
+  opts: { applyDefaults?: boolean } = {},
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(values ?? {}) };
+  if (opts.applyDefaults)
+    for (const f of fields) {
+      const blank = out[f.key] === undefined || out[f.key] === "" ||
+        (Array.isArray(out[f.key]) && !(out[f.key] as unknown[]).length);
+      if (blank && !isComputedField(f)) {
+        const d = fieldDefault(f);
+        if (d !== undefined) out[f.key] = d;
+      }
+    }
+  const computed = fields.filter(isComputedField);
+  for (let pass = 0; pass <= computed.length; pass++)
+    for (const f of computed) {
+      const v = evaluateFormula(fieldComputedFormula(f), out);
+      if (v !== null) out[f.key] = String(v);
+      else delete out[f.key];
+    }
+  return out;
+}
+
+/* ---------------- screen config: views / form / dashboard ---------------- */
+
+export interface DashboardWidget {
+  kind: "count" | "group_by" | "sum";
+  field?: string;
+  label: string;
+}
+export interface ScreenConfig {
+  views?: { listColumns?: string[]; detailFields?: string[]; searchable?: string[] };
+  form?: { fields?: string[] };
+  dashboard?: { widgets?: DashboardWidget[] };
+  screens?: unknown;
+  [key: string]: unknown;
+}
+
+/** Fields in the order the config lists them; unknown keys dropped,
+ *  empty/absent config = every field (existing behaviour). */
+function orderedFields(
+  fields: ScreenField[], keys: string[] | undefined,
+): ScreenField[] {
+  if (!keys?.length) return fields;
+  const byKey = new Map(fields.map((f) => [f.key, f]));
+  const picked = keys.flatMap((k) => byKey.get(k) ? [byKey.get(k)!] : []);
+  return picked.length ? picked : fields;
+}
+export const listColumnFields = (fields: ScreenField[], cfg?: ScreenConfig | null) =>
+  orderedFields(fields, cfg?.views?.listColumns);
+export const detailScreenFields = (fields: ScreenField[], cfg?: ScreenConfig | null) =>
+  orderedFields(fields, cfg?.views?.detailFields);
+/** Form screen fields: config order, computed shown read-only (the
+ *  generated config excludes them; the editor may include them). */
+export const formScreenFields = (fields: ScreenField[], cfg?: ScreenConfig | null) =>
+  orderedFields(fields, cfg?.form?.fields);
+
+export function dashboardWidgets(
+  fields: ScreenField[], cfg: ScreenConfig | null | undefined, moduleName: string,
+): DashboardWidget[] {
+  const configured = (cfg?.dashboard?.widgets ?? []).filter((w) =>
+    w && typeof w.label === "string" &&
+    ["count", "group_by", "sum"].includes(w.kind) &&
+    (w.kind === "count" || fields.some((f) => f.key === w.field)));
+  if (configured.length) return configured.slice(0, 8);
+  const firstSelect = fields.find((f) => screenFieldType(f) === "select");
+  const firstMoney = fields.find((f) =>
+    ["currency", "number", "computed"].includes(screenFieldType(f)));
+  return [
+    { kind: "count", label: `Total ${moduleName}` },
+    ...(firstSelect ? [{ kind: "group_by" as const, field: firstSelect.key,
+      label: `${moduleName} by ${firstSelect.label}` }] : []),
+    ...(firstMoney ? [{ kind: "sum" as const, field: firstMoney.key,
+      label: `Total ${firstMoney.label}` }] : []),
+  ];
+}
+
+export interface ComputedWidget extends DashboardWidget {
+  value: number;
+  groups?: { key: string; count: number }[];
+}
+
+/** Widgets over exactly the records handed in (caller scopes env). */
+export function computeWidgets(
+  widgets: DashboardWidget[], fields: ScreenField[], records: ScreenRecord[],
+): ComputedWidget[] {
+  const resolved = records.map((r) => resolveRecordValues(fields, r.values));
+  return widgets.map((w) => {
+    if (w.kind === "count") return { ...w, value: records.length };
+    if (w.kind === "group_by") {
+      const counts = new Map<string, number>();
+      for (const v of resolved) {
+        const key = String(v[w.field!] ?? "").trim() || "—";
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      const groups = [...counts.entries()]
+        .map(([key, count]) => ({ key, count }))
+        .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+      return { ...w, value: records.length, groups };
+    }
+    const value = resolved.reduce((s, v) => {
+      const n = Number(v[w.field!]);
+      return s + (Number.isFinite(n) ? n : 0);
+    }, 0);
+    return { ...w, value: Math.round(value * 100) / 100 };
+  });
+}
+
+/* ---------------- list sort + pagination (over fetched rows) ---------------- */
+
+export type SortDir = "asc" | "desc";
+export const PAGE_SIZES = [10, 25, 50] as const;
+
+export function sortRecords<T extends ScreenRecord>(
+  records: T[], fields: ScreenField[], sortKey: string, dir: SortDir,
+): T[] {
+  const field = fields.find((f) => f.key === sortKey);
+  const valueOf = (r: T): string | number => {
+    if (sortKey === "created_at") return r.created_at ?? "";
+    if (sortKey === "title" || !field) return r.title.toLowerCase();
+    const v = resolveRecordValues(fields, r.values)[field.key];
+    if (["number", "currency", "computed"].includes(screenFieldType(field))) {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : Number.NEGATIVE_INFINITY;
+    }
+    if (screenFieldType(field) === "checkbox") return v === true ? 1 : 0;
+    return (Array.isArray(v) ? v.join(", ") : String(v ?? "")).toLowerCase();
+  };
+  const sign = dir === "desc" ? -1 : 1;
+  return [...records].sort((a, b) => {
+    const va = valueOf(a), vb = valueOf(b);
+    const cmp = typeof va === "number" && typeof vb === "number"
+      ? va - vb : String(va).localeCompare(String(vb));
+    return cmp * sign || a.title.localeCompare(b.title);
+  });
+}
+
+export function paginate<T>(items: T[], pageRaw: string | undefined,
+  perRaw: string | undefined) {
+  const per = (PAGE_SIZES as readonly number[]).includes(Number(perRaw))
+    ? Number(perRaw) : 25;
+  const pages = Math.max(1, Math.ceil(items.length / per));
+  const page = Math.min(pages, Math.max(1, Math.floor(Number(pageRaw)) || 1));
+  return {
+    page, per, pages, total: items.length,
+    from: items.length ? (page - 1) * per + 1 : 0,
+    to: Math.min(items.length, page * per),
+    rows: items.slice((page - 1) * per, page * per),
+  };
+}
+
+/* ---------------- visual-editor payload (shared client + server) ---------------- */
+
+export interface EditorPayload {
+  fields: ScreenField[];
+  views: { listColumns: string[]; detailFields: string[] };
+  form: { fields: string[] };
+  dashboard: { widgets: DashboardWidget[] };
+}
+
+const cleanStr = (v: unknown, max: number) =>
+  typeof v === "string" ? v.trim().slice(0, max) : "";
+
+/**
+ * Validate + normalise what the visual editor submits. Used by the
+ * editor (instant feedback) and again by the save action (the client
+ * is never trusted). Existing field keys are preserved as submitted
+ * (renaming a label must not orphan stored values); new fields get a
+ * key derived from the label, de-duplicated. Output is the canonical
+ * engine shape, so plan validation / record validation accept it.
+ */
+export function sanitizeEditorPayload(raw: unknown):
+  { ok: true; payload: EditorPayload } | { ok: false; errors: string[] } {
+  const root = asRecord(raw);
+  if (!root || !Array.isArray(root.fields))
+    return { ok: false, errors: ["Editor payload is missing its fields."] };
+  const errors: string[] = [];
+  if (root.fields.length > 30) errors.push("Too many fields (max 30).");
+  const usedKeys = new Set<string>();
+  const fields: ScreenField[] = [];
+  for (const item of root.fields.slice(0, 30)) {
+    const f = asRecord(item);
+    if (!f) { errors.push("A field row is malformed."); continue; }
+    const label = cleanStr(f.label, 60);
+    if (!label) { errors.push("Every field needs a label."); continue; }
+    let key = cleanStr(f.key, 50).toLowerCase().replace(/[^a-z0-9_]+/g, "_")
+      .replace(/^_|_$/g, "") || fieldKey(label) || "field";
+    if (usedKeys.has(key)) {
+      let n = 2;
+      while (usedKeys.has(`${key}_${n}`)) n++;
+      key = `${key}_${n}`;
+    }
+    usedKeys.add(key);
+    const formula = fieldComputedFormula(f as unknown as ScreenField).slice(0, 200);
+    let type = screenFieldType(f as unknown as ScreenField);
+    if (!(FIELD_TYPES as readonly string[]).includes(type)) type = "text";
+    if (formula) type = "computed"; // only computed fields may carry one
+    if (type === "computed" && !formula)
+      errors.push(`“${label}” is computed — give it a formula like price * qty.`);
+    const options = ["select", "multi-select"].includes(type) && Array.isArray(f.options)
+      ? [...new Set(f.options.map((o) => cleanStr(o, 60)).filter(Boolean))].slice(0, 30)
+      : undefined;
+    if (["select", "multi-select"].includes(type) && !options?.length)
+      errors.push(`“${label}” is a dropdown — give it at least one option.`);
+    const lookupEntity = type === "lookup" ? cleanStr(f.lookupEntity, 60) : "";
+    if (type === "lookup" && !lookupEntity)
+      errors.push(`“${label}” is a lookup — choose which entity it points at.`);
+    // Visibility: simple rule from the builder, or an advanced engine
+    // expression passed through untouched (validated, never flattened).
+    const rule = fieldVisibility(f as unknown as ScreenField);
+    const advanced = !rule && hasAdvancedVisibility(f as unknown as ScreenField)
+      ? (f.visibleIf ?? f.visible_if ?? f.showIf ?? f.visibility) : null;
+    if (rule && rule.field === key)
+      errors.push(`“${label}” cannot be shown/hidden based on itself.`);
+    let def = fieldDefault(f as unknown as ScreenField);
+    if (type === "multi-select" && typeof def === "string")
+      def = def.split(",").map((s) => s.trim()).filter(Boolean);
+    if (type === "checkbox" && typeof def === "string")
+      def = /^(true|yes|on|1)$/i.test(def);
+    const validation = asRecord(f.validation);
+    const visibleRoles = Array.isArray(f.visibleRoles)
+      ? f.visibleRoles.map((r) => cleanStr(r, 30)).filter(Boolean).slice(0, 10)
+      : undefined;
+    fields.push({
+      key, label, type: type as FieldType,
+      ...(options ? { options } : {}),
+      ...(f.required === true && type !== "computed" ? { required: true } : {}),
+      ...(lookupEntity ? { lookupEntity } : {}),
+      ...(type === "computed" && formula ? { formula } : {}),
+      ...(rule && rule.field !== key
+        ? { visibleIf: visibilityToExpr({ ...rule, value: rule.value.slice(0, 200) }) }
+        : advanced ? { visibleIf: advanced } : {}),
+      ...(def !== undefined && type !== "computed" ? { defaultValue: def } : {}),
+      ...(f.unique === true ? { unique: true } : {}),
+      ...(visibleRoles?.length ? { visibleRoles } : {}),
+      ...(validation ? { validation } : {}),
+    } as ScreenField);
+  }
+  const keys = fields.map((f) => f.key);
+  for (const f of fields) {
+    if (isComputedField(f)) {
+      const err = formulaError(fieldComputedFormula(f));
+      if (err) errors.push(`“${f.label}”: ${err}`);
+      for (const ref of formulaReferences(fieldComputedFormula(f))) {
+        if (ref === f.key)
+          errors.push(`“${f.label}” formula cannot reference itself.`);
+        else if (!usedKeys.has(ref))
+          errors.push(`“${f.label}” formula uses unknown field “${ref}”.`);
+        else if (!["number", "currency", "computed"].includes(
+          screenFieldType(fields.find((x) => x.key === ref)!)))
+          errors.push(`“${f.label}” formula field “${ref}” is not numeric.`);
+      }
+    }
+    const rule = fieldVisibility(f);
+    if (rule && !usedKeys.has(rule.field))
+      errors.push(`“${f.label}” show/hide rule uses a field that no longer exists.`);
+    if (hasAdvancedVisibility(f))
+      for (const err of validateExpression(f.visibleIf, { fieldKeys: keys }))
+        errors.push(`“${f.label}” visibility: ${err}`);
+  }
+  if (errors.length) return { ok: false, errors: [...new Set(errors)] };
+
+  const keyList = (v: unknown): string[] => Array.isArray(v)
+    ? [...new Set(v.map((k) => cleanStr(k, 50)).filter((k) => usedKeys.has(k)))]
+    : [];
+  const viewsRaw = asRecord(root.views) ?? {};
+  const formRaw = asRecord(root.form) ?? {};
+  const dashRaw = asRecord(root.dashboard) ?? {};
+  const widgets: DashboardWidget[] = (Array.isArray(dashRaw.widgets)
+    ? dashRaw.widgets : []).slice(0, 8).flatMap((w) => {
+      const r = asRecord(w);
+      if (!r) return [];
+      const kind = ["count", "group_by", "sum"].includes(String(r.kind))
+        ? r.kind as DashboardWidget["kind"] : null;
+      const label = cleanStr(r.label, 80);
+      const field = cleanStr(r.field, 50);
+      if (!kind || !label) return [];
+      if (kind !== "count" && !usedKeys.has(field)) return [];
+      return [{ kind, label, ...(kind === "count" ? {} : { field }) }];
+    });
+  return {
+    ok: true,
+    payload: {
+      fields,
+      views: {
+        listColumns: keyList(viewsRaw.listColumns),
+        detailFields: keyList(viewsRaw.detailFields),
+      },
+      form: { fields: keyList(formRaw.fields) },
+      dashboard: { widgets },
+    },
+  };
+}
+
+/** Destructive edits vs the live schema (publish-gate warning list). */
+export function destructiveFieldChanges(
+  live: ScreenField[], draft: ScreenField[],
+): string[] {
+  const out: string[] = [];
+  const draftByKey = new Map(draft.map((f) => [f.key, f]));
+  for (const old of live) {
+    const next = draftByKey.get(old.key);
+    if (!next) { out.push(`Remove field “${old.label}” (stored values stay but are hidden)`); continue; }
+    if (screenFieldType(next) !== screenFieldType(old))
+      out.push(`Change “${old.label}” type ${screenFieldType(old)} → ${screenFieldType(next)}`);
+    if (!old.required && next.required)
+      out.push(`Make “${old.label}” required (existing records may not have it)`);
+    for (const opt of old.options ?? [])
+      if (!(next.options ?? []).includes(opt))
+        out.push(`Remove option “${opt}” from “${old.label}”`);
+  }
+  return out;
 }

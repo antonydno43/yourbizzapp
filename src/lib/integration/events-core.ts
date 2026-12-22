@@ -55,8 +55,16 @@ export const EVENT_DEFS: Record<string, EventDef> = {
     consumers: ["workflows", "timeline"],
     workflowEvent: "case.created",
   },
-  "subscriber.subscribed": { schemaVersion: 1, consumers: ["timeline"] },
-  "booking.created": { schemaVersion: 1, consumers: [] },
+  "subscriber.subscribed": {
+    schemaVersion: 1,
+    consumers: ["workflows", "timeline"],
+    workflowEvent: "subscriber.subscribed",
+  },
+  "booking.created": {
+    schemaVersion: 1,
+    consumers: ["workflows"],
+    workflowEvent: "booking.created",
+  },
   // Phase 5 custom apps: live custom-module records (never test/sample).
   "custom_record.created": {
     schemaVersion: 1,
@@ -67,6 +75,11 @@ export const EVENT_DEFS: Record<string, EventDef> = {
     schemaVersion: 1,
     consumers: ["workflows"],
     workflowEvent: "custom_record.updated",
+  },
+  "custom_record.deleted": {
+    schemaVersion: 1,
+    consumers: ["workflows"],
+    workflowEvent: "custom_record.deleted",
   },
   // Phase 6 Do/Insights breadth. Campaign signup already emits
   // subscriber.subscribed (Phase 4 form target); ticket creation
@@ -176,13 +189,30 @@ export const EVENT_DEFS: Record<string, EventDef> = {
   // no workflow trigger exists for deletes, and a timeline row on a
   // deleted record would be an orphan, so audit-row only.
   "record.deleted": { schemaVersion: 1, consumers: [] },
+  // Schedule producers (Phase 4): emitted by the daily cron, deduped
+  // per record per IST day via idempotency key (leave: once ever).
+  "task.overdue": {
+    schemaVersion: 1,
+    consumers: ["workflows"],
+    workflowEvent: "task.overdue",
+  },
+  "invoice.overdue": {
+    schemaVersion: 1,
+    consumers: ["workflows"],
+    workflowEvent: "invoice.overdue",
+  },
+  "leave.requested": {
+    schemaVersion: 1,
+    consumers: ["workflows"],
+    workflowEvent: "leave.requested",
+  },
 };
 
 /**
  * Automation triggers that actually have a producer. The Automation
  * UI offers exactly these; anything else would create a workflow
- * that can never fire. invoice.overdue / task.overdue have no cron
- * producer, so they are deliberately absent (see DEAD list below).
+ * that can never fire. task.overdue / invoice.overdue /
+ * leave.requested are produced by the daily cron (Phase 4).
  */
 export const WORKFLOW_TRIGGERS = [
   "lead.created",
@@ -194,6 +224,7 @@ export const WORKFLOW_TRIGGERS = [
   "form.submitted",
   "custom_record.created",
   "custom_record.updated",
+  "custom_record.deleted",
   "pos.order_created",
   "pos.order_settled",
   "inventory.low_stock",
@@ -202,10 +233,29 @@ export const WORKFLOW_TRIGGERS = [
   "case.assigned",
   "case.status_changed",
   "campaign.sent",
+  "booking.created",
+  "subscriber.subscribed",
+  "task.overdue",
+  "invoice.overdue",
+  "leave.requested",
 ] as const;
 
 /** Triggers with no producer anywhere — never offer or create these. */
-export const DEAD_WORKFLOW_TRIGGERS = ["invoice.overdue", "task.overdue"] as const;
+export const DEAD_WORKFLOW_TRIGGERS = [] as const;
+
+/**
+ * Idempotency key for a schedule-produced event: one firing per
+ * record per IST day, however often cron runs that day. Leave
+ * requests are once-ever (no day suffix) — a request is made once.
+ */
+export function scheduleIdempotencyKey(
+  eventType: "task.overdue" | "invoice.overdue" | "leave.requested",
+  aggregateId: string,
+  istDay: string
+): string {
+  const base = `${eventType.replace(".", "-")}:${aggregateId}`;
+  return eventType === "leave.requested" ? base : `${base}:${istDay}`;
+}
 
 export function isDeadWorkflowTrigger(trigger: string): boolean {
   return (DEAD_WORKFLOW_TRIGGERS as readonly string[]).includes(trigger);
@@ -250,6 +300,74 @@ export function workflowRecordFor(
 }
 
 export const isKnownEvent = (type: string) => type in EVENT_DEFS;
+
+/**
+ * Page/form attribution facts for an event payload (Phase 3): flat
+ * snake_case keys so Automation conditions ({field:"page_id",…} /
+ * {field:"utm_source",…}) can match them — nested objects cannot be
+ * matched by the workflow engine. Only present, non-empty values are
+ * included; unknown attribution is omitted, never faked as nulls the
+ * condition matcher would compare against.
+ */
+export function attributionPayload(input: {
+  pageId?: string | null;
+  formId?: string | null;
+  submissionId?: string | null;
+  utm?: Record<string, string | null | undefined> | null;
+}): Record<string, string> {
+  const out: Record<string, string> = {};
+  const put = (key: string, value: unknown) => {
+    if (typeof value === "string" && value.trim())
+      out[key] = value.trim().slice(0, 200);
+  };
+  put("page_id", input.pageId);
+  put("form_id", input.formId);
+  put("submission_id", input.submissionId);
+  const utm = input.utm ?? {};
+  for (const k of ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"])
+    put(k, utm[k]);
+  return out;
+}
+
+/** Default idempotency key for a once-per-record created event. */
+export function createdIdempotencyKey(eventType: string, aggregateId: string): string {
+  return `${eventType.replace(".", "-")}:${aggregateId}`;
+}
+
+/**
+ * Deal stage move → event type. Explicit stage-row flags win; the
+ * stage NAME is only a fallback when no stage row exists (a custom
+ * pipeline stage literally named "Won" with is_closed_won=false is
+ * not a win).
+ */
+export function dealStageEventType(input: {
+  stage: string;
+  isClosedWon?: boolean | null;
+  isClosedLost?: boolean | null;
+}): "deal.won" | "deal.lost" | "deal.stage_changed" {
+  if (input.isClosedWon === true) return "deal.won";
+  if (input.isClosedLost === true) return "deal.lost";
+  if (input.isClosedWon == null && input.isClosedLost == null) {
+    if (/^(won|closed won)$/i.test(input.stage.trim())) return "deal.won";
+    if (/^(lost|closed lost)$/i.test(input.stage.trim())) return "deal.lost";
+  }
+  return "deal.stage_changed";
+}
+
+/**
+ * CSV import event cap: firing lead.created workflows/webhooks for a
+ * 2,000-row import would send 2,000 welcome messages. Events fire
+ * for at most this many imported records per import; the import
+ * banner must say so honestly when the cap bites.
+ */
+export const IMPORT_EVENT_CAP = 100;
+
+export function planImportEvents<T>(rows: T[], cap = IMPORT_EVENT_CAP): {
+  emit: T[]; cappedCount: number;
+} {
+  const emit = rows.slice(0, Math.max(0, cap));
+  return { emit, cappedCount: rows.length - emit.length };
+}
 
 export interface DomainEventInput {
   orgId: string;

@@ -11,13 +11,73 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
-  CUSTOM_APPS_MIGRATION_FILE, canModuleAccess, diffSchema, planErrors,
-  publishDecision, sampleRecordsFor, slugify, validateRecordValues,
-  type AppEntity, type CustomAppPlan, type EntityConfig, type PublishedEntity,
-  type SchemaChange,
-} from "./plan";
-import { emitAndProcess } from "@/lib/integration/events";
-import { fireWorkflows } from "@/lib/workflows";
+  ALL_ROLES, CUSTOM_APPS_MIGRATION_FILE, DEFAULT_PERMISSIONS,
+  canModuleAccess, diffSchema, planErrors, publishDecision,
+  isFieldVisible as expressionFieldVisible, sampleRecordsFor, slugify,
+  type AppEntity, type AppField, type CustomAppPlan, type EntityConfig,
+  type EntityPermissions, type FieldType, type PublishedEntity,
+  type SchemaChange, type ValidationRule,
+} from "./plan.ts";
+import {
+  evaluateExpression, evaluateFormula, parseFormula,
+} from "./expressions.ts";
+// NOTE: domain-event / workflow emitters are lazy-imported inside
+// emitCustomRecordEvent (same pattern as modules/actions.ts) so the
+// pure helpers below stay importable by node --test without the
+// "@/..." alias or server-only modules.
+
+/* ---------------- Phase 2: Power Apps record layer ----------------
+ * Extended field JSON (stored in the existing fields/draft_fields
+ * jsonb — no migration): plan.ts AppField plus validation /
+ * visibility / computed metadata. Aliases are read tolerantly so
+ * fields authored by the plan engine, the manual parser below, or
+ * older rows all enforce the same way. Enforcement is APP-LAYER on
+ * top of workspace RLS (see docs/CUSTOM_APP_BUILDER.md honest
+ * limits): every service/action path here checks it, but a member
+ * querying Supabase directly is still bound by RLS only — there is
+ * no per-entity / per-field RLS policy.
+ */
+/** Canonical plan.ts field types; stored alias spellings
+ *  ("multiselect", "formula", …) are normalised at runtime by
+ *  normalizeFieldType, so the static type stays assignable to
+ *  AppField/ScreenField everywhere ModuleRow already flows. */
+export type ExtendedFieldType = FieldType;
+
+export interface RecordField extends AppField {
+  type: ExtendedFieldType;
+  /** Roles that may SEE this field; absent/empty = everyone who can
+   *  view the entity. Owner/admin always see everything. */
+  visibleRoles?: string[];
+  visible_roles?: string[];
+  unique?: boolean;
+  min?: number; max?: number;
+  minValue?: number; maxValue?: number;
+  /** Regex the (string) value must match. */
+  pattern?: string; regex?: string;
+  maxLength?: number;
+  default?: unknown;
+  /** Computed fields: arithmetic formula over sibling numeric
+   *  field keys (expressions.ts), e.g. "price * qty". */
+  formula?: string; expression?: string; computedFormula?: string;
+  [key: string]: unknown;
+}
+
+export type RecordScope = "own" | "team" | "org";
+
+/** Access metadata kept in config/draft_config jsonb. */
+export interface ModuleAccessConfig {
+  permissions?: EntityPermissions;
+  /** field key → roles that may see it (mirror of field.visibleRoles). */
+  fieldVisibility?: Record<string, string[]>;
+  /** own = only records you own; team = yours + teamUserIds the
+   *  caller supplies (no team table exists yet — see scopeOwnerIds);
+   *  org = every record in the workspace (default). */
+  recordScope?: RecordScope;
+  ownerScope?: RecordScope;
+  record_scope?: RecordScope;
+  validationRules?: ValidationRule[];
+  [key: string]: unknown;
+}
 
 export interface ModuleRow {
   id: string;
@@ -25,10 +85,10 @@ export interface ModuleRow {
   name: string;
   slug: string;
   icon: string;
-  fields: AppEntity["fields"];
+  fields: RecordField[];
   status?: string | null;
   app_key?: string | null;
-  draft_fields?: AppEntity["fields"] | null;
+  draft_fields?: RecordField[] | null;
   draft_config?: Record<string, unknown> | null;
   config?: Record<string, unknown> | null;
   version?: number | null;
@@ -41,6 +101,193 @@ export const logicalSlug = (m: Pick<ModuleRow, "config" | "draft_config" | "slug
     (m.draft_config as { logicalSlug?: string } | null)?.logicalSlug ?? m.slug);
 export const modulePermissions = (m: Pick<ModuleRow, "config">) =>
   (m.config as { permissions?: EntityConfig["permissions"] } | null)?.permissions;
+
+/** Effective access config: live config, or draft merged over it in
+ *  test/preview mode (draft permissions never govern live records). */
+export function moduleAccessConfig(
+  m: Pick<ModuleRow, "config" | "draft_config">, testMode = false
+): ModuleAccessConfig {
+  const live = (m.config ?? {}) as ModuleAccessConfig;
+  if (!testMode) return live;
+  return { ...live, ...((m.draft_config ?? {}) as ModuleAccessConfig) };
+}
+
+export const moduleRecordScope = (
+  m: Pick<ModuleRow, "config" | "draft_config">, testMode = false
+): RecordScope => {
+  const c = moduleAccessConfig(m, testMode);
+  const scope = c.recordScope ?? c.ownerScope ?? c.record_scope;
+  return scope === "own" || scope === "team" ? scope : "org";
+};
+
+const TYPE_ALIASES: Record<string, string> = {
+  multiselect: "multi-select", multi_select: "multi-select",
+  multiSelect: "multi-select", "datetime-local": "datetime",
+  date_time: "datetime", formula: "computed", calculated: "computed",
+  member: "user", assignee: "user",
+};
+export const normalizeFieldType = (f: Pick<RecordField, "type">): string =>
+  TYPE_ALIASES[String(f.type)] ?? String(f.type);
+
+export const fieldFormula = (f: RecordField): string | undefined =>
+  f.formula ?? f.expression ?? f.computedFormula;
+export const isComputedField = (f: RecordField): boolean =>
+  normalizeFieldType(f) === "computed" || !!fieldFormula(f);
+
+/** Roles allowed to see a field, or null = unrestricted. */
+export function fieldVisibleRoles(
+  f: RecordField, config?: ModuleAccessConfig | null
+): string[] | null {
+  // A config entry is authoritative even when empty ([] = owner/
+  // admin only); an empty field-level list means unrestricted.
+  if (config?.fieldVisibility && f.key in config.fieldVisibility)
+    return config.fieldVisibility[f.key] ?? [];
+  const roles = f.visibleRoles ?? f.visible_roles;
+  return roles?.length ? roles : null;
+}
+
+export function isFieldVisible(
+  f: RecordField, role: string, config?: ModuleAccessConfig | null
+): boolean {
+  if (role === "owner" || role === "admin") return true;
+  const roles = fieldVisibleRoles(f, config);
+  return !roles || roles.includes(role);
+}
+
+export const visibleFieldsForRole = (
+  fields: RecordField[], role: string, config?: ModuleAccessConfig | null
+): RecordField[] => fields.filter((f) => isFieldVisible(f, role, config));
+
+/** Copy of record values with fields this role may not see removed.
+ *  Unknown stored keys are dropped too (schema is the allow-list). */
+export function stripHiddenFieldValues(
+  fields: RecordField[], values: Record<string, unknown> | null | undefined,
+  role: string, config?: ModuleAccessConfig | null
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const f of fields)
+    if (isFieldVisible(f, role, config) && values && f.key in values &&
+        (!f.visibleIf ||
+          expressionFieldVisible(f as AppField, values, { role })))
+      out[f.key] = values[f.key];
+  return out;
+}
+
+/**
+ * Owner ids a scoped query may return, or null = whole org.
+ * Owner/admin are never scoped out. There is no team/hierarchy
+ * table in the schema, so "team" means the actor plus the
+ * teamUserIds the caller supplies; with none supplied it safely
+ * degrades to "own" for non-managers rather than leaking org-wide.
+ */
+export function scopeOwnerIds(
+  actor: { userId: string; role: string; teamUserIds?: string[] },
+  scope: RecordScope
+): string[] | null {
+  if (scope === "org" || actor.role === "owner" || actor.role === "admin")
+    return null;
+  if (scope === "team")
+    return [...new Set([actor.userId, ...(actor.teamUserIds ?? [])])];
+  return [actor.userId];
+}
+
+export const scopeAllowsOwner = (
+  actor: { userId: string; role: string; teamUserIds?: string[] },
+  scope: RecordScope, ownerId: string | null | undefined
+): boolean => {
+  const ids = scopeOwnerIds(actor, scope);
+  return ids === null || (!!ownerId && ids.includes(ownerId));
+};
+
+/* ---- permissions editor: normalise + widening (publish) gate ---- */
+
+export interface PermissionsInput {
+  permissions?: Partial<EntityPermissions>;
+  fieldVisibility?: Record<string, string[]>;
+  recordScope?: RecordScope;
+}
+
+const cleanRoles = (roles: unknown): string[] =>
+  [...new Set((Array.isArray(roles) ? roles : [])
+    .map((r) => String(r).trim().toLowerCase())
+    .filter((r) => (ALL_ROLES as readonly string[]).includes(r)))];
+
+export interface NormalizedPermissions {
+  permissions: EntityPermissions;
+  fieldVisibility: Record<string, string[]>;
+  recordScope: RecordScope;
+}
+
+export function normalizePermissionsInput(
+  input: PermissionsInput, fields: RecordField[]
+): { ok: true; value: NormalizedPermissions } | { ok: false; error: string } {
+  const raw = input.permissions ?? {};
+  for (const action of ["view", "edit", "delete"] as const)
+    for (const role of raw[action] ?? [])
+      if (!(ALL_ROLES as readonly string[]).includes(String(role).toLowerCase()))
+        return { ok: false, error: `Unknown role “${role}” in ${action} permissions.` };
+  const permissions: EntityPermissions = {
+    view: cleanRoles(raw.view ?? DEFAULT_PERMISSIONS.view),
+    // Viewer can never edit/delete (canModuleAccess enforces it too);
+    // strip here so the stored config never claims otherwise.
+    edit: cleanRoles(raw.edit ?? DEFAULT_PERMISSIONS.edit).filter((r) => r !== "viewer"),
+    delete: cleanRoles(raw.delete ?? DEFAULT_PERMISSIONS.delete).filter((r) => r !== "viewer"),
+  };
+  const fieldVisibility: Record<string, string[]> = {};
+  for (const [key, roles] of Object.entries(input.fieldVisibility ?? {})) {
+    if (!fields.some((f) => f.key === key))
+      return { ok: false, error: `Field visibility names unknown field “${key}”.` };
+    for (const role of roles ?? [])
+      if (!(ALL_ROLES as readonly string[]).includes(String(role).toLowerCase()))
+        return { ok: false, error: `Unknown role “${role}” in visibility for “${key}”.` };
+    const cleaned = cleanRoles(roles);
+    // All roles listed = unrestricted; store nothing (absent = open).
+    if (cleaned.length && cleaned.length < ALL_ROLES.length)
+      fieldVisibility[key] = cleaned;
+    else if (!cleaned.length)
+      fieldVisibility[key] = []; // explicitly owner/admin-only
+  }
+  const recordScope = input.recordScope ?? "org";
+  if (!["own", "team", "org"].includes(recordScope))
+    return { ok: false, error: `Unknown record scope “${recordScope}”.` };
+  return { ok: true, value: { permissions, fieldVisibility, recordScope } };
+}
+
+/** Human-readable widenings vs the current config. Widening access
+ *  is destructive in the publish-gate sense (diffSchema already
+ *  treats permission widening that way): it needs explicit approval
+ *  at save time AND still only lands in the draft until Publish. */
+export function permissionWideningChanges(
+  current: ModuleAccessConfig, fields: RecordField[],
+  next: NormalizedPermissions
+): string[] {
+  const changes: string[] = [];
+  const curPerms = { ...DEFAULT_PERMISSIONS, ...(current.permissions ?? {}) };
+  for (const action of ["view", "edit", "delete"] as const)
+    for (const role of next.permissions[action] ?? [])
+      if (!(curPerms[action] ?? []).includes(role))
+        changes.push(`Widen ${action} permission to role “${role}”`);
+  for (const f of fields) {
+    const before = fieldVisibleRoles(f, current);
+    const after = next.fieldVisibility[f.key]?.length
+      ? next.fieldVisibility[f.key]
+      : f.key in next.fieldVisibility ? [] : null;
+    if (before === null) continue; // already unrestricted
+    if (after === null) {
+      changes.push(`Make field “${f.label}” visible to every role`);
+      continue;
+    }
+    for (const role of after)
+      if (!before.includes(role))
+        changes.push(`Make field “${f.label}” visible to role “${role}”`);
+  }
+  const rank: Record<RecordScope, number> = { own: 0, team: 1, org: 2 };
+  const curScope = current.recordScope ?? current.ownerScope ??
+    current.record_scope ?? "org";
+  if (rank[next.recordScope] > rank[curScope])
+    changes.push(`Widen record scope ${curScope} → ${next.recordScope}`);
+  return changes;
+}
 
 const storedConfig = (plan: CustomAppPlan, e: AppEntity) => ({
   ...e.config, logicalSlug: e.slug, appName: plan.appName, appKey: plan.appKey,
@@ -236,6 +483,341 @@ export async function rollbackToSnapshot(
   return { ok: true, plan, moduleIds: built.moduleIds };
 }
 
+/* ---------------- record validation (pure) ---------------- */
+
+export type CleanValues = Record<string, string | boolean | string[]>;
+
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/;
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Validate + clean record values against the (extended) schema.
+ * Superset of plan.validateRecordValues: required, number/currency
+ * min/max, regex pattern, email/phone format, select/multi-select
+ * options, date/datetime, user/lookup ids, defaults (create only),
+ * computed fields calculated here (submitted values for computed
+ * and for fields hidden from this role are IGNORED — hidden values
+ * are preserved from existingValues on update, never overwritten
+ * by a crafted submit). Unique/lookup-target/user-membership need
+ * the DB and are checked by the *Checked functions below.
+ */
+export function validatePowerAppRecord(
+  fields: RecordField[], values: Record<string, unknown>,
+  opts: {
+    role?: string;
+    config?: ModuleAccessConfig | null;
+    existingValues?: Record<string, unknown> | null;
+    applyDefaults?: boolean;
+    userId?: string;
+    now?: Date;
+    /** Record-level rules from config.validationRules. */
+    rules?: ValidationRule[];
+  } = {}
+): { ok: boolean; errors: string[]; clean: CleanValues } {
+  const errors: string[] = [];
+  const clean: CleanValues = {};
+  const role = opts.role ?? "owner";
+  const now = opts.now ?? new Date();
+
+  for (const f of fields) {
+    if (isComputedField(f)) continue; // calculated below, never submitted
+    const type = normalizeFieldType(f);
+    const merged = { ...(opts.existingValues ?? {}), ...values };
+    const hidden = !isFieldVisible(f, role, opts.config) ||
+      (!!f.visibleIf && !expressionFieldVisible(
+        f as AppField, merged, { role, id: opts.userId }));
+    let raw: unknown = hidden ? opts.existingValues?.[f.key] : values[f.key];
+    if ((raw == null || raw === "" ||
+        (Array.isArray(raw) && !raw.length)) && opts.applyDefaults) {
+      const dflt = f.defaultValue ?? f.default;
+      if (dflt !== undefined) {
+        raw = dflt === "today" ? now.toISOString().slice(0, 10)
+          : dflt === "now" ? now.toISOString()
+          : dflt === "current_user" ? opts.userId
+          : dflt;
+      }
+    }
+    if (type === "checkbox") {
+      const v = raw === true || raw === "on" || raw === "true";
+      if (f.required && !v && !hidden)
+        errors.push(`“${f.label}” must be ticked.`);
+      clean[f.key] = v;
+      continue;
+    }
+    if (type === "multi-select") {
+      const list = [...new Set((Array.isArray(raw) ? raw
+        : typeof raw === "string" && raw ? raw.split(",") : [])
+        .map((x) => String(x).trim()).filter(Boolean))];
+      if (!list.length) {
+        if (f.required && !hidden) errors.push(`“${f.label}” is required.`);
+        continue;
+      }
+      const bad = list.filter((x) => !(f.options ?? []).includes(x));
+      if (bad.length)
+        errors.push(`“${f.label}” must be chosen from: ${(f.options ?? []).join(", ")}.`);
+      clean[f.key] = list.slice(0, 50);
+      continue;
+    }
+    const v = raw == null ? "" : String(raw).trim();
+    if (!v) {
+      // A required field hidden from this role must not deadlock the
+      // save — the schema author restricted it; admins can fill it.
+      if (f.required && !hidden) errors.push(`“${f.label}” is required.`);
+      continue;
+    }
+    const maxLength = f.validation?.maxLength ?? f.maxLength;
+    let out = v.slice(0, maxLength ?? 1000);
+    if (maxLength && v.length > maxLength)
+      errors.push(`“${f.label}” must be at most ${maxLength} characters.`);
+    if (f.validation?.minLength && v.length < f.validation.minLength)
+      errors.push(`“${f.label}” must be at least ${f.validation.minLength} characters.`);
+    switch (type) {
+      case "select":
+        if (!(f.options ?? []).includes(v))
+          errors.push(`“${f.label}” must be one of: ${(f.options ?? []).join(", ")}.`);
+        break;
+      case "number": case "currency": {
+        const n = Number(v.replace(/[₹$€£,\s]/g, ""));
+        if (!Number.isFinite(n)) {
+          errors.push(`“${f.label}” must be a number.`);
+          break;
+        }
+        const min = f.validation?.min ?? f.min ?? f.minValue;
+        const max = f.validation?.max ?? f.max ?? f.maxValue;
+        if (min != null && n < min)
+          errors.push(`“${f.label}” must be at least ${min}.`);
+        if (max != null && n > max)
+          errors.push(`“${f.label}” must be at most ${max}.`);
+        out = String(n);
+        break;
+      }
+      case "email":
+        if (!EMAIL_RE.test(v)) errors.push(`“${f.label}” must be a valid email.`);
+        out = v.toLowerCase();
+        break;
+      case "phone": {
+        const digits = v.replace(/\D/g, "");
+        if (!/^\+?[0-9\s\-()]+$/.test(v) || digits.length < 7 || digits.length > 15)
+          errors.push(`“${f.label}” must be a valid phone number.`);
+        out = (v.startsWith("+") ? "+" : "") + digits;
+        break;
+      }
+      case "date": {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+        const d = m ? new Date(`${v}T00:00:00Z`) : null;
+        if (!d || Number.isNaN(d.getTime()) ||
+            d.toISOString().slice(0, 10) !== v)
+          errors.push(`“${f.label}” must be a valid date (YYYY-MM-DD).`);
+        break;
+      }
+      case "datetime": {
+        const d = new Date(v);
+        if (Number.isNaN(d.getTime()))
+          errors.push(`“${f.label}” must be a valid date and time.`);
+        else out = d.toISOString();
+        break;
+      }
+      case "lookup": case "user":
+        if (!ID_RE.test(v))
+          errors.push(`“${f.label}” must be a valid ${type === "user" ? "member" : "record"} reference.`);
+        break;
+    }
+    const pattern = f.validation?.pattern ?? f.pattern ?? f.regex;
+    if (pattern) {
+      try {
+        if (!new RegExp(pattern).test(out))
+          errors.push(`“${f.label}” does not match the required format.`);
+      } catch {
+        errors.push(`“${f.label}” has an invalid format rule in its schema — ask a workspace admin to fix the field.`);
+      }
+    }
+    clean[f.key] = out;
+  }
+
+  // Computed fields: resolve in dependency order (a computed field
+  // may reference another), detect cycles instead of looping.
+  const computed = fields.filter(isComputedField);
+  const pending = new Map(computed.map((f) => [f.key, f]));
+  for (let pass = 0; pass <= computed.length && pending.size; pass++) {
+    let progressed = false;
+    for (const [key, f] of [...pending]) {
+      const formula = fieldFormula(f);
+      if (!formula) {
+        errors.push(`“${f.label}” is computed but has no formula — ask a workspace admin to fix the field.`);
+        pending.delete(key); progressed = true; continue;
+      }
+      const unknown = formulaIdentifiers(formula)
+        .filter((id) => !fields.some((x) => x.key === id));
+      if (unknown.length) {
+        errors.push(`“${f.label}” formula names unknown field “${unknown[0]}”.`);
+        pending.delete(key); progressed = true; continue;
+      }
+      const refs = formulaIdentifiers(formula)
+        .filter((id) => pending.has(id) && id !== key);
+      if (refs.length) continue; // wait for dependencies
+      try {
+        const result = evaluateComputedFormula(formula, clean);
+        if (result !== null) clean[key] = String(result);
+        else if (f.required)
+          errors.push(`“${f.label}” could not be calculated from the other fields.`);
+      } catch (e) {
+        errors.push(`“${f.label}” could not be calculated: ${e instanceof Error ? e.message : "bad formula"}.`);
+      }
+      pending.delete(key); progressed = true;
+    }
+    if (!progressed) break;
+  }
+  for (const f of pending.values())
+    errors.push(`“${f.label}” has a circular formula — ask a workspace admin to fix the field.`);
+
+  // Record-level validation rules (config.validationRules) see the
+  // cleaned record, computed fields included.
+  for (const rule of opts.rules ?? [])
+    if (!evaluateExpression(rule.mustHold, {
+      field: clean, this: clean, user: { role, id: opts.userId },
+    })) errors.push(rule.message);
+
+  return { ok: errors.length === 0, errors, clean };
+}
+
+/* ---- computed formulas: delegated to ./expressions.ts (the one
+ *      expression engine — arithmetic over sibling numeric fields,
+ *      no eval). Missing inputs / division by zero evaluate to
+ *      null, never NaN or a silently wrong stored value. ---- */
+
+export function formulaIdentifiers(formula: string): string[] {
+  const parsed = parseFormula(formula.replace(/^=/, ""));
+  return "error" in parsed ? [] : parsed.refs;
+}
+
+export function evaluateComputedFormula(
+  formula: string, values: Record<string, unknown>
+): number | null {
+  const parsed = parseFormula(formula.replace(/^=/, ""));
+  if ("error" in parsed) throw new Error(parsed.error);
+  return evaluateFormula(parsed, values);
+}
+
+
+/* ---- manual module creation parity ----
+ * One field per line:  Label | type | extra
+ * Types: text textarea number currency date datetime select
+ * multi-select checkbox email phone lookup user computed.
+ * extra by type:
+ *   select/multi-select: comma options, e.g. New, Paid, *required
+ *   lookup: target entity slug, e.g. properties
+ *   computed: formula, e.g. price * qty
+ *   others: ;-directives min=0; max=10; unique; required;
+ *           default=5; pattern=^[A-Z]+$; visible=owner,admin
+ * A trailing * on the label (or *required in extra) = required,
+ * exactly like the existing manual form. Callers (crm-actions
+ * createCustomModule) adopt this so manual modules get the same
+ * field types Urbis/Pages modules already have. */
+export const MANUAL_FIELD_TYPES = [
+  "text", "textarea", "number", "currency", "date", "datetime",
+  "select", "multi-select", "checkbox", "email", "phone",
+  "lookup", "user", "computed",
+] as const;
+
+export function parseManualModuleFields(text: string): {
+  fields: RecordField[]; errors: string[];
+} {
+  const fields: RecordField[] = [];
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 30)) {
+    const [labelRaw, typeRaw, ...rest] = line.split("|").map((s) => s?.trim());
+    const extra = rest.join("|").trim();
+    let label = (labelRaw ?? "").slice(0, 60);
+    const requiredMark = label.endsWith("*") || /(^|[;,\s])\*?required\b/i.test(extra);
+    label = label.replace(/\*$/, "").trim();
+    const key = label.toLowerCase().replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_|_$/g, "").slice(0, 50);
+    if (!key || !label) { errors.push(`Field line “${line}” needs a label.`); continue; }
+    if (seen.has(key)) { errors.push(`Duplicate field “${label}”.`); continue; }
+    seen.add(key);
+    const typeIn = (typeRaw ?? "text").toLowerCase();
+    const type = TYPE_ALIASES[typeIn] ?? typeIn;
+    if (!(MANUAL_FIELD_TYPES as readonly string[]).includes(type)) {
+      errors.push(`“${label}”: unknown type “${typeRaw}” (use ${MANUAL_FIELD_TYPES.join(", ")}).`);
+      continue;
+    }
+    const field: RecordField = {
+      key, label, type: type as FieldType, required: requiredMark,
+    };
+    if (type === "select" || type === "multi-select") {
+      field.options = extra.split(",").map((s) => s.trim())
+        .filter((s) => s && !/^\*?required$/i.test(s)).slice(0, 30);
+      if (!field.options.length)
+        errors.push(`“${label}”: ${type} needs options after the second |.`);
+    } else if (type === "lookup") {
+      const target = extra.replace(/;.*$/, "").trim();
+      if (target && !/^\*?required$/i.test(target)) field.lookupEntity = slugify(target);
+    } else if (type === "computed") {
+      if (!extra) errors.push(`“${label}”: computed needs a formula after the second |.`);
+      else field.formula = extra.replace(/;\s*\*?required\s*$/i, "").trim();
+    } else {
+      for (const directive of extra.split(";").map((s) => s.trim()).filter(Boolean)) {
+        const [name, ...valueParts] = directive.split("=");
+        const value = valueParts.join("=").trim();
+        switch (name.trim().toLowerCase()) {
+          case "min": (field.validation ??= {}).min = Number(value); break;
+          case "max": (field.validation ??= {}).max = Number(value); break;
+          case "unique": field.unique = true; break;
+          case "required": case "*required": field.required = true; break;
+          case "default": field.defaultValue = value; break;
+          case "pattern": (field.validation ??= {}).pattern = value; break;
+          case "visible": field.visibleRoles = cleanRoles(value.split(",")); break;
+          default:
+            if (!/^\*?required$/i.test(directive))
+              errors.push(`“${label}”: unknown setting “${directive}”.`);
+        }
+      }
+      if ((field.validation?.min != null && !Number.isFinite(field.validation.min)) ||
+          (field.validation?.max != null && !Number.isFinite(field.validation.max)))
+        errors.push(`“${label}”: min/max must be numbers.`);
+      if (field.validation?.pattern) {
+        try { new RegExp(field.validation.pattern); }
+        catch { errors.push(`“${label}”: pattern is not a valid regular expression.`); }
+      }
+    }
+    fields.push(field);
+  }
+  if (!fields.length && !errors.length)
+    errors.push("Add at least one field, one per line: Label | type.");
+  return { fields, errors };
+}
+
+/** FormData → raw record values for every field type (multiselect
+ *  reads all f_<key> entries; computed fields are never read). */
+export function recordValuesFromFormData(
+  fields: RecordField[], formData: FormData
+): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const f of fields) {
+    if (isComputedField(f)) continue;
+    const type = normalizeFieldType(f);
+    if (type === "checkbox") {
+      values[f.key] = formData.get(`f_${f.key}`) === "on";
+      continue;
+    }
+    if (type === "multi-select") {
+      const all = formData.getAll(`f_${f.key}`)
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter(Boolean);
+      // Single comma-joined fallback (text input rendering).
+      values[f.key] = all.length === 1 && all[0].includes(",") &&
+        !(f.options ?? []).includes(all[0])
+        ? all[0].split(",").map((s) => s.trim()).filter(Boolean)
+        : all;
+      continue;
+    }
+    const v = formData.get(`f_${f.key}`);
+    if (typeof v === "string" && v.trim()) values[f.key] = v.trim().slice(0, 1000);
+  }
+  return values;
+}
+
 /* ---------------- sample / test records ---------------- */
 
 export async function seedSampleRecords(
@@ -274,11 +856,251 @@ export async function clearSampleRecords(
   return data?.length ?? 0;
 }
 
-/* ---------------- record creation (shared: UI + Urbis tool) ---------------- */
+/* ---------------- permissions editor backend ---------------- */
+
+/**
+ * Save per-entity view/edit/delete roles, field-level visible
+ * roles and the record-owner scope. Manager+ only. The change
+ * lands in draft_fields/draft_config and goes live ONLY through
+ * the existing publish gate (publishCustomApp / publish module) —
+ * a published module's live config is never mutated here. For a
+ * still-draft module the draft IS the working schema, so fields
+ * are updated alongside. Widening access additionally needs
+ * approvedWidening (same destructive-change rule as publish).
+ */
+export async function saveModulePermissions(
+  client: SupabaseClient, actor: RecordActor, mod: ModuleRow,
+  input: PermissionsInput, opts: { approvedWidening?: boolean } = {}
+): Promise<
+  | { ok: true; changes: string[]; publishRequired: boolean }
+  | { ok: false; error: string; changes?: string[]; needsApproval?: boolean }
+> {
+  if (!["owner", "admin", "manager"].includes(actor.role))
+    return { ok: false, error: "Only owners, admins and managers can change module permissions." };
+  if (moduleStatus(mod) === "archived")
+    return { ok: false, error: `“${mod.name}” is archived — restore it before changing permissions.` };
+  const baseFields = (mod.draft_fields?.length ? mod.draft_fields : mod.fields) ?? [];
+  const normalized = normalizePermissionsInput(input, baseFields);
+  if (!normalized.ok) return normalized;
+  const next = normalized.value;
+  const current = moduleAccessConfig(mod, moduleStatus(mod) !== "published");
+  const changes = permissionWideningChanges(current, baseFields, next);
+  if (changes.length && !opts.approvedWidening)
+    return {
+      ok: false, changes, needsApproval: true,
+      error: `This widens access — ${changes.join("; ")}. Tick “I approve widening access” and save again. Nothing was changed.`,
+    };
+  const baseConfig = {
+    ...((mod.config ?? {}) as ModuleAccessConfig),
+    ...((mod.draft_config ?? {}) as ModuleAccessConfig),
+  };
+  const draftConfig: ModuleAccessConfig = {
+    ...baseConfig,
+    permissions: next.permissions,
+    fieldVisibility: next.fieldVisibility,
+    recordScope: next.recordScope,
+  };
+  delete draftConfig.ownerScope;
+  delete draftConfig.record_scope;
+  const draftFields = baseFields.map((f) => {
+    const copy: RecordField = { ...f };
+    if (f.key in next.fieldVisibility)
+      copy.visibleRoles = next.fieldVisibility[f.key];
+    else delete copy.visibleRoles;
+    delete copy.visible_roles;
+    return copy;
+  });
+  const published = moduleStatus(mod) === "published";
+  const patch: Record<string, unknown> = published
+    ? { draft_fields: draftFields, draft_config: draftConfig }
+    : { fields: draftFields, draft_fields: draftFields, draft_config: draftConfig };
+  const { error } = await client.from("custom_modules").update(patch)
+    .eq("org_id", actor.orgId).eq("id", mod.id);
+  if (error) return { ok: false, error: migrationHint(error.message) };
+  return { ok: true, changes, publishRequired: published };
+}
+
+/* ---------------- record CRUD (shared: UI + Urbis tool) ---------------- */
 
 export interface RecordActor {
   orgId: string; userId: string; role: string;
   crmAccess?: "none" | "view" | "edit";
+  /** For recordScope="team": other member ids whose records the
+   *  actor may see (no team table yet — caller supplies them). */
+  teamUserIds?: string[];
+}
+
+export interface CustomRecordRow {
+  id: string; module_id: string; owner_id: string | null;
+  title: string; values: Record<string, unknown>;
+  contact_id?: string | null; account_id?: string | null;
+  environment?: string | null; is_sample?: boolean | null;
+  created_at?: string; updated_at?: string;
+}
+
+const fieldsFor = (mod: ModuleRow, environment: "live" | "test") =>
+  (environment === "test" && mod.draft_fields?.length
+    ? mod.draft_fields : mod.fields) ?? [];
+
+/**
+ * One event shape for create/update/delete: domain event → outbox
+ * → Automation, inline workflow fire only as the pre-migration
+ * fallback. Live records only; test/sample never fire.
+ * custom_record.deleted is registered in EVENT_DEFS/workflow
+ * triggers (migration 20261222110000 widens the DB check).
+ */
+export async function emitCustomRecordEvent(
+  svc: SupabaseClient, actor: RecordActor, mod: ModuleRow,
+  eventType: "custom_record.created" | "custom_record.updated" | "custom_record.deleted",
+  recordId: string, title: string, visibleValues: Record<string, unknown>
+): Promise<void> {
+  try {
+    const { emitAndProcess } = await import("@/lib/integration/events");
+    const emitted = await emitAndProcess(svc, {
+      orgId: actor.orgId, eventType,
+      aggregateType: "custom_record", aggregateId: recordId,
+      actorId: actor.userId,
+      ...(eventType === "custom_record.created"
+        ? { idempotencyKey: `custom-record-created:${recordId}` }
+        : eventType === "custom_record.deleted"
+          ? { idempotencyKey: `custom-record-deleted:${recordId}` }
+          : {}), // updates: every edit is a distinct event
+      payload: { module_slug: mod.slug, module_name: mod.name, title },
+    }).catch(() => null);
+    if (!emitted) {
+      const { fireWorkflows } = await import("@/lib/workflows");
+      await fireWorkflows(svc, actor.orgId,
+        eventType as Parameters<typeof fireWorkflows>[2], {
+          id: recordId, title, module_slug: mod.slug,
+          module_name: mod.name, owner_id: actor.userId,
+          ...visibleValues,
+        }).catch(() => undefined);
+    }
+  } catch { /* automation never blocks the record change that saved */ }
+}
+
+/** Lookup integrity: target exists in THIS org, belongs to the
+ *  entity the field points at (logical slug), and a live record
+ *  never links to a test/sample record. Returns first related id. */
+export async function checkLookupTargets(
+  client: SupabaseClient, orgId: string, fields: RecordField[],
+  clean: CleanValues, environment: "live" | "test"
+): Promise<{ ok: true; relatedRecordId: string | null } | { ok: false; error: string }> {
+  let relatedRecordId: string | null = null;
+  for (const f of fields.filter((x) => normalizeFieldType(x) === "lookup")) {
+    const targetId = clean[f.key];
+    if (typeof targetId !== "string" || !targetId) continue;
+    type Target = {
+      id: string; environment?: string | null; is_sample?: boolean | null;
+      custom_modules?: { slug: string; config?: { logicalSlug?: string } | null } | null;
+    };
+    let target: Target | null = null;
+    const full = await client.from("custom_records")
+      .select("id, environment, is_sample, custom_modules!inner(slug, config)")
+      .eq("org_id", orgId).eq("id", targetId).maybeSingle()
+      .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+    if (full.data) target = full.data as unknown as Target;
+    else if ((full as { error?: unknown }).error) {
+      // Pre-migration columns: fall back to slug-only integrity.
+      const basic = await client.from("custom_records")
+        .select("id, custom_modules!inner(slug)")
+        .eq("org_id", orgId).eq("id", targetId).maybeSingle()
+        .then((r) => r, () => ({ data: null }));
+      target = (basic.data as unknown as Target | null) ?? null;
+    }
+    if (!target)
+      return { ok: false, error: `“${f.label}” record not found in this workspace.` };
+    if (f.lookupEntity) {
+      const targetSlug = target.custom_modules?.config?.logicalSlug ??
+        target.custom_modules?.slug;
+      if (targetSlug !== f.lookupEntity && target.custom_modules?.slug !== f.lookupEntity)
+        return { ok: false, error: `“${f.label}” must point to a ${f.lookupEntity} record — that record belongs to a different module.` };
+    }
+    if (environment === "live" &&
+        (target.environment === "test" || target.is_sample))
+      return { ok: false, error: `“${f.label}” points to a test/sample record — live records can only link to live records.` };
+    relatedRecordId = targetId;
+  }
+  return { ok: true, relatedRecordId };
+}
+
+/** User fields must name a member of THIS workspace. */
+export async function checkUserFields(
+  client: SupabaseClient, orgId: string, fields: RecordField[],
+  clean: CleanValues
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  for (const f of fields.filter((x) => normalizeFieldType(x) === "user")) {
+    const userId = clean[f.key];
+    if (typeof userId !== "string" || !userId) continue;
+    const { data } = await client.from("organization_members")
+      .select("profile_id").eq("org_id", orgId).eq("profile_id", userId)
+      .maybeSingle().then((r) => r, () => ({ data: null }));
+    if (!data)
+      return { ok: false, error: `“${f.label}” must be a member of this workspace.` };
+  }
+  return { ok: true };
+}
+
+/** Unique fields: no other record in the same module + org +
+ *  environment holds the same value. App-layer check (no DB unique
+ *  index on jsonb values), so a simultaneous double-submit can
+ *  still race — same honest limit as the rest of this layer.
+ *  Email/phone are normalised before this runs, so those compare
+ *  case/format-insensitively; other text compares exactly. */
+export async function checkUniqueFields(
+  client: SupabaseClient, orgId: string, moduleId: string,
+  fields: RecordField[], clean: CleanValues,
+  environment: "live" | "test", excludeRecordId?: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  for (const f of fields.filter((x) => x.unique && !isComputedField(x))) {
+    const value = clean[f.key];
+    if (value == null || value === "" || Array.isArray(value)) continue;
+    const query = (withEnv: boolean) => {
+      let q = client.from("custom_records").select("id")
+        .eq("org_id", orgId).eq("module_id", moduleId)
+        .eq(`values->>${f.key}`, String(value));
+      if (withEnv) q = q.eq("environment", environment);
+      if (excludeRecordId) q = q.neq("id", excludeRecordId);
+      return q.limit(1).then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+    };
+    let result = await query(true);
+    if ((result as { error?: unknown }).error) result = await query(false);
+    if ((result as { error?: unknown }).error)
+      return { ok: false, error: `Could not verify “${f.label}” is unique — try again.` };
+    if (result.data?.length)
+      return { ok: false, error: `“${f.label}” must be unique — another ${environment === "test" ? "test " : ""}record already has “${String(value)}”.` };
+  }
+  return { ok: true };
+}
+
+async function validateAndCheckIntegrity(
+  client: SupabaseClient, actor: RecordActor, mod: ModuleRow,
+  fields: RecordField[], values: Record<string, unknown>,
+  environment: "live" | "test",
+  opts: { existingValues?: Record<string, unknown> | null; excludeRecordId?: string }
+): Promise<
+  | { ok: true; clean: CleanValues; relatedRecordId: string | null }
+  | { ok: false; error: string }
+> {
+  const config = moduleAccessConfig(mod, environment === "test");
+  const checked = validatePowerAppRecord(fields, values, {
+    role: actor.role, config,
+    existingValues: opts.existingValues,
+    applyDefaults: !opts.existingValues,
+    userId: actor.userId,
+    rules: config.validationRules,
+  });
+  if (!checked.ok) return { ok: false, error: checked.errors.join(" ") };
+  const lookups = await checkLookupTargets(
+    client, actor.orgId, fields, checked.clean, environment);
+  if (!lookups.ok) return lookups;
+  const users = await checkUserFields(client, actor.orgId, fields, checked.clean);
+  if (!users.ok) return users;
+  const unique = await checkUniqueFields(
+    client, actor.orgId, mod.id, fields, checked.clean,
+    environment, opts.excludeRecordId);
+  if (!unique.ok) return unique;
+  return { ok: true, clean: checked.clean, relatedRecordId: lookups.relatedRecordId };
 }
 
 export async function createCustomRecordChecked(
@@ -296,33 +1118,21 @@ export async function createCustomRecordChecked(
     return { ok: false, error: `“${mod.name}” is still a draft — publish the app before adding live records. Test records can be added in test mode.` };
   if (environment === "test" && !["owner", "admin", "manager"].includes(actor.role))
     return { ok: false, error: "Only owners, admins and managers can add test records." };
-  if (!canModuleAccess({ permissions: modulePermissions(mod), role: actor.role, action: "edit", crmAccess: actor.crmAccess }))
+  const config = moduleAccessConfig(mod, environment === "test");
+  if (!canModuleAccess({ permissions: config.permissions, role: actor.role, action: "edit", crmAccess: actor.crmAccess }))
     return { ok: false, error: `Your role cannot add ${mod.name} records.` };
   const title = input.title.trim().slice(0, 200);
   if (!title) return { ok: false, error: "Title is required." };
-  const fields = (environment === "test" && mod.draft_fields?.length
-    ? mod.draft_fields : mod.fields) ?? [];
-  const checked = validateRecordValues(fields, input.values);
-  if (!checked.ok) return { ok: false, error: checked.errors.join(" ") };
-
-  // Lookup values must point at a record of the target entity in THIS org.
-  let relatedRecordId: string | null = null;
-  for (const f of fields.filter((x) => x.type === "lookup" && x.lookupEntity)) {
-    const targetId = checked.clean[f.key];
-    if (typeof targetId !== "string" || !targetId) continue;
-    const { data: target } = await client.from("custom_records")
-      .select("id, module_id, custom_modules!inner(slug, app_key, config)")
-      .eq("org_id", actor.orgId).eq("id", targetId).maybeSingle()
-      .then((r) => r, () => ({ data: null }));
-    if (!target) return { ok: false, error: `“${f.label}” record not found in this workspace.` };
-    relatedRecordId = targetId;
-  }
+  const fields = fieldsFor(mod, environment);
+  const checked = await validateAndCheckIntegrity(
+    client, actor, mod, fields, input.values, environment, {});
+  if (!checked.ok) return checked;
 
   const row: Record<string, unknown> = {
     org_id: actor.orgId, module_id: mod.id, owner_id: actor.userId,
     title, values: checked.clean,
     contact_id: input.contactId || null, account_id: input.accountId || null,
-    environment, is_sample: false, related_record_id: relatedRecordId,
+    environment, is_sample: false, related_record_id: checked.relatedRecordId,
   };
   let { data, error } = await client.from("custom_records").insert(row)
     .select("id").single();
@@ -336,23 +1146,140 @@ export async function createCustomRecordChecked(
   }
   if (error || !data) return { ok: false, error: error?.message ?? "Could not add record." };
   const id = (data as { id: string }).id;
-
-  // Live records only: domain event → Automation workflows (existing
-  // engine). Test/sample records never fire anything.
-  if (environment === "live" && svc) {
-    const emitted = await emitAndProcess(svc, {
-      orgId: actor.orgId, eventType: "custom_record.created",
-      aggregateType: "custom_record", aggregateId: id, actorId: actor.userId,
-      idempotencyKey: `custom-record-created:${id}`,
-      payload: { module_slug: mod.slug, module_name: mod.name, title },
-    }).catch(() => null);
-    if (!emitted) {
-      // Cross-app migration not applied yet: fire Automation inline.
-      await fireWorkflows(svc, actor.orgId, "custom_record.created", {
-        id, title, module_slug: mod.slug, module_name: mod.name,
-        owner_id: actor.userId, ...checked.clean,
-      }).catch(() => undefined);
-    }
-  }
+  if (environment === "live" && svc)
+    await emitCustomRecordEvent(svc, actor, mod,
+      "custom_record.created", id, title,
+      stripHiddenFieldValues(fields, checked.clean, actor.role, config));
   return { ok: true, id };
+}
+
+export async function updateCustomRecordChecked(
+  client: SupabaseClient, svc: SupabaseClient | null,
+  actor: RecordActor, mod: ModuleRow, recordId: string,
+  input: {
+    title: string; values: Record<string, unknown>;
+    contactId?: string | null; accountId?: string | null;
+  }
+): Promise<{ ok: true; environment: "live" | "test" } | { ok: false; error: string }> {
+  const { data: existing } = await client.from("custom_records")
+    .select("*").eq("id", recordId).eq("org_id", actor.orgId)
+    .eq("module_id", mod.id).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!existing) return { ok: false, error: "Record not found." };
+  const row0 = existing as CustomRecordRow;
+  const environment: "live" | "test" =
+    row0.environment === "test" || row0.is_sample ? "test" : "live";
+  if (environment === "test" && !["owner", "admin", "manager"].includes(actor.role))
+    return { ok: false, error: "Only owners, admins and managers can edit test records." };
+  const config = moduleAccessConfig(mod, environment === "test");
+  if (!canModuleAccess({ permissions: config.permissions, role: actor.role, action: "edit", crmAccess: actor.crmAccess }))
+    return { ok: false, error: "Your role cannot edit these records." };
+  if (!scopeAllowsOwner(actor, moduleRecordScope(mod, environment === "test"), row0.owner_id))
+    return { ok: false, error: "This record is outside your record scope — you can only edit records in your scope." };
+  const title = input.title.trim().slice(0, 200);
+  if (!title) return { ok: false, error: "Title is required." };
+  const fields = fieldsFor(mod, environment);
+  const checked = await validateAndCheckIntegrity(
+    client, actor, mod, fields, input.values, environment,
+    { existingValues: row0.values ?? {}, excludeRecordId: recordId });
+  if (!checked.ok) return checked;
+
+  const row: Record<string, unknown> = {
+    title, values: checked.clean,
+    contact_id: input.contactId || null,
+    account_id: input.accountId || null,
+    related_record_id: checked.relatedRecordId,
+  };
+  let { error } = await client.from("custom_records").update(row)
+    .eq("id", recordId).eq("org_id", actor.orgId).eq("module_id", mod.id);
+  if (error && /related_record|schema cache|column/i.test(error.message)) {
+    delete row.related_record_id; // pre-migration column
+    ({ error } = await client.from("custom_records").update(row)
+      .eq("id", recordId).eq("org_id", actor.orgId).eq("module_id", mod.id));
+  }
+  if (error) return { ok: false, error: error.message };
+  if (environment === "live" && svc)
+    await emitCustomRecordEvent(svc, actor, mod,
+      "custom_record.updated", recordId, title,
+      stripHiddenFieldValues(fields, checked.clean, actor.role, config));
+  return { ok: true, environment };
+}
+
+export async function deleteCustomRecordChecked(
+  client: SupabaseClient, svc: SupabaseClient | null,
+  actor: RecordActor, mod: ModuleRow, recordId: string
+): Promise<{ ok: true; environment: "live" | "test" } | { ok: false; error: string }> {
+  const { data: existing } = await client.from("custom_records")
+    .select("*").eq("id", recordId).eq("org_id", actor.orgId)
+    .eq("module_id", mod.id).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!existing) return { ok: false, error: "Record not found." };
+  const row0 = existing as CustomRecordRow;
+  const environment: "live" | "test" =
+    row0.environment === "test" || row0.is_sample ? "test" : "live";
+  if (environment === "test" && !["owner", "admin", "manager"].includes(actor.role))
+    return { ok: false, error: "Only owners, admins and managers can delete test records." };
+  const config = moduleAccessConfig(mod, environment === "test");
+  if (!canModuleAccess({ permissions: config.permissions, role: actor.role, action: "delete", crmAccess: actor.crmAccess }))
+    return { ok: false, error: "Your role cannot delete these records." };
+  if (!scopeAllowsOwner(actor, moduleRecordScope(mod, environment === "test"), row0.owner_id))
+    return { ok: false, error: "This record is outside your record scope — you can only delete records in your scope." };
+  const { error } = await client.from("custom_records").delete()
+    .eq("id", recordId).eq("org_id", actor.orgId).eq("module_id", mod.id);
+  if (error) return { ok: false, error: error.message };
+  if (environment === "live" && svc) {
+    const fields = fieldsFor(mod, environment);
+    await emitCustomRecordEvent(svc, actor, mod,
+      "custom_record.deleted", recordId, row0.title,
+      stripHiddenFieldValues(fields, row0.values, actor.role, config));
+  }
+  return { ok: true, environment };
+}
+
+/** Permission-, scope- and field-visibility-filtered record read.
+ *  Screens/search should use this (or stripHiddenFieldValues on
+ *  rows they already fetched) instead of raw custom_records rows. */
+export async function listCustomRecordsChecked(
+  client: SupabaseClient, actor: RecordActor, mod: ModuleRow,
+  opts: { environment?: "live" | "test"; limit?: number } = {}
+): Promise<{ ok: true; records: CustomRecordRow[] } | { ok: false; error: string }> {
+  const environment = opts.environment ?? "live";
+  if (environment === "test" && !["owner", "admin", "manager"].includes(actor.role))
+    return { ok: false, error: "Only owners, admins and managers can view test records." };
+  if (environment === "live" && moduleStatus(mod) !== "published" &&
+      !["owner", "admin", "manager"].includes(actor.role))
+    return { ok: false, error: `“${mod.name}” is still a draft.` };
+  const config = moduleAccessConfig(mod, environment === "test");
+  if (!canModuleAccess({ permissions: config.permissions, role: actor.role, action: "view", crmAccess: actor.crmAccess }))
+    return { ok: false, error: `Your role cannot view ${mod.name} records.` };
+  let query = client.from("custom_records").select("*")
+    .eq("org_id", actor.orgId).eq("module_id", mod.id);
+  const ownerIds = scopeOwnerIds(actor, moduleRecordScope(mod, environment === "test"));
+  if (ownerIds) query = query.in("owner_id", ownerIds);
+  let { data, error } = await query
+    .eq("environment", environment)
+    .order("created_at", { ascending: false })
+    .limit(Math.min(opts.limit ?? 200, 500))
+    .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+  if (error && environment === "live") {
+    // Pre-migration: no environment column, every row is live.
+    let retry = client.from("custom_records").select("*")
+      .eq("org_id", actor.orgId).eq("module_id", mod.id);
+    if (ownerIds) retry = retry.in("owner_id", ownerIds);
+    ({ data, error } = await retry
+      .order("created_at", { ascending: false })
+      .limit(Math.min(opts.limit ?? 200, 500))
+      .then((r) => r, () => ({ data: null, error: { message: "unavailable" } })));
+  }
+  if (error) return { ok: false, error: migrationHint(error.message) };
+  const fields = fieldsFor(mod, environment);
+  const records = ((data ?? []) as CustomRecordRow[])
+    .filter((r) => environment === "test"
+      ? r.environment === "test" || r.is_sample
+      : r.environment !== "test" && !r.is_sample)
+    .map((r) => ({
+      ...r,
+      values: stripHiddenFieldValues(fields, r.values, actor.role, config),
+    }));
+  return { ok: true, records };
 }

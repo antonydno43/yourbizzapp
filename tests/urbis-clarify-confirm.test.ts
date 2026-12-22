@@ -40,22 +40,32 @@ test("clarify memory: bare answers reconstruct into the pending intent", () => {
   // …while the bare answer alone still clarifies (why memory matters).
   assert.equal(routePrompt("Wifi not working").parsed.kind, "clarify");
 
-  // Capability name-less creates all complete the same way.
-  const cases: [string, string, string][] = [
+  // Capability name-less creates all complete the same way. Amount/
+  // date-required entities then clarify for that field (never a ₹0 /
+  // tomorrow default) and complete when it is answered.
+  const cases: [string, string, string, string?][] = [
     ["Create lead", "Ramesh Kumar", "lead"],
-    ["Create deal", "Sri Corp", "deal"],
-    ["Create invoice", "Sri Corp", "invoice"],
+    ["Create deal", "Sri Corp", "deal", "50000"],
+    ["Create invoice", "Sri Corp", "invoice", "5000"],
     ["Create ticket", "Wifi not working", "ticket"],
-    ["Create appointment", "Meena", "appointment"],
-    ["Create product", "Basmati Rice", "product"],
+    ["Create appointment", "Meena", "appointment", "tomorrow"],
+    ["Create product", "Basmati Rice", "product", "499"],
     ["Create page", "Sunrise Salon", "page"],
     ["Create form", "Admission Enquiry", "form"],
   ];
-  for (const [ask, answer, entity] of cases) {
+  for (const [ask, answer, entity, completion] of cases) {
     assert.equal(routePrompt(ask).parsed.kind, "clarify", ask);
-    const done = routePrompt(`${ask} ${answer}`).parsed;
-    assert.notEqual(done.kind, "clarify", `${ask} + ${answer}`);
-    assert.equal(done.entity, entity, `${ask} + ${answer}`);
+    const named = routePrompt(`${ask} ${answer}`).parsed;
+    assert.equal(named.entity, entity, `${ask} + ${answer}`);
+    if (completion) {
+      assert.equal(named.kind, "clarify", `${ask} + ${answer} asks amount/date`);
+      assert.ok(named.awaiting === "amount" || named.awaiting === "date");
+      const done = routePrompt(`${ask} ${answer} ${completion}`).parsed;
+      assert.notEqual(done.kind, "clarify", `${ask} + ${answer} + ${completion}`);
+      assert.equal(done.entity, entity);
+    } else {
+      assert.notEqual(named.kind, "clarify", `${ask} + ${answer}`);
+    }
   }
 });
 
@@ -101,7 +111,7 @@ test("confirm honesty: preview pins draft+seed+guided, execute builds exactly th
   assert.match(actions, /generateGuidedPage\(prompt, name, guided, ctx, \{ seed \}\)/);
   assert.match(actions, /pinned = \{ seed, guided,/);
   assert.match(actions, /formDraft: aiDraft as unknown as Record<string, unknown>/);
-  assert.match(actions, /return \{ parsed, plan, pinned \}/);
+  assert.match(actions, /return \{ parsed, plan, pinned/);
   // Execute consumes the pinned draft; an unverifiable pin is
   // refused, never silently regenerated into a different design.
   assert.match(actions, /pinnedPageDraft\(pinned\)/);

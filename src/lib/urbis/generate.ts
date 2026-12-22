@@ -18,6 +18,7 @@ import {
 } from "./knowledge.ts";
 export type { DietaryTag };
 import { headlineCoherence, copyGibberish } from "./validate-site.ts";
+import { WORKFLOW_TRIGGERS } from "../integration/events-core.ts";
 import {
   extractBriefSpec, stripBracketPlaceholders, FLOW_RANK,
   type BriefSpec, type BriefFlowKey,
@@ -113,26 +114,37 @@ export function dbSafePageTheme(theme: unknown): string {
 export function isPageThemeConstraintError(message: string): boolean {
   return /pages_theme_check/i.test(message);
 }
+/** Colour tokens that belong to a theme (stripped on theme change). */
+export const PAGE_THEME_TOKEN_KEYS = [
+  "bg", "surface", "text", "muted", "brand", "accent", "button", "buttonText",
+] as const;
 /**
  * Design jsonb carrying the real theme identity + colour tokens, so
  * a page stored under a DB-safe fallback theme still renders (and
- * re-opens in the editor) with its true colours. Existing design
- * values (shade variants, fonts, radius…) always win.
+ * re-opens in the editor) with its true colours. Same-theme design
+ * values (shade variants, custom colours, fonts, radius…) win; but
+ * when the theme CHANGED (design.themeKey names another theme) the
+ * old theme's colour tokens are stripped so the new theme's tokens
+ * win — otherwise the theme picker / AI "change theme" was dead on
+ * generated pages, whose design carries the old tokens (Dec 22 P0).
+ * Non-token design (fonts, radius, brandName…) always survives.
  */
 export function pageThemeDesign(
   theme: unknown, design?: Record<string, unknown> | null,
 ): Record<string, unknown> {
   const key: PageTheme = isPageTheme(theme) ? theme : "cream";
   const t = PAGE_THEMES[key];
+  const rest: Record<string, unknown> = { ...(design ?? {}) };
+  const themeChanged = isPageTheme(rest.themeKey) && rest.themeKey !== key;
+  for (const k of PAGE_THEME_TOKEN_KEYS)
+    if (themeChanged || rest[k] === undefined) delete rest[k];
   return {
-    themeKey: key,
     bg: t.bg, surface: t.surface, text: t.text, muted: t.muted,
     brand: t.primary, accent: t.accent,
     button: t.primary, buttonText: t.accent,
-    ...(design ?? {}),
+    ...rest,
     // themeKey must describe THIS theme even if a stale design rode in.
-    ...(design && isPageTheme(design.themeKey) && design.themeKey !== key
-      ? { themeKey: key } : {}),
+    themeKey: key,
   };
 }
 /** True theme for a stored row: design.themeKey beats the column. */
@@ -548,14 +560,638 @@ export interface GuidedQuestion {
   freeText?: boolean;
   inputType?: "text";
 }
+/** Slot ids the Phase 1 customised questioning can ask about. The
+ *  answers map and the flat fields carry the same ids; `city` is the
+ *  slot name, `location` its legacy flat alias. */
+export const GUIDED_SLOT_IDS = [
+  "businessName", "city", "style", "goal", "sections",
+  "formPurpose", "formDestination", "notify",
+  "appUsers", "appRecords", "appStatus",
+  "trigger", "condition", "action", "approver",
+  "channel", "audience", "steps", "items",
+  "gst", "dueDate", "priority", "assignee",
+] as const;
+export type GuidedSlotId = (typeof GUIDED_SLOT_IDS)[number];
 export interface GuidedAnswers {
   variant?: string; goal?: string; style?: string;
   location?: string; audience?: string; tone?: string;
   businessName?: string;
+  /** Phase 1 slot answers, keyed by slot id. Wins over flat fields. */
+  answers?: Record<string, string>;
+  city?: string; sections?: string;
+  formPurpose?: string; formDestination?: string; notify?: string;
+  appUsers?: string; appRecords?: string; appStatus?: string;
+  trigger?: string; condition?: string; action?: string; approver?: string;
+  channel?: string; steps?: string; items?: string;
+  gst?: string; dueDate?: string; priority?: string; assignee?: string;
   /** Explicit generation seed: same seed = same page. Omit for a
    *  fresh variation on every generation. */
   seed?: number | string;
 }
+const GUIDED_FLAT_KEYS = [
+  ...GUIDED_SLOT_IDS, "variant", "tone", "location",
+] as const;
+const GUIDED_LABELS: Record<string, string> = {
+  businessName: "Business name", city: "City", style: "Style",
+  goal: "Goal", sections: "Sections", formPurpose: "Form purpose",
+  formDestination: "Submissions go to", notify: "Notify",
+  appUsers: "Who uses it", appRecords: "Records it tracks",
+  appStatus: "Statuses", trigger: "Trigger", condition: "Condition",
+  action: "Action", approver: "Approver", channel: "Channel",
+  audience: "Audience", steps: "Steps", items: "Items", gst: "GST",
+  dueDate: "Due date", priority: "Priority", assignee: "Assignee",
+  variant: "Type", tone: "Tone", location: "City",
+};
+/**
+ * Normalise guided answers from either shape (flat fields and/or the
+ * answers map; the map wins as the newer contract) into one trimmed
+ * record. `city`/`location` are kept in sync. Unknown keys in the
+ * answers map are dropped — only known slots can steer a build.
+ */
+export function resolveGuidedAnswers(
+  guided?: GuidedAnswers | null,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!guided) return out;
+  const put = (k: string, v: unknown) => {
+    if (typeof v !== "string") return;
+    const clean = v.trim().slice(0, 1000);
+    if (clean) out[k] = clean;
+  };
+  for (const k of GUIDED_FLAT_KEYS) put(k, guided[k as keyof GuidedAnswers]);
+  if (guided.answers && typeof guided.answers === "object")
+    for (const k of GUIDED_FLAT_KEYS) put(k, guided.answers[k]);
+  const city = out.city ?? out.location;
+  if (city) { out.city = city; out.location = city; }
+  return out;
+}
+export function guidedAnswer(
+  guided: GuidedAnswers | null | undefined, id: string,
+): string | undefined {
+  return resolveGuidedAnswers(guided)[id];
+}
+/** Merge two answer sets (override wins per slot) into one
+ *  GuidedAnswers carrying both shapes, so pinned + execute-time
+ *  answers combine without either being silently dropped. */
+export function mergeGuidedAnswers(
+  base?: GuidedAnswers | null, override?: GuidedAnswers | null,
+): GuidedAnswers {
+  const answers = {
+    ...resolveGuidedAnswers(base), ...resolveGuidedAnswers(override),
+  };
+  return {
+    ...answers, answers,
+    seed: override?.seed ?? base?.seed,
+  } as GuidedAnswers;
+}
+/** Human lines for preview/result summaries ("Goal: get bookings"). */
+export function guidedSummaryLines(
+  guided?: GuidedAnswers | null, onlyIds?: readonly string[],
+): string[] {
+  const ans = resolveGuidedAnswers(guided);
+  return Object.entries(ans)
+    .filter(([k]) => k !== "location" && (!onlyIds || onlyIds.includes(k)))
+    .map(([k, v]) => `${GUIDED_LABELS[k] ?? k}: ${v.replace(/_/g, " ")}`);
+}
+/** Split a list answer: "a, b and c", "a → b → c", lines, slashes. */
+export function parseGuidedList(value?: string | null): string[] {
+  if (!value) return [];
+  return value.split(/\s*(?:,|;|\n|→|->|\||\band\b)\s*/i)
+    .map((s) => s.trim().replace(/^[-•\d.)\s]+/, "").trim())
+    .filter(Boolean).slice(0, 24);
+}
+/* ---- guided-answer mapping (pure; wired into builds below and in
+ * urbis-actions). Answers are free text or option values from the
+ * questioning UI, so every mapper accepts phrases, not just keys. ---- */
+
+/** Style answer -> theme + tone. Exact theme keys win; descriptive
+ *  words ("premium dark", "clean minimal", "warm friendly") map to
+ *  the nearest theme family and set the copy tone with it. */
+export function guidedStyle(value?: string | null):
+  { theme?: PageTheme; tone?: ToneKey } {
+  if (!value) return {};
+  const t = value.trim().toLowerCase();
+  if (t in PAGE_THEMES) return { theme: t as PageTheme };
+  const rules: [RegExp, PageTheme, ToneKey][] = [
+    [/premium|luxury|luxurious|elegant|high[- ]end|exclusive/, "dark", "premium"],
+    [/dark|black|charcoal|gold/, "charcoal", "premium"],
+    [/minimal|clean|white|simple|airy/, "minimal", "modern"],
+    [/modern|sleek|tech|contemporary|futuristic/, "slate", "modern"],
+    [/bold|vibrant|bright|colourful|colorful|energetic|pop|playful/, "coral", "bold"],
+    [/friendly|warm|welcoming|cosy|cozy|family/, "cream", "friendly"],
+    [/traditional|heritage|classic|ethnic/, "terracotta", "traditional"],
+    [/budget|affordable|value|cheerful|sunshine|yellow/, "sunshine", "budget"],
+    [/blue|ocean|sky|navy/, "ocean", "modern"],
+    [/green|forest|mint|matcha|natural|organic/, "forest", "friendly"],
+    [/pink|rose|blush/, "rose", "friendly"],
+    [/purple|lavender|violet|plum/, "lavender", "modern"],
+    [/orange|terracotta|earthy|peach|coral/, "terracotta", "friendly"],
+    [/red|burgundy|wine|maroon/, "burgundy", "premium"],
+    [/teal|aqua|turquoise/, "teal", "modern"],
+    [/cream|beige|sand|warm neutral/, "cream", "friendly"],
+  ];
+  const hit = rules.find(([re]) => re.test(t));
+  return hit ? { theme: hit[1], tone: hit[2] } : {};
+}
+
+const SECTION_ALIASES: [RegExp, string][] = [
+  [/hero|banner|header|intro/, "hero"],
+  [/about|story|who we are|our team/, "about"],
+  [/service|treatment|program|offering|menu/, "services"],
+  [/price|pricing|plan|package|rate/, "pricing"],
+  [/product|shop|store|catalog/, "products"],
+  [/gallery|photo|image|portfolio|work/, "gallery"],
+  [/review|testimonial|rating/, "testimonials"],
+  [/faq|question/, "faq"],
+  [/form|enquir|booking|appointment|register|signup|sign up/, "form"],
+  [/whatsapp|chat/, "whatsapp"],
+  [/contact|location|visit|map|hours|find us|address/, "contact"],
+  [/cta|call to action|offer banner/, "cta"],
+  [/footer/, "footer"],
+];
+/** Sections answer -> builder block types, in the user's order.
+ *  Unrecognised words are reported, never silently invented. */
+const SECTION_PRESETS: Record<string, string[]> = {
+  standard: ["about", "services", "testimonials", "contact"],
+  booking: ["services", "pricing", "form", "contact"],
+  shop: ["products", "pricing", "services", "form", "contact"],
+  minimal: ["about", "contact"],
+};
+export function parseGuidedSections(value?: string | null):
+  { sections: string[]; unknown: string[] } {
+  const preset = SECTION_PRESETS[(value ?? "").trim().toLowerCase()];
+  if (preset) return { sections: [...preset], unknown: [] };
+  const sections: string[] = [];
+  const unknown: string[] = [];
+  for (const part of parseGuidedList(value)) {
+    const hit = SECTION_ALIASES.find(([re]) => re.test(part.toLowerCase()));
+    if (!hit) { unknown.push(part); continue; }
+    if (!sections.includes(hit[1])) sections.push(hit[1]);
+  }
+  return { sections, unknown };
+}
+
+/** Form purpose answer -> FORM_PURPOSES key, or a pseudo-purpose
+ *  ("support" | "newsletter" | "quote" | "booking" | "rsvp" |
+ *  "survey" | "vendor-registration") generateFormDraft composes a
+ *  field set for. Null = keep prompt detection. */
+export function formPurposeKey(value?: string | null): string | null {
+  if (!value) return null;
+  const t = value.trim().toLowerCase();
+  if (t in FORM_PURPOSES) return t;
+  if (/vendor|supplier/.test(t)) return "vendor-registration";
+  if (/\brsvp\b/.test(t)) return "rsvp";
+  if (/support|complaint|help ?desk|grievance|ticket|issue/.test(t)) return "support";
+  if (/newsletter|subscribe|subscription|mailing list/.test(t)) return "newsletter";
+  if (/quote|estimate|quotation/.test(t)) return "quote";
+  if (/job|hiring|career|resume|recruit/.test(t)) return "job-application";
+  if (/\bsurvey\b|questionnaire|poll/.test(t)) return "survey";
+  if (/feedback|review|satisfaction|nps/.test(t)) return "feedback";
+  if (/event|workshop|seminar|webinar|conference|registration/.test(t))
+    return "event-registration";
+  if (/school|admission/.test(t) && !/coaching|tuition|course/.test(t))
+    return "school-admissions";
+  if (/coaching|tuition|course|class enquiry|demo class/.test(t))
+    return "coaching-enquiry";
+  if (/salon|spa|haircut|beauty/.test(t)) return "salon-booking";
+  if (/clinic|doctor|dental|patient|hospital/.test(t)) return "clinic-appointment";
+  if (/gym|fitness|yoga|trial/.test(t)) return "gym-trial";
+  if (/restaurant|table|dine|cafe|bakery/.test(t) && /reserv|table|book/.test(t))
+    return "restaurant-reservation";
+  if (/real ?estate|property|site visit|flat|plot|villa/.test(t))
+    return "realestate-enquiry";
+  if (/booking|appointment|reservation/.test(t)) return "booking";
+  if (/order|buy|purchase|shop/.test(t)) return "order";
+  if (/lead|enquir|contact|callback|general/.test(t)) return "generic-lead";
+  return null;
+}
+
+export type GuidedFormTarget =
+  "lead" | "contact" | "ticket" | "subscriber" | "booking" | "store";
+/** Where submissions should land. "store" has no submission-mapping
+ *  target in the forms schema (lead/contact/ticket/subscriber/
+ *  booking only) — it is stored on the form and reported honestly
+ *  instead of pretending orders are created. */
+export function formDestinationTarget(value?: string | null):
+  { target: GuidedFormTarget; label: string; mappable: boolean } | null {
+  if (!value) return null;
+  const t = value.trim().toLowerCase();
+  if (/store_only|just store|store (the )?responses|responses only|forms only/.test(t))
+    return { target: "store", label: "Store responses in Forms only", mappable: false };
+  if (/store|order|inventory|shop|sales order/.test(t))
+    return { target: "store", label: "Store / orders", mappable: false };
+  if (/ticket|desk|support|case/.test(t))
+    return { target: "ticket", label: "Desk ticket", mappable: true };
+  if (/subscriber|newsletter|mailing/.test(t))
+    return { target: "subscriber", label: "Campaign subscriber", mappable: true };
+  if (/booking|appointment|calendar|reservation/.test(t))
+    return { target: "booking", label: "Booking (appointment)", mappable: true };
+  if (/contact/.test(t))
+    return { target: "contact", label: "CRM Contact", mappable: true };
+  if (/lead|crm|sales|enquir/.test(t))
+    return { target: "lead", label: "CRM Lead", mappable: true };
+  return null;
+}
+
+/** Notify answer -> channel + address if one was typed. */
+export function guidedNotify(value?: string | null):
+  { mode: "email" | "whatsapp" | "team" | "none" | "other";
+    email?: string; raw: string } | null {
+  if (!value?.trim()) return null;
+  const raw = value.trim();
+  const t = raw.toLowerCase();
+  const email = raw.match(/[\w.+-]+@[\w-]+\.[\w.]+/)?.[0]?.toLowerCase();
+  if (/^(no|none|nobody|don'?t|do not|off)\b/.test(t))
+    return { mode: "none", raw };
+  if (/whatsapp/.test(t)) return { mode: "whatsapp", raw };
+  if (email || /email|mail/.test(t)) return { mode: "email", email, raw };
+  if (/team|everyone|all of us|in[- ]app|notification/.test(t))
+    return { mode: "team", raw };
+  return { mode: "other", raw };
+}
+
+const APP_ROLES = ["owner", "admin", "manager", "rep", "viewer"] as const;
+/** Who-uses-it answer -> module permissions (config.permissions
+ *  shape: view/edit/delete role lists). External users (customers,
+ *  public) have no workspace role — reported in `external`, not
+ *  silently granted. Owner/admin are never locked out by the
+ *  permission layer, so they always stay in every list. */
+export function parseAppUsers(value?: string | null): {
+  permissions: { view: string[]; edit: string[]; delete: string[] };
+  external: string[]; summary: string;
+} | null {
+  if (!value?.trim()) return null;
+  const t = value.toLowerCase();
+  const external = ["customers", "clients", "public", "vendors", "suppliers",
+    "students", "patients", "members of the public"]
+    .filter((w) => new RegExp(`\\b${w}\\b`).test(t));
+  const named = new Set<string>(["owner", "admin"]);
+  if (/\bmanager/.test(t)) named.add("manager");
+  if (/\brep|staff|employee|team|sales/.test(t)) named.add("rep");
+  if (/\bviewer|read[- ]only|view only/.test(t)) named.add("viewer");
+  const everyone = /\beveryone|whole team|all (of )?(us|the team|staff)|entire team/.test(t);
+  const only = /\bonly\b|only_me/.test(t);
+  if (/only_me|only me|just me/.test(t)) named.delete("manager"), named.delete("rep"), named.delete("viewer");
+  const viewOnly = /view[- ]only|read[- ]only|can (only )?(view|see)/.test(t);
+  let view: string[], edit: string[], del: string[];
+  if (everyone && !only) {
+    view = [...APP_ROLES];
+    edit = ["owner", "admin", "manager", "rep"];
+    del = ["owner", "admin", "manager"];
+  } else if (external.length && named.size === 2) {
+    // Customers-only: no workspace role exists for them, so staff
+    // manage the records until a customer portal exists.
+    view = ["owner", "admin", "manager"];
+    edit = ["owner", "admin", "manager"];
+    del = ["owner", "admin", "manager"];
+  } else if (named.size > 2 || only) {
+    view = [...named];
+    edit = viewOnly ? ["owner", "admin"]
+      : [...named].filter((r) => r !== "viewer");
+    del = [...named].filter((r) => ["owner", "admin", "manager"].includes(r));
+  } else {
+    view = [...APP_ROLES];
+    edit = ["owner", "admin", "manager", "rep"];
+    del = ["owner", "admin", "manager"];
+  }
+  const summary =
+    `view: ${view.join(", ")} · edit: ${edit.join(", ")} · delete: ${del.join(", ")}` +
+    (external.length
+      ? ` · ${external.join(", ")} have no workspace role, so they cannot open it until invited`
+      : "");
+  return { permissions: { view, edit, delete: del }, external, summary };
+}
+/** Records answer -> entity names ("vehicles, customers, invoices"). */
+export function parseAppRecords(value?: string | null): string[] {
+  return parseGuidedList(value)
+    .map((s) => s.replace(/\b(records?|data|list|tracker|tracking)\b/gi, "").trim())
+    .filter((s) => s.length >= 2)
+    .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+    .slice(0, 8);
+}
+const RECORD_FIELD_WORDS =
+  /^(customer |client |full |first |last )?(name|phone|mobile|email|amount|price|cost|date|status|address|notes?|description|quantity|qty|service|product|city|area|age|gender|company|category|type|priority|due date|payment|balance|remarks?)$/i;
+/**
+ * appRecords answer, field-list form ("customer name, phone,
+ * service, amount, date, status" — what the questioning UI asks):
+ * returns typed module fields, or null when the list reads as
+ * entities ("vehicles, customers, invoices") instead.
+ */
+export function parseAppRecordFields(
+  value?: string | null,
+): { key: string; label: string; type: string; required: boolean;
+     options?: string[] }[] | null {
+  const parts = parseGuidedList(value);
+  if (parts.length < 2) return null;
+  const fieldLike = parts.filter((p) => RECORD_FIELD_WORDS.test(p.trim()));
+  if (fieldLike.length < Math.ceil(parts.length / 2)) return null;
+  return parts.slice(0, 16).map((part) => {
+    const label = part.trim().charAt(0).toUpperCase() + part.trim().slice(1);
+    const key = part.trim().toLowerCase()
+      .replace(/^(customer|client)\s+name$/, "name")
+      .replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    const t = part.toLowerCase();
+    const type = /phone|mobile/.test(t) ? "phone"
+      : /amount|price|cost|quantity|qty|age|balance|payment/.test(t) ? "number"
+      : /date/.test(t) ? "date"
+      : /status|stage/.test(t) ? "select"
+      : /notes?|description|address|remarks?/.test(t) ? "textarea"
+      : "text";
+    return { key, label, type, required: key === "name",
+      ...(type === "select"
+        ? { options: ["New", "In progress", "Done"] } : {}) };
+  });
+}
+/** Statuses answer -> status field options, user's words kept. */
+export function parseAppStatus(value?: string | null): string[] {
+  const preset = (value ?? "").trim().toLowerCase();
+  if (preset === "simple") return ["New", "In progress", "Done"];
+  if (preset === "approval") return ["Pending", "Approved", "Rejected"];
+  if (preset === "pipeline")
+    return ["New", "Contacted", "Quoted", "Won", "Lost"];
+  if (preset === "none") return [];
+  const options = parseGuidedList(value)
+    .map((s) => s.charAt(0).toUpperCase() + s.slice(1)).slice(0, 12);
+  return options.length >= 2 ? options : [];
+}
+
+/** Trigger answer -> workflow trigger_event. A dotted key is only
+ *  accepted when it is a known trigger with a real producer
+ *  (WORKFLOW_TRIGGERS) — a bogus key like "bogus.trigger" would
+ *  build a workflow that can never fire, so it is rejected (null)
+ *  and the caller falls back / clarifies instead. */
+export function workflowTriggerKey(value?: string | null): string | null {
+  if (!value) return null;
+  const t = value.trim().toLowerCase();
+  if (/^[a-z_]+\.[a-z_]+$/.test(t))
+    return (WORKFLOW_TRIGGERS as readonly string[]).includes(t) ? t : null;
+  const rules: [RegExp, string][] = [
+    [/invoice.*overdue|overdue.*invoice|payment reminder/, "invoice.overdue"],
+    [/task.*overdue|overdue.*task/, "task.overdue"],
+    [/leave.*(request|applied|apply|submitted)|request.*leave/, "leave.requested"],
+    [/invoice.*paid|payment (received|done|recorded)|paid invoice/, "invoice.paid"],
+    [/deal.*won|won.*deal/, "deal.won"],
+    [/deal.*lost|lost.*deal/, "deal.lost"],
+    [/deal.*stage|stage.*chang|deal.*mov/, "deal.stage_changed"],
+    [/form.*(submit|fill|respons)|submission/, "form.submitted"],
+    [/(ticket|case).*assign|assign.*(ticket|case)/, "case.assigned"],
+    [/(ticket|case).*(status|closed|resolved|reopened)/, "case.status_changed"],
+    [/ticket|case|complaint|support request/, "case.created"],
+    [/leave/, "leave.requested"],
+    [/order.*(placed|created|received|comes)|new order|checkout/, "pos.order_created"],
+    [/booking|appointment.*(book|creat)/, "booking.created"],
+    [/subscriber|newsletter.*(join|signup|sign up)/, "subscriber.subscribed"],
+    [/campaign.*sent/, "campaign.sent"],
+    [/low stock|stock.*low|inventory.*low/, "inventory.low_stock"],
+    [/(custom|module|app) record.*(updat|edit|chang)/, "custom_record.updated"],
+    [/(custom|module|app) record.*(delet|remov)/, "custom_record.deleted"],
+    [/custom record|module record|app record/, "custom_record.created"],
+    [/deal/, "deal.created"],
+    [/lead|enquir/, "lead.created"],
+  ];
+  return rules.find(([re]) => re.test(t))?.[1] ?? null;
+}
+/** Condition answer -> workflows.conditions. The engine matches one
+ *  field by equality (or in-list); anything else is stored as a note
+ *  the engine ignores, and `enforced:false` says so honestly. */
+export function parseWorkflowCondition(value?: string | null):
+  { conditions: Record<string, unknown>; enforced: boolean } | null {
+  if (!value?.trim()) return null;
+  const preset = value.trim().toLowerCase();
+  if (preset === "always" || preset === "none" || preset === "every time")
+    return { conditions: {}, enforced: true };
+  if (preset === "urgent_only" || preset === "urgent only")
+    return { conditions: { field: "priority", in: ["high", "urgent"] },
+      enforced: true };
+  if (preset === "high_value" || preset === "high value")
+    return { conditions: { note: "only for high-value records" },
+      enforced: false };
+  const raw = value.trim()
+    .replace(/^(only )?(when|if)\s+/i, "").replace(/[.]$/, "");
+  const m = raw.match(/^([\w][\w ]*?)\s*(?:is|=|equals?|:)\s*(.+)$/i) ??
+    raw.match(/^([\w][\w ]*?)\s+in\s+(.+)$/i);
+  if (m) {
+    const field = m[1].trim().toLowerCase().replace(/\s+/g, "_");
+    const vals = parseGuidedList(m[2].replace(/^["']|["']$/g, ""));
+    if (field && vals.length)
+      return {
+        conditions: vals.length > 1 ? { field, in: vals } : { field, equals: vals[0] },
+        enforced: true,
+      };
+  }
+  return { conditions: { note: raw }, enforced: false };
+}
+
+/** Campaign channel + audience answers -> campaigns.type + segment.
+ *  Segment filtering understands source/status/min_score; the raw
+ *  audience words ride along in segment.audience so nothing the
+ *  user said is lost, even when it cannot filter yet. */
+export function guidedCampaign(
+  channel?: string | null, audience?: string | null,
+): { type: string; segment: Record<string, unknown>; notes: string[] } {
+  const notes: string[] = [];
+  const c = (channel ?? "").toLowerCase();
+  let type = "email";
+  if (/whatsapp/.test(c)) type = "whatsapp";
+  else if (/social|instagram|facebook|linkedin/.test(c)) type = "social";
+  else if (/event|webinar|workshop/.test(c)) type = "event";
+  else if (/ads?|advertis|google|meta/.test(c)) type = "ads";
+  else if (/sms|text message/.test(c)) {
+    type = "other";
+    notes.push("SMS is not a campaign channel in YourBizz yet — stored as “other” with the channel noted; nothing will send by SMS.");
+  } else if (/both/.test(c)) {
+    type = "email";
+    notes.push("Both channels chosen — a campaign sends on one channel, so this is an email campaign with WhatsApp noted; create a WhatsApp campaign too if you want both sent.");
+  } else if (c && !/email|mail/.test(c)) type = "other";
+  const segment: Record<string, unknown> = {};
+  if (c) segment.channel = channel!.trim();
+  const a = (audience ?? "").trim();
+  if (a) {
+    segment.audience = a;
+    const t = a.toLowerCase();
+    if (/\bhot\b/.test(t)) segment.min_score = 70;
+    else if (/\bwarm\b/.test(t)) segment.min_score = 40;
+    const status = ["new", "contacted", "qualified", "converted", "lost"]
+      .find((s) => new RegExp(`\\b${s}\\b`).test(t));
+    if (status) segment.status = status;
+    const source = ["website", "referral", "walkin", "walk-in", "phone",
+      "whatsapp", "instagram", "facebook", "google", "campaign"]
+      .find((s) => t.includes(s));
+    if (source) segment.source = source.replace("-", "");
+    if (!segment.min_score && !segment.status && !segment.source)
+      notes.push(`Audience “${a}” is saved on the campaign; the send filter only understands lead status/source/score today, so check the recipient list before sending.`);
+  }
+  return { type, segment, notes };
+}
+
+const NUMBER_WORDS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+  eight: 8, nine: 9, ten: 10,
+};
+export interface GuidedSequenceStep {
+  position: number; delay_days: number; subject: string; body: string;
+  step_kind: "email" | "whatsapp" | "call" | "task";
+}
+/** Steps + channel answers -> sequence_steps rows. A count ("4
+ *  steps") generates that many follow-up steps; a list ("welcome,
+ *  reminder, offer") uses the user's own step names. */
+export function parseSequenceSteps(
+  steps?: string | null, channel?: string | null, sequenceName = "Follow-up",
+): GuidedSequenceStep[] {
+  const c = (channel ?? "").toLowerCase();
+  const kind: GuidedSequenceStep["step_kind"] =
+    /whatsapp/.test(c) ? "whatsapp"
+    : /\bcall|phone\b/.test(c) ? "call"
+    : /\btask\b/.test(c) ? "task" : "email";
+  const raw = (steps ?? "").trim();
+  const named = parseGuidedList(raw)
+    .filter((s) => !/^\d+\s*(steps?|messages?|emails?)?$/i.test(s));
+  const countMatch = raw.match(/\b(\d{1,2})\b/) ??
+    raw.toLowerCase().match(new RegExp(`\\b(${Object.keys(NUMBER_WORDS).join("|")})\\b`));
+  const count = named.length >= 2 ? Math.min(named.length, 10)
+    : countMatch
+      ? Math.min(10, Math.max(1,
+          NUMBER_WORDS[countMatch[1].toLowerCase()] ?? parseInt(countMatch[1], 10)))
+      : 0;
+  if (!count) return [];
+  const openers = [
+    `Thanks for your interest in ${sequenceName} — here is a quick hello from our team.`,
+    `Just checking in — any questions we can help with?`,
+    `A quick reminder, and anything you need from us is one reply away.`,
+    `Still thinking it over? Happy to share details or a quote.`,
+    `Last note from us on this — reply anytime and we will pick it up.`,
+  ];
+  return Array.from({ length: count }, (_, i) => {
+    const label = named.length >= 2
+      ? named[i].charAt(0).toUpperCase() + named[i].slice(1)
+      : i === 0 ? `Welcome — ${sequenceName}`
+      : `Follow-up ${i} — ${sequenceName}`;
+    return {
+      position: i,
+      delay_days: i === 0 ? 0 : i * 2,
+      subject: kind === "call" ? `Call: ${label}`
+        : kind === "task" ? `Task: ${label}` : label,
+      body: kind === "call"
+        ? `Call the lead about ${sequenceName}. ${openers[Math.min(i, openers.length - 1)]}`
+        : kind === "task"
+          ? `Follow up on ${sequenceName} (step ${i + 1} of ${count}).`
+          : `Hello,\n\n${openers[Math.min(i, openers.length - 1)]}\n\n— Team`,
+      step_kind: kind,
+    };
+  });
+}
+
+/** GST answer -> rate (+ whether the amount already includes it). */
+export function parseGstRate(value?: string | null):
+  { rate: number; inclusive: boolean } | null {
+  if (!value?.trim()) return null;
+  const t = value.toLowerCase();
+  if (/no gst|without gst|exempt|nil|zero|0\s*%/.test(t))
+    return { rate: 0, inclusive: false };
+  const m = t.match(/(\d{1,2}(?:\.\d+)?)\s*%/) ??
+    t.match(/^\s*(\d{1,2}(?:\.\d+)?)\s*$/) ??
+    t.match(/\b(5|12|18|28)\b/);
+  if (!m) return null;
+  const rate = Number(m[1]);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) return null;
+  return { rate, inclusive: /includ|inclusive|incl\.|with gst added/.test(t) };
+}
+/** Due-date answer -> ISO date. Relative ("in 15 days", "end of
+ *  month", "tomorrow") and explicit ("25 Dec 2026", ISO) forms. */
+export function parseDueDate(
+  value?: string | null, today = new Date(),
+): string | null {
+  if (!value?.trim()) return null;
+  const t = value.trim().toLowerCase();
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const addDays = (n: number) => {
+    const d = new Date(Date.UTC(
+      today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+    d.setUTCDate(d.getUTCDate() + n);
+    return iso(d);
+  };
+  const explicit = t.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+  if (explicit) return explicit[0];
+  if (/\btoday\b/.test(t)) return addDays(0);
+  if (/\btomorrow\b/.test(t)) return addDays(1);
+  const days = t.match(/\b(\d{1,3})[\s_]*days?\b/) ??
+    t.match(new RegExp(`\\b(${Object.keys(NUMBER_WORDS).join("|")})\\s*days?\\b`));
+  if (days) return addDays(NUMBER_WORDS[days[1]] ?? parseInt(days[1], 10));
+  const weeks = t.match(/\b(\d{1,2})\s*weeks?\b/);
+  if (weeks) return addDays(parseInt(weeks[1], 10) * 7);
+  if (/end of (the )?month|month end/.test(t)) {
+    const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 0));
+    return iso(d);
+  }
+  const months: Record<string, number> = {
+    jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7,
+    sep: 8, oct: 9, nov: 10, dec: 11,
+  };
+  const named = t.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+(\d{4}))?\b/) ??
+    t.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/);
+  if (named) {
+    const dayFirst = /^\d/.test(named[0]);
+    const day = parseInt(dayFirst ? named[1] : named[2], 10);
+    const month = months[dayFirst ? named[2] : named[1]];
+    let year = named[3] ? parseInt(named[3], 10) : today.getUTCFullYear();
+    let d = new Date(Date.UTC(year, month, day));
+    if (!named[3] && d.getTime() < Date.UTC(
+        today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())) {
+      year += 1;
+      d = new Date(Date.UTC(year, month, day));
+    }
+    return iso(d);
+  }
+  return null;
+}
+export interface GuidedInvoiceItem {
+  description: string; qty: number; unitPrice: number;
+}
+/** Items answer -> invoice line items. Accepts "2 x Chairs @ ₹5,000,
+ *  Table 12000", "Chairs - 5000 x2", or a plain list (price 0,
+ *  reported by the caller rather than invented). */
+export function parseInvoiceItems(value?: string | null): GuidedInvoiceItem[] {
+  if (!value?.trim()) return [];
+  const cleaned = value.replace(/(\d),(?=\d{3}\b)/g, "$1");
+  const parts = cleaned.split(/\s*(?:;|\n|\band\b)\s*/i)
+    .flatMap((p) => p.split(/\s*,\s*(?=[A-Za-z0-9])/))
+    .map((s) => s.trim()).filter(Boolean).slice(0, 20);
+  const items: GuidedInvoiceItem[] = [];
+  for (const part of parts) {
+    let qty = 1;
+    let rest = part;
+    const qtyFirst = rest.match(/^(\d{1,4})\s*(?:x|×|nos?\.?|pcs?\.?|qty)\s+(.+)$/i);
+    if (qtyFirst) { qty = parseInt(qtyFirst[1], 10); rest = qtyFirst[2]; }
+    const qtyLast = rest.match(/^(.+?)\s*(?:x|×)\s*(\d{1,4})$/i);
+    if (qtyLast && /\d/.test(qtyLast[1])) {
+      qty = parseInt(qtyLast[2], 10); rest = qtyLast[1];
+    }
+    const priced = rest.match(
+      /^(.+?)\s*(?:@|at|[-–—:=]|₹|rs\.?)\s*(?:₹|rs\.?)?\s*([\d]+(?:\.\d+)?)\s*(?:each|per unit|\/-)?$/i) ??
+      rest.match(/^(.+?)\s+([\d]{2,}(?:\.\d+)?)$/);
+    const description = (priced ? priced[1] : rest)
+      .replace(/^(items?|line items?)\s*:\s*/i, "")
+      .replace(/[₹]/g, "").trim();
+    if (!description || description.length < 2) continue;
+    items.push({
+      description: description.charAt(0).toUpperCase() + description.slice(1),
+      qty: Math.max(1, qty),
+      unitPrice: priced ? Number(priced[2]) : 0,
+    });
+  }
+  return items;
+}
+/** Priority answer -> cases/tasks priority value. */
+export function parsePriority(value?: string | null): string | null {
+  if (!value) return null;
+  const t = value.toLowerCase();
+  if (/urgent|critical|asap|immediate|p0|p1/.test(t)) return "urgent";
+  if (/high|important|p2/.test(t)) return "high";
+  if (/low|minor|whenever|p4/.test(t)) return "low";
+  if (/medium|normal|regular|p3/.test(t)) return "medium";
+  return null;
+}
+
 export interface GenerationOptions { seed?: number | string }
 const GOAL_GENERIC_LABELS: Record<GoalKey, string> = {
   booking: "Request an appointment / booking", sales: "View services and pricing",
@@ -638,6 +1274,8 @@ export interface PageDraft {
           analytics?: { enabled: boolean; pageViews: boolean; conversions: boolean };
           /** Composition archetype id/label for this generation. */
           archetype?: string; archetypeLabel?: string; voice?: string;
+          /** Guided answers this draft was built from (slot -> value). */
+          guided?: Record<string, string>;
           /** Honest shortfalls (gallery count, placeholder address…). */
           assumptions?: string[] };
 }
@@ -661,14 +1299,27 @@ const SECTION_HEADINGS: Record<string, string[]> = {
   contact: ["Visit us", "Contact & timings", "Find us here", "Get in touch"],
 };
 
-function normalizeGoal(g?: string): GoalKey | null {
+/** Goal answer (key or phrase: "get bookings", "sell products",
+ *  "calls on WhatsApp") -> GoalKey. Exported for preview/tests. */
+export function normalizeGoal(g?: string | null): GoalKey | null {
+  if (!g) return null;
+  const t = g.trim().toLowerCase();
   const map: Record<string, GoalKey> = {
     booking: "booking", appointment: "booking", book: "booking",
     sales: "sales", pricing: "sales", sell: "sales",
     leads: "leads", lead: "leads", enquiry: "leads",
     calls: "calls", call: "calls", visit: "visit",
   };
-  return g ? map[g.toLowerCase()] ?? null : null;
+  if (map[t]) return map[t];
+  if (/\b(book|booking|appointment|reservation|reserve|trial|demo class|site visit)/.test(t))
+    return "booking";
+  if (/\b(sell|sales|shop|order|buy|pricing|prices|products|store|e-?commerce)/.test(t))
+    return "sales";
+  if (/\b(call|phone|whatsapp)/.test(t)) return "calls";
+  if (/\b(visit|walk[- ]?in|footfall|directions|find us)/.test(t)) return "visit";
+  if (/\b(lead|enquir|quote|sign ?up|admission|callback|contact)/.test(t))
+    return "leads";
+  return null;
 }
 function fill(template: string, ctx: { name: string; location: string | null; audience: string; variant: string }) {
   return template
@@ -731,23 +1382,29 @@ function buildPage(prompt: string, businessName: string,
   // a [Shop Name] slot or a brief that never names the business.
   // A placeholder passed as the name ("[Shop Name]") resolves to
   // nothing and falls through to the workspace name.
+  // Guided answers (flat or answers-map) steer the build: name and
+  // city into copy, goal into CTA + section emphasis, style into
+  // theme + tone, sections into the included section list.
+  const ans = resolveGuidedAnswers(answers);
+  const styleAnswer = guidedStyle(ans.style);
   const title = [spec.businessName,
-    answers.businessName && answers.businessName !== "workspace"
-      ? answers.businessName : null,
+    ans.businessName && ans.businessName !== "workspace"
+      ? ans.businessName : null,
     businessName, a.businessNameHint, ctx?.orgName]
     .map((candidate) => stripBracketPlaceholders((candidate ?? "").trim()))
     .find(Boolean) || "My Business";
-  const variant = answers.variant && ind.variants.some((v) => v.value === answers.variant)
-    ? answers.variant : a.variant;
+  const variant = ans.variant && ind.variants.some((v) => v.value === ans.variant)
+    ? ans.variant : a.variant;
   const variantLabel = ind.variants.find((v) => v.value === variant)?.label ?? null;
-  const goal = normalizeGoal(answers.goal) ?? a.goal ?? ind.defaultGoal;
-  const tone = (answers.tone && answers.tone in TONE_THEMES ? answers.tone : a.tone) as ToneKey;
-  const location = answers.location?.trim() || a.location;
-  const audience = answers.audience?.trim() || a.audience || DEFAULT_AUDIENCE[a.industry] || "customers";
+  const goal = normalizeGoal(ans.goal) ?? a.goal ?? ind.defaultGoal;
+  const tone = (ans.tone && ans.tone in TONE_THEMES ? ans.tone
+    : styleAnswer.tone ?? a.tone) as ToneKey;
+  const location = ans.city || a.location;
+  const audience = ans.audience || a.audience || DEFAULT_AUDIENCE[a.industry] || "customers";
   const { seed: generationSeed, variantIndex } =
     resolveSeed(options.seed ?? answers.seed, a.seed);
   const rng = mulberry32(hashSeed(
-    `${generationSeed}|${variant ?? ""}|${goal}|${tone}|${answers.style ?? ""}`));
+    `${generationSeed}|${variant ?? ""}|${goal}|${tone}|${ans.style ?? ""}`));
   const rotate = <T,>(arr: readonly T[], n: number): T[] => {
     if (!arr.length) return [];
     const start = Math.floor(rng() * arr.length);
@@ -784,8 +1441,8 @@ function buildPage(prompt: string, businessName: string,
        ...((INDUSTRY_THEME_EXTRAS[a.industry] ?? []) as PageTheme[])],
   )].filter((t) => t in PAGE_THEMES);
   const theme: PageTheme =
-    answers.style && answers.style in PAGE_THEMES ? (answers.style as PageTheme)
-    : a.style ?? stratifiedPick(themePool, variantIndex, promptOffset + 11, 7);
+    styleAnswer.theme
+    ?? a.style ?? stratifiedPick(themePool, variantIndex, promptOffset + 11, 7);
   const fontMoods = TONE_FONT_MOODS[tone] ?? TONE_FONT_MOODS.neutral;
   const headingPool = [...ind.fonts,
     ...(INDUSTRY_FONT_EXTRAS[a.industry] ?? [])];
@@ -932,7 +1589,7 @@ function buildPage(prompt: string, businessName: string,
     if (spec.story && !text.toLowerCase().includes(
         spec.story.toLowerCase().slice(0, 24)))
       text = `${text} ${sentence(spec.story)}`;
-    const explicit = answers.audience?.trim() || a.audience;
+    const explicit = ans.audience || a.audience;
     return explicit && !text.toLowerCase().includes(explicit.toLowerCase())
       ? `${text} Especially for ${explicit}.` : text;
   })();
@@ -943,7 +1600,7 @@ function buildPage(prompt: string, businessName: string,
   const imageAlt = `${subjectLabel} at ${title}${location ? ` in ${location}` : ""}`;
   const primaryButton = { id: "btn-primary", label: cta, href: "#enquire", kind: "primary" };
 
-  const formDraft = generateFormDraft(prompt);
+  const formDraft = generateFormDraft(prompt, answers);
   const images = rotateFrom(ind.images, ind.images.length,
     stratifiedIndex(variantIndex, promptOffset + 83, ind.images.length, 3)).map(unsplash);
   const phone = ctx?.phone ?? spec.phone ??
@@ -1119,6 +1776,8 @@ function buildPage(prompt: string, businessName: string,
         : fill(stratifiedPick([...FORM_HEADING_BANK, formDraft.headline],
             variantIndex, promptOffset + 107, 3), fctx),
       sub: formDraft.description, formSlug: "", purpose: formDraft.purpose,
+      ...(formDraft.destination
+        ? { destination: formDraft.destination.target } : {}),
       fields: formDraft.fields, bound: true, binding: "inline-enquiry" },
     cta: { id: blockId(), type: "cta",
       heading: stratifiedPick(CTA_HEADING_BANK, variantIndex, promptOffset + 109, 3),
@@ -1467,6 +2126,57 @@ function buildPage(prompt: string, businessName: string,
       blocksByType.footer.navLinks = syncedNav;
     }
   }
+  // Guided sections answer: the included sections are the user's
+  // list (hero/footer always frame the page), with the goal's key
+  // section emphasised early. Functional flow blocks the brief
+  // requested are never dropped by the answer — they follow the
+  // chosen sections. Unknown section words become an assumption.
+  const guidedSections = parseGuidedSections(ans.sections);
+  if (guidedSections.sections.length) {
+    const keyFor = (t: string): string =>
+      t === "contact" && spec.integration ? "location"
+      : t === "form" && spec.integration && hasFlow("enquiry") ? "enquiry"
+      : t;
+    const chosen = guidedSections.sections.map(keyFor)
+      .filter((t) => t !== "hero" && t !== "footer" && blocksByType[t]);
+    const emphasis: Record<GoalKey, string[]> = {
+      booking: ["form", "enquiry", "services"],
+      sales: ["pricing", "products", "services"],
+      leads: ["form", "enquiry", "services"],
+      calls: ["contact", "location", "whatsapp"],
+      visit: ["contact", "location", "gallery"],
+    };
+    const key = emphasis[goal].find((t) => chosen.includes(t));
+    if (key && chosen.indexOf(key) > 1) {
+      chosen.splice(chosen.indexOf(key), 1);
+      chosen.splice(1, 0, key);
+    }
+    const flowKeysWanted = new Set<string>(spec.flows.map((f) =>
+      f.key === "reviews" ? "testimonials" : f.key));
+    const flowBlocks = order.filter((t) =>
+      t !== "hero" && t !== "footer" && !chosen.includes(t) &&
+      flowKeysWanted.has(t));
+    order = ["hero", ...new Set([...chosen, ...flowBlocks]), "footer"];
+  }
+  // Goal CTA target: the primary button lands on the section that
+  // completes the goal (brief buttons keep their own hrefs).
+  if (!specButtons.length) {
+    const present = new Set(order.map((t) => blocksByType[t]?.type ?? t));
+    const goalHref =
+      goal === "sales" && present.has("pricing") ? "#section-pricing"
+      : goal === "sales" && present.has("products") ? "#section-products"
+      : goal === "calls" && present.has("whatsapp") ? "#section-whatsapp"
+      : goal === "calls" && present.has("contact") ? "#section-contact"
+      : goal === "visit" && present.has("location") ? "#section-location"
+      : goal === "visit" && present.has("contact") ? "#section-contact"
+      : present.has("enquiry") ? "#section-enquiry" : "#enquire";
+    blocksByType.hero.ctaHref = goalHref;
+    const heroButtons = blocksByType.hero.buttons as { href: string }[];
+    if (heroButtons[0]) heroButtons[0].href = goalHref;
+    blocksByType.cta.ctaHref = goalHref;
+    const ctaButtons = blocksByType.cta.buttons as { href: string }[];
+    if (ctaButtons[0]) ctaButtons[0].href = goalHref;
+  }
   const rawBlocks = order.map((t) => blocksByType[t]).filter(Boolean);
   // No bracket placeholder ever reaches output copy.
   const slotReplacements: Record<string, string> = {};
@@ -1529,6 +2239,12 @@ function buildPage(prompt: string, businessName: string,
   const accentBase = spec.palette.find((c) => c.role === "accent")?.hex
     ?? palette.accent;
   const assumptions: string[] = [];
+  if (guidedSections.unknown.length)
+    assumptions.push(
+      `Sections not recognised and skipped: ${guidedSections.unknown.join(", ")} — add them in the Pages builder if needed.`);
+  if (ans.style && !styleAnswer.theme)
+    assumptions.push(
+      `Style “${ans.style}” did not match a known theme — a fitting theme was chosen; change it in the Pages builder.`);
   const galleryBlock = blocks.find((b) => b.type === "gallery");
   if (spec.galleryCount && galleryBlock &&
       (galleryBlock.images as string[]).length < spec.galleryCount.min) {
@@ -1604,6 +2320,7 @@ function buildPage(prompt: string, businessName: string,
       seoTitle: `${title}${variantLabel ? ` — ${variantLabel}` : ""}${location ? ` in ${location}` : ""}`,
       seoDescription: stripBracketPlaceholders(heroSub, slotReplacements).slice(0, 300),
       ...(assumptions.length ? { assumptions } : {}),
+      ...(Object.keys(ans).length ? { guided: ans } : {}),
       ...(spec.nav.length ? { nav: spec.nav } : {}),
       ...(spec.flows.length ? { flows: spec.flows.map((f) => f.key) } : {}),
       ...(analytics ? { analytics } : {}),
@@ -1648,11 +2365,28 @@ export interface FormDraft {
   theme: { primary: string; bg: string; image?: string; imageCredit?: string };
   successMessage: string; purpose: string;
   subject: string | null; imageQuery: string;
+  /** Guided formDestination answer, mapped (see formDestinationTarget). */
+  destination?: ReturnType<typeof formDestinationTarget>;
+  /** Guided notify answer, mapped (see guidedNotify). */
+  notify?: ReturnType<typeof guidedNotify>;
 }
 function detectFormPurpose(prompt: string): string {
   const t = prompt.toLowerCase();
   if (/\b(job|hiring|career|vacancy|resume|apply for (a )?(job|position|role)|recruitment)\b/.test(t)) return "job-application";
-  if (/\b(feedback|review form|customer survey|satisfaction|nps|rating form)\b/.test(t)) return "feedback";
+  // Explicit purpose nouns win over the industry the form is for:
+  // a support form for a salon is a support form, not a salon
+  // booking; a vendor registration is not an event registration.
+  if (/\b(vendor|supplier)\b[^.]*\b(registration|register|onboarding|signup|sign up|enrol)/.test(t) ||
+      /\b(register|onboard)(ing)?\b[^.]*\b(vendor|supplier)s?\b/.test(t))
+    return "vendor-registration";
+  if (/\brsvp\b/.test(t)) return "rsvp";
+  if (/\b(newsletter|mailing list|subscribe|subscription signup|email signup)\b/.test(t)) return "newsletter";
+  if (/\b(support|complaint|help ?desk|grievance|service request)\b/.test(t)) return "support";
+  if (/\b(survey|questionnaire|opinion poll)\b/.test(t)) return "survey";
+  if (/\b(quotation|quote|estimate)\b[^.]*\b(request|form)\b/.test(t) ||
+      /\b(request|get|ask for)\b[^.]*\b(quotation|quote|estimate)\b/.test(t))
+    return "quote";
+  if (/\b(feedback|review form|satisfaction|nps|rating form)\b/.test(t)) return "feedback";
   if (/\b(admission|admissions)\b/.test(t) && /\b(coaching|tuition|academy|course|neet|jee)\b/.test(t)) return "coaching-enquiry";
   if (/\b(school|kindergarten|playschool|pre-?school|montessori|admissions?)\b/.test(t)) return "school-admissions";
   if (/\b(coaching|tuition|demo class|course enquiry|neet|jee|spoken english|academy)\b/.test(t)) return "coaching-enquiry";
@@ -1665,11 +2399,34 @@ function detectFormPurpose(prompt: string): string {
   if (/\b(clinic|doctor|dental|dentist|patient|hospital|physio|ayurveda)\b/.test(t)) return "clinic-appointment";
   if (/\b(salon|spa|haircut|beauty parlou?r|bridal makeup|barber)\b/.test(t)) return "salon-booking";
   if (/\b(real ?estate|property|properties|plots?|flats?|site visit|villas?)\b/.test(t)) return "realestate-enquiry";
+  // Generic booking only after the industry-specific booking forms
+  // (salon / clinic / restaurant / gym) have had their chance.
+  if (/\b(booking|appointment|reservation) form\b/.test(t) ||
+      /\bbook (an? )?appointment\b/.test(t)) return "booking";
   return "generic-lead";
 }
-/** Purpose-aware form draft: fields, copy and theme fit what the form is FOR. */
-export function generateFormDraft(prompt: string): FormDraft {
-  const purpose = detectFormPurpose(prompt);
+/** Purpose-aware form draft: fields, copy and theme fit what the form is FOR.
+ *  Guided answers override: formPurpose picks the field set/title,
+ *  businessName/city land in the copy, formDestination/notify ride
+ *  on the draft for the execution layer to store. */
+export function generateFormDraft(
+  prompt: string, guided?: GuidedAnswers | null,
+): FormDraft {
+  const ans = resolveGuidedAnswers(guided);
+  const purposeAnswer = formPurposeKey(ans.formPurpose);
+  // Pseudo-purposes have no FORM_PURPOSES template; they compose a
+  // purpose-built field set below. They can come from the guided
+  // answer OR from the prompt itself ("support request form") —
+  // a guided answer, when given, still wins over prompt detection.
+  const PSEUDO_PURPOSES = ["support", "newsletter", "quote", "booking",
+    "rsvp", "survey", "vendor-registration"];
+  const detected = detectFormPurpose(prompt);
+  const pseudo = purposeAnswer && PSEUDO_PURPOSES.includes(purposeAnswer)
+    ? purposeAnswer
+    : !purposeAnswer && PSEUDO_PURPOSES.includes(detected) ? detected
+    : null;
+  const purpose = pseudo ? "generic-lead"
+    : purposeAnswer ?? detected;
   const base = FORM_PURPOSES[purpose];
   const a = analyzePrompt(prompt);
   const ind = getIndustry(a.industry);
@@ -1711,23 +2468,140 @@ export function generateFormDraft(prompt: string): FormDraft {
     const msgIdx = fields.findIndex((f) => f.key === "message");
     fields = [...fields.slice(0, msgIdx), ...extra, ...fields.slice(msgIdx)];
   }
-  const hint = a.businessNameHint;
+  // Pseudo-purposes the knowledge base has no template for get a
+  // purpose-built field set instead of generic lead fields.
+  const PF = (key: string, label: string, type: string, required = false,
+    extra: Partial<FormFieldDef> = {}): FormFieldDef =>
+    ({ key, label, type, required, ...extra });
+  if (pseudo === "support") fields = [
+    PF("name", "Your name", "name", true, { mapTo: "name", width: "half" }),
+    PF("phone", "Phone / WhatsApp", "phone", true, { mapTo: "phone", width: "half" }),
+    PF("email", "Email", "email", false, { mapTo: "email" }),
+    PF("issue", "What is the issue?", "text", true, { mapTo: "message" }),
+    PF("category", "Category", "dropdown", false,
+      { options: ["Order issue", "Billing", "Quality", "Delivery", "Other"] }),
+    PF("priority", "How urgent is it?", "dropdown", false,
+      { options: ["low", "medium", "high", "urgent"] }),
+    PF("details", "Describe the issue", "textarea", true),
+  ];
+  else if (pseudo === "newsletter") fields = [
+    PF("name", "Your name", "name", false, { mapTo: "name" }),
+    PF("email", "Email for our newsletter", "email", true, { mapTo: "email" }),
+    PF("consent", "Email me updates and offers", "checkbox", true),
+  ];
+  else if (pseudo === "booking") fields = [
+    PF("name", "Your name", "name", true, { mapTo: "name", width: "half" }),
+    PF("phone", "Phone / WhatsApp", "phone", true, { mapTo: "phone", width: "half" }),
+    PF("email", "Email", "email", false, { mapTo: "email" }),
+    PF("service", "What would you like to book?", "text", false),
+    PF("preferred_date", "Preferred date", "date", true, { width: "half" }),
+    PF("preferred_time", "Preferred time", "appointment", false,
+      { width: "half", options: ["10:00 AM", "12:00 PM", "3:00 PM", "5:00 PM", "7:00 PM"] }),
+    PF("message", "Anything we should know?", "textarea", false, { mapTo: "message" }),
+  ];
+  else if (pseudo === "quote") fields = [
+    PF("name", "Your name", "name", true, { mapTo: "name", width: "half" }),
+    PF("phone", "Phone / WhatsApp", "phone", true, { mapTo: "phone", width: "half" }),
+    PF("email", "Email", "email", false, { mapTo: "email" }),
+    PF("requirement", "What do you need a quote for?", "textarea", true,
+      { mapTo: "message" }),
+    PF("budget", "Your budget (₹)", "currency", false),
+    PF("timeline", "When do you need it?", "dropdown", false,
+      { options: ["Immediately", "Within 1 month", "1–3 months", "Just exploring"] }),
+    PF("city", "Your city / area", "text", false),
+  ];
+  else if (pseudo === "rsvp") fields = [
+    PF("name", "Your name", "name", true, { mapTo: "name", width: "half" }),
+    PF("phone", "Phone / WhatsApp", "phone", true, { mapTo: "phone", width: "half" }),
+    PF("email", "Email", "email", false, { mapTo: "email" }),
+    PF("attending", "Will you attend?", "radio", true,
+      { options: ["Yes, I will attend", "No, I cannot make it", "Maybe"] }),
+    PF("guests", "How many guests including you?", "number", false,
+      { width: "half" }),
+    PF("food_pref", "Food preference", "radio", false,
+      { options: ["Veg", "Non-veg", "Jain", "No meal needed"] }),
+    PF("message", "Anything we should know?", "textarea", false, { mapTo: "message" }),
+  ];
+  else if (pseudo === "survey") fields = [
+    PF("name", "Your name (optional)", "name", false, { mapTo: "name", width: "half" }),
+    PF("phone", "Phone (optional)", "phone", false, { mapTo: "phone", width: "half" }),
+    PF("overall_rating", "Overall, how would you rate us?", "rating", true),
+    PF("liked", "What did you like most?", "checkboxes", false,
+      { options: ["Quality", "Price", "Staff behaviour", "Speed", "Ambience / cleanliness", "Location"] }),
+    PF("improve", "What should we improve?", "textarea", false, { mapTo: "message" }),
+    PF("recommend", "Would you recommend us to others?", "yes_no", false),
+    PF("comments", "Any other comments?", "textarea", false),
+  ];
+  else if (pseudo === "vendor-registration") fields = [
+    PF("business_name", "Business / firm name", "text", true,
+      { mapTo: "company", width: "half" }),
+    PF("contact_person", "Contact person", "name", true,
+      { mapTo: "name", width: "half" }),
+    PF("phone", "Phone / WhatsApp", "phone", true, { mapTo: "phone", width: "half" }),
+    PF("email", "Email", "email", true, { mapTo: "email", width: "half" }),
+    PF("gst_number", "GST number (if registered)", "text", false),
+    PF("supplies", "What do you supply / which services?", "textarea", true,
+      { mapTo: "message" }),
+    PF("category", "Category", "dropdown", false,
+      { options: ["Raw materials", "Finished goods", "Services", "Logistics / transport", "Other"] }),
+    PF("city", "Your city / area", "text", false),
+  ];
+  const hint = ans.businessName && ans.businessName !== "workspace"
+    ? ans.businessName : a.businessNameHint;
   const subject = a.subject;
-  const subjectName = subject && purpose === "generic-lead"
-    ? `${titleCase(subject)} Enquiry` : base.name;
+  const pseudoCopy = pseudo === "support"
+    ? { name: "Support Request", headline: "Raise a support request",
+        description: "Tell us what went wrong and we will open a ticket and follow up until it is resolved.",
+        successMessage: "Thank you — your support request is in. We will contact you shortly with a ticket update." }
+    : pseudo === "newsletter"
+    ? { name: "Newsletter Signup", headline: "Join our newsletter",
+        description: "Occasional updates and offers — never spam, unsubscribe anytime.",
+        successMessage: "You are on the list — welcome aboard!" }
+    : pseudo === "booking"
+    ? { name: "Booking Form", headline: "Book an appointment",
+        description: "Pick a service and a time that suits you — we confirm shortly.",
+        successMessage: "Thank you! We will confirm your booking shortly." }
+    : pseudo === "quote"
+    ? { name: "Quote Request", headline: "Request a quote",
+        description: "Tell us what you need and we will send an honest quote with no hidden charges.",
+        successMessage: "Thank you! We will send your quote within one working day." }
+    : pseudo === "rsvp"
+    ? { name: "RSVP", headline: "Please RSVP",
+        description: "Let us know if you are coming so we can plan seats and food for everyone.",
+        successMessage: "Thank you for your RSVP — we have noted your response." }
+    : pseudo === "survey"
+    ? { name: "Survey", headline: "Tell us what you think",
+        description: "A minute of honest answers helps us serve you better. Every response is read.",
+        successMessage: "Thank you for taking the survey!" }
+    : pseudo === "vendor-registration"
+    ? { name: "Vendor Registration", headline: "Register as a vendor",
+        description: "Share your business and GST details and our purchase team will reach out to onboard you.",
+        successMessage: "Thank you! Your vendor registration is in — our team will contact you shortly." }
+    : null;
+  const subjectName = pseudoCopy?.name ??
+    (subject && purpose === "generic-lead" && !purposeAnswer
+      ? `${titleCase(subject)} Enquiry` : base.name);
+  let headline = pseudoCopy?.headline ??
+    (purpose === "generic-lead" && subject && !purposeAnswer
+      ? `Enquire about ${subject}` : base.headline);
+  if (hint && !headline.toLowerCase().includes(hint.toLowerCase()))
+    headline = `${headline} — ${hint}`;
+  let description = pseudoCopy?.description ??
+    (purpose === "generic-lead" && subject && !purposeAnswer
+      ? `Tell us what you need for ${subject} and we will call you back within working hours with slot and price.`
+      : base.description);
+  if (ans.city && !description.toLowerCase().includes(ans.city.toLowerCase()))
+    description = `${description} Serving ${ans.city}.`;
   return {
     name: subjectName,
-    headline: purpose === "generic-lead" && subject
-      ? `Enquire about ${subject}`
-      : hint && purpose !== "generic-lead" ? `${base.headline} — ${hint}` : base.headline,
-    description: purpose === "generic-lead" && subject
-      ? `Tell us what you need for ${subject} and we will call you back within working hours with slot and price.`
-      : base.description,
+    headline, description,
     subject, imageQuery: a.imageQuery,
     fields: fields.map((f) => ({ ...f, id: f.key })),
     theme: { primary: base.primary, bg: base.bg, image: base.image },
-    successMessage: base.successMessage,
-    purpose,
+    successMessage: pseudoCopy?.successMessage ?? base.successMessage,
+    purpose: pseudo ?? purpose,
+    destination: formDestinationTarget(ans.formDestination),
+    notify: guidedNotify(ans.notify),
   };
 }
 export function inferFormFields(prompt: string): FormDraftField[] {
@@ -1736,19 +2610,43 @@ export function inferFormFields(prompt: string): FormDraftField[] {
 
 /* ---------------- module & workflow inference ---------------- */
 export interface ModuleField { key: string; label: string; type: string; required: boolean; options?: string[] }
-export function inferModuleFields(prompt: string): ModuleField[] {
+/** Module fields from the prompt, steered by guided answers:
+ *  appStatus replaces the status options with the user's own
+ *  workflow; appRecords entities beyond the first become linked-
+ *  record reference fields (the first entity IS this module; the
+ *  full entity list + appUsers permissions ride in module config,
+ *  see moduleGuidedConfig). */
+export function inferModuleFields(
+  prompt: string, guided?: GuidedAnswers | null,
+): ModuleField[] {
+  const ans = resolveGuidedAnswers(guided);
   const t = prompt.toLowerCase();
+  const statusOptions = parseAppStatus(ans.appStatus);
+  const noStatus = (ans.appStatus ?? "").trim().toLowerCase() === "none";
   const fields: ModuleField[] = [
     { key: "name", label: "Name", type: "text", required: true },
     { key: "phone", label: "Phone", type: "phone", required: false },
-    { key: "status", label: "Status", type: "select", options: ["New", "In progress", "Done"], required: false },
+    ...(noStatus ? [] : [{ key: "status", label: "Status", type: "select",
+      options: statusOptions.length ? statusOptions : ["New", "In progress", "Done"],
+      required: false }]),
   ];
   const add = (...fs: ModuleField[]) => { for (const f of fs) if (!fields.some((x) => x.key === f.key)) fields.push(f); };
-  if (/vehicle|car|bike|service|repair|garage/.test(t)) add(
+  // Vehicle fields need actual vehicle context. "service" or
+  // "repair" alone is just as likely a salon service or an
+  // appliance repair — neither has a vehicle number.
+  if (/\b(vehicles?|cars?|bikes?|motorcycles?|scooters?|trucks?|fleet|garage|automobile)\b/.test(t) ||
+      /\bauto\s+(service|repair|workshop|garage)\b/.test(t)) add(
     { key: "vehicle_number", label: "Vehicle number", type: "text", required: false },
     { key: "vehicle_model", label: "Vehicle model", type: "text", required: false },
     { key: "service_date", label: "Service date", type: "date", required: false },
     { key: "next_service_due", label: "Next service due", type: "date", required: false },
+    { key: "amount", label: "Amount (₹)", type: "number", required: false });
+  const salonApp = /\b(salon|spa|stylist|barber|beauty|haircut|parlour|parlor)\b/.test(t);
+  if (salonApp) add(
+    { key: "service", label: "Service", type: "text", required: false },
+    { key: "stylist", label: "Stylist", type: "text", required: false },
+    { key: "appointment_date", label: "Appointment date", type: "date", required: false },
+    { key: "appointment_time", label: "Appointment time", type: "text", required: false },
     { key: "amount", label: "Amount (₹)", type: "number", required: false });
   if (/property|rent|tenant|lease/.test(t)) add(
     { key: "property", label: "Property", type: "text", required: false },
@@ -1766,11 +2664,18 @@ export function inferModuleFields(prompt: string): ModuleField[] {
     { key: "reorder_level", label: "Reorder level", type: "number", required: false },
     { key: "supplier", label: "Supplier", type: "text", required: false },
     { key: "purchase_price", label: "Purchase price (₹)", type: "number", required: false });
-  if (/patient|clinic|appointment|treatment/.test(t)) add(
+  // Medical fields need medical context; a bare "appointment"
+  // (salon, coaching, consultant…) is not a patient record.
+  const medicalApp = /\b(patients?|clinic|doctor|dental|dentist|hospital|treatment|diagnosis)\b/.test(t);
+  if (medicalApp) add(
     { key: "age", label: "Age", type: "number", required: false },
     { key: "concern", label: "Concern / diagnosis", type: "text", required: false },
     { key: "appointment_date", label: "Appointment date", type: "date", required: false },
     { key: "doctor", label: "Doctor", type: "text", required: false });
+  else if (!salonApp && /\b(appointments?|bookings?)\b/.test(t)) add(
+    { key: "service", label: "Service", type: "text", required: false },
+    { key: "appointment_date", label: "Appointment date", type: "date", required: false },
+    { key: "appointment_time", label: "Appointment time", type: "text", required: false });
   if (/employee|attendance|staff|leave/.test(t)) add(
     { key: "role", label: "Role", type: "text", required: false },
     { key: "joining_date", label: "Joining date", type: "date", required: false },
@@ -1796,35 +2701,226 @@ export function inferModuleFields(prompt: string): ModuleField[] {
     { key: "amount", label: "Amount (₹)", type: "number", required: false },
     { key: "category", label: "Category", type: "select", options: ["Rent", "Salary", "Utilities", "Stock", "Marketing", "Other"], required: false },
     { key: "expense_date", label: "Date", type: "date", required: false });
+  // Guided record fields ("customer name, phone, amount…") become
+  // real module fields; an entity list ("vehicles, customers")
+  // becomes linked-record reference fields beyond the first entity.
+  const recordFields = parseAppRecordFields(ans.appRecords);
+  if (recordFields) {
+    for (const f of recordFields) {
+      if (f.key === "status" && noStatus) continue;
+      if (f.key === "status" && statusOptions.length)
+        add({ ...f, options: statusOptions });
+      else add(f);
+    }
+  } else for (const entity of parseAppRecords(ans.appRecords).slice(1)) {
+    const singular = entity.replace(/ies$/i, "y").replace(/s$/i, "");
+    add({ key: `${singular.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_ref`,
+      label: `${singular} (linked record)`, type: "text", required: false });
+  }
   add({ key: "notes", label: "Notes", type: "textarea", required: false });
   return fields;
 }
-export function inferWorkflow(prompt: string) {
-  const t = prompt.toLowerCase();
-  const trigger = /deal.*won|won/.test(t) ? "deal.won"
-    : /invoice.*overdue|overdue.*invoice|payment reminder/.test(t) ? "invoice.overdue"
-    : /invoice.*paid|payment (received|done)/.test(t) ? "invoice.paid"
-    : /ticket|case|complaint/.test(t) ? "case.created"
-    : /form/.test(t) ? "form.submitted"
-    : /deal/.test(t) ? "deal.created" : "lead.created";
-  const messages: Record<string, string> = {
-    "lead.created": "Hello! Thanks for your enquiry. Our team will call you shortly.",
-    "form.submitted": "Hello! We received your form. We will contact you shortly.",
-    "deal.won": "Thank you for choosing us! Your order is confirmed and our team will share next steps.",
-    "invoice.paid": "Payment received — thank you! Your receipt is on its way.",
-    "invoice.overdue": "Gentle reminder: your invoice is due. Please pay at your convenience or call us.",
-    "case.created": "We've received your request and assigned it to our team. Updates will follow here.",
-    "deal.created": "Hello! Thanks for your interest. We will share details shortly.",
+/** Config stored on the custom module (config + draft_config):
+ *  appUsers permissions in the shape modulePermissions() reads,
+ *  the appRecords entity list, and the raw guided answers. */
+export function moduleGuidedConfig(guided?: GuidedAnswers | null):
+  Record<string, unknown> | null {
+  const ans = resolveGuidedAnswers(guided);
+  const users = parseAppUsers(ans.appUsers);
+  const entities = parseAppRecordFields(ans.appRecords)
+    ? [] : parseAppRecords(ans.appRecords);
+  if (!users && !entities.length && !ans.appStatus) return null;
+  return {
+    ...(users ? { permissions: users.permissions } : {}),
+    ...(entities.length ? { entities } : {}),
+    guided: ans,
   };
-  const actions: Record<string, unknown>[] = [];
-  if (/whatsapp/.test(t)) actions.push({ type: "send_whatsapp", message: messages[trigger] });
-  if (/email|mail/.test(t)) actions.push({ type: "send_email", subject: "Thanks for reaching out", body: messages[trigger] });
-  if (/task|follow.?up|remind|call/.test(t)) actions.push({ type: "create_task", title: "Follow up", due_days: 1, priority: "high" });
-  if (/notify|alert|team/.test(t)) actions.push({ type: "notify_team", message: "New activity needs attention" });
-  if (!actions.length) actions.push({ type: "create_task", title: "Follow up", due_days: 1, priority: "high" });
-  return { trigger, actions };
 }
-
+export interface InferredWorkflow {
+  trigger: string;
+  actions: Record<string, unknown>[];
+  conditions: Record<string, unknown>;
+  /** Honest lines for preview/result (condition/approver limits). */
+  summary: string[];
+}
+/** Event phrases that can be a workflow trigger. Each rule needs
+ *  the event itself ("ticket created", "form submitted"), never a
+ *  bare noun — "create ticket" is an action, not a trigger. The
+ *  earliest event phrase in the trigger clause wins. */
+const WORKFLOW_TRIGGER_RULES: [RegExp, string][] = [
+  [/\btask\b[^.]{0,24}\b(overdue|past due)\b|\boverdue\b[^.]{0,24}\btask\b/, "task.overdue"],
+  [/\binvoice\b[^.]{0,24}\boverdue\b|\boverdue\b[^.]{0,24}\binvoice\b/, "invoice.overdue"],
+  [/\bleave\b[^.]{0,24}\b(requested|request|applied|submitted)\b|\b(request|requests|requested|apply|applies|applied)\b[^.]{0,24}\bleave\b/, "leave.requested"],
+  [/\bform\b[^.]{0,24}\b(submitted|submission|filled|received)\b|\b(submits?|submitted|fills?|filled)\b[^.]{0,24}\bform\b/, "form.submitted"],
+  [/\b(subscribes|subscribed|new subscriber)\b|\bsubscriber\b[^.]{0,16}\b(joins|joined|signs up)\b|\bnewsletter\b[^.]{0,24}\b(join|joins|signup|sign up|subscription)\b/, "subscriber.subscribed"],
+  [/\bbooking\b[^.]{0,24}\b(made|created|confirmed|received)\b|\bnew booking\b|\bappointment\b[^.]{0,24}\b(booked|made|created)\b|\breservation\b[^.]{0,24}\b(made|created)\b|\b(books|booked)\b[^.]{0,24}\b(appointment|table|slot)\b/, "booking.created"],
+  [/\border\b[^.]{0,24}\bsettled\b/, "pos.order_settled"],
+  [/\border\b[^.]{0,24}\b(placed|created|received|comes)\b|\bnew order\b|\bcheckout\b[^.]{0,16}\b(completed|done)\b/, "pos.order_created"],
+  [/\bcampaign\b[^.]{0,24}\b(sent|completed)\b/, "campaign.sent"],
+  [/\blow stock\b|\bstock\b[^.]{0,24}\b(low|runs out|running out|below)\b|\binventory\b[^.]{0,24}\blow\b/, "inventory.low_stock"],
+  [/\bdeal\b[^.]{0,24}\bwon\b|\b(won|win|wins|winning)\b[^.]{0,24}\bdeal\b/, "deal.won"],
+  [/\bdeal\b[^.]{0,24}\blost\b|\b(lost|lose|loses)\b[^.]{0,24}\bdeal\b/, "deal.lost"],
+  [/\bdeal\b[^.]{0,24}\bstage\b|\bstage\b[^.]{0,24}\b(changes|changed|change)\b|\bdeal\b[^.]{0,24}\b(moved|moves)\b/, "deal.stage_changed"],
+  [/\binvoice\b[^.]{0,24}\bpaid\b|\bpayment\b[^.]{0,16}\b(received|done|recorded)\b|\bpaid invoice\b/, "invoice.paid"],
+  [/\b(ticket|case)\b[^.]{0,24}\bassigned\b|\bassigned\b[^.]{0,24}\b(ticket|case)\b/, "case.assigned"],
+  [/\b(ticket|case)\b[^.]{0,24}\b(status|closed|resolved|reopened)\b/, "case.status_changed"],
+  [/\b(ticket|case|complaint|support request)\b[^.]{0,24}\b(created|raised|received|comes|opened)\b|\bnew (ticket|case|complaint|support request)\b/, "case.created"],
+  [/\b(custom|module|app) record\b[^.]{0,24}\b(updated|edited|changed)\b/, "custom_record.updated"],
+  [/\b(custom|module|app) record\b[^.]{0,24}\b(deleted|removed)\b/, "custom_record.deleted"],
+  [/\b(custom|module|app) record\b[^.]{0,24}\b(created|added)\b|\bnew (custom|module|app) record\b/, "custom_record.created"],
+  [/\bdeal\b[^.]{0,24}\b(created|added)\b|\bnew deal\b/, "deal.created"],
+  [/\blead\b[^.]{0,24}\b(created|added|comes|arrives|received)\b|\bnew lead\b|\benquiry\b[^.]{0,24}\b(comes|received|arrives|created)\b|\bnew enquiry\b/, "lead.created"],
+];
+function workflowTriggerMatch(
+  text: string,
+): { trigger: string; index: number; end: number } | null {
+  let best: { trigger: string; index: number; end: number } | null = null;
+  for (const [re, trigger] of WORKFLOW_TRIGGER_RULES) {
+    const m = text.match(re);
+    if (!m || m.index === undefined) continue;
+    if (!best || m.index < best.index)
+      best = { trigger, index: m.index, end: m.index + m[0].length };
+  }
+  return best;
+}
+const WORKFLOW_ACTION_VERB =
+  /\b(?:then\s+)?(create|add|open|raise|start|generate|make|send|notify|alert|remind|assign|log|update|set|change|email|whatsapp|message|call|subscribe|book)\b/;
+/** Split "when <trigger> <action>" so the trigger clause decides
+ *  the trigger and the action clause decides the steps — an action
+ *  noun ("create ticket") can never hijack the trigger, and a
+ *  trigger noun ("task overdue") never becomes a step. Action-first
+ *  phrasing ("send whatsapp when form submitted") keeps the action
+ *  from before the "when". */
+function splitWorkflowPrompt(t: string): { trigger: string | null; actionText: string } {
+  const intro = t.match(/\b(whenever|when|once|after|if)\b/);
+  if (!intro || intro.index === undefined) {
+    const m = workflowTriggerMatch(t);
+    // Whole prompt is both clauses; blank the event phrase out of
+    // the action text so its nouns do not become steps.
+    return { trigger: m?.trigger ?? null,
+      actionText: m ? `${t.slice(0, m.index)} ${t.slice(m.end)}` : t };
+  }
+  const pre = t.slice(0, intro.index);
+  const segment = t.slice(intro.index + intro[0].length);
+  const m = workflowTriggerMatch(segment);
+  const searchFrom = m ? m.end : 0;
+  const boundary = segment.slice(searchFrom).match(WORKFLOW_ACTION_VERB);
+  const triggerText = boundary && boundary.index !== undefined
+    ? segment.slice(0, searchFrom + boundary.index) : segment;
+  const actionTail = boundary && boundary.index !== undefined
+    ? segment.slice(searchFrom + boundary.index) : "";
+  const trigger = workflowTriggerMatch(triggerText)?.trigger ??
+    workflowTriggerMatch(`${pre} ${triggerText}`)?.trigger ?? null;
+  return { trigger, actionText: `${pre} ${actionTail}`.trim() };
+}
+/** Workflow from the prompt, overridden by guided answers:
+ *  trigger/action replace inference, condition becomes
+ *  workflows.conditions, approver becomes a real approval step that
+ *  pauses the remaining steps until decided in Approvals. Message
+ *  bodies carry {{name}} merge tags the engine renders per record. */
+export function inferWorkflow(
+  prompt: string, guided?: GuidedAnswers | null,
+): InferredWorkflow {
+  const ans = resolveGuidedAnswers(guided);
+  const t = prompt.toLowerCase();
+  const split = splitWorkflowPrompt(t);
+  const guidedTrigger = workflowTriggerKey(ans.trigger);
+  const trigger = guidedTrigger ?? split.trigger ?? "lead.created";
+  const messages: Record<string, string> = {
+    "lead.created": "Hello {{name}}! Thanks for your enquiry. Our team will call you shortly.",
+    "form.submitted": "Hello {{name}}! We received your form. We will contact you shortly.",
+    "deal.won": "Thank you for choosing us, {{name}}! Your order is confirmed and our team will share next steps.",
+    "deal.lost": "Thanks for considering us, {{name}} — we are here whenever you need us.",
+    "invoice.paid": "Payment received — thank you, {{name}}! Your receipt is on its way.",
+    "invoice.overdue": "Gentle reminder, {{name}}: your invoice is due. Please pay at your convenience or call us.",
+    "case.created": "We've received your request, {{name}}, and assigned it to our team. Updates will follow here.",
+    "deal.created": "Hello {{name}}! Thanks for your interest. We will share details shortly.",
+    "leave.requested": "A leave request needs review.",
+    "booking.created": "Your booking is confirmed, {{name}} — see you soon!",
+    "subscriber.subscribed": "Welcome aboard, {{name}} — thanks for subscribing!",
+    "task.overdue": "A task for {{name}} is overdue and needs attention.",
+    "pos.order_created": "Thanks for your order, {{name}}! We have received it and will confirm shortly.",
+    "campaign.sent": "Hello {{name}}! Thanks for staying in touch with us.",
+    "inventory.low_stock": "Stock is running low and needs a reorder check.",
+  };
+  const body = messages[trigger] ??
+    "Hello {{name}}! Thanks for reaching out. Our team will follow up shortly.";
+  const summary: string[] = [];
+  if (ans.trigger?.trim() && !guidedTrigger)
+    summary.push(`Trigger “${ans.trigger.trim().slice(0, 80)}” is not a known YourBizz event, so it was not used — this workflow runs on ${trigger} instead. Pick a live trigger in the builder if that is not what you meant.`);
+  const actions: Record<string, unknown>[] = [];
+  const actionText = (ans.action ?? "").toLowerCase();
+  // Steps come from the action clause only, never the trigger
+  // clause ("when task overdue notify team" must not create a task).
+  const from = actionText || split.actionText;
+  const ownerAlert = /(whatsapp|email|mail|message|alert|notify)[^.]{0,30}\b(to me|to us|to owner|me|us|owner)\b/.test(from) &&
+    !/to (the )?(customer|lead|visitor|client|them)/.test(from);
+  if (/whatsapp/.test(from) && !ownerAlert) actions.push({ type: "send_whatsapp", body });
+  if (/email|mail/.test(from) && !ownerAlert) actions.push({ type: "send_email", subject: "Thanks for reaching out", body });
+  if (ownerAlert) {
+    actions.push({ type: "notify_team", title: "New activity needs attention", body });
+    summary.push("Owner alert added as Notify team (WhatsApp/email steps go to the customer, with consent checks).");
+  }
+  // Create-ticket step: guided action naming a ticket, or an
+  // explicit create/raise/open + ticket/case in the action clause.
+  if ((actionText && /ticket|case/.test(actionText)) ||
+      /\b(create|raise|open|add|generate|make)\b[^.]{0,24}\b(ticket|case|support request)\b/.test(from))
+    actions.push({ type: "create_case", subject: "Follow-up from automation", priority: "medium" });
+  // A task step needs a task/follow-up ask — "send a payment
+  // reminder email" is a message, not a task.
+  if (/(?:\b|_)task\b|follow[-_ ]?up|\bremind\s+(me|us|team|owner|manager)\b|\bcall\s+(them|the\s+customer|the\s+client|customer|client|him|her)\b/.test(from))
+    actions.push({ type: "create_task", title: "Follow up with {{name}}", due_days: 1, priority: "high" });
+  if (/notify|alert|team/.test(from) &&
+      !actions.some((a) => a.type === "notify_team"))
+    actions.push({ type: "notify_team", title: "New activity needs attention", body });
+  if (/log|note|activity/.test(from) && actionText)
+    actions.push({ type: "log_activity", body: `Automation on ${trigger}` });
+  // Phase-3 record actions, only on an explicit create/assign/set ask
+  // (a trigger mention like "when a deal is created" must not add one).
+  if (/(create|add|open|start)\b[^.]{0,24}\bdeal\b/.test(from))
+    actions.push({ type: "create_deal", title: "Deal for {{name}}" });
+  if (/(create|raise|generate|make)\b[^.]{0,24}\binvoice\b/.test(from) ||
+      (actionText && /\binvoice\b/.test(actionText)))
+    actions.push({ type: "create_invoice_draft", title: "Services for {{name}}", due_days: 7 });
+  if (/(create|add|open|start)\b[^.]{0,24}\bproject\b/.test(from))
+    actions.push({ type: "create_project", name: "Project for {{name}}" });
+  if (/\bassign\b/.test(from)) {
+    actions.push({ type: "assign_owner" });
+    summary.push("Assign owner step added — choose the teammate in the builder; until then that step is skipped, never guessed.");
+  }
+  const setField = from.match(
+    /\b(?:set|update|change)\s+(status|stage|priority|rating|score)\s+(?:to|=)\s+([a-z][a-z ]*?)(?:\s+and\b|\s+then\b|[.,]|$)/);
+  if (setField)
+    actions.push({ type: "update_field", field: setField[1],
+                   value: setField[2].trim().replace(/\s+/g, "_") });
+  if (actionText && !actions.length) {
+    actions.push({ type: "create_task", title: `Do: ${ans.action!.slice(0, 80)}`, due_days: 1, priority: "high" });
+    summary.push(`Action “${ans.action}” is not an automation step type yet — it is created as a follow-up task with your words, so a person does it.`);
+  }
+  if (!actions.length) actions.push({ type: "create_task", title: "Follow up with {{name}}", due_days: 1, priority: "high" });
+  const approver = ans.approver &&
+    !/^(no|none|nobody|not needed)$/i.test(ans.approver.trim())
+    ? ans.approver.trim() : null;
+  if (approver || /\bapprov/.test(from)) {
+    actions.unshift({
+      type: "approval",
+      ...(approver ? { approver } : {}),
+      title: approver
+        ? `Approval needed from ${approver.slice(0, 80)}`
+        : "Approval needed: {{name}}",
+      body: `Approve before the rest of this workflow runs (trigger: ${trigger}).`,
+    });
+    summary.push(approver
+      ? `Approver ${approver}: added as the first step. The run pauses there — later steps run only after approval in Approvals, and never if it is rejected. Pick the approver as a workspace member in the builder so the task lands on them.`
+      : "Approval step added first: the run pauses there — later steps run only after approval in Approvals, and never if it is rejected.");
+  }
+  const cond = parseWorkflowCondition(ans.condition);
+  if (cond && !cond.enforced)
+    summary.push(`Condition “${ans.condition}” is saved on the workflow, but it could not be turned into a field/operator/value rule, so it will not filter runs — add it as rules (AND/OR) in the builder to enforce it.`);
+  else if (cond)
+    summary.push(`Condition: runs only when ${String(cond.conditions.field).replace(/_/g, " ")} is ${Array.isArray(cond.conditions.in) ? (cond.conditions.in as string[]).join(" or ") : String(cond.conditions.equals)}. More rules and AND/OR groups can be added in the builder.`);
+  return { trigger, actions, conditions: cond?.conditions ?? {}, summary };
+}
 /* ---------------- design resolution ---------------- */
 export const FONT_CHOICES = [
   { key: "instrument", label: "Instrument Sans (modern)", stack: "'Instrument Sans',system-ui,sans-serif" },

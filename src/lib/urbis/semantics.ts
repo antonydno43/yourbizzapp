@@ -158,7 +158,7 @@ export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
   appointment: {
     phrases: ["doctor appointment", "salon booking", "table booking", "slot booking",
       "site visit", "demo session", "trial session"],
-    terms: ["appointment", "booking", "slot", "visit", "meeting",
+    terms: ["appointment", "booking", "slot", "visit", "meeting", "calendar",
       "sandhippu", "mulakaat"],
   },
   note: { terms: ["note", "kurippu", "tippani"] },
@@ -197,8 +197,28 @@ export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
   },
   sequence: {
     phrases: ["email sequence", "drip campaign", "follow up sequence",
-      "nurture sequence"],
-    terms: ["sequence"],
+      "nurture sequence", "sales cadence", "follow up cadence"],
+    terms: ["sequence", "cadence"],
+  },
+  wiki: {
+    phrases: ["team wiki", "wiki page", "wiki article", "internal wiki",
+      "sop document", "playbook page"],
+    terms: ["wiki", "sop", "playbook"],
+  },
+  attendance: {
+    phrases: ["mark attendance", "attendance register", "check in",
+      "check out", "present today", "absent today"],
+    terms: ["attendance"],
+  },
+  pos: {
+    phrases: ["pos sale", "pos order", "counter sale", "point of sale",
+      "pos bill"],
+    terms: ["pos"],
+  },
+  leave: {
+    phrases: ["leave request", "time off request", "holiday request",
+      "sick leave", "casual leave", "earned leave"],
+    terms: ["leave", "time off", "vacation"],
   },
 };
 
@@ -229,7 +249,7 @@ const MODIFIER_BOOST: [RegExp, UrbisEntity, number][] = [
   [/\b(support|help ?desk|customer care|service desk)\b/i, "ticket", 0.5],
   [/\b(stock|inventory|catalogue|catalog|price list)\b/i, "product", 0.4],
   [/\b(doctor|clinic|salon|table|slot|chair)\b/i, "appointment", 0.35],
-  [/\b(admission|job|leave|loan)\b/i, "form", 0.35],
+  [/\b(admission|job|loan)\b/i, "form", 0.35],
 ];
 
 export const VERB_CONCEPTS: Record<string, string[]> = {
@@ -269,6 +289,10 @@ export function verbHit(prompt: string, kind: keyof typeof VERB_CONCEPTS): numbe
         // hours), not the verbs book/open.
         if (t.token === "booking" || t.token === "bookings" ||
             t.token === "opening") continue;
+        // "stats"/"status" are report nouns, not the verb "start"
+        // ("campaign Diwali stats" used to parse as create campaign).
+        if (["stats", "statistics", "status", "statement"].includes(t.token))
+          continue;
         const hit = t.stemmed === vs ||
           (t.token.length >= 5 && vs.length >= 4 && t.stemmed[0] === vs[0] &&
             (editDistance(t.stemmed, vs, 1) <= 1 ||
@@ -292,6 +316,8 @@ export function fuzzyVerbPos(prompt: string, kind: keyof typeof VERB_CONCEPTS): 
     if (v.includes(" ") || v.length < 5) continue;
     const vs = stem(v);
     for (const t of tokenize(prompt)) {
+      if (["stats", "statistics", "status", "statement"].includes(t.token))
+        continue;
       if (t.token.length < 5 || t.stemmed[0] !== vs[0]) continue;
       // Compare against the verb AND its stem: "cretae" is one swap
       // from "create" but two edits from its stem "creat".

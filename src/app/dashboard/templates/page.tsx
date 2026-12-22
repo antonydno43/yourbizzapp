@@ -2,7 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge } from "@/components/ui";
+import { PageHeader, Card, Badge, DoneErrorBanner } from "@/components/ui";
 import { applyTemplate } from "../phase3-actions";
 import { SubmitButton } from "@/components/submit-button";
 
@@ -32,7 +32,7 @@ const TEMPLATES = [
 export default async function TemplatesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -51,9 +51,7 @@ export default async function TemplatesPage({
         title="Templates gallery"
         sub="Industry starter packs that seed your existing Desk canned replies and email sequences — edit them freely afterwards."
       />
-      {params.done && (
-        <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>
-      )}
+      <DoneErrorBanner done={params.done} error={params.error} />
       <div className="grid gap-5 sm:grid-cols-2">
         {TEMPLATES.map((t) => (
           <Card key={t.key} className="p-5">

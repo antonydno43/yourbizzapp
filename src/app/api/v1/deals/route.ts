@@ -20,6 +20,8 @@ export async function GET(request: Request) {
 }
 
 import { cleanText } from "@/lib/security";
+import { emitAndProcess } from "@/lib/integration/events";
+import { createdIdempotencyKey } from "@/lib/integration/events-core";
 
 export async function POST(request: Request) {
   if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
@@ -38,7 +40,23 @@ export async function POST(request: Request) {
     amount_paise: Number.isFinite(amountRupees) && amountRupees > 0
       ? Math.round(Math.min(amountRupees, 100_000_000) * 100) : 0,
     probability: Math.min(100, Math.max(0, Math.trunc(Number(body.probability)) || 10)),
-  }).select("id").single();
+  }).select("id, title, stage, amount_paise, probability").single();
   if (error) return NextResponse.json({ error: "Could not create deal" }, { status: 500 });
+  const emitted = await emitAndProcess(auth.svc, {
+    orgId: auth.orgId, eventType: "deal.created",
+    aggregateType: "deal", aggregateId: data.id,
+    idempotencyKey: createdIdempotencyKey("deal.created", data.id),
+    payload: {
+      title: data.title, stage: data.stage,
+      amount_paise: data.amount_paise, via: "api",
+    },
+  }).catch(() => null);
+  if (!emitted) {
+    try {
+      const { fireWorkflows } = await import("@/lib/workflows");
+      await fireWorkflows(auth.svc, auth.orgId, "deal.created",
+        data as unknown as Record<string, unknown>);
+    } catch { /* best-effort, deal already created */ }
+  }
   return NextResponse.json({ id: data.id }, { status: 201 });
 }

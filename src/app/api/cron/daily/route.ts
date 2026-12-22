@@ -73,7 +73,7 @@ export async function GET(request: Request) {
     return res.ok;
   }
 
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0, recurringExpenses: 0, outboxDone: 0, outboxDead: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0, recurringExpenses: 0, outboxDone: 0, outboxDead: 0, taskOverdue: 0, invoiceOverdue: 0, leaveRequested: 0 };
 
   /* 0a) Cross-app event outbox: retry/dead-letter sweep (Phase 4).
      Inline delivery handles the happy path; this bounded sweep is
@@ -87,19 +87,52 @@ export async function GET(request: Request) {
     summary.outboxDead = swept.dead;
   }
 
-  /* 0) Delayed workflow steps that are due */
+  /* 0) Delayed workflow steps that are due. Each run is claimed
+     atomically (pending -> processing, migration 20261222100000)
+     before executing, so overlapping cron runs cannot double-send;
+     a 'processing' run stranded by a crash for >10 minutes is
+     reclaimed. Pre-migration the claim falls back to an atomic
+     pending -> done flip (still no double-execute). */
   {
-    const { data: delayed } = await svc.from("workflow_delayed_runs")
-      .select("*").eq("status", "pending")
-      .lte("run_at", now.toISOString()).limit(100)
+    const staleBefore = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
+    let { data: delayed } = await svc.from("workflow_delayed_runs")
+      .select("*")
+      .or(`and(status.eq.pending,run_at.lte.${now.toISOString()}),` +
+          `and(status.eq.processing,claimed_at.lt.${staleBefore})`)
+      .limit(100)
       .then((r) => r, () => ({ data: null }));
+    if (!delayed) {
+      // Pre-migration: no claimed_at column yet.
+      ({ data: delayed } = await svc.from("workflow_delayed_runs")
+        .select("*").eq("status", "pending")
+        .lte("run_at", now.toISOString()).limit(100)
+        .then((r) => r, () => ({ data: null })));
+    }
     if (delayed?.length) {
       const { runWorkflowActions } = await import("@/lib/workflows");
       for (const run of delayed) {
+        let claimQuery = svc.from("workflow_delayed_runs")
+          .update({ status: "processing", claimed_at: now.toISOString() })
+          .eq("id", run.id).eq("status", run.status);
+        if (run.status === "processing" && run.claimed_at)
+          claimQuery = claimQuery.eq("claimed_at", run.claimed_at);
+        const { data: claimed, error: claimError } = await claimQuery
+          .select("id").maybeSingle()
+          .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+        if (!claimed && !claimError) continue; // another cron won it
+        if (!claimed && claimError) {
+          // Pre-migration fallback claim: atomic pending -> done.
+          const { data: fallback } = await svc.from("workflow_delayed_runs")
+            .update({ status: "done" })
+            .eq("id", run.id).eq("status", "pending")
+            .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+          if (!fallback) continue;
+        }
         const results = await runWorkflowActions(
           svc, run.org_id,
           (Array.isArray(run.actions) ? run.actions : []) as { type: string }[],
-          (run.record ?? {}) as Record<string, unknown>);
+          (run.record ?? {}) as Record<string, unknown>,
+          { workflowId: run.workflow_id });
         await svc.from("workflow_delayed_runs")
           .update({ status: results.some((r) => r.startsWith("failed")) ? "failed" : "done" })
           .eq("id", run.id);
@@ -681,6 +714,101 @@ export async function GET(request: Request) {
       }
     } catch { /* best-effort */ }
   }
+
+  /* 12) Schedule producers (Phase 4): task.overdue / invoice.overdue
+     once per record per IST day, leave.requested once per request —
+     deduped by domain_events idempotency keys, so overlapping or
+     frequent cron runs never re-fire Automation. Bounded per run;
+     oldest first so a backlog drains over successive days. */
+  try {
+    const { emitAndProcess } = await import("@/lib/integration/events");
+    const { scheduleIdempotencyKey } = await import(
+      "@/lib/integration/events-core");
+    const istDay = istToday(now);
+
+    const { data: overdueTasks } = await svc.from("tasks")
+      .select("id, org_id, title, due_at, priority, owner_id, status")
+      .in("status", ["open", "in_progress"])
+      .not("due_at", "is", null).lt("due_at", now.toISOString())
+      .order("due_at", { ascending: true }).limit(500)
+      .then((r) => r, () => ({ data: null }));
+    for (const task of overdueTasks ?? []) {
+      const emitted = await emitAndProcess(svc, {
+        orgId: task.org_id, eventType: "task.overdue",
+        aggregateType: "task", aggregateId: task.id,
+        idempotencyKey: scheduleIdempotencyKey("task.overdue", task.id, istDay),
+        payload: {
+          title: task.title, due_at: task.due_at,
+          priority: task.priority, owner_id: task.owner_id,
+          status: task.status,
+        },
+      }).catch(() => null);
+      if (emitted && !emitted.duplicate) summary.taskOverdue++;
+    }
+
+    const { data: overdueInvoices } = await svc.from("invoices")
+      .select("id, org_id, number, customer_name, customer_email, status, total_paise, amount_paid_paise, due_date")
+      .in("status", ["sent", "overdue", "partially_paid"])
+      .not("due_date", "is", null).lt("due_date", istDay)
+      .order("due_date", { ascending: true }).limit(500)
+      .then((r) => r, () => ({ data: null }));
+    for (const invoice of overdueInvoices ?? []) {
+      const balance = invoice.total_paise - (invoice.amount_paid_paise ?? 0);
+      if (balance <= 0) continue;
+      // Books status catches up with reality (sent -> overdue).
+      if (invoice.status === "sent") {
+        await svc.from("invoices").update({ status: "overdue" })
+          .eq("id", invoice.id).eq("status", "sent")
+          .then(() => undefined, () => undefined);
+      }
+      const emitted = await emitAndProcess(svc, {
+        orgId: invoice.org_id, eventType: "invoice.overdue",
+        aggregateType: "invoice", aggregateId: invoice.id,
+        idempotencyKey: scheduleIdempotencyKey("invoice.overdue", invoice.id, istDay),
+        payload: {
+          number: invoice.number, customer_name: invoice.customer_name,
+          email: invoice.customer_email, name: invoice.customer_name,
+          total_paise: invoice.total_paise, balance_paise: balance,
+          due_date: invoice.due_date, status: "overdue",
+        },
+      }).catch(() => null);
+      if (emitted && !emitted.duplicate) summary.invoiceOverdue++;
+    }
+
+    // Pending requests from the last 7 days; the once-ever key means
+    // each request fires exactly once even if cron was down a while.
+    const { data: leaveRows } = await svc.from("leave_requests")
+      .select("id, org_id, employee_id, leave_type, start_date, end_date, status, created_at")
+      .eq("status", "pending")
+      .gte("created_at", new Date(now.getTime() - 7 * 86400000).toISOString())
+      .order("created_at", { ascending: true }).limit(500)
+      .then((r) => r, () => ({ data: null }));
+    if (leaveRows?.length) {
+      const { data: employees } = await svc.from("employees")
+        .select("id, full_name, email")
+        .in("id", [...new Set(leaveRows.map((l) => l.employee_id))])
+        .then((r) => r, () => ({ data: null }));
+      const byId = new Map((employees ?? []).map((e) => [e.id, e]));
+      for (const leave of leaveRows) {
+        const employee = byId.get(leave.employee_id);
+        const emitted = await emitAndProcess(svc, {
+          orgId: leave.org_id, eventType: "leave.requested",
+          aggregateType: "leave_request", aggregateId: leave.id,
+          idempotencyKey: scheduleIdempotencyKey("leave.requested", leave.id, istDay),
+          payload: {
+            employee_id: leave.employee_id,
+            employee_name: employee?.full_name ?? null,
+            name: employee?.full_name ?? null,
+            email: employee?.email ?? null,
+            leave_type: leave.leave_type,
+            start_date: leave.start_date, end_date: leave.end_date,
+            status: leave.status,
+          },
+        }).catch(() => null);
+        if (emitted && !emitted.duplicate) summary.leaveRequested++;
+      }
+    }
+  } catch { /* producers are best-effort; pre-migration tables absent */ }
 
   return NextResponse.json({ ok: true, ...summary });
 }

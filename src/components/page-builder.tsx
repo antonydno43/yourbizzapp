@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { savePageDraft, publishPageDraft, syncSiteNavToSiblings } from "@/app/dashboard/pages/actions";
 import {
-  BLOCK_TYPES, PAGE_THEMES, FONT_CHOICES, blockId, resolveDesign,
+  BLOCK_TYPES, PAGE_THEMES, FONT_CHOICES, blockId, pageThemeDesign, resolveDesign,
   type PageBlock, type PageDesign,
 } from "@/lib/urbis/generate";
 import {
@@ -246,9 +246,11 @@ function LinkPicker({ label, stored, onChange, pages, forms, blockTypes }: {
   );
 }
 
-export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analytics }: {
+export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analytics, canEdit = true }: {
   page: PageEditorData;
   publicUrl: string;
+  /** Non-managers (rep/viewer): view-only, no autosave/publish. */
+  canEdit?: boolean;
   forms?: { name: string; slug: string }[];
   /** Other pages of this workspace — link targets + site navigation. */
   siblings?: { id: string; slug: string; title: string; is_published?: boolean }[];
@@ -269,8 +271,16 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   // First section selected on load so the right panel is useful immediately.
   const [selectedId, setSelectedId] = useState<string | null>(initialBlocks[0]?.id ?? null);
   const [device, setDevice] = useState<Device>("desktop");
-  const [msg, setMsg] = useState("");
-  const [dirty, setDirty] = useState(false);
+  const [msg, setMsgState] = useState("");
+  const [msgError, setMsgError] = useState(false);
+  const setMsg = useCallback((text: string, isError = false) => {
+    setMsgState(text); setMsgError(isError);
+  }, []);
+  const [dirty, setDirtyState] = useState(false);
+  const dirtyRef = useRef(false);
+  const setDirty = useCallback((v: boolean) => {
+    dirtyRef.current = v; setDirtyState(v);
+  }, []);
   const [published, setPublished] = useState(page.is_published);
   const [pendingAi, setPendingAi] = useState<TransformResult | null>(null);
   const [chatTurns, setChatTurns] = useState<PageChatTurn[]>([]);
@@ -331,6 +341,19 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     const next = redoStack.current.pop(); if (!next) return;
     undoStack.current.push(snapshot(blocks)); restore(next);
   };
+  /** Theme picker: strip the old theme's colour tokens so the new
+   *  theme actually shows (generated designs carry old tokens, and
+   *  resolveDesign prefers design.themeKey/tokens — setTheme alone
+   *  was dead). Fonts/radius/brandName survive; undoable. */
+  const applyTheme = (key: string) => {
+    if (key === themeRef.current) return;
+    undoStack.current.push(snapshot(blocks));
+    if (undoStack.current.length > 50) undoStack.current.shift();
+    redoStack.current = [];
+    setTheme(key);
+    setDesign((prev) => pageThemeDesign(key, prev as Record<string, unknown>) as PageDesign);
+    setDirty(true); force((n) => n + 1);
+  };
   /** Panel typing: record one undo snapshot per typing burst (not per
    *  keystroke); slider/resize gestures record via beginGesture. */
   const patch = (id: string, p: Record<string, unknown>) => {
@@ -381,41 +404,87 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     if (firstRender.current) { firstRender.current = false; return; }
     setDirty(true);
     editGen.current++;
+    if (!canEdit) {
+      setMsg("View-only access — your changes here are not saved. Ask an owner, admin or manager to edit this page.", true);
+      return;
+    }
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
       saveTimer.current = null;
       const gen = editGen.current;
       void savePageDraft(page.id, payloadRef.current()).then((r) => {
-        setMsg(r.ok ? "Draft autosaved ✓" : r.message);
+        setMsg(r.ok ? r.message.replace(/^Draft saved\.?$/, "Draft autosaved ✓") : r.message, !r.ok);
         if (r.ok && editGen.current === gen) setDirty(false);
+      }).catch((e: unknown) => {
+        // Never silent: a thrown autosave keeps the dirty flag and
+        // tells the user, instead of pretending the draft is safe.
+        setMsg(`Draft could not be saved: ${e instanceof Error ? e.message : "network error"} — keep this tab open and edit again to retry.`, true);
       });
     }, 1500);
     return () => { if (saveTimer.current) clearTimeout(saveTimer.current); };
-  }, [payload, page.id]);
+  }, [payload, page.id, canEdit, setDirty, setMsg]);
+
+  // Flush a pending autosave on unmount (in-app navigation) and warn
+  // before a tab close/reload with unsaved changes.
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => {
+      if (dirtyRef.current) { e.preventDefault(); }
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      if (canEdit && dirtyRef.current && editGen.current > 0) {
+        if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+        void savePageDraft(page.id, payloadRef.current()).catch(() => undefined);
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page.id, canEdit]);
 
   /** Save the draft NOW (cancelling the debounce). */
   const flushSave = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+    if (!canEdit) {
+      const message = "View-only access — ask an owner, admin or manager to edit this page.";
+      setMsg(message, true);
+      return { ok: false, message };
+    }
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const gen = editGen.current;
-      const r = await savePageDraft(page.id, payloadRef.current());
-      if (!r.ok) { setMsg(r.message); return { ok: false, message: r.message }; }
-      if (editGen.current === gen) { setDirty(false); return { ok: true, message: "" }; }
-      // Edited while saving: loop and save the newer draft too.
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const gen = editGen.current;
+        const r = await savePageDraft(page.id, payloadRef.current());
+        if (!r.ok) { setMsg(r.message, true); return { ok: false, message: r.message }; }
+        if (editGen.current === gen) { setDirty(false); return { ok: true, message: "" }; }
+        // Edited while saving: loop and save the newer draft too.
+      }
+    } catch (e) {
+      const message = `Draft could not be saved: ${e instanceof Error ? e.message : "network error"}`;
+      setMsg(message, true);
+      return { ok: false, message };
     }
     setDirty(false);
     return { ok: true, message: "" };
-  }, [page.id]);
+  }, [page.id, canEdit, setDirty, setMsg]);
 
   async function publish() {
     if (busyRef.current) return; // no double-publish
+    if (!canEdit) {
+      setMsg("View-only access — ask an owner, admin or manager to publish this page.", true);
+      return;
+    }
+    if (!blocks.some((b) => !b.hidden)) {
+      setMsg("Add at least one section before publishing — a blank page can't go live.", true);
+      return;
+    }
     busyRef.current = true; setPublishing(true);
     try {
       setMsg("Publishing…");
       if (!(await flushSave()).ok) return;
       const r = await publishPageDraft(page.id);
-      setMsg(r.message);
+      setMsg(r.message, !r.ok);
       if (r.ok) { setPublished(true); setDirty(false); }
+    } catch (e) {
+      setMsg(`Publish failed: ${e instanceof Error ? e.message : "network error"} — your draft is still saved, try again.`, true);
     } finally { busyRef.current = false; setPublishing(false); }
   }
 
@@ -424,18 +493,22 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     if (busyRef.current) return;
     busyRef.current = true; setPreviewing(true);
     try {
-      setMsg("Saving draft for preview…");
-      const flushed = await flushSave();
-      if (!flushed.ok) {
-        setMsg(`Preview not opened — draft save failed: ${flushed.message}`);
-        return;
+      if (canEdit) {
+        setMsg("Saving draft for preview…");
+        const flushed = await flushSave();
+        if (!flushed.ok) {
+          setMsg(`Preview not opened — draft save failed: ${flushed.message}`, true);
+          return;
+        }
+        setMsg("Draft saved ✓");
       }
-      setMsg("Draft saved ✓");
       if (fullPage) {
         window.open(`/dashboard/pages/${page.id}/preview`, "_blank", "noreferrer");
       } else {
         setPreviewDevice(device); setPreviewKey((k) => k + 1); setPreviewOpen(true);
       }
+    } catch (e) {
+      setMsg(`Preview could not be opened: ${e instanceof Error ? e.message : "network error"}`, true);
     } finally { busyRef.current = false; setPreviewing(false); }
   }
   // ---- Urbis chat: builder_messages on the server (project linked by
@@ -499,8 +572,18 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
    *  show the diff in a toast + chat turn, keep Undo one tap away. */
   function applyTransform(result: TransformResult, label: string, userText?: string) {
     setBlocks(result.blocks);
-    if (result.theme) setTheme(result.theme);
-    if (result.design) setDesign((prev) => ({ ...prev, ...result.design }));
+    if (result.theme) {
+      // AI "change theme": strip old tokens first, then the AI's new
+      // tokens win — merging over the old design left the old look.
+      const nextTheme = result.theme;
+      setTheme(nextTheme);
+      setDesign((prev) => ({
+        ...pageThemeDesign(nextTheme, prev as Record<string, unknown>),
+        ...(result.design ?? {}), themeKey: nextTheme,
+      }) as PageDesign);
+    } else if (result.design) {
+      setDesign((prev) => ({ ...prev, ...result.design }));
+    }
     setPendingAi(null);
     setToast({ title: label, lines: result.summary });
     appendTurns([
@@ -577,7 +660,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   const themeSwatches = (cols = "grid-cols-2") => (
     <div className={`grid gap-2 ${cols}`}>
       {Object.entries(PAGE_THEMES as Record<string, Record<string, unknown>>).map(([key, t]) => (
-        <button key={key} onClick={() => setTheme(key)} aria-pressed={theme === key}
+        <button key={key} onClick={() => applyTheme(key)} aria-pressed={theme === key}
           className={`rounded-2xl border-2 p-2 text-left transition ${theme === key ? "border-emerald-800" : "border-slate-200 hover:border-emerald-600"}`}>
           <span className="block h-8 rounded-lg"
             style={{ background: `linear-gradient(120deg, ${str(t.bg) || "#fff"} 0 45%, ${str(t.primary) || "#14532D"} 45% 75%, ${str(t.accent) || "#FFD964"} 75%)` }} />
@@ -647,7 +730,10 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       const r = await syncSiteNavToSiblings(page.id,
         rows.map((row) => ({ label: row.label, href: `/${row.slug}`, slug: row.slug })));
       setNavSyncMsg(r.message);
-      setMsg(r.message);
+      setMsg(r.message, !r.ok);
+    } catch (e) {
+      const message = `Menu could not be applied: ${e instanceof Error ? e.message : "network error"}`;
+      setNavSyncMsg(message); setMsg(message, true);
     } finally { setSyncingNav(false); }
   }
   const siteNavEditor = (
@@ -1321,11 +1407,17 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
           : <button onClick={() => void openPreview(true)} disabled={previewing || publishing}
               className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium disabled:opacity-50">
               {previewing ? "Saving…" : "Preview URL ↗"}</button>}
-        <button onClick={() => void publish()} disabled={publishing || previewing}
+        <button onClick={() => void publish()} disabled={!canEdit || publishing || previewing}
+          title={canEdit ? undefined : "View-only access — ask an owner, admin or manager to publish"}
           className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200 disabled:opacity-50">
           {publishing ? "Publishing…" : published ? "Publish changes" : "🌐 Publish"}</button>
       </div>
-      {msg && <p className="text-sm font-medium text-emerald-800">{msg}</p>}
+      {!canEdit && (
+        <p className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+          View-only access — you can look around and preview, but changes here are not saved.
+          Ask an owner, admin or manager to edit this page.</p>
+      )}
+      {msg && <p role={msgError ? "alert" : "status"} className={`text-sm font-medium ${msgError ? "text-red-700" : "text-emerald-800"}`}>{msg}</p>}
 
       {tab === "design" && (
         <div className="grid gap-4 rounded-3xl border border-[#e7dfd0] bg-[#fffdf7] p-5 sm:grid-cols-2 lg:grid-cols-3">

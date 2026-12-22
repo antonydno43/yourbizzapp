@@ -5,7 +5,7 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
 import { fmtDateTime } from "@/lib/utils";
 import { sendWhatsAppMessage } from "../actions";
-import { createWhatsAppTemplate, broadcastWhatsAppTemplate } from "../growth-actions";
+import { createWhatsAppTemplate, broadcastWhatsAppTemplate, deleteWhatsAppTemplate } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { isWhatsAppConfigured } from "@/lib/whatsapp";
 import { sendWhatsAppCatalogue } from "../batch2-actions";
@@ -152,6 +152,13 @@ export default async function WhatsAppPage({
                     </div>
                     <Badge tone={t.status === "approved" ? "green" : t.status === "rejected" ? "red" : "amber"}>{t.status}</Badge>
                   </div>
+                  <details className="mt-3">
+                    <summary className="cursor-pointer text-xs font-semibold text-red-600">Delete template</summary>
+                    <form action={deleteWhatsAppTemplate.bind(null, t.id)} className="mt-2">
+                      <p className="text-sm text-slate-600">Are you sure? This deletes “{t.name}” here. If Meta approved it, delete it in Meta Business Manager too.</p>
+                      <button className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, delete template</button>
+                    </form>
+                  </details>
                   {t.status === "approved" && (
                     <form action={broadcastWhatsAppTemplate} className="mt-3 flex flex-wrap gap-2">
                       <input type="hidden" name="template_id" value={t.id} />

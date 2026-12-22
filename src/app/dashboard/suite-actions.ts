@@ -11,7 +11,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
-import { getOrgContext, canManage } from "@/lib/org";
+import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { planById } from "@/lib/plans";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { logAudit } from "@/lib/audit";
@@ -33,6 +33,22 @@ function intIn(v: FormDataEntryValue | null, min: number, max: number, fallback 
   const n = Math.trunc(Number(v));
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
+}
+
+/** Redirect back with an honest banner (?done green / ?error red). */
+function back(path: string, kind: "done" | "error", message: string): never {
+  redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
+}
+
+type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
+
+/** Error text for a failed OR zero-row write (RLS-blocked writes return
+ *  no error and no rows — reporting those as success is a false success). */
+function writeError(result: WriteResult, what: string): string | null {
+  if (result.error) return `${what}: ${result.error.message}`;
+  if (Array.isArray(result.data) && result.data.length === 0)
+    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
+  return null;
 }
 
 async function auditSafe(
@@ -71,46 +87,81 @@ export async function createInvoice(formData: FormData) {
 
   const tax = Math.round((subtotal * taxPercent) / 100);
   const supabase = await createClient();
-  const { count } = await supabase
+  const { count, error: countError } = await supabase
     .from("invoices")
     .select("id", { count: "exact", head: true })
     .eq("org_id", org.orgId);
-  const number = `INV-${String((count ?? 0) + 1).padStart(4, "0")}`;
+  if (countError)
+    back("/dashboard/books", "error", `Could not create invoice: ${countError.message} No invoice was created.`);
 
-  const { data: invoice, error } = await supabase
-    .from("invoices")
-    .insert({
-      org_id: org.orgId,
-      owner_id: org.userId,
-      number,
-      customer_name: customerName,
-      customer_email: customerEmail,
-      status: "sent",
-      subtotal_paise: subtotal,
-      tax_percent: taxPercent,
-      tax_paise: tax,
-      total_paise: subtotal + tax,
-      due_date: dueDate,
-      customer_gstin: customerGstin,
-      customer_state: customerState,
-    })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
+  // Number = count+1 can collide with a concurrent create (unique
+  // org_id+number) or with gaps left by deleted invoices — retry the
+  // next numbers instead of failing or, worse, claiming success.
+  let invoice: { id: string } | null = null;
+  let number = "";
+  let insertError: { message: string; code?: string } | null = null;
+  for (let attempt = 0; attempt < 10 && !invoice; attempt++) {
+    number = `INV-${String((count ?? 0) + 1 + attempt).padStart(4, "0")}`;
+    const inserted = await supabase
+      .from("invoices")
+      .insert({
+        org_id: org.orgId,
+        owner_id: org.userId,
+        number,
+        customer_name: customerName,
+        customer_email: customerEmail,
+        status: "sent",
+        subtotal_paise: subtotal,
+        tax_percent: taxPercent,
+        tax_paise: tax,
+        total_paise: subtotal + tax,
+        due_date: dueDate,
+        customer_gstin: customerGstin,
+        customer_state: customerState,
+      })
+      .select("id")
+      .single();
+    if (!inserted.error && inserted.data) {
+      invoice = inserted.data;
+    } else {
+      insertError = inserted.error;
+      const collision = inserted.error?.code === "23505" ||
+        /duplicate key|unique/i.test(inserted.error?.message ?? "");
+      if (!collision) break;
+    }
+  }
+  if (!invoice)
+    back("/dashboard/books", "error",
+      `Could not create invoice: ${insertError?.message ?? "unknown error"} No invoice was created.`);
 
-  await supabase.from("invoice_items").insert({
-    invoice_id: invoice.id,
+  // Line item is part of the invoice, not decoration: if it cannot be
+  // saved (gst_rate column may pre-date its migration, hence the retry
+  // without it), roll the invoice back and say so.
+  let itemError = (await supabase.from("invoice_items").insert({
+    invoice_id: invoice!.id,
     description,
     qty: 1,
     unit_price_paise: subtotal,
     gst_rate: taxPercent,
-  }).then(() => undefined, () =>
-    supabase.from("invoice_items").insert({
-      invoice_id: invoice.id, description, qty: 1, unit_price_paise: subtotal,
-    }).then(() => undefined, () => undefined));
-  await auditSafe(org.orgId, org.userId, "invoice.created", "invoice", invoice.id);
+  })).error;
+  if (itemError) {
+    itemError = (await supabase.from("invoice_items").insert({
+      invoice_id: invoice!.id, description, qty: 1, unit_price_paise: subtotal,
+    })).error;
+  }
+  if (itemError) {
+    const rolledBack = await supabase.from("invoices").delete()
+      .eq("id", invoice!.id).eq("org_id", org.orgId).select("id");
+    const rollbackFailure = writeError(rolledBack, "rollback");
+    back("/dashboard/books", "error",
+      `Invoice ${number} was NOT created: its line item could not be saved (${itemError.message}).` +
+      (rollbackFailure
+        ? ` Warning: the empty invoice ${number} could not be removed either — delete it manually.`
+        : " Nothing was left behind; you can safely retry."));
+  }
+  await auditSafe(org.orgId, org.userId, "invoice.created", "invoice", invoice!.id);
   revalidatePath("/dashboard/books");
-  redirect("/dashboard/books");
+  redirect(`/dashboard/books?done=${encodeURIComponent(`Invoice ${number} created.`)}&highlight=${invoice!.id}&created=1`);
 }
 
 export async function markInvoicePaid(id: string) {
@@ -122,26 +173,72 @@ export async function markInvoicePaid(id: string) {
     .eq("id", id)
     .eq("org_id", org.orgId)
     .maybeSingle();
-  if (!invoice) throw new Error("Invoice not found.");
-  if (invoice.status === "paid") return;
-  const { error } = await supabase
+  if (!invoice) back("/dashboard/books", "error", "Invoice not found. Nothing was changed.");
+  if (invoice!.status === "cancelled")
+    back("/dashboard/books", "error", "This invoice is void (cancelled) — it cannot be marked paid. Nothing was changed.");
+  if (invoice!.status === "paid")
+    back("/dashboard/books", "done", "Invoice is already paid — nothing changed.");
+  const paidResult = await supabase
     .from("invoices")
     .update({
       status: "paid",
-      amount_paid_paise: invoice.total_paise,
+      amount_paid_paise: invoice!.total_paise,
       paid_at: new Date().toISOString(),
     })
     .eq("id", id)
-    .eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("org_id", org.orgId)
+    .select("id");
+  const paidFailure = writeError(paidResult, "Could not mark invoice paid");
+  if (paidFailure) back("/dashboard/books", "error", `${paidFailure} The invoice was NOT marked paid.`);
   await auditSafe(org.orgId, org.userId, "invoice.paid", "invoice", id);
   await emitSafe(supabase, {
     orgId: org.orgId, eventType: "invoice.paid",
     aggregateType: "invoice", aggregateId: id,
     actorId: org.userId, idempotencyKey: `invoice-paid:${id}`,
-    payload: { total_paise: invoice.total_paise },
+    payload: { total_paise: invoice!.total_paise },
   });
   revalidatePath("/dashboard/books");
+  back("/dashboard/books", "done", "Invoice marked paid.");
+}
+
+/** Void = status 'cancelled' (the status check constraint has no
+ *  'void'). Paid invoices cannot be voided — that would rewrite
+ *  collected money; already-void is reported, not re-voided. */
+export async function voidInvoice(id: string) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/books", "error", "Only owners, admins and managers can void invoices. Nothing was changed.");
+  const supabase = await createClient();
+  const { data: invoice } = await supabase.from("invoices")
+    .select("number, status").eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  if (!invoice) back("/dashboard/books", "error", "Invoice not found. Nothing was changed.");
+  if (invoice!.status === "paid")
+    back("/dashboard/books", "error", `Invoice ${invoice!.number} is paid and cannot be voided. Nothing was changed.`);
+  if (invoice!.status === "cancelled")
+    back("/dashboard/books", "error", `Invoice ${invoice!.number} is already void. Nothing was changed.`);
+  const result = await supabase.from("invoices")
+    .update({ status: "cancelled" })
+    .eq("id", id).eq("org_id", org.orgId)
+    .neq("status", "paid").neq("status", "cancelled").select("id");
+  const failure = writeError(result, "Could not void invoice");
+  if (failure) back("/dashboard/books", "error", `${failure} The invoice was NOT voided.`);
+  await auditSafe(org.orgId, org.userId, "invoice.voided", "invoice", id);
+  revalidatePath("/dashboard/books"); revalidatePath(`/dashboard/books/${id}`);
+  back("/dashboard/books", "done", `Invoice ${invoice!.number} voided.`);
+}
+
+export async function deleteExpense(id: string) {
+  const org = await ctx();
+  if (!canDelete(org.role))
+    back("/dashboard/books", "error", "You don't have permission to delete expenses. Nothing was deleted.");
+  const supabase = await createClient();
+  const result = await supabase.from("expenses").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete expense");
+  if (failure) back("/dashboard/books", "error", `${failure} The expense was NOT deleted.`);
+  await auditSafe(org.orgId, org.userId, "expense.deleted", "expense", id);
+  revalidatePath("/dashboard/books");
+  back("/dashboard/books", "done", "Expense deleted.");
 }
 
 export async function createExpense(formData: FormData) {
@@ -155,7 +252,7 @@ export async function createExpense(formData: FormData) {
   if (amount <= 0) throw new Error("Expense amount must be more than ₹0.");
   const allowed = ["rent", "salary", "marketing", "software", "travel", "utilities", "inventory", "tax", "other"];
   const supabase = await createClient();
-  const { error } = await supabase.from("expenses").insert({
+  const { data, error } = await supabase.from("expenses").insert({
     org_id: org.orgId,
     owner_id: org.userId,
     category: allowed.includes(category) ? category : "other",
@@ -164,10 +261,10 @@ export async function createExpense(formData: FormData) {
     ...(spentOn ? { spent_on: spentOn, paid_at: spentOn } : {}),
     ...(["upi", "bank", "cash", "card"].includes(paymentMode)
       ? { payment_mode: paymentMode } : {}),
-  });
-  if (error) throw new Error(error.message);
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not create expense.");
   revalidatePath("/dashboard/books");
-  redirect("/dashboard/books");
+  redirect(`/dashboard/books?done=${encodeURIComponent("Expense recorded.")}&highlight=${data.id}&created=1`);
 }
 
 /* ============================== PROJECTS =============================== */
@@ -193,7 +290,7 @@ export async function createProject(formData: FormData) {
   if (error) throw new Error(error.message);
   await auditSafe(org.orgId, org.userId, "project.created", "project", data.id);
   revalidatePath("/dashboard/projects");
-  redirect("/dashboard/projects");
+  redirect(`/dashboard/projects?done=${encodeURIComponent("Project created.")}&highlight=${data.id}&created=1`);
 }
 
 export async function updateProjectStatus(id: string, formData: FormData) {
@@ -203,13 +300,54 @@ export async function updateProjectStatus(id: string, formData: FormData) {
     throw new Error("Unknown project status.");
   }
   const supabase = await createClient();
-  const { error } = await supabase
+  const result = await supabase
     .from("projects")
     .update({ status })
     .eq("id", id)
-    .eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
-  revalidatePath("/dashboard/projects");
+    .eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeError(result, "Could not update project status");
+  if (failure) back("/dashboard/projects", "error", `${failure} The project was NOT changed.`);
+  revalidatePath("/dashboard/projects"); revalidatePath(`/dashboard/projects/${id}`);
+  back("/dashboard/projects", "done", `Project marked ${status.replace("_", " ")}.`);
+}
+
+/** Core project fields. Status-only changes keep using
+ *  updateProjectStatus; this is the full edit form. */
+export async function updateProject(id: string, formData: FormData) {
+  const org = await ctx();
+  const path = `/dashboard/projects/${id}`;
+  if (org.role === "viewer")
+    back(path, "error", "Viewers cannot change projects. Nothing was changed.");
+  const name = cleanText(formData.get("name"), 160);
+  if (!name) back(path, "error", "Project name is required. Nothing was changed.");
+  const status = cleanText(formData.get("status"), 20);
+  const startDate = cleanText(formData.get("start_date"), 10) || null;
+  const dueDate = cleanText(formData.get("due_date"), 10) || null;
+  if (startDate && dueDate && dueDate < startDate)
+    back(path, "error", "Due date cannot be before the start date. Nothing was changed.");
+  const supabase = await createClient();
+  const base = {
+    name,
+    description: cleanText(formData.get("description"), 1000) || null,
+    status: ["planned", "active", "on_hold", "completed", "cancelled"].includes(status) ? status : "active",
+    start_date: startDate,
+    due_date: dueDate,
+    budget_paise: rupeesToPaise(formData.get("budget_rupees")),
+  };
+  let result = await supabase.from("projects")
+    .update({ ...base, client_name: cleanText(formData.get("client_name"), 160) || null })
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  if (result.error && /client_name|column|schema cache/i.test(result.error.message)) {
+    // client_name arrives with the depth-batch-2 migration.
+    result = await supabase.from("projects").update(base)
+      .eq("id", id).eq("org_id", org.orgId).select("id");
+  }
+  const failure = writeError(result, "Could not update project");
+  if (failure) back(path, "error", `${failure} The project was NOT changed.`);
+  await auditSafe(org.orgId, org.userId, "project.updated", "project", id);
+  revalidatePath("/dashboard/projects"); revalidatePath(path);
+  back(path, "done", "Project updated.");
 }
 
 export async function createProjectTask(projectId: string, formData: FormData) {
@@ -266,7 +404,7 @@ export async function createEmployee(formData: FormData) {
   if (error || !data) throw new Error(error?.message ?? "Could not add employee.");
   await auditSafe(org.orgId, org.userId, "employee.created", "employee", data.id);
   revalidatePath("/dashboard/people");
-  redirect("/dashboard/people");
+  redirect(`/dashboard/people?done=${encodeURIComponent("Employee added.")}&highlight=${data.id}&created=1`);
 }
 
 export async function updateEmployee(formData: FormData) {
@@ -287,19 +425,54 @@ export async function updateEmployee(formData: FormData) {
     salary_paise: rupeesToPaise(formData.get("salary_rupees")),
     basic_paise: rupeesToPaise(formData.get("basic_rupees")),
   };
-  let { error } = await supabase.from("employees").update({
+  let result = await supabase.from("employees").update({
     ...base,
     pf_enabled: formData.get("pf_enabled") === "on",
     esi_enabled: formData.get("esi_enabled") === "on",
-  }).eq("id", employeeId).eq("org_id", org.orgId);
-  if (error) {
-    ({ error } = await supabase.from("employees").update(base)
-      .eq("id", employeeId).eq("org_id", org.orgId));
+  }).eq("id", employeeId).eq("org_id", org.orgId).select("id");
+  if (result.error && /pf_enabled|esi_enabled|column|schema cache/i.test(result.error.message)) {
+    result = await supabase.from("employees").update(base)
+      .eq("id", employeeId).eq("org_id", org.orgId).select("id");
   }
-  if (error) throw new Error(error.message);
+  const failure = writeError(result, "Could not update employee");
+  if (failure) back("/dashboard/people", "error", `${failure} The employee was NOT changed.`);
   await auditSafe(org.orgId, org.userId, "employee.updated", "employee", employeeId);
   revalidatePath("/dashboard/people");
   redirect("/dashboard/people?done=" + encodeURIComponent(`Saved ${fullName} — salary updated for payroll.`));
+}
+
+
+/** Deactivate = status 'exited' (the status check constraint);
+ *  the record, leave and payroll history stay. Reactivate reverses
+ *  it so deactivation is never a one-way trap. */
+export async function deactivateEmployee(id: string) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/people", "error", "Only owners, admins and managers can deactivate employees. Nothing was changed.");
+  const supabase = await createClient();
+  const result = await supabase.from("employees")
+    .update({ status: "exited" })
+    .eq("id", id).eq("org_id", org.orgId).neq("status", "exited").select("id, full_name");
+  const failure = writeError(result, "Could not deactivate employee");
+  if (failure) back("/dashboard/people", "error", `${failure} The employee was NOT deactivated (they may already be exited).`);
+  await auditSafe(org.orgId, org.userId, "employee.deactivated", "employee", id);
+  revalidatePath("/dashboard/people");
+  back("/dashboard/people", "done", "Employee deactivated (marked exited). Their records stay for payroll history.");
+}
+
+export async function reactivateEmployee(id: string) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/people", "error", "Only owners, admins and managers can reactivate employees. Nothing was changed.");
+  const supabase = await createClient();
+  const result = await supabase.from("employees")
+    .update({ status: "active" })
+    .eq("id", id).eq("org_id", org.orgId).eq("status", "exited").select("id");
+  const failure = writeError(result, "Could not reactivate employee");
+  if (failure) back("/dashboard/people", "error", `${failure} The employee was NOT reactivated.`);
+  await auditSafe(org.orgId, org.userId, "employee.reactivated", "employee", id);
+  revalidatePath("/dashboard/people");
+  back("/dashboard/people", "done", "Employee reactivated.");
 }
 
 export async function createLeaveRequest(formData: FormData) {

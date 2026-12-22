@@ -1,15 +1,20 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { inr, fmtDateTime } from "@/lib/utils";
 import { requestApproval, decideApproval } from "../phase2-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 /** One approval engine for discounts, expenses, leave and anything else. */
-export default async function ApprovalsPage() {
+export default async function ApprovalsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ done?: string; error?: string; highlight?: string }>;
+}) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
+  const params = await searchParams;
   const supabase = await createClient();
   const { data: approvals } = await supabase
     .from("approvals")
@@ -28,6 +33,7 @@ export default async function ApprovalsPage() {
         sub="Discounts, expenses and leave — one queue, decided by owners, admins and managers."
         action={<Badge tone="amber">{pending.length} pending</Badge>}
       />
+      <DoneErrorBanner done={params.done} error={params.error} />
 
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Request approval</h2>
@@ -57,7 +63,7 @@ export default async function ApprovalsPage() {
         <Card className="overflow-hidden">
           <ul className="divide-y divide-slate-100">
             {list.map((a) => (
-              <li key={a.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+              <li key={a.id} data-urbis-highlight={a.id} className={`flex flex-wrap items-center justify-between gap-3 px-5 py-4 ${params.highlight === a.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                 <div className="min-w-0">
                   <p className="font-medium text-slate-900">
                     <Badge tone="slate">{a.kind}</Badge>{" "}

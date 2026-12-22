@@ -1,6 +1,14 @@
-# YourBizz Studio — Website Builder (Phase 2 slice)
+# Website Builder — Urbis AI Build projects (ex-"Studio", Dec 19 slice)
 
-Route: `/dashboard/studio` (list) → `/dashboard/studio/[id]` (project).
+> **Corrected 2026-12-22:** there is no separate Studio AI or
+> Studio list. Studio was merged into Urbis AI Build projects on
+> Dec 19 (`c7bdd69`, copy renamed `e25d7ad`); one Urbis prompt
+> surface creates the project and lands the user in Pages.
+> `builder_*` tables / `src/lib/studio/` below are internal
+> substrate names only. Current status: `docs/IMPLEMENTATION_STATUS.md`.
+
+Build projects live under Urbis AI; the project view is the
+persisted plan/thread/version record behind the Pages canvas.
 Requires migration `20261219140000_builder_projects.sql` applied by ram
 (also widens `pages.theme` check to the 10 code themes).
 
@@ -40,5 +48,6 @@ Single site per project linked via `artifact_ref.pages`; collections/dynamic
 pages, drag-drop, image generation, custom domains not in this slice.
 Images persist as verified licence-safe URLs + attribution in blocks,
 not as copied project assets. Generation is compositional (knowledge
-base + prompt analysis), not an LLM. Live publish/preview retest
-pending ram applying the Phase 1 migration.
+base + prompt analysis), not an LLM. Live publish/preview
+retest is in the Dec 22 checklist in
+`docs/IMPLEMENTATION_STATUS.md` (pending migrations + retest).

@@ -6,9 +6,9 @@
  * emit for low latency, and from the existing daily cron as the
  * retry/dead-letter sweeper). Delivery is at-least-once; every
  * consumer below is idempotent:
- *  - workflows: Automation runs are logged; re-delivery after a crash
- *    can re-run a workflow — same semantics as today's inline fire,
- *    now with a run log instead of silence.
+ *  - workflows: claim-first dedupe on (event_id, workflow_id)
+ *    (migration 20261222100000) — re-delivery after a crash skips
+ *    workflows already claimed for this event instead of re-sending.
  *  - outbound_webhooks: receivers get event_id to dedupe on.
  *  - timeline: checks its [event:<id>] marker before inserting.
  *
@@ -18,8 +18,8 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
-  EVENT_DEFS, buildEventRow, buildOutboxRows, nextOutboxState,
-  workflowRecordFor, type DomainEventInput,
+  EVENT_DEFS, OUTBOX_LOCK_STALE_MS, buildEventRow, buildOutboxRows,
+  isClaimable, nextOutboxState, workflowRecordFor, type DomainEventInput,
 } from "./events-core";
 import { fireWorkflows, type WorkflowEvent } from "@/lib/workflows";
 import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
@@ -91,6 +91,7 @@ export async function emitAndProcess(
 interface OutboxRow {
   id: string; org_id: string; event_id: string; consumer: string;
   status: string; attempts: number; max_attempts: number;
+  next_attempt_at: string; locked_at: string | null;
 }
 interface EventRow {
   id: string; org_id: string; event_type: string;
@@ -104,10 +105,15 @@ export async function processOutbox(
 ): Promise<{ processed: number; done: number; failed: number; dead: number }> {
   const summary = { processed: 0, done: 0, failed: 0, dead: 0 };
   const now = new Date();
+  // Due rows: pending/failed whose retry time arrived, PLUS stale
+  // 'processing' rows stranded by a crashed processor (locked longer
+  // than OUTBOX_LOCK_STALE_MS) — isClaimable is the single rule.
+  const staleBefore = new Date(now.getTime() - OUTBOX_LOCK_STALE_MS).toISOString();
   let query = svc.from("event_outbox")
-    .select("id, org_id, event_id, consumer, status, attempts, max_attempts")
-    .in("status", ["pending", "failed"])
-    .lte("next_attempt_at", now.toISOString())
+    .select("id, org_id, event_id, consumer, status, attempts, max_attempts, next_attempt_at, locked_at")
+    .or(
+      `and(status.in.(pending,failed),next_attempt_at.lte.${now.toISOString()}),` +
+      `and(status.eq.processing,locked_at.lt.${staleBefore})`)
     .order("next_attempt_at", { ascending: true })
     .limit(opts.limit ?? 50);
   if (opts.eventId) query = query.eq("event_id", opts.eventId);
@@ -115,10 +121,17 @@ export async function processOutbox(
   if (!due?.length) return summary;
 
   for (const row of due as OutboxRow[]) {
-    // Claim: only the processor that flips pending/failed→processing runs it.
-    const { data: claimed } = await svc.from("event_outbox")
+    if (!isClaimable(row, now)) continue;
+    // Atomic claim: only the processor that flips the row (matching
+    // its exact prior status AND lock stamp, so two reclaimers of a
+    // stale row cannot both win) runs it.
+    let claimQuery = svc.from("event_outbox")
       .update({ status: "processing", locked_at: now.toISOString() })
-      .eq("id", row.id).eq("status", row.status)
+      .eq("id", row.id).eq("status", row.status);
+    claimQuery = row.locked_at
+      ? claimQuery.eq("locked_at", row.locked_at)
+      : claimQuery.is("locked_at", null);
+    const { data: claimed } = await claimQuery
       .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
     if (!claimed) continue;
     summary.processed++;
@@ -213,7 +226,8 @@ async function runConsumer(
         module_name: event.payload.module_name,
       };
     }
-    await fireWorkflows(svc, event.org_id, def.workflowEvent as WorkflowEvent, record);
+    await fireWorkflows(svc, event.org_id, def.workflowEvent as WorkflowEvent, record,
+      { eventId: event.id });
     return { workflow_event: def.workflowEvent };
   }
   if (consumer === "outbound_webhooks") {
@@ -274,6 +288,7 @@ function timelineSubject(event: EventRow): string {
     case "invoice.created": return `Invoice draft created${p.number ? `: ${p.number}` : ""}`;
     case "case.created": return `Ticket created${p.subject ? `: ${p.subject}` : ""}`;
     case "subscriber.subscribed": return "Subscribed via form (consent recorded)";
+    case "booking.created": return "Booking created";
     case "invoice.payment_recorded": return `Payment recorded${p.number ? ` for invoice ${p.number}` : ""}`;
     case "invoice.paid": return `Invoice paid${p.number ? `: ${p.number}` : ""}`;
     case "case.assigned": return "Ticket assigned";

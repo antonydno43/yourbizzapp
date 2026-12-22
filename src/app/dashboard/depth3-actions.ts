@@ -8,8 +8,15 @@ import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText } from "@/lib/security";
-import { runWorkflowActions } from "@/lib/workflows";
+import { dryRunWorkflow, runWorkflowActions } from "@/lib/workflows";
 import { emitSafe } from "@/lib/integration/emit";
+import { processOutbox } from "@/lib/integration/events";
+import { WORKFLOW_TRIGGERS } from "@/lib/integration/events-core";
+import {
+  checkFlow, flowErrors, flowWarnings, normalizeStep, parseConditions,
+  serializeConditions, type WorkflowStep,
+} from "./automation/flow";
+import { recipeByKey } from "./automation/recipes";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -141,25 +148,239 @@ export async function assignShift(formData: FormData) {
   redirect("/dashboard/people?done=" + encodeURIComponent("Shift assigned."));
 }
 
-/* ================= AUTOMATION: builder ================= */
+/* ================= AUTOMATION: builder =================
+   Unified create/edit save path. The flow checker runs server-side
+   too — the client checker is UX, this is the gate: errors always
+   block, warnings block enabling (or saving an already-active
+   workflow) unless the user ticked the acknowledgement. */
+
+function parseBuilderForm(formData: FormData) {
+  let actions: WorkflowStep[] = [];
+  try {
+    const parsed = JSON.parse(String(formData.get("actions_json") ?? "[]"));
+    if (Array.isArray(parsed)) actions = parsed as WorkflowStep[];
+  } catch { /* invalid JSON -> checker reports no steps */ }
+  let conditionsRaw: unknown = null;
+  try { conditionsRaw = JSON.parse(String(formData.get("conditions_json") ?? "null")); } catch { /* legacy below */ }
+  if (!conditionsRaw && formData.get("condition_field")) {
+    conditionsRaw = {
+      field: cleanText(formData.get("condition_field"), 60),
+      equals: cleanText(formData.get("condition_equals"), 120),
+    };
+  }
+  return {
+    name: cleanText(formData.get("name"), 120),
+    trigger: cleanText(formData.get("trigger_event"), 60),
+    conditions: parseConditions(conditionsRaw),
+    steps: actions.slice(0, 20).map(normalizeStep),
+    intent: cleanText(formData.get("intent"), 20) || "save",
+    ackWarnings: formData.get("ack_warnings") === "on",
+  };
+}
+
+/** Returns an error message when the flow must not be saved/enabled. */
+function flowGate(
+  input: ReturnType<typeof parseBuilderForm>,
+  opts: { enabling: boolean },
+): string | null {
+  const issues = checkFlow({
+    name: input.name, trigger: input.trigger,
+    conditions: input.conditions, steps: input.steps,
+    knownTriggers: WORKFLOW_TRIGGERS,
+  });
+  const errors = flowErrors(issues);
+  if (errors.length)
+    return `Not saved — flow checker: ${errors.map((e) => e.message).join(" ")}`;
+  const warnings = flowWarnings(issues);
+  if (opts.enabling && warnings.length && !input.ackWarnings)
+    return `Not enabled — ${warnings.length} flow-checker warning(s) need acknowledgement: ` +
+      warnings.map((w) => w.message).join(" ");
+  return null;
+}
+
+export async function createWorkflowFromBuilder(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      "Only owners, admins and managers can create workflows. Nothing was created."));
+  const input = parseBuilderForm(formData);
+  const gate = flowGate(input, { enabling: input.intent === "enable" });
+  if (gate) redirect("/dashboard/automation?error=" + encodeURIComponent(gate));
+  const supabase = await createClient();
+  const { data: created, error } = await supabase.from("workflows").insert({
+    org_id: org.orgId, name: input.name, trigger_event: input.trigger,
+    conditions: serializeConditions(input.conditions), actions: input.steps,
+    is_active: input.intent === "enable",
+  }).select("id").single();
+  if (error || !created)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      `Workflow not created: ${error?.message ?? "insert failed"}`));
+  revalidatePath("/dashboard/automation");
+  redirect(`/dashboard/automation/${created.id}?done=` + encodeURIComponent(
+    input.intent === "enable"
+      ? `“${input.name}” created and enabled — it fires on ${input.trigger}.`
+      : `“${input.name}” saved as a paused draft — review it, dry-run it, then enable.`));
+}
 
 export async function saveWorkflowSteps(workflowId: string, formData: FormData) {
   const org = await ctx();
-  if (!canManage(org.role)) throw new Error("No permission.");
-  let actions: unknown = [];
-  try { actions = JSON.parse(String(formData.get("actions_json") ?? "[]")); } catch { /* empty */ }
-  if (!Array.isArray(actions) || actions.length > 20) throw new Error("Invalid steps.");
+  const back = `/dashboard/automation/${workflowId}`;
+  if (!canManage(org.role))
+    redirect(`${back}?error=` + encodeURIComponent(
+      "Only owners, admins and managers can edit workflows. Nothing was changed."));
   const supabase = await createClient();
-  const { error } = await supabase.from("workflows").update({
-    actions,
-    conditions: {
-      field: cleanText(formData.get("condition_field"), 60) || undefined,
-      equals: cleanText(formData.get("condition_equals"), 120) || undefined,
-    },
-  }).eq("id", workflowId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+  const { data: existing } = await supabase.from("workflows")
+    .select("name, trigger_event, is_active").eq("id", workflowId)
+    .eq("org_id", org.orgId).maybeSingle();
+  if (!existing) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    "Workflow not found in this workspace — nothing was changed."));
+  const input = parseBuilderForm(formData);
+  // Older callers posted only steps + condition; keep their name/trigger.
+  if (!input.name) input.name = existing.name;
+  if (!input.trigger) input.trigger = existing.trigger_event;
+  const enabling = input.intent === "enable" || existing.is_active;
+  const gate = flowGate(input, { enabling });
+  if (gate) redirect(`${back}?error=` + encodeURIComponent(gate));
+  const { data: updated, error } = await supabase.from("workflows").update({
+    name: input.name, trigger_event: input.trigger,
+    actions: input.steps, conditions: serializeConditions(input.conditions),
+    ...(input.intent === "enable" ? { is_active: true } : {}),
+  }).eq("id", workflowId).eq("org_id", org.orgId).select("id");
+  if (error || !updated?.length)
+    redirect(`${back}?error=` + encodeURIComponent(
+      `Workflow not saved: ${error?.message ?? "row not updated"}`));
   revalidatePath("/dashboard/automation");
-  redirect(`/dashboard/automation/${workflowId}?done=` + encodeURIComponent("Workflow saved."));
+  redirect(`${back}?done=` + encodeURIComponent(
+    input.intent === "enable"
+      ? `“${input.name}” saved and enabled.`
+      : `“${input.name}” saved${existing.is_active ? " (still active)" : " (still paused)"}.`));
+}
+
+/** Enable/pause with the flow checker in front of enabling. */
+export async function setWorkflowActive(workflowId: string, active: boolean) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      "Only owners, admins and managers can change workflows. Nothing was changed."));
+  const supabase = await createClient();
+  const { data: workflow } = await supabase.from("workflows")
+    .select("name, trigger_event, conditions, actions")
+    .eq("id", workflowId).eq("org_id", org.orgId).maybeSingle();
+  if (!workflow) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    "Workflow not found in this workspace — nothing was changed."));
+  if (active) {
+    const issues = checkFlow({
+      name: workflow.name, trigger: workflow.trigger_event,
+      conditions: parseConditions(workflow.conditions),
+      steps: (Array.isArray(workflow.actions) ? workflow.actions : []) as WorkflowStep[],
+      knownTriggers: WORKFLOW_TRIGGERS,
+    });
+    const errors = flowErrors(issues);
+    if (errors.length)
+      redirect(`/dashboard/automation/${workflowId}?error=` + encodeURIComponent(
+        `Not enabled — flow checker: ${errors.map((e) => e.message).join(" ")} Fix it in the builder, then enable.`));
+    const warnings = flowWarnings(issues);
+    if (warnings.length)
+      redirect(`/dashboard/automation/${workflowId}?error=` + encodeURIComponent(
+        `Not enabled yet — review ${warnings.length} flow-checker warning(s) in the builder below, ` +
+        `tick “I understand the warnings”, then Save & enable. First: ${warnings[0].message}`));
+  }
+  const { data: updated, error } = await supabase.from("workflows")
+    .update({ is_active: active }).eq("id", workflowId)
+    .eq("org_id", org.orgId).select("id");
+  if (error || !updated?.length)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      `Workflow not ${active ? "enabled" : "paused"}: ${error?.message ?? "row not updated"}`));
+  revalidatePath("/dashboard/automation");
+  redirect("/dashboard/automation?done=" + encodeURIComponent(
+    active ? `“${workflow.name}” enabled — it fires on ${workflow.trigger_event}.`
+           : `“${workflow.name}” paused — it will not fire until resumed.`));
+}
+
+export async function cloneWorkflow(workflowId: string) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      "Only owners, admins and managers can clone workflows. Nothing was created."));
+  const supabase = await createClient();
+  const { data: source } = await supabase.from("workflows")
+    .select("name, trigger_event, conditions, actions")
+    .eq("id", workflowId).eq("org_id", org.orgId).maybeSingle();
+  if (!source) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    "Workflow not found in this workspace — nothing was cloned."));
+  const { data: created, error } = await supabase.from("workflows").insert({
+    org_id: org.orgId, name: `${source.name} (copy)`.slice(0, 120),
+    trigger_event: source.trigger_event, conditions: source.conditions,
+    actions: source.actions, is_active: false,
+  }).select("id").single();
+  if (error || !created)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      `Workflow not cloned: ${error?.message ?? "insert failed"}`));
+  revalidatePath("/dashboard/automation");
+  redirect(`/dashboard/automation/${created.id}?done=` + encodeURIComponent(
+    `Cloned as “${source.name} (copy)” — paused draft, review before enabling.`));
+}
+
+/** Recipes install as paused drafts for review — never active. */
+export async function installWorkflowRecipe(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      "Only owners, admins and managers can install recipes. Nothing was created."));
+  const recipe = recipeByKey(cleanText(formData.get("recipe"), 60));
+  if (!recipe) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    "Unknown recipe — nothing was installed."));
+  const supabase = await createClient();
+  const { data: existing } = await supabase.from("workflows")
+    .select("id").eq("org_id", org.orgId).eq("name", recipe.name).maybeSingle();
+  if (existing)
+    redirect(`/dashboard/automation/${existing.id}?done=` + encodeURIComponent(
+      `“${recipe.name}” is already installed — opened it instead of creating a duplicate.`));
+  const { data: created, error } = await supabase.from("workflows").insert({
+    org_id: org.orgId, name: recipe.name, trigger_event: recipe.trigger,
+    conditions: serializeConditions(recipe.conditions),
+    actions: recipe.steps.map(normalizeStep), is_active: false,
+  }).select("id").single();
+  if (error || !created)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      `Recipe not installed: ${error?.message ?? "insert failed"}`));
+  revalidatePath("/dashboard/automation");
+  redirect(`/dashboard/automation/${created.id}?done=` + encodeURIComponent(
+    `Recipe installed as a PAUSED draft — ${recipe.note}`));
+}
+
+/**
+ * Dry-run preview via the ENGINE's simulator (zero writes/sends):
+ * conditions, merge-tag rendering, consent flags and per-step
+ * outcomes exactly as a live fire would evaluate them.
+ */
+export async function dryRunWorkflowPreview(input: {
+  trigger: string;
+  conditions: unknown;
+  steps: WorkflowStep[];
+  record: Record<string, string>;
+}) {
+  await ctx();
+  const steps = (Array.isArray(input.steps) ? input.steps : [])
+    .slice(0, 20).map(normalizeStep);
+  const result = dryRunWorkflow({
+    conditions: serializeConditions(parseConditions(input.conditions)),
+    actions: steps,
+    record: { id: "sample-record", ...input.record },
+    triggerEvent: cleanText(input.trigger, 60),
+  });
+  return {
+    conditionPass: result.conditions.matched,
+    conditionLines: result.conditions.detail,
+    steps: result.steps.map((step) => ({
+      n: step.index + 1,
+      label: step.type,
+      status: step.status,
+      detail: step.detail,
+      rendered: step.rendered ?? {},
+      missingTags: step.missingTags,
+    })),
+  };
 }
 
 export async function testWorkflow(workflowId: string) {
@@ -172,16 +393,108 @@ export async function testWorkflow(workflowId: string) {
   const svc = await createServiceClient().catch(() => null);
   if (!svc) redirect(`/dashboard/automation/${workflowId}?error=` +
     encodeURIComponent("SUPABASE_SECRET_KEY needed for test runs."));
+  const dry = dryRunWorkflow({
+    actions: (Array.isArray(workflow.actions) ? workflow.actions : []) as { type: string }[],
+    record: { id: null, email: "", phone: "", name: "Test record", owner_id: org.userId },
+  });
+  const results = dry.results;
+  const failed = results.some((r) => r.startsWith("failed") || r.startsWith("unknown"));
+  await supabase.from("workflow_runs").insert({
+    workflow_id: workflowId, status: failed ? "failed" : "done",
+    detail: { test: true, results },
+  }).then(() => undefined, () => undefined);
+  redirect(`/dashboard/automation/${workflowId}?${failed ? "error" : "done"}=` +
+    encodeURIComponent(`Dry run (simulated, nothing sent or created): ${results.join(" · ") || "no steps"}`));
+}
+
+/**
+ * Resubmit a failed run: re-runs the workflow's current steps
+ * against the original record (re-fetched org-scoped from the likely
+ * tables). Honest limits: steps that already succeeded will run
+ * again, so duplicates (tasks/messages) are possible — the UI says so.
+ */
+export async function resubmitWorkflowRun(runId: string) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      "Only owners, admins and managers can resubmit runs. Nothing was re-run."));
+  const supabase = await createClient();
+  const { data: run } = await supabase.from("workflow_runs")
+    .select("id, workflow_id, record_id, status, workflows!inner(org_id, name, actions)")
+    .eq("id", runId).eq("workflows.org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!run)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      "Run not found in this workspace — nothing was re-run."));
+  const workflow = run.workflows as unknown as { name: string; actions: unknown };
+  const back = `/dashboard/automation/${run.workflow_id}`;
+  const svc = await createServiceClient().catch(() => null);
+  if (!svc) redirect(`${back}?error=` + encodeURIComponent(
+    "SUPABASE_SECRET_KEY needed to resubmit runs — nothing was re-run."));
+  let record: Record<string, unknown> = { id: run.record_id, owner_id: org.userId };
+  if (run.record_id) {
+    for (const table of ["leads", "deals", "cases", "invoices", "contacts", "bookings", "pos_orders", "custom_records"]) {
+      const { data } = await svc.from(table).select("*")
+        .eq("id", run.record_id).eq("org_id", org.orgId).maybeSingle()
+        .then((r) => r, () => ({ data: null }));
+      if (data) { record = data as Record<string, unknown>; break; }
+    }
+  }
   const results = await runWorkflowActions(
     svc, org.orgId,
     (Array.isArray(workflow.actions) ? workflow.actions : []) as { type: string }[],
-    { id: null, email: "", phone: "", name: "Test record", owner_id: org.userId });
+    record);
+  const failed = results.some((r) => r.startsWith("failed") || r.startsWith("unknown"));
   await supabase.from("workflow_runs").insert({
-    workflow_id: workflowId, status: "done",
-    detail: { test: true, results },
+    workflow_id: run.workflow_id, record_id: run.record_id,
+    status: failed ? "failed" : "done",
+    detail: { resubmit_of: runId, results },
   }).then(() => undefined, () => undefined);
-  redirect(`/dashboard/automation/${workflowId}?done=` +
-    encodeURIComponent(`Test run: ${results.join(" · ") || "no steps"}`));
+  revalidatePath("/dashboard/automation");
+  redirect(`${back}?${failed ? "error" : "done"}=` + encodeURIComponent(
+    `Resubmitted “${workflow.name}”: ${results.join(" · ") || "no steps"}`));
+}
+
+/**
+ * Retry a failed/dead outbox row: reset it to pending (service role —
+ * members only have SELECT on event_outbox) and deliver it now.
+ * Claim-first dedupe in the workflows consumer means a retry never
+ * re-runs a workflow that already handled the event.
+ */
+export async function retryOutboxEvent(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/automation?error=" + encodeURIComponent(
+      "Only owners, admins and managers can retry deliveries. Nothing was changed."));
+  const outboxId = cleanText(formData.get("outbox_id"), 60);
+  const svc = await createServiceClient().catch(() => null);
+  if (!svc) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    "SUPABASE_SECRET_KEY needed to retry deliveries — nothing was changed."));
+  const { data: row } = await svc.from("event_outbox")
+    .select("id, event_id, consumer, status")
+    .eq("id", outboxId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!row) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    "Delivery not found in this workspace — nothing was changed."));
+  if (row.status === "done")
+    redirect("/dashboard/automation?done=" + encodeURIComponent(
+      "That delivery already succeeded — nothing to retry."));
+  const { error } = await svc.from("event_outbox").update({
+    status: "pending", attempts: 0, locked_at: null, last_error: null,
+    next_attempt_at: new Date().toISOString(),
+  }).eq("id", outboxId).eq("org_id", org.orgId);
+  if (error) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    `Retry not queued: ${error.message}`));
+  let outcome = "queued — the retry sweeper will deliver it";
+  try {
+    const summary = await processOutbox(svc, { eventId: row.event_id, limit: 5 });
+    if (summary.done) outcome = "delivered ✓";
+    else if (summary.dead) outcome = "failed again and moved to dead-letter — see the error below";
+    else if (summary.failed) outcome = "failed again — it will keep retrying with backoff";
+  } catch { /* stays pending for the sweeper */ }
+  revalidatePath("/dashboard/automation");
+  redirect("/dashboard/automation?done=" + encodeURIComponent(
+    `Retry for “${row.consumer}” delivery: ${outcome}.`));
 }
 
 export async function generateWebhookToken(workflowId: string) {
@@ -305,15 +618,17 @@ export async function addPosItem(formData: FormData) {
     supabase.from("pos_orders").select("items, discount_paise")
       .eq("id", orderId).eq("org_id", org.orgId).maybeSingle()
       .then((r) => r, () => ({ data: null })),
-    supabase.from("products").select("name, price_paise")
+    supabase.from("products").select("id, name, price_paise")
       .eq("id", productId).eq("org_id", org.orgId).maybeSingle(),
   ]);
   if (!order || !product) redirect("/dashboard/pos");
   const items = (Array.isArray(order.items) ? order.items : []) as
-    { name: string; qty: number; price_paise: number }[];
-  const existing = items.find((i) => i.name === product.name);
-  if (existing) existing.qty += qty;
-  else items.push({ name: product.name, qty, price_paise: product.price_paise });
+    { name: string; qty: number; price_paise: number; product_id?: string }[];
+  // Keep the catalogue link so settling can deduct the right stock;
+  // legacy lines without one are matched by exact name at settle.
+  const existing = items.find((i) => i.product_id === product.id || i.name === product.name);
+  if (existing) { existing.qty += qty; existing.product_id = product.id; }
+  else items.push({ name: product.name, qty, price_paise: product.price_paise, product_id: product.id });
   const subtotal = items.reduce((s, i) => s + i.qty * i.price_paise, 0);
   const tax = Math.round((subtotal - (order.discount_paise ?? 0)) * 0.05);
   await supabase.from("pos_orders").update({
@@ -339,12 +654,141 @@ export async function sendKot(formData: FormData) {
     encodeURIComponent("KOT sent to kitchen 👨‍🍳"));
 }
 
+
+/* ---- Phase 4: POS -> Inventory + Books ----
+ * After a bill settles (or a quick sale records), deduct stock for
+ * items linked to a catalogue product and post a Books invoice.
+ * Idempotent: settle is guarded by the atomic status flip, and the
+ * invoice is keyed by a deterministic number + source marker in
+ * notes, so a retry never double-posts. Partial failures are
+ * returned as plain notes for the redirect — never fake success.
+ * (Mirrored in the other POS action file: "use server" modules
+ * cannot share non-action exports.) */
+interface PosLine {
+  name: string; qty: number; price_paise: number; product_id?: string | null;
+}
+async function posStockAndBooks(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  org: { orgId: string; userId: string },
+  input: {
+    source: string; sourceId: string; customerName: string | null;
+    items: PosLine[]; subtotalPaise: number; taxPaise: number;
+    totalPaise: number; taxPercent: number; paymentMode: string;
+    discountPaise?: number;
+  }
+): Promise<string[]> {
+  const notes: string[] = [];
+  // Aggregate quantities per product (id when known, else exact name).
+  const wanted = new Map<string, { line: PosLine; qty: number }>();
+  for (const line of input.items) {
+    if (!line || !(Number(line.qty) > 0)) continue;
+    const key = line.product_id ? `id:${line.product_id}` : `name:${line.name}`;
+    const prev = wanted.get(key);
+    if (prev) prev.qty += Number(line.qty);
+    else wanted.set(key, { line, qty: Number(line.qty) });
+  }
+  const productIdByKey = new Map<string, string>();
+  for (const [key, { line, qty }] of wanted) {
+    let query = supabase.from("products")
+      .select("id, name, stock_quantity, reorder_level")
+      .eq("org_id", org.orgId);
+    query = line.product_id
+      ? query.eq("id", line.product_id)
+      : query.eq("name", line.name);
+    const { data: matches } = await query.limit(2)
+      .then((r) => r, () => ({ data: null }));
+    if (!matches?.length) {
+      notes.push(`stock not changed for “${line.name}” (no matching inventory item)`);
+      continue;
+    }
+    if (matches.length > 1) {
+      notes.push(`stock not changed for “${line.name}” (more than one inventory item has that name)`);
+      continue;
+    }
+    const product = matches[0];
+    productIdByKey.set(key, product.id);
+    const before = product.stock_quantity ?? 0;
+    const after = Math.max(0, before - qty);
+    // Optimistic guard: only deduct from the level we read.
+    const { data: updated, error } = await supabase.from("products")
+      .update({ stock_quantity: after })
+      .eq("id", product.id).eq("org_id", org.orgId)
+      .eq("stock_quantity", before)
+      .select("id").maybeSingle()
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (error || !updated) {
+      notes.push(`stock for “${line.name}” could not be updated — adjust it in Inventory`);
+      continue;
+    }
+    if (before < qty)
+      notes.push(`“${line.name}” stock was ${before}, now 0 (sold ${qty} — check inventory)`);
+    const reorder = product.reorder_level ?? 5;
+    if (before > reorder && after <= reorder) {
+      await emitSafe(supabase, {
+        orgId: org.orgId, eventType: "inventory.low_stock",
+        aggregateType: "product", aggregateId: product.id,
+        actorId: org.userId,
+        idempotencyKey: `low-stock:${input.source}:${input.sourceId}:${product.id}`,
+        payload: { name: product.name, stock_quantity: after, reorder_level: reorder },
+      });
+    }
+  }
+  // Books invoice, once per POS source record.
+  const marker = `pos_source:${input.source}:${input.sourceId}`;
+  const { data: existing } = await supabase.from("invoices").select("id, number")
+    .eq("org_id", org.orgId).eq("notes", marker).limit(1).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (existing) {
+    notes.push(`Books invoice ${existing.number} already posted`);
+    return notes;
+  }
+  const paid = input.paymentMode !== "khata";
+  const { data: invoice, error: invError } = await supabase.from("invoices").insert({
+    org_id: org.orgId, owner_id: org.userId,
+    number: `POS-${input.sourceId.replace(/-/g, "").slice(0, 12).toUpperCase()}`,
+    customer_name: input.customerName || "Walk-in",
+    status: paid ? "paid" : "sent",
+    subtotal_paise: input.subtotalPaise, tax_percent: input.taxPercent,
+    tax_paise: input.taxPaise, total_paise: input.totalPaise,
+    amount_paid_paise: paid ? input.totalPaise : 0,
+    paid_at: paid ? new Date().toISOString() : null,
+    due_date: paid ? null
+      : new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+    notes: marker,
+  }).select("id, number").single()
+    .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  if (invError || !invoice) {
+    notes.push("Books invoice could not be posted — add it in Books");
+    return notes;
+  }
+  const lines = input.items
+    .filter((l) => l && Number(l.qty) > 0)
+    .map((l) => ({
+      invoice_id: invoice.id,
+      product_id: productIdByKey.get(
+        l.product_id ? `id:${l.product_id}` : `name:${l.name}`) ?? l.product_id ?? null,
+      description: String(l.name).slice(0, 200),
+      qty: Math.round(Number(l.qty)),
+      unit_price_paise: Math.max(0, Math.round(Number(l.price_paise) || 0)),
+    }));
+  if (lines.length) {
+    const { error: linesError } = await supabase.from("invoice_items")
+      .insert(lines).then((r) => r, () => ({ error: { message: "x" } }));
+    if (linesError)
+      notes.push(`Books invoice ${invoice.number} posted without line items`);
+    else notes.push(`Books invoice ${invoice.number} posted${paid ? " (paid)" : " (khata, due in 7 days)"}`);
+  }
+  if ((input.discountPaise ?? 0) > 0)
+    notes.push(`discount ₹${((input.discountPaise ?? 0) / 100).toLocaleString("en-IN")} applied on the invoice total`);
+  return notes;
+}
+
 export async function settlePosOrder(formData: FormData) {
   const org = await ctx();
   const orderId = cleanText(formData.get("order_id"), 60);
   const mode = cleanText(formData.get("payment_mode"), 10);
   const split = Math.min(20, Math.max(1, Number(formData.get("split_count")) || 1));
-  const discount = Math.round((Number(formData.get("discount_rupees")) || 0) * 100);
+  const rawDiscount = Math.round((Number(formData.get("discount_rupees")) || 0) * 100);
   const supabase = await createClient();
   const { data: order } = await supabase.from("pos_orders").select("*")
     .eq("id", orderId).eq("org_id", org.orgId).maybeSingle()
@@ -357,6 +801,13 @@ export async function settlePosOrder(formData: FormData) {
     redirect(`/dashboard/pos?order=${orderId}&error=` +
       encodeURIComponent("Choose a payment mode to settle."));
   }
+  // Clamp the discount to [0, subtotal]: a negative discount must
+  // not inflate the bill, and an over-subtotal discount must not
+  // be recorded (reports/Books would carry a discount larger
+  // than the sale). Every downstream use reads this clamped value.
+  const discount = Math.min(
+    Math.max(0, rawDiscount),
+    Math.max(0, Math.round(Number(order.subtotal_paise) || 0)));
   const tax = Math.round(Math.max(0, order.subtotal_paise - discount) * 0.05);
   const total = Math.max(0, order.subtotal_paise - discount) + tax;
   const { data: settled, error: settleError } = await supabase.from("pos_orders").update({
@@ -391,18 +842,26 @@ export async function settlePosOrder(formData: FormData) {
     actorId: org.userId, idempotencyKey: `pos-settled:${orderId}`,
     payload: { total_paise: total, payment_mode: mode, table_name: order.table_name },
   });
+  const notes = await posStockAndBooks(supabase, org, {
+    source: "pos_order", sourceId: orderId,
+    customerName: order.customer_name,
+    items: (Array.isArray(order.items) ? order.items : []) as PosLine[],
+    subtotalPaise: Math.max(0, order.subtotal_paise - discount),
+    taxPaise: tax, totalPaise: total, taxPercent: 5,
+    paymentMode: mode, discountPaise: discount,
+  });
   if (order.table_id) {
     const { error: tableError } = await supabase.from("pos_tables")
       .update({ status: "free" })
       .eq("id", order.table_id).eq("org_id", org.orgId)
       .then((r) => r, () => ({ error: { message: "x" } }));
-    if (tableError) {
-      revalidatePath("/dashboard/pos");
-      redirect("/dashboard/pos?done=" + encodeURIComponent(
-        `Bill settled ₹${(total / 100).toLocaleString("en-IN")} via ${mode} — but the table still shows occupied; tap it to check.`));
-    }
+    if (tableError)
+      notes.push("the table still shows occupied; tap it to check");
   }
   revalidatePath("/dashboard/pos");
+  revalidatePath("/dashboard/books");
+  revalidatePath("/dashboard/inventory");
   redirect("/dashboard/pos?done=" + encodeURIComponent(
-    `Bill settled ₹${(total / 100).toLocaleString("en-IN")}${split > 1 ? ` · ₹${(total / split / 100).toFixed(0)} × ${split} split` : ""} via ${mode}.`));
+    `Bill settled ₹${(total / 100).toLocaleString("en-IN")}${split > 1 ? ` · ₹${(total / split / 100).toFixed(0)} × ${split} split` : ""} via ${mode}.` +
+    (notes.length ? ` ${notes.join("; ")}.` : "")));
 }

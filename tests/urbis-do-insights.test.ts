@@ -328,12 +328,12 @@ test("untested capabilities are honestly unavailable", () => {
     "Refund the customer",
     "Delete invoice INV-1",
     "Broadcast WhatsApp to all customers",
-    "Adjust stock of coconut oil to 50",
   ]) assert.ok(unavailableCapability(prompt), prompt);
   assert.ok(UNAVAILABLE_CAPABILITIES.length >= 5);
   // ...while the tested neighbours stay available.
   assert.equal(unavailableCapability("Payroll summary"), null);
   assert.equal(unavailableCapability("Stock of coconut oil"), null);
+  assert.equal(unavailableCapability("Adjust stock of coconut oil to 50"), null); // implemented Phase 4
   assert.equal(unavailableCapability("WhatsApp Priya: hello"), null);
 });
 

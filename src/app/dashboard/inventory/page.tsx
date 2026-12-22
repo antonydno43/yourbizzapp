@@ -5,6 +5,7 @@ import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDate, fmtDateTime, inr } from "@/lib/utils";
 import { adjustStock, createInventoryItem } from "../suite-actions";
+import { updateProduct } from "../actions";
 import { createPurchaseOrder, receivePurchaseOrder } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { createLowStockPO } from "../batch-actions";
@@ -132,6 +133,18 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
                   <Badge tone={low ? "red" : "green"}>
                     {p.stock_quantity ?? 0} {p.unit ?? "pcs"}{low ? " · low" : ""}
                   </Badge>
+                  {manager && (
+                    <details className="w-full sm:w-auto">
+                      <summary className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-center text-xs font-semibold text-slate-700 hover:bg-slate-50">Edit</summary>
+                      <form action={updateProduct.bind(null, p.id)} className="mt-2 grid gap-2 sm:grid-cols-2">
+                        <input name="name" required defaultValue={p.name} aria-label="Product name" className={inputCls} />
+                        <input name="sku" defaultValue={p.sku ?? ""} placeholder="SKU" aria-label="SKU" className={inputCls} />
+                        <input name="price_rupees" type="number" min={0} step="0.01" required defaultValue={p.price_paise / 100} aria-label="Price (₹)" className={inputCls} />
+                        <input name="description" defaultValue={p.description ?? ""} placeholder="Description" aria-label="Description" className={inputCls} />
+                        <button className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 sm:col-span-2">Save product</button>
+                      </form>
+                    </details>
+                  )}
                   {manager && (
                     <form action={adjustStock.bind(null, p.id)} className="flex items-center gap-2">
                       <input

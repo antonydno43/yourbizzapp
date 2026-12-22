@@ -143,20 +143,44 @@ export async function applyTemplate(formData: FormData) {
     redirect("/dashboard/templates?done=" + encodeURIComponent(
       `${key} pack was already applied to this workspace — find its replies in Desk and its sequence in Cadences. Nothing duplicated.`));
   }
-  const { error: cannedError } = await supabase.from("canned_replies").insert(
-    template.canned.map((c) => ({ org_id: org.orgId, title: c.title, body: c.body })));
+  // Each write is checked and rolled back on failure: a half-applied
+  // pack must neither show green nor block a retry as "already applied".
+  const { data: canned, error: cannedError } = await supabase.from("canned_replies").insert(
+    template.canned.map((c) => ({ org_id: org.orgId, title: c.title, body: c.body })))
+    .select("id");
+  if (cannedError || !canned?.length) {
+    redirect("/dashboard/templates?error=" + encodeURIComponent(
+      `Could not apply the ${key} pack: ${cannedError?.message ?? "canned replies were not saved"}. Nothing was applied — run the pending migrations (one-paste file), then try again.`));
+  }
+  const rollbackCanned = async () => {
+    const { data: removed, error } = await supabase.from("canned_replies").delete()
+      .in("id", canned.map((c) => c.id)).eq("org_id", org.orgId).select("id");
+    return !error && (removed?.length ?? 0) === canned.length;
+  };
   const { data: seq, error: seqError } = await supabase.from("sequences")
     .insert({ org_id: org.orgId, name: template.sequence.name })
     .select("id").maybeSingle();
-  if (cannedError || seqError || !seq) {
-    redirect("/dashboard/templates?done=" + encodeURIComponent(
-      "Could not apply the pack — the database tables are not ready yet. Run the pending migrations (one-paste file), then try again."));
+  if (seqError || !seq) {
+    const clean = await rollbackCanned();
+    redirect("/dashboard/templates?error=" + encodeURIComponent(
+      `Could not apply the ${key} pack: ${seqError?.message ?? "sequence was not saved"}.` +
+      (clean ? " Nothing was left behind; you can safely retry."
+             : " Warning: the canned replies could not be removed — delete them in Desk before retrying.")));
   }
-  await supabase.from("sequence_steps").insert(
+  const { error: stepsError } = await supabase.from("sequence_steps").insert(
     template.sequence.steps.map((s, i) => ({
       sequence_id: seq.id, position: i + 1,
       subject: s.subject, body: s.body, delay_days: s.delay_days,
     })));
+  if (stepsError) {
+    const { data: removedSeq, error: seqDeleteError } = await supabase.from("sequences")
+      .delete().eq("id", seq.id).eq("org_id", org.orgId).select("id");
+    const clean = !seqDeleteError && !!removedSeq?.length && await rollbackCanned();
+    redirect("/dashboard/templates?error=" + encodeURIComponent(
+      `Could not apply the ${key} pack: its sequence steps were not saved (${stepsError.message}).` +
+      (clean ? " Nothing was left behind; you can safely retry."
+             : " Warning: part of the pack could not be removed — check Desk replies and Cadences before retrying, or it may duplicate.")));
+  }
   revalidatePath("/dashboard/templates");
   redirect("/dashboard/templates?done=" + encodeURIComponent(
     `${key} pack applied ✓ ${template.canned.length} canned replies added to Desk, "${template.sequence.name}" sequence (${template.sequence.steps.length} emails) added to Cadences.`));

@@ -5,6 +5,10 @@ import { cleanText, isValidEmail } from "@/lib/security";
 import { rateLimitRequest } from "@/lib/rate-limit";
 import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
 import { pickAssignee } from "@/lib/assignment";
+import { emitAndProcess } from "@/lib/integration/events";
+import {
+  attributionPayload, createdIdempotencyKey,
+} from "@/lib/integration/events-core";
 
 /**
  * Public API v1 — leads.
@@ -85,6 +89,39 @@ export async function POST(request: Request) {
     .select("id")
     .single();
   if (error) return NextResponse.json({ error: "Could not create lead" }, { status: 500 });
-  await fireOutboundWebhooks(auth.orgId, "lead.created", { id: data.id, name, email, phone, source: "api" });
+  // Domain event via outbox: workflows + outbound webhooks +
+  // timeline, same as every other lead door. Pre-migration emit
+  // returns null → legacy inline webhook only. Never both.
+  const utm = (body.utm && typeof body.utm === "object")
+    ? body.utm as Record<string, string> : body as Record<string, string>;
+  const attribution = attributionPayload({
+    pageId: cleanText(body.page_id ?? body.pageId, 60) || null,
+    formId: cleanText(body.form_id ?? body.formId, 60) || null,
+    submissionId: cleanText(body.submission_id ?? body.submissionId, 80) || null,
+    utm,
+  });
+  const clientKey = cleanText(request.headers.get("idempotency-key"), 120);
+  const emitted = await emitAndProcess(auth.svc, {
+    orgId: auth.orgId, eventType: "lead.created",
+    aggregateType: "lead", aggregateId: data.id,
+    idempotencyKey: clientKey
+      ? `api-lead-created:${clientKey}`
+      : createdIdempotencyKey("lead.created", data.id),
+    payload: {
+      name, email, phone, source, via: "api",
+      company: cleanText(body.company, 120) || null, owner_id: ownerId,
+      ...attribution,
+    },
+  }).catch(() => null);
+  if (!emitted) {
+    await fireOutboundWebhooks(auth.orgId, "lead.created", { id: data.id, name, email, phone, source: "api" });
+    try {
+      const { fireWorkflows } = await import("@/lib/workflows");
+      await fireWorkflows(auth.svc, auth.orgId, "lead.created", {
+        id: data.id, first_name: firstName, email, phone, source,
+        owner_id: ownerId, ...attribution,
+      });
+    } catch { /* best-effort, lead already created */ }
+  }
   return NextResponse.json({ id: data.id }, { status: 201 });
 }

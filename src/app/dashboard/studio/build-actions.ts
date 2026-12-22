@@ -49,6 +49,31 @@ const friendly = (e: { message: string; code?: string }) =>
     : e.message;
 const back = (id: string, done?: string, error?: string) =>
   redirect(`/dashboard/studio/${id}?${done ? `done=${encodeURIComponent(done)}` : `error=${encodeURIComponent(error ?? "Something went wrong.")}`}`);
+/** RLS blocks rep/viewer writes as 0-row updates with no error —
+ *  check returned rows so publish/apply/rollback never fake success. */
+const NO_ACCESS =
+  "Nothing was changed — you don't have permission to edit pages in this workspace (ask an owner, admin or manager), or the page was deleted.";
+type DbError = { message: string; code?: string };
+async function updatePageRow(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  orgId: string, pageId: string, row: Record<string, unknown>,
+): Promise<{ error: DbError | null; rows: number }> {
+  // Never write to a deleted page; drop the filter only if the
+  // deleted_at column does not exist yet.
+  const first = await supabase.from("pages").update(row)
+    .eq("org_id", orgId).eq("id", pageId).is("deleted_at", null)
+    .select("id").then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+  if (!first.error)
+    return { error: null, rows: Array.isArray(first.data) ? first.data.length : 0 };
+  const err = first.error as DbError;
+  if (!/deleted_at|column|schema cache|PGRST204/i.test(err.message))
+    return { error: err, rows: 0 };
+  const retry = await supabase.from("pages").update(row)
+    .eq("org_id", orgId).eq("id", pageId).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+  return { error: retry.error as DbError | null,
+    rows: Array.isArray(retry.data) ? retry.data.length : 0 };
+}
 
 async function loadProject(supabase: Awaited<ReturnType<typeof createClient>>, actor: StudioActor, id: string) {
   const r = await getProject(supabase, actor.orgId, id);
@@ -140,13 +165,19 @@ export async function buildSiteAction(formData: FormData) {
       design: pageThemeDesign(site.theme, p.design as Record<string, unknown>),
       seo_title: p.seoTitle, seo_description: p.seoDescription, is_published: false,
     };
-    let data: unknown = null; let error: { message: string } | null = null;
-    for (const attempt of pageThemeWriteAttempts(insertRow)) {
-      const r = await supabase.from("pages").insert(attempt)
-        .select("id, slug, title").single();
-      if (!r.error && r.data) { data = r.data; error = null; break; }
-      error = r.error;
-      if (!isPageThemeConstraintError(error?.message ?? "")) break;
+    let data: unknown = null; let error: DbError | null = null;
+    for (let slugTry = 0; slugTry < 4 && !data; slugTry++) {
+      if (slugTry > 0)
+        insertRow.slug = `${String(insertRow.slug).slice(0, 74)}-${Math.random().toString(36).slice(2, 6)}`;
+      for (const attempt of pageThemeWriteAttempts(insertRow)) {
+        const r = await supabase.from("pages").insert(attempt)
+          .select("id, slug, title").single();
+        if (!r.error && r.data) { data = r.data; error = null; break; }
+        error = r.error as DbError;
+        if (!isPageThemeConstraintError(error?.message ?? "")) break;
+      }
+      if (data || !(error?.code === "23505" ||
+          /duplicate key|unique constraint/i.test(error?.message ?? ""))) break;
     }
     if (error) {
       await updateProject(supabase, actor, id, { status: "failed" });
@@ -186,6 +217,15 @@ export async function publishSiteAction(formData: FormData) {
     .eq("org_id", actor.orgId).in("id", pages.map((p) => p.id));
   const byId = new Map((pageRows ?? []).map((r) => [String((r as Record<string, unknown>).id), r as Record<string, unknown>]));
   const rows = pages.map((p) => byId.get(p.id)).filter(Boolean) as Record<string, unknown>[];
+  if (rows.length !== pages.length)
+    back(id, undefined, "Some project pages could not be found in this workspace — nothing was published.");
+  if (rows.some((r) => r.deleted_at))
+    back(id, undefined, "A project page is deleted — restore it from Pages → Recently deleted before publishing. Nothing was published.");
+  if (rows.some((r) => {
+    const b = (r.draft_blocks ?? r.blocks) as Record<string, unknown>[] | null;
+    return !Array.isArray(b) || !b.some((x) => x && !x.hidden);
+  }))
+    back(id, undefined, "A project page is blank — add at least one section to every page before publishing.");
   const issues = validateSite(rows.map((r) => ({
     slug: String(r.slug), title: String(r.title),
     blocks: (r.draft_blocks ?? r.blocks ?? []) as PageBlock[],
@@ -194,20 +234,35 @@ export async function publishSiteAction(formData: FormData) {
   const errors = issues.filter((i) => i.severity === "error");
   if (errors.length) back(id, undefined, `Publish blocked by validation: ${errors[0].message}`);
   for (const r of rows) {
-    const { error } = await supabase.from("pages").update({
+    const res = await updatePageRow(supabase, actor.orgId, r.id as string, {
       blocks: r.draft_blocks ?? r.blocks, design: r.draft_design ?? r.design ?? {},
       is_published: true, published_at: new Date().toISOString(),
-    }).eq("org_id", actor.orgId).eq("id", r.id as string);
-    if (error) back(id, undefined, `Publish failed for ${String(r.title)}: ${error.message}`);
+    });
+    if (res.error && /published_at|column|schema cache|PGRST204/i.test(res.error.message)) {
+      const retry = await updatePageRow(supabase, actor.orgId, r.id as string, {
+        blocks: r.draft_blocks ?? r.blocks, design: r.draft_design ?? r.design ?? {},
+        is_published: true,
+      });
+      if (retry.error) back(id, undefined, `Publish failed for ${String(r.title)}: ${retry.error.message}`);
+      if (!retry.rows) back(id, undefined, NO_ACCESS);
+    } else if (res.error) {
+      back(id, undefined, `Publish failed for ${String(r.title)}: ${res.error.message}`);
+    } else if (!res.rows) {
+      back(id, undefined, NO_ACCESS);
+    }
   }
   const version = await createVersion(supabase, actor, {
     projectId: id,
     snapshot: { pages: rows.map((r) => ({ id: r.id, slug: r.slug, title: r.title, theme: r.theme, blocks: r.draft_blocks ?? r.blocks, design: r.draft_design ?? r.design })) },
     changeSummary: "Published site",
   });
-  if (version.ok) await supabase.from("builder_projects")
-    .update({ published_version_id: version.data.id, status: "published" })
-    .eq("org_id", actor.orgId).eq("id", id);
+  if (version.ok) {
+    const proj = await supabase.from("builder_projects")
+      .update({ published_version_id: version.data.id, status: "published" })
+      .eq("org_id", actor.orgId).eq("id", id).select("id");
+    if (proj.error || !proj.data?.length)
+      back(id, undefined, "Pages are live, but the project status could not be updated — refresh to check.");
+  }
   await recordRun(supabase, actor, { projectId: id, kind: "publish", status: "succeeded" });
   await say(supabase, actor, id, `Published ${rows.length} page(s). They are live under your workspace Pages URLs.`,
     { kind: "site_published", pages: pages.map((p) => p.slug) });
@@ -234,15 +289,17 @@ export async function applyProposalAction(formData: FormData) {
       ? pageThemeDesign(payload!.theme, payload!.design as Record<string, unknown>)
       : payload!.design } : {}),
   };
-  let { error } = await supabase.from("pages").update(proposalPatch)
-    .eq("org_id", actor.orgId).eq("id", pageId);
-  if (error && isPageThemeConstraintError(error.message))
-    ({ error } = await supabase.from("pages")
-      .update({ ...proposalPatch, theme: dbSafePageTheme(payload!.theme) })
-      .eq("org_id", actor.orgId).eq("id", pageId));
-  if (error) back(id, undefined, `Could not apply: ${error.message}`);
-  await supabase.from("builder_messages").update({ payload: { ...payload, state: "applied" } })
-    .eq("org_id", actor.orgId).eq("id", messageId);
+  let applied = await updatePageRow(supabase, actor.orgId, pageId, proposalPatch);
+  if (applied.error && isPageThemeConstraintError(applied.error.message))
+    applied = await updatePageRow(supabase, actor.orgId, pageId,
+      { ...proposalPatch, theme: dbSafePageTheme(payload!.theme) });
+  if (applied.error) back(id, undefined, `Could not apply: ${applied.error.message}`);
+  if (!applied.rows) back(id, undefined, NO_ACCESS);
+  const marked = await supabase.from("builder_messages")
+    .update({ payload: { ...payload, state: "applied" } })
+    .eq("org_id", actor.orgId).eq("id", messageId).select("id");
+  if (marked.error || !marked.data?.length)
+    back(id, undefined, "Change applied to the draft, but the proposal could not be marked applied — do not apply it again.");
   await createVersion(supabase, actor, {
     projectId: id,
     snapshot: { pages: [{ id: pageId, blocks: payload!.blocks, theme: payload!.theme ?? null }] },
@@ -262,9 +319,13 @@ export async function discardProposalAction(formData: FormData) {
   const { data: msg } = await supabase.from("builder_messages").select("payload")
     .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId).maybeSingle();
   const payload = (msg as { payload?: Record<string, unknown> } | null)?.payload;
-  if (payload?.kind === "edit_proposal")
-    await supabase.from("builder_messages").update({ payload: { ...payload, state: "discarded" } })
-      .eq("org_id", actor.orgId).eq("id", messageId);
+  if (payload?.kind === "edit_proposal") {
+    const discarded = await supabase.from("builder_messages")
+      .update({ payload: { ...payload, state: "discarded" } })
+      .eq("org_id", actor.orgId).eq("id", messageId).select("id");
+    if (discarded.error || !discarded.data?.length)
+      back(id, undefined, NO_ACCESS);
+  }
   revalidatePath(`/dashboard/studio/${id}`);
   back(id, "Proposal discarded — draft unchanged");
 }
@@ -280,21 +341,27 @@ export async function rollbackVersionAction(formData: FormData) {
   const snapPages = ((version as { snapshot?: { pages?: Record<string, unknown>[] } } | null)
     ?.snapshot?.pages ?? []);
   if (!version || !snapPages.length) back(id, undefined, "That version has no page snapshot to restore.");
+  let restoredCount = 0; let failedCount = 0;
   for (const p of snapPages) {
-    if (!p.id || !p.blocks) continue;
+    if (!p.id || !p.blocks) { failedCount++; continue; }
     const restorePatch: Record<string, unknown> = {
       draft_blocks: p.blocks, ...(p.theme ? { theme: p.theme } : {}),
       ...(p.design ? { draft_design: p.theme
         ? pageThemeDesign(p.theme, p.design as Record<string, unknown>)
         : p.design } : {}),
     };
-    const restored = await supabase.from("pages").update(restorePatch)
-      .eq("org_id", actor.orgId).eq("id", p.id as string);
+    let restored = await updatePageRow(supabase, actor.orgId, p.id as string, restorePatch);
     if (restored.error && isPageThemeConstraintError(restored.error.message))
-      await supabase.from("pages")
-        .update({ ...restorePatch, theme: dbSafePageTheme(p.theme) })
-        .eq("org_id", actor.orgId).eq("id", p.id as string);
+      restored = await updatePageRow(supabase, actor.orgId, p.id as string,
+        { ...restorePatch, theme: dbSafePageTheme(p.theme) });
+    if (restored.error || !restored.rows) failedCount++;
+    else restoredCount++;
   }
+  if (!restoredCount)
+    back(id, undefined, NO_ACCESS);
+  if (failedCount)
+    back(id, undefined,
+      `Restored ${restoredCount} page(s), but ${failedCount} could not be restored (deleted or no permission) — check Pages before publishing.`);
   await createVersion(supabase, actor, {
     projectId: id, snapshot: (version as { snapshot: Record<string, unknown> }).snapshot,
     changeSummary: `Rolled back to v${(version as { version_number: number }).version_number}`,

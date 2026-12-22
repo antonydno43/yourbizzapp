@@ -28,8 +28,8 @@ async function ctx(pageId: string) {
   if (!org) return null;
   const supabase = await createClient();
   const { data: page } = await supabase.from("pages")
-    .select("id, title").eq("id", pageId).eq("org_id", org.orgId).maybeSingle();
-  if (!page) return null;
+    .select("*").eq("id", pageId).eq("org_id", org.orgId).maybeSingle();
+  if (!page || (page as Record<string, unknown>).deleted_at) return null;
   return { org, supabase, page: page as { id: string; title: string } };
 }
 

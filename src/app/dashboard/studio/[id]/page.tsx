@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
+import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { canManage, getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, DoneErrorBanner } from "@/components/ui";
@@ -8,6 +9,7 @@ import {
   getProject,
   listMessages,
   listVersions,
+  updateProject,
 } from "@/lib/studio/projects";
 import {
   classifyStudioError,
@@ -48,6 +50,10 @@ import {
 import {
   loadModulesByIds, logicalSlug, moduleStatus,
 } from "@/lib/custom-apps/service";
+import { CustomAppEditor } from "@/components/custom-app-editor";
+import {
+  sanitizeEditorPayload, type ScreenConfig, type ScreenField,
+} from "@/lib/custom-apps/screens";
 
 const STATUS_TONE: Record<ProjectStatus, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
   idea: "slate",
@@ -368,6 +374,114 @@ export default async function StudioProjectPage({
                   );
                 })}
               </ul>
+              {/* Visual plan editor: edits the plan entity AND the built
+                  module's draft together, so Studio Publish (which
+                  publishes the plan through the destructive gate) and
+                  the module Design tab never diverge. */}
+              <div id="visual-edit" className="space-y-3 rounded-xl bg-white p-4 ring-1 ring-slate-200">
+                <div>
+                  <h4 className="font-semibold text-slate-900">🎨 Edit plan visually</h4>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Fields, options, required, computed formulas, show/hide
+                    rules, defaults, screen fields and dashboard widgets per
+                    entity. Saving updates this plan and the built module
+                    draft — nothing goes live until Publish above/below
+                    passes the destructive-change gate.
+                  </p>
+                </div>
+                {appPlan.entities.map((e, entityIndex) => {
+                  const mod = appModules.find((m) => logicalSlug(m) === e.slug);
+                  async function savePlanEntityDraft(formData: FormData) {
+                    "use server";
+                    const org2 = await getOrgContext();
+                    if (!org2) redirect("/onboarding");
+                    const back = (key: string, msg: string) =>
+                      `/dashboard/studio/${id}?${key}=${encodeURIComponent(msg)}#visual-edit`;
+                    if (!canManage(org2!.role))
+                      redirect(back("error", "Only owners, admins and managers can edit the plan."));
+                    const entitySlug = String(formData.get("entity_slug") ?? "");
+                    let raw: unknown = null;
+                    try { raw = JSON.parse(String(formData.get("payload") ?? "")); } catch { /* below */ }
+                    const checked = sanitizeEditorPayload(raw);
+                    if (!checked.ok) redirect(back("error", checked.errors.join(" ")));
+                    const supabase2 = await createClient();
+                    const actor2 = { orgId: org2!.orgId, userId: org2!.userId, role: org2!.role };
+                    const projResult = await getProject(supabase2, org2!.orgId, id);
+                    const proj = projResult.ok ? projResult.data : null;
+                    const plan = proj ? planFromProject(proj.plan) : null;
+                    if (!proj || !plan) redirect(back("error", "App plan not found — regenerate it first."));
+                    const payload = checked.ok ? checked.payload : null;
+                    const singular = entitySlug.replace(/s$/, "");
+                    const nextPlan = {
+                      ...plan!,
+                      entities: plan!.entities.map((ent) => ent.slug !== entitySlug ? ent : {
+                        ...ent,
+                        fields: payload!.fields as never,
+                        config: {
+                          ...ent.config,
+                          relationships: payload!.fields
+                            .filter((f) => f.type === "lookup" && f.lookupEntity)
+                            .map((f) => ({ field: f.key, toEntity: f.lookupEntity!, kind: "lookup" as const })),
+                          views: { ...ent.config.views, ...payload!.views },
+                          form: payload!.form,
+                          dashboard: payload!.dashboard,
+                          screens: [
+                            { kind: "list" as const, title: ent.name, fields: payload!.views.listColumns },
+                            { kind: "detail" as const, title: singular, fields: payload!.views.detailFields },
+                            { kind: "form" as const, title: `New ${singular}`, fields: payload!.form.fields, mode: "new" as const },
+                            { kind: "form" as const, title: `Edit ${singular}`, fields: payload!.form.fields, mode: "edit" as const },
+                            { kind: "dashboard" as const, title: `${ent.name} dashboard`, fields: [], widgets: payload!.dashboard.widgets },
+                          ],
+                        },
+                      }),
+                    };
+                    const saved = await updateProject(supabase2, actor2, id, {
+                      plan: { ...(proj!.plan ?? {}), customAppPlan: nextPlan },
+                    });
+                    if (!saved.ok) redirect(back("error", saved.error.message));
+                    // Keep the built module draft in sync with the plan.
+                    const moduleId = ((proj!.artifact_ref?.module_ids ?? {}) as Record<string, string>)[entitySlug];
+                    if (moduleId) {
+                      const ent = nextPlan.entities.find((x) => x.slug === entitySlug)!;
+                      await supabase2.from("custom_modules").update({
+                        draft_fields: payload!.fields,
+                        draft_config: {
+                          ...ent.config, logicalSlug: ent.slug,
+                          appName: nextPlan.appName, appKey: nextPlan.appKey,
+                        },
+                      }).eq("org_id", org2!.orgId).eq("id", moduleId)
+                        .then((r) => r, () => ({ error: null }));
+                    }
+                    revalidatePath(`/dashboard/studio/${id}`);
+                    redirect(back("done",
+                      `“${entitySlug}” plan + draft saved — review changes vs live, then Publish.`));
+                  }
+                  return (
+                    <details key={e.slug} open={entityIndex === 0}
+                      className="rounded-xl border border-slate-200 bg-[#faf6ec] p-3">
+                      <summary className="cursor-pointer font-semibold text-slate-900">
+                        {e.icon} {e.name} — fields &amp; screens
+                        {mod ? ` (${moduleStatus(mod)})` : " (planned only)"}
+                      </summary>
+                      <div className="mt-4">
+                        <CustomAppEditor
+                          moduleName={e.name}
+                          initialFields={e.fields as ScreenField[]}
+                          initialConfig={e.config as unknown as ScreenConfig}
+                          liveFields={(mod?.fields ?? []) as ScreenField[]}
+                          lookupEntities={appPlan.entities.map((x) => ({
+                            slug: x.slug, name: x.name,
+                          }))}
+                          saveAction={savePlanEntityDraft}
+                          saveLabel="Save to plan + draft"
+                          entitySlug={e.slug}
+                          hasUnpublishedDraft={!!mod?.draft_fields?.length}
+                        />
+                      </div>
+                    </details>
+                  );
+                })}
+              </div>
               <ul className="list-disc space-y-0.5 pl-5 text-slate-600">
                 {appPlan.assumptions.map((a) => <li key={a}>{a}</li>)}
                 {appPlan.questions.map((q) => <li key={q}>❓ {q}</li>)}

@@ -14,8 +14,10 @@ import { togglePublish, duplicatePage, deletePage } from "@/app/dashboard/pages/
 const btn = "rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition hover:border-emerald-700 hover:text-emerald-900 disabled:opacity-50";
 const menuItem = "flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium transition hover:bg-emerald-50 disabled:opacity-50";
 
-export function PageCardActions({ id, title, isPublished, publicPath }: {
+export function PageCardActions({ id, title, isPublished, publicPath, canEdit = true }: {
   id: string; title: string; isPublished: boolean; publicPath: string;
+  /** Non-managers (rep/viewer) get view/preview only — no edit actions. */
+  canEdit?: boolean;
 }) {
   const [menu, setMenu] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -50,13 +52,14 @@ export function PageCardActions({ id, title, isPublished, publicPath }: {
   return (
     <div className="relative mt-4 flex flex-wrap items-center gap-2 text-sm">
       <Link href={`/dashboard/pages/${id}`}
-        className="rounded-lg bg-emerald-900 px-4 py-1.5 font-semibold text-yellow-200">Edit</Link>
+        className="rounded-lg bg-emerald-900 px-4 py-1.5 font-semibold text-yellow-200">{canEdit ? "Edit" : "Open"}</Link>
       <a href={`/dashboard/pages/${id}/preview`} target="_blank" rel="noreferrer" className={btn}
         title="Private preview — only your workspace can see it, works before publishing">
         Preview</a>
       {isPublished && (
         <a href={publicPath} target="_blank" rel="noreferrer" className={btn}>View live ↗</a>
       )}
+      {canEdit && (<>
       <button type="button" disabled={pending} className={btn}
         onClick={() => run("publish", togglePublish, { publish: isPublished ? "0" : "1" })}>
         {pending && busyAction === "publish"
@@ -103,6 +106,7 @@ export function PageCardActions({ id, title, isPublished, publicPath }: {
           </div>
         )}
       </div>
+      </>)}
     </div>
   );
 }

@@ -20,6 +20,8 @@ export async function GET(request: Request) {
 }
 
 import { cleanText, isValidEmail } from "@/lib/security";
+import { emitAndProcess } from "@/lib/integration/events";
+import { createdIdempotencyKey } from "@/lib/integration/events-core";
 
 export async function POST(request: Request) {
   if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
@@ -44,5 +46,11 @@ export async function POST(request: Request) {
     title: cleanText(body.title, 80) || null,
   }).select("id").single();
   if (error) return NextResponse.json({ error: "Could not create contact" }, { status: 500 });
+  await emitAndProcess(auth.svc, {
+    orgId: auth.orgId, eventType: "contact.created",
+    aggregateType: "contact", aggregateId: data.id,
+    idempotencyKey: createdIdempotencyKey("contact.created", data.id),
+    payload: { name, email, phone: cleanText(body.phone, 30) || null, via: "api" },
+  }).catch(() => null);
   return NextResponse.json({ id: data.id }, { status: 201 });
 }

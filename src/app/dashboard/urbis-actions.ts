@@ -10,15 +10,23 @@ import { getOrgContext, canDelete, canManage } from "@/lib/org";
 import { rateLimitActor } from "@/lib/rate-limit";
 import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
-import { isValidEmail } from "@/lib/security";
+import { escapeHtml, isValidEmail } from "@/lib/security";
+import { emailShell, isEmailConfigured, sendEmail } from "@/lib/email";
 import { titleValidationError } from "@/lib/title-validation";
-import type { ParsedAction } from "@/lib/urbis/parser";
+import { describeUpdatePatch, honestRedirect, isAggregateFinanceAsk, isJunkName, parseReportFilter, AMOUNT_REQUIRED, extractDate, type ParsedAction } from "@/lib/urbis/parser";
 import { routePrompt, destinationFor, destinationLabel } from "@/lib/urbis/route";
 import type { UrbisEntity } from "@/lib/urbis/parser";
 import { buildUrbisChips, type UrbisChip, type UrbisChipContext } from "@/lib/urbis/suggestions";
 import { cache } from "react";
 import * as generate from "@/lib/urbis/generate";
-import { generateGuidedPage, inferModuleFields, inferWorkflow, type GuidedAnswers } from "@/lib/urbis/generate";
+import {
+  generateGuidedPage, inferModuleFields, inferWorkflow,
+  resolveGuidedAnswers, mergeGuidedAnswers, guidedSummaryLines,
+  moduleGuidedConfig, parseAppUsers, parseAppRecords, parseAppStatus,
+  guidedCampaign, parseSequenceSteps, parseGstRate, parseDueDate,
+  parseAppRecordFields, workflowTriggerKey,
+  parseInvoiceItems, parsePriority, type GuidedAnswers,
+} from "@/lib/urbis/generate";
 import { workspacePageContext, insertPageDraft } from "@/app/dashboard/pages/actions";
 import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { enrichPageDraftImages, enrichFormDraftImage } from "@/lib/urbis/images";
@@ -51,7 +59,7 @@ export interface UrbisPendingClarify {
   options: string[];
   /** What the answer supplies: a name, an amount, a target record
    *  name for update/delete, or a choice among the options. */
-  awaiting: "name" | "amount" | "target" | "choice";
+  awaiting: "name" | "amount" | "date" | "target" | "choice";
   /** Verb for target clarifies ("delete" / "update"). */
   verb?: string;
   fields?: Record<string, string | number | null>;
@@ -69,7 +77,8 @@ export interface UrbisPinnedDraft {
   formDraft?: Record<string, unknown>;
   formSlug?: string;
   moduleFields?: Record<string, unknown>[];
-  workflow?: { trigger: string; actions: Record<string, unknown>[] };
+  workflow?: { trigger: string; actions: Record<string, unknown>[];
+    conditions?: Record<string, unknown>; summary?: string[] };
 }
 export interface UrbisPreviewContext {
   pending?: UrbisPendingClarify | null;
@@ -123,7 +132,22 @@ const TABLES: Record<string, { table: string; nameCol: string; href: string }> =
   order: { table: "sales_orders", nameCol: "customer_name", href: "/dashboard/inventory" },
   supplier: { table: "suppliers", nameCol: "name", href: "/dashboard/inventory" },
   sequence: { table: "sequences", nameCol: "name", href: "/dashboard/sequences" },
+  // Build artefacts are records too: update/delete page/form/module/
+  // workflow used to render a dead confirm card (no picker, Confirm
+  // disabled forever). They now picker + execute like everything else.
+  page: { table: "pages", nameCol: "title", href: "/dashboard/pages" },
+  form: { table: "web_forms", nameCol: "name", href: "/dashboard/forms" },
+  module: { table: "custom_modules", nameCol: "name", href: "/dashboard/modules" },
+  workflow: { table: "workflows", nameCol: "name", href: "/dashboard/automation" },
+  wiki: { table: "wiki_pages", nameCol: "title", href: "/dashboard/help-internal" },
+  pos: { table: "pos_sales", nameCol: "customer_name", href: "/dashboard/pos" },
 };
+/** Custom-role app governing an entity (urbis-events ENTITY_APP);
+ *  leave/attendance ride People, POS rides Inventory. Wiki has no
+ *  stored permission key — role + RLS govern it, like the screen. */
+const permissionEntity = (entity: string) =>
+  entity === "leave" || entity === "attendance" ? "employee"
+  : entity === "pos" ? "order" : entity;
 /** Distinguishing detail shown in the duplicate picker, per entity. */
 const DETAIL_COLS: Record<string, string[]> = {
   lead: ["last_name", "phone", "company", "status", "created_at"],
@@ -131,9 +155,9 @@ const DETAIL_COLS: Record<string, string[]> = {
   account: ["phone", "billing_city", "created_at"],
   deal: ["stage", "amount_paise", "expected_close_date", "created_at"],
   task: ["status", "priority", "due_at", "created_at"],
-  invoice: ["number", "total_paise", "status", "due_date"],
+  invoice: ["number", "customer_email", "total_paise", "amount_paid_paise", "status", "due_date"],
   ticket: ["status", "priority", "created_at"],
-  product: ["price_paise", "created_at"],
+  product: ["price_paise", "stock_quantity", "created_at"],
   employee: ["phone", "department", "status", "created_at"],
   appointment: ["phone", "starts_at", "created_at"],
   campaign: ["status", "created_at"],
@@ -143,6 +167,12 @@ const DETAIL_COLS: Record<string, string[]> = {
   order: ["status", "total_paise", "created_at"],
   supplier: ["phone", "email", "created_at"],
   sequence: ["status", "created_at"],
+  page: ["slug", "is_published", "created_at"],
+  form: ["slug", "is_active", "created_at"],
+  module: ["slug", "created_at"],
+  workflow: ["trigger_event", "is_active", "created_at"],
+  wiki: ["created_at"],
+  pos: ["total_paise", "payment_mode", "created_at"],
 };
 function detailText(entity: string, r: Record<string, unknown>): string {
   const bits: string[] = [];
@@ -162,6 +192,13 @@ function detailText(entity: string, r: Record<string, unknown>): string {
   if (r.price_paise != null) bits.push(money(r.price_paise)!);
   if (r.number) bits.push(String(r.number));
   if (r.status) bits.push(String(r.status).replace(/_/g, " "));
+  if (r.slug) bits.push(`/${r.slug}`);
+  if (r.is_published != null) bits.push(r.is_published ? "published" : "draft");
+  if (r.is_active != null) bits.push(r.is_active ? "active" : "inactive");
+  if (r.trigger_event) bits.push(`on ${String(r.trigger_event).replace(/_/g, " ")}`);
+  if (r.stock_quantity != null) bits.push(`${r.stock_quantity} in stock`);
+  if (r.payment_mode) bits.push(String(r.payment_mode));
+  if (r.customer_email) bits.push(String(r.customer_email));
   if (r.priority) bits.push(`${r.priority} priority`);
   const when = day(r.expected_close_date ?? r.due_date ?? r.due_at ?? r.starts_at ?? r.spent_on ?? r.valid_until);
   if (when) bits.push(when);
@@ -191,6 +228,128 @@ function matchScore(name: string, q: string): number {
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 
 /**
+ * Custom-app plan derived from the module a quick prompt just
+ * created — the SAME entity slug, fields and app_key the module
+ * row carries. Stored as builder_projects.plan.customAppPlan with
+ * artifact_ref.module_ids { [slug]: moduleId }, so opening the
+ * build project in Studio shows this plan (not a blank/regenerated
+ * one) and Studio's buildDraftModules finds the existing module
+ * by slug + app_key and reuses it instead of duplicating it.
+ * Shape mirrors CustomAppPlan (src/lib/custom-apps/plan.ts) and
+ * must pass planErrors there: whitelisted field types, select
+ * options present, lookup/computed without a valid target/formula
+ * downgraded to text/number, screens referencing real fields.
+ */
+const MODULE_PLAN_FIELD_TYPES = [
+  "text", "textarea", "number", "currency", "date", "select",
+  "checkbox", "email", "phone", "multi-select", "datetime", "user",
+];
+function customAppPlanFromModule(input: {
+  name: string; slug: string; prompt: string;
+  fields: Record<string, unknown>[];
+  guidedConfig: Record<string, unknown> | null;
+}) {
+  const seen = new Set<string>();
+  const fields = input.fields.slice(0, 30).flatMap((raw) => {
+    const label = String(raw.label ?? raw.key ?? "Field").slice(0, 80);
+    const key = (String(raw.key ?? "")
+      .toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "")
+      .slice(0, 50)) ||
+      label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    if (!key || seen.has(key)) return [];
+    seen.add(key);
+    const rawType = String(raw.type ?? "text");
+    const type = MODULE_PLAN_FIELD_TYPES.includes(rawType) ? rawType
+      : rawType === "computed" ? "number" : "text";
+    const options = Array.isArray(raw.options)
+      ? raw.options.map((o) => String(o).slice(0, 80)).filter(Boolean).slice(0, 30)
+      : [];
+    return [{
+      key, label, type,
+      ...(type === "select" || type === "multi-select"
+        ? { options: options.length ? options : ["New", "In progress", "Done"] }
+        : {}),
+      ...(raw.required === true ? { required: true } : {}),
+    }];
+  });
+  if (!fields.length)
+    fields.push({ key: "name", label: "Name", type: "text", required: true });
+  const roles = ["owner", "admin", "manager", "rep", "viewer"];
+  const guidedPerms = input.guidedConfig?.permissions as
+    Record<string, unknown> | undefined;
+  const perm = (action: string, fallback: string[]) => {
+    const list = Array.isArray(guidedPerms?.[action])
+      ? (guidedPerms[action] as unknown[])
+          .map(String).filter((r) => roles.includes(r))
+      : [];
+    return list.length ? [...new Set(list)] : fallback;
+  };
+  const keys = fields.map((f) => f.key);
+  const listColumns = fields
+    .filter((f) => !["textarea", "multi-select"].includes(f.type))
+    .slice(0, 4).map((f) => f.key);
+  const singular = input.name.replace(/s$/, "");
+  const firstSelect = fields.find((f) => f.type === "select");
+  const firstMoney = fields.find((f) =>
+    ["currency", "number"].includes(f.type));
+  const entity = {
+    name: input.name, slug: input.slug, icon: "🧩", fields,
+    config: {
+      relationships: [] as { field: string; toEntity: string; kind: "lookup" }[],
+      views: {
+        listColumns, detailFields: keys,
+        searchable: fields
+          .filter((f) => ["text", "email", "phone", "select", "multi-select", "user"].includes(f.type))
+          .map((f) => f.key),
+      },
+      form: { fields: keys },
+      dashboard: {
+        widgets: [
+          { kind: "count", label: `Total ${input.name}` },
+          ...(firstSelect
+            ? [{ kind: "group_by", field: firstSelect.key, label: `${input.name} by ${firstSelect.label}` }]
+            : []),
+          ...(firstMoney
+            ? [{ kind: "sum", field: firstMoney.key, label: `Total ${firstMoney.label}` }]
+            : []),
+        ],
+      },
+      permissions: {
+        view: perm("view", roles),
+        edit: perm("edit", ["owner", "admin", "manager", "rep"]),
+        delete: perm("delete", ["owner", "admin", "manager"]),
+      },
+      workflows: [{
+        name: `New ${singular} → follow-up task`,
+        trigger: "custom_record.created", action: "create_task",
+      }],
+      screens: [
+        { kind: "list", title: input.name, fields: listColumns },
+        { kind: "detail", title: singular, fields: keys },
+        { kind: "form", title: `New ${singular}`, fields: keys, mode: "new" },
+        { kind: "form", title: `Edit ${singular}`, fields: keys, mode: "edit" },
+        { kind: "dashboard", title: `${input.name} dashboard`, fields: [] as string[] },
+      ],
+      validationRules: [] as Record<string, unknown>[],
+    },
+  };
+  return {
+    appName: input.name,
+    appKey: input.slug,
+    purpose: input.prompt.slice(0, 300),
+    entities: [entity],
+    assumptions: [
+      "Plan derived from the module your Urbis prompt created — Studio builds on that same module, never a duplicate.",
+      "Nothing is live until you Publish in Studio or Custom modules.",
+    ],
+    questions: [
+      "Who should see this app — whole team, or only managers?",
+      "Any field that must always be filled (required)?",
+    ],
+  };
+}
+
+/**
  * Form draft from the Urbis brain (generate.ts). Accessed defensively so
  * this layer keeps working — with inferFormFields() — until
  * generateFormDraft lands, and uses it automatically once it does.
@@ -201,12 +360,103 @@ interface FormDraftLike {
   name?: string; headline?: string; description?: string;
   fields?: Record<string, unknown>[]; theme?: unknown;
   successMessage?: string; purpose?: string;
+  destination?: { target: string; label: string; mappable: boolean } | null;
+  notify?: { mode: string; email?: string; raw: string } | null;
 }
-function formDraftFor(prompt: string): FormDraftLike | null {
+function formDraftFor(prompt: string, guided?: GuidedAnswers): FormDraftLike | null {
   const fn = (generate as Record<string, unknown>).generateFormDraft;
   if (typeof fn !== "function") return null;
-  try { return (fn as (p: string) => FormDraftLike)(prompt) ?? null; }
-  catch { return null; }
+  try {
+    return (fn as (p: string, g?: GuidedAnswers) => FormDraftLike)(prompt, guided) ?? null;
+  } catch { return null; }
+}
+/**
+ * Apply guided form answers onto the AI form draft (the draft
+ * builder itself is prompt-only): purpose replaces the field set /
+ * title / copy, destination sets the stored CRM mapping target,
+ * notify is stored on theme+settings (notify_email column is set
+ * after insert when an address is known). Returns honest notes for
+ * anything the schema cannot fully store (store destination,
+ * WhatsApp/team notify).
+ */
+function applyGuidedFormDraft(
+  aiDraft: ReturnType<typeof buildAiFormDraft>,
+  prompt: string, guided?: GuidedAnswers,
+): { draft: ReturnType<typeof buildAiFormDraft>; notes: string[] } {
+  const ans = resolveGuidedAnswers(guided);
+  const notes: string[] = [];
+  if (!Object.keys(ans).length) return { draft: aiDraft, notes };
+  const guidedDraft = formDraftFor(prompt, guided);
+  let draft = aiDraft;
+  if (ans.formPurpose && guidedDraft?.fields?.length) {
+    draft = {
+      ...draft,
+      name: guidedDraft.name ?? draft.name,
+      headline: guidedDraft.headline ?? draft.headline,
+      description: guidedDraft.description ?? draft.description,
+      purpose: guidedDraft.purpose ?? draft.purpose,
+      successMessage: guidedDraft.successMessage ?? draft.successMessage,
+      fields: guidedDraft.fields as unknown as typeof draft.fields,
+      theme: { ...draft.theme,
+        ...((guidedDraft.theme as Record<string, unknown>) ?? {}),
+        purpose: guidedDraft.purpose ?? draft.purpose },
+      assumptions: [...draft.assumptions,
+        `Purpose from your answer: ${ans.formPurpose} — fields and title follow it`],
+    };
+  } else if (ans.businessName || ans.city) {
+    // Name/city copy even when the purpose came from the prompt.
+    if (guidedDraft?.headline) draft = { ...draft, headline: guidedDraft.headline };
+    if (guidedDraft?.description)
+      draft = { ...draft, description: guidedDraft.description };
+  }
+  const destination = guidedDraft?.destination;
+  if (destination) {
+    const settings = { ...draft.settings } as Record<string, unknown>;
+    // "Just store the responses in Forms" is its own mapping target,
+    // not onDuplicate:"review" (that still created a lead whenever
+    // there was no duplicate). The submission path checks
+    // target store_only first and creates no lead/ticket at all;
+    // theme.formDestination carries the marker through publish,
+    // which normalises settings (see isStoreOnlyForm).
+    const storeOnly = !destination.mappable &&
+      /responses in Forms/.test(destination.label);
+    const effectiveTarget = storeOnly ? "store_only" : destination.target;
+    if (destination.mappable) {
+      settings.crmMapping = {
+        ...draft.settings.crmMapping,
+        target: destination.target,
+      };
+      notes.push(`Submissions will create: ${destination.label} (stored in the form's CRM mapping)`);
+    } else if (storeOnly) {
+      settings.crmMapping = {
+        ...draft.settings.crmMapping,
+        target: "store_only", onDuplicate: "review",
+      };
+      notes.push("Responses are stored in Forms only — no CRM lead or ticket is created (mapping target: store_only).");
+    } else {
+      notes.push(
+        `Destination “${destination.label}” is stored on the form, but form submissions cannot create store orders yet — they will land as CRM leads until that mapping exists. Review in Forms before publishing.`);
+    }
+    settings.guidedDestination = effectiveTarget;
+    draft = { ...draft, settings: settings as unknown as typeof draft.settings,
+      theme: { ...draft.theme, formDestination: effectiveTarget } };
+  }
+  const notify = guidedDraft?.notify;
+  if (notify) {
+    const settings = { ...draft.settings } as Record<string, unknown>;
+    settings.guidedNotify = notify;
+    draft = { ...draft, settings: settings as unknown as typeof draft.settings,
+      theme: { ...draft.theme, notify: notify.raw } };
+    if (notify.mode === "email" && notify.email)
+      notes.push(`New submissions will email ${notify.email} (notify_email on the form)`);
+    else if (notify.mode === "email")
+      notes.push("Notify by email is stored on the form — add the exact notify email in Forms settings, since no address was given.");
+    else if (notify.mode === "whatsapp" || notify.mode === "team" || notify.mode === "other")
+      notes.push(`Notify “${notify.raw}” is stored on the form; submission alerts today go by email (notify_email) — WhatsApp/team alerts are not wired yet.`);
+    else if (notify.mode === "none")
+      notes.push("No submission notifications — stored on the form.");
+  }
+  return { draft, notes };
 }
 /**
  * A page/form prompt whose only gap is the name is not a clarify: the
@@ -291,6 +541,59 @@ async function logAction(orgId: string, userId: string, parsed: ParsedAction, st
   } catch { return undefined; }
 }
 
+
+/** Preview lines showing how guided answers will land on a create
+ *  (invoice/ticket/campaign/sequence + any other slot answered). */
+function guidedCreatePlanLines(
+  entity: string, guided?: GuidedAnswers,
+): string[] {
+  const ans = resolveGuidedAnswers(guided);
+  if (!Object.keys(ans).length) return [];
+  const lines: string[] = [];
+  if (entity === "invoice") {
+    const items = parseInvoiceItems(ans.items);
+    if (items.length) {
+      const total = items.reduce((s, i) => s + i.qty * i.unitPrice, 0);
+      lines.push(`Items: ${items.map((i) =>
+        `${i.qty} × ${i.description}${i.unitPrice ? ` @ ₹${i.unitPrice.toLocaleString("en-IN")}` : " (no price given — set it in Books)"}`).join(", ")}${total ? ` — subtotal ₹${total.toLocaleString("en-IN")}` : ""}`);
+    }
+    const gst = parseGstRate(ans.gst);
+    if (ans.gst) lines.push(gst
+      ? `GST: ${gst.rate}%${gst.inclusive ? " (amount already includes GST — tax is backed out)" : ""}`
+      : `GST answer “${ans.gst}” could not be read as a rate — the default applies; check in Books.`);
+    if (ans.dueDate) {
+      const due = parseDueDate(ans.dueDate);
+      lines.push(due ? `Due date: ${due}`
+        : `Due date “${ans.dueDate}” could not be read — set it in Books.`);
+    }
+  } else if (entity === "ticket") {
+    const priority = parsePriority(ans.priority);
+    if (ans.priority) lines.push(priority
+      ? `Priority: ${priority}`
+      : `Priority “${ans.priority}” is not a Desk priority — medium applies.`);
+    if (ans.assignee)
+      lines.push(`Assignee: ${ans.assignee} (matched to a workspace member on Confirm; nothing is created if they are not in this workspace)`);
+  } else if (entity === "campaign") {
+    const c = guidedCampaign(ans.channel, ans.audience);
+    if (ans.channel) lines.push(`Channel: ${ans.channel} → campaign type ${c.type}`);
+    if (ans.audience) lines.push(`Audience: ${ans.audience} (saved as the campaign segment)`);
+    lines.push(...c.notes);
+  } else if (entity === "sequence") {
+    const steps = parseSequenceSteps(ans.steps, ans.channel);
+    if (ans.steps || ans.channel) lines.push(steps.length
+      ? `Steps: ${steps.length} ${steps[0].step_kind} step(s) created with the sequence (paused — review before activating)`
+      : "Steps answer could not be read as a count or list — the sequence is created empty, paused.");
+  }
+  const covered = new Set(["items", "gst", "dueDate", "priority",
+    "assignee", "channel", "audience", "steps", "location"]);
+  const rest = guidedSummaryLines(guided,
+    Object.keys(ans).filter((k) => !covered.has(k)));
+  if (rest.length && !["invoice", "ticket", "campaign", "sequence"].includes(entity))
+    lines.push(`Your answers — ${rest.join(" · ")}`);
+  else if (rest.length)
+    lines.push(`Also noted — ${rest.join(" · ")}`);
+  return lines;
+}
 
 /* ---------- Phase 6: Do/Insights tool routing ---------- */
 
@@ -697,13 +1000,20 @@ function mergeClarifyAnswer(
   }
   if (isFreshCommand(answer)) return null;
   if (pending.awaiting === "amount" && pending.entity) {
-    // "500" / "₹500" / "500 rupees" completes the expense; anything
-    // else re-clarifies with the same pending intent (not a loop —
-    // the amount genuinely was not given).
+    // "500" / "₹500" / "500 rupees" / "2 lakh" completes the
+    // amount-required create (invoice/deal/product/order/quote/
+    // expense); anything else re-clarifies with the same pending
+    // intent (not a loop — the amount genuinely was not given).
+    const lakh = answer.match(/(\d+(?:\.\d+)?)\s*(lakh|lac|crore|cr|k)\b/i);
+    if (lakh) return { prompt: `${pending.prompt} ${lakh[1]} ${lakh[2]}` };
     const amount = answer.replace(/,/g, "").match(/\d+(?:\.\d+)?/)?.[0];
     return { prompt: amount
       ? `${pending.prompt} ${amount}`
       : `${pending.prompt} ${answer}` };
+  }
+  if (pending.awaiting === "date" && pending.entity) {
+    // "tomorrow" / "25 Dec 3pm" completes appointment/leave.
+    return { prompt: `${pending.prompt} ${answer}` };
   }
   if (pending.awaiting === "target" && pending.entity && pending.verb) {
     return { prompt: `${pending.verb} ${pending.entity} ${answer}` };
@@ -751,9 +1061,10 @@ function pendingFromParsed(parsed: ParsedAction, prompt: string): UrbisPendingCl
   if (parsed.kind !== "clarify" || !parsed.clarify) return undefined;
   const options = parsed.clarify.options ?? [];
   const awaiting: UrbisPendingClarify["awaiting"] =
-    options.length > 0 ? "choice"
+    parsed.awaiting ??
+    (options.length > 0 ? "choice"
     : parsed.entity === "expense" && parsed.fields.name ? "amount"
-    : parsed.entity ? "name" : "choice";
+    : parsed.entity ? "name" : "choice");
   return { prompt, entity: parsed.entity, question: parsed.clarify.question,
     options, awaiting, fields: parsed.fields };
 }
@@ -794,6 +1105,120 @@ export async function previewUrbis(
   };
 }
 
+/** Duplicate-create guard across record types: warn (still
+ *  confirmable) when a same-name record already exists, so the user
+ *  picks instead of silently duplicating. Lead/contact also match
+ *  by phone. Returns the warning text or null. */
+async function duplicateWarning(
+  org: OrgContext, supabase: Db, parsed: ParsedAction
+): Promise<string | null> {
+  const entity = parsed.entity;
+  if (!entity || !TABLES[entity]) return null;
+  const GUARDED = ["lead", "contact", "account", "product", "employee",
+    "supplier", "campaign", "project", "page", "form", "module"];
+  if (!GUARDED.includes(entity)) return null;
+  const name = String(parsed.fields.name ?? "").trim();
+  if (!name || isJunkName(name)) return null;
+  const meta = TABLES[entity];
+  const phone = parsed.fields.phone ? String(parsed.fields.phone) : null;
+  try {
+    let query = supabase.from(meta.table)
+      .select(`id, ${meta.nameCol}${entity === "lead" || entity === "contact" ? ", last_name, phone" : ""}, created_at`)
+      .eq("org_id", org.orgId).limit(5);
+    query = phone && (entity === "lead" || entity === "contact")
+      ? query.eq("phone", phone)
+      : query.ilike(meta.nameCol,
+          (entity === "lead" || entity === "contact"
+            ? name.split(/\s+/)[0] : name).replace(/[%_]/g, " "));
+    const { data, error } = await query.then(
+      (r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (error || !data?.length) return null;
+    const dupes = data as unknown as Record<string, unknown>[];
+    const who = dupes.map((r) =>
+      `${r[meta.nameCol]}${r.last_name && r.last_name !== "-" ? " " + r.last_name : ""}${r.phone ? " · " + r.phone : ""}`
+    ).join("; ");
+    return `Possible duplicate: ${dupes.length} existing ${entity}(s) match (${who}). Confirm only if this is a different ${entity}.`;
+  } catch { return null; }
+}
+
+/** Read-only reports for apps with no parser entity (Approvals,
+ *  Verticals, Templates, Pipelines): real rows + a link into the
+ *  owning app. Writes for these stay honest redirects / in-app. */
+async function previewReadIntercept(
+  org: OrgContext, supabase: Db, prompt: string
+): Promise<UrbisPreview | null> {
+  const t = prompt.toLowerCase();
+  const mk = (summary: string, answer: string,
+    answerLinks: { label: string; href: string }[]): UrbisPreview => ({
+    parsed: { kind: "report", entity: null, prompt, fields: {},
+      targetQuery: null, summary, confidence: 0.9 },
+    answer, answerLinks,
+  });
+  if (/\bapprovals?\b/.test(t) &&
+      /\b(show|list|pending|how many|queue|waiting)\b/.test(t)) {
+    const { data } = await supabase.from("approvals")
+      .select("id, kind, title, amount_paise, status, created_at")
+      .eq("org_id", org.orgId).eq("status", "pending")
+      .order("created_at", { ascending: true }).limit(50)
+      .then((r) => r, () => ({ data: null }));
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    return mk("Pending approvals",
+      rows.length
+        ? `${rows.length} pending approval(s) — decide them in Approvals:`
+        : "No pending approvals — the queue is clear.",
+      [...rows.slice(0, 8).map((r) => ({
+        label: `${String(r.title)} · ${String(r.kind)}${r.amount_paise != null ? ` · ₹${Math.round(Number(r.amount_paise) / 100).toLocaleString("en-IN")}` : ""}`,
+        href: "/dashboard/approvals",
+      })), { label: "Open Approvals", href: "/dashboard/approvals" }]);
+  }
+  if (/\bverticals?\b/.test(t) &&
+      /\b(show|list|how many|records?)\b/.test(t)) {
+    const { data } = await supabase.from("vertical_records")
+      .select("id, vertical, kind, title, status, created_at")
+      .eq("org_id", org.orgId)
+      .order("created_at", { ascending: false }).limit(50)
+      .then((r) => r, () => ({ data: null }));
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    return mk("Vertical records",
+      rows.length
+        ? `${rows.length} vertical record(s) in Verticals:`
+        : "No vertical records yet — add them in Verticals.",
+      [...rows.slice(0, 8).map((r) => ({
+        label: `${String(r.title)} · ${String(r.vertical).replace(/_/g, " ")} · ${String(r.kind)}`,
+        href: "/dashboard/verticals",
+      })), { label: "Open Verticals", href: "/dashboard/verticals" }]);
+  }
+  if (/\btemplates?\b/.test(t) &&
+      /\b(show|list|how many)\b/.test(t)) {
+    const count = async (table: string) => {
+      const { count: c } = await supabase.from(table)
+        .select("id", { count: "exact", head: true })
+        .eq("org_id", org.orgId)
+        .then((r) => r, () => ({ count: null }));
+      return c ?? 0;
+    };
+    const [email, whatsapp] = await Promise.all([
+      count("email_templates"), count("whatsapp_templates")]);
+    return mk("Templates",
+      `${email} email template(s) and ${whatsapp} WhatsApp template(s) in Templates.`,
+      [{ label: "Open Templates", href: "/dashboard/templates" }]);
+  }
+  if (/\bpipelines?\b/.test(t) &&
+      /\b(show|list|how many)\b/.test(t)) {
+    const { data } = await supabase.from("pipelines")
+      .select("id, name, is_default, created_at")
+      .eq("org_id", org.orgId).limit(50)
+      .then((r) => r, () => ({ data: null }));
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    return mk("Pipelines",
+      rows.length
+        ? `${rows.length} pipeline(s): ${rows.map((r) => `${String(r.name)}${r.is_default ? " (default)" : ""}`).join(", ")}. Stages are managed in CRM.`
+        : "No pipelines found — CRM creates a default pipeline with your first deal.",
+      [{ label: "Open Deals (CRM)", href: "/dashboard/deals" }]);
+  }
+  return null;
+}
+
 async function previewUrbisInner(
   prompt: string, targetId?: string,
   context?: { guided?: GuidedAnswers; seed?: number | string;
@@ -819,6 +1244,20 @@ async function previewUrbisInner(
       },
       answer: unavailable,
     };
+  // Honest redirects (invite/pipeline/template/approval/vertical
+  // writes) answer with the owning app + link, before any router
+  // can keyword-match them into a tool or a fake create.
+  const redirect = honestRedirect(prompt);
+  if (redirect)
+    return {
+      parsed: { kind: "report", entity: null, prompt, fields: {},
+        targetQuery: null, summary: `Done in ${redirect.app}`,
+        confidence: 0.95 },
+      answer: redirect.message,
+      answerLinks: [{ label: `Open ${redirect.app}`, href: redirect.href }],
+    };
+  const readIntercept = await previewReadIntercept(org, supabase, prompt);
+  if (readIntercept) return readIntercept;
   const doRoute = routeDoPrompt(prompt);
   if (doRoute) return previewToolPrompt(org, supabase, prompt, doRoute, targetId);
   let parsed = resolveGenerate(routePrompt(prompt).parsed, org.orgName);
@@ -878,22 +1317,43 @@ async function previewUrbisInner(
   }
   const junkName = generateNameError(parsed);
   if (junkName) return { parsed, error: junkName };
+  // Junk names rejected for records too (confirm-card edit to "s"
+  // included): clarify for a real name instead of creating junk.
+  if (parsed.kind === "create" && parsed.entity &&
+      parsed.fields.name && isJunkName(String(parsed.fields.name))) {
+    return { parsed: { ...parsed, kind: "clarify", awaiting: "name",
+      summary: `Real ${parsed.entity} name needed`,
+      clarify: { options: [],
+        question: `Please give a real ${parsed.entity} name — at least 3 characters with letters. Nothing was created.` } } };
+  }
   // App-access permission at preview AND execute (execute rechecks
   // below — a confirm card must never be a way around a custom
   // role, e.g. Books=none creating/marking-paid an invoice).
   if (parsed.entity &&
       ["create", "update", "delete", "generate"].includes(parsed.kind)) {
-    const denied = entityPermissionError(org, parsed.entity, "edit");
+    const denied = entityPermissionError(org,
+      permissionEntity(parsed.entity), "edit");
     if (denied) return { parsed, error: denied };
   }
   if (parsed.entity &&
       ["report", "search"].includes(parsed.kind)) {
-    const denied = entityPermissionError(org, parsed.entity, "view");
+    const denied = entityPermissionError(
+      org, permissionEntity(parsed.entity), "view");
     if (denied) return { parsed, answer: denied };
   }
-  // Never offer a workflow whose trigger nothing emits.
+  // Never offer a workflow whose trigger nothing emits. A guided
+  // trigger answer overrides prompt inference for this check too.
+  // Stock adjustment is manager-only in Inventory itself; Urbis
+  // mirrors that gate instead of becoming a way around it.
+  if ((parsed.fields.action === "stock_set" ||
+       parsed.fields.action === "stock_delta") && !canManage(org.role))
+    return { parsed, error: "Stock adjustments are manager-only (same rule as the Inventory screen) — ask a manager, or check stock with \"low stock\" / \"stock of <product>\"." };
   if (parsed.kind === "generate" && parsed.entity === "workflow") {
-    const dead = deadWorkflowTriggerError(inferWorkflow(prompt).trigger);
+    const guidedTrigger = resolveGuidedAnswers(context?.guided).trigger;
+    const dead = guidedTrigger
+      ? deadWorkflowTriggerError(
+          workflowTriggerKey(guidedTrigger) ?? inferWorkflow(prompt).trigger)
+      : deadWorkflowTriggerError(inferWorkflow(prompt).trigger);
     if (dead) return { parsed, error: dead };
   }
   // Learning: apply stored patterns (e.g. preferred city/stage) when missing.
@@ -912,11 +1372,18 @@ async function previewUrbisInner(
     // Phase 7: legacy finance answers obey the same manager+ gate as
     // the Phase 6 tools — a rep/viewer cannot route around it by
     // phrasing ("total sales", "pending payments") past the router.
+    // Aggregate workspace figures stay manager+; a named lookup or
+    // an own-records list follows the app's view permission (checked
+    // above) — a rep can find their invoice/order/deal, they just
+    // cannot pull workspace totals. Own-scope reports are filtered
+    // to the asker in answerQuery where ownership exists.
     const financeAsk = /overdue|outstanding|pending.*invoice|invoice|deal|pipeline|sales|revenue|expense|quote|quotation|order/i
       .test(parsed.prompt);
-    if (financeAsk && !canManage(org.role))
-      return { parsed, answer: "Invoice and pipeline figures are restricted to managers and above — your role cannot see them. Ask a manager, or open Books/Deals if you have access." };
-    const answer = await answerQuery(org.orgId, parsed);
+    if (financeAsk && isAggregateFinanceAsk(parsed.prompt) &&
+        !canManage(org.role) &&
+        !parseReportFilter(parsed.prompt).own)
+      return { parsed, answer: "Workspace invoice/pipeline totals are restricted to managers and above. You can still ask for a named record (\"find invoice Acme\") or your own (\"my deals won\", \"my expenses this month\") if you have app access." };
+    const answer = await answerQuery(org.orgId, parsed, org.userId, canManage(org.role));
     await logAction(org.orgId, org.userId, parsed, "done", { answer: answer.answer });
     return { parsed, ...answer };
   }
@@ -941,44 +1408,83 @@ async function previewUrbisInner(
         pageDraft: draft as unknown as Record<string, unknown> };
       const sections = [...new Set(draft.blocks.map((b) =>
         b.type.charAt(0).toUpperCase() + b.type.slice(1)))];
-      const direction = Object.entries(guided)
-        .filter(([k, v]) => k !== "seed" && v != null && String(v).trim())
-        .map(([k, v]) => `${k}: ${String(v).replace(/_/g, " ")}`);
+      const direction = guidedSummaryLines(guided);
       plan = [
         `Create page "${name}" (draft, not published)`,
         `Sections: ${sections.join(", ")}`,
         `Theme: ${draft.theme}${draft.design ? " with generated design" : ""}`,
         ...(direction.length ? [`Your direction — ${direction.join(" · ")}`] : []),
+        ...(draft.meta.assumptions ?? []),
         `Photos searched live for "${draft.meta.imageQuery}" (CC-licensed, credited in footer)`,
         "Confirm builds exactly this previewed draft — you review in the Pages builder, then publish",
       ];
     } else if (parsed.entity === "form") {
-      const draft = formDraftFor(prompt);
+      const guided = context?.guided;
+      const draft = formDraftFor(prompt, guided);
       if (draft?.name && !parsed.fields.name) { name = draft.name; parsed.fields.name = name; }
-      const aiDraft = buildAiFormDraft(prompt);
+      const { draft: aiDraft, notes } =
+        applyGuidedFormDraft(buildAiFormDraft(prompt), prompt, guided);
       pinned = {
+        guided,
         formDraft: aiDraft as unknown as Record<string, unknown>,
         formSlug: `${slugify(name)}-${Math.random().toString(36).slice(2, 6)}`,
       };
+      const direction = guidedSummaryLines(guided,
+        ["formPurpose", "formDestination", "notify", "businessName", "city"]);
       plan = [
-        `Create form DRAFT "${name}"${draft?.purpose ? ` — ${draft.purpose}` : ""} (not published)`,
+        `Create form DRAFT "${name}"${aiDraft.purpose ? ` — ${aiDraft.purpose}` : ""} (not published)`,
         ...(aiDraft.headline ? [`Headline: ${aiDraft.headline}`] : []),
         `Fields: ${aiDraft.fields.map((f) => f.label).join(", ")}`,
+        ...(direction.length ? [`Your answers — ${direction.join(" · ")}`] : []),
+        ...notes,
         ...aiDraft.assumptions.slice(1),
-        ...mappingSummary(aiDraft.fields, aiDraft.settings.crmMapping),
+        // mappingSummary has no store_only label yet — say it plainly
+        // instead of "Submissions create/update: undefined".
+        ...((aiDraft.settings.crmMapping.target as string) === "store_only"
+          ? ["Submissions are stored in Forms only — no CRM lead or ticket is created"]
+          : mappingSummary(aiDraft.fields, aiDraft.settings.crmMapping)),
         "Confirm builds exactly this previewed draft — you preview in the Forms builder, then Approve & publish to go live",
       ];
     } else if (parsed.entity === "module") {
-      const fields = inferModuleFields(prompt);
-      pinned = { moduleFields: fields as unknown as Record<string, unknown>[] };
-      plan = [`Create custom module draft "${name}"`, `Fields: ${fields.map((f) => f.label).join(", ")}`, "Opens in Custom modules with its build project — publish when ready"];
+      const guided = context?.guided;
+      const ans = resolveGuidedAnswers(guided);
+      const fields = inferModuleFields(prompt, guided);
+      pinned = { guided,
+        moduleFields: fields as unknown as Record<string, unknown>[] };
+      const users = parseAppUsers(ans.appUsers);
+      const recordFields = parseAppRecordFields(ans.appRecords);
+      const entities = recordFields ? [] : parseAppRecords(ans.appRecords);
+      const statuses = parseAppStatus(ans.appStatus);
+      plan = [
+        `Create custom module draft "${name}"`,
+        `Fields: ${fields.map((f) => f.label).join(", ")}`,
+        ...(recordFields
+          ? [`Record fields from your answer: ${recordFields.map((f) => f.label).join(", ")}`]
+          : entities.length
+          ? [`Records it tracks: ${entities.join(", ")}${entities.length > 1 ? " (first is this module; the rest are linked-record fields — build each as its own module in Custom apps for full screens)" : ""}`]
+          : []),
+        ...(statuses.length ? [`Status flow: ${statuses.join(" → ")}`] : []),
+        ...(users ? [`Who can use it — ${users.summary}`] : []),
+        "Opens in Custom modules with its build project — publish when ready",
+      ];
     } else {
-      const w = inferWorkflow(prompt);
-      pinned = { workflow: w as { trigger: string; actions: Record<string, unknown>[] } };
-      plan = [`Create workflow on "${w.trigger}"`, `Actions: ${w.actions.map((a) => String(a.type).replace(/_/g, " ")).join(", ")}`, "Opens in the Automation builder"];
+      const guided = context?.guided;
+      const w = inferWorkflow(prompt, guided);
+      pinned = { guided, workflow: w };
+      const direction = guidedSummaryLines(guided,
+        ["trigger", "condition", "action", "approver"]);
+      plan = [
+        `Create workflow on "${w.trigger}"`,
+        `Actions: ${w.actions.map((a) => String(a.type).replace(/_/g, " ")).join(", ")}`,
+        ...(direction.length ? [`Your answers — ${direction.join(" · ")}`] : []),
+        ...w.summary,
+        "Created PAUSED (inactive) — review it in Automation and enable it there; it will not run until you do",
+        "Opens in the Automation builder",
+      ];
     }
     plan.push(`Confirm opens it directly in ${destinationLabel(parsed.entity)}`);
-    return { parsed, plan, pinned };
+    const dup = await duplicateWarning(org, supabase, parsed);
+    return { parsed, plan, pinned, ...(dup ? { warning: dup } : {}) };
   }
   if ((parsed.kind === "update" || parsed.kind === "delete") && parsed.entity && TABLES[parsed.entity]) {
     const entity = parsed.entity;
@@ -993,35 +1499,110 @@ async function previewUrbisInner(
       .map((r) => {
         const full = [r[meta.nameCol], r.last_name && r.last_name !== "-" ? r.last_name : ""]
           .filter(Boolean).join(" ");
-        return { r, full, score: Math.min(matchScore(full, q), matchScore(String(r[meta.nameCol] ?? ""), q)) };
+        // Invoices are found by number too ("INV-123456"), not only
+        // by customer name.
+        const score = Math.min(matchScore(full, q),
+          matchScore(String(r[meta.nameCol] ?? ""), q),
+          r.number ? matchScore(String(r.number), q) : 9,
+          r.slug ? matchScore(String(r.slug), q) : 9);
+        return { r, full, score };
       })
       .filter((x) => x.score < 9)
       .sort((a, b) => a.score - b.score)
       .slice(0, 8);
     const matches = rows.map(({ r, full }) => ({
-      id: String(r.id), label: full || "Record", detail: detailText(entity, r),
-      href: destinationFor(entity as UrbisEntity, String(r.id), { name: full }),
+      id: String(r.id),
+      label: entity === "invoice" && r.number
+        ? `${full} · ${r.number}` : full || "Record",
+      detail: detailText(entity, r),
+      href: destinationFor(entity as UrbisEntity, String(r.id),
+        { name: full, slug: r.slug ? String(r.slug) : null }),
     }));
     if (!matches.length) return { parsed, matches, error: `I could not find a ${entity} matching "${q}". Check the name and try again.` };
-    const warning = matches.length > 1
-      ? `${matches.length} ${entity}s look like "${q}" — pick the exact one below. I will not ${parsed.kind} anything until you choose.`
-      : undefined;
-    return { parsed, matches, warning };
-  }
-  // Duplicate-create guard: warn (still confirmable) if same phone/name exists.
-  if (parsed.kind === "create" && parsed.entity && ["lead", "contact"].includes(parsed.entity)) {
-    const meta = TABLES[parsed.entity];
-    const phone = parsed.fields.phone ? String(parsed.fields.phone) : null;
-    const name = String(parsed.fields.name ?? "").split(/\s+/)[0];
-    let query = supabase.from(meta.table).select(`id, ${meta.nameCol}, last_name, phone, created_at`)
-      .eq("org_id", org.orgId).limit(5);
-    query = phone ? query.eq("phone", phone) : query.ilike(meta.nameCol, name);
-    const { data } = await query;
-    const dupes = (data ?? []) as unknown as Record<string, unknown>[];
-    if (dupes.length) {
-      const who = dupes.map((r) => `${r[meta.nameCol]}${r.last_name && r.last_name !== "-" ? " " + r.last_name : ""}${r.phone ? " · " + r.phone : ""}`).join("; ");
-      return { parsed, plan: [`Confirm creates it and opens it in ${destinationLabel(parsed.entity)}`], warning: `Possible duplicate: ${dupes.length} existing ${parsed.entity}(s) match (${who}). Confirm only if this is a different person.` };
+    // Preview-time patchability: never offer a confirm card for a
+    // change execute cannot apply — answer honestly with a deep
+    // link into the app where it CAN be done.
+    if (parsed.kind === "update") {
+      const patch = describeUpdatePatch(parsed);
+      if (!patch.patchable) {
+        const link = matches.length === 1
+          ? { label: `Open ${matches[0].label} in ${destinationLabel(entity as UrbisEntity)}`, href: matches[0].href }
+          : { label: `Open ${destinationLabel(entity as UrbisEntity)}`, href: meta.href };
+        return { parsed: { ...parsed, kind: "clarify",
+            summary: `Edit that ${entity} in ${destinationLabel(entity as UrbisEntity)}` },
+          answer: patch.reason, answerLinks: [link] };
+      }
+      const warning = matches.length > 1
+        ? `${matches.length} ${entity}s look like "${q}" — pick the exact one below. I will not update anything until you choose.`
+        : undefined;
+      return { parsed, matches, warning,
+        plan: [`Change: ${patch.changes.join(", ")}`,
+          `Confirm saves and opens it in ${destinationLabel(entity as UrbisEntity)}`] };
     }
+    const cascade = ["form", "module", "workflow"].includes(entity)
+      ? ` Deleting a ${entity} also removes its ${entity === "form" ? "submissions" : entity === "module" ? "records" : "run history"}.`
+      : "";
+    const warning = (matches.length > 1
+      ? `${matches.length} ${entity}s look like "${q}" — pick the exact one below. I will not delete anything until you choose.`
+      : `This deletes the ${entity} permanently (Undo is offered after).`) + cascade;
+    return { parsed, matches, warning,
+      plan: [`Confirm deletes it and opens ${destinationLabel(entity as UrbisEntity)}`] };
+  }
+  // Leave / attendance: resolve the employee by name (picker on
+  // duplicates) — the record is created for that exact employee.
+  if (parsed.kind === "create" &&
+      (parsed.entity === "leave" || parsed.entity === "attendance")) {
+    const q = String(parsed.fields.name ?? "").replace(/[,()]/g, " ").trim();
+    const { data } = await supabase.from("employees")
+      .select("id, full_name, phone, department, status, created_at")
+      .eq("org_id", org.orgId).order("created_at", { ascending: false })
+      .limit(300).then((r) => r, () => ({ data: null }));
+    const rows = ((data ?? []) as unknown as Record<string, unknown>[])
+      .map((r) => ({ r, score: matchScore(String(r.full_name ?? ""), q) }))
+      .filter((x) => x.score < 9).sort((a, b) => a.score - b.score)
+      .slice(0, 8);
+    if (!rows.length)
+      return { parsed, error: `I could not find an employee matching "${q}" in this workspace — add them in People first, then ask again.`,
+        answerLinks: [{ label: "Open People", href: "/dashboard/people" }] };
+    const matches = rows.map(({ r }) => ({
+      id: String(r.id), label: String(r.full_name),
+      detail: detailText("employee", r), href: "/dashboard/people",
+    }));
+    return { parsed, matches,
+      warning: matches.length > 1
+        ? `${matches.length} employees look like "${q}" — pick the exact one below.`
+        : undefined,
+      plan: parsed.entity === "attendance"
+        ? [`Mark ${String(parsed.fields.status ?? "present").replace("_", " ")} on ${String(parsed.fields.date ?? "")} (re-marking the same day updates it)`,
+           "Confirm saves it in People"]
+        : [`Create ${String(parsed.fields.leaveType ?? "casual")} leave request starting ${String(parsed.fields.date ?? "")}`,
+           "Confirm creates it in People (pending approval)"] };
+  }
+  // An invoice whose amount the parser could not find is answered
+  // by the guided items list when it carries prices.
+  if (parsed.kind === "clarify" && parsed.entity === "invoice" &&
+      parsed.awaiting === "amount") {
+    const items = parseInvoiceItems(
+      resolveGuidedAnswers(context?.guided).items);
+    const total = items.reduce((s, i) => s + i.qty * i.unitPrice, 0);
+    if (total > 0 && String(parsed.fields.name ?? "").trim()) {
+      parsed = { ...parsed, kind: "create", clarify: undefined,
+        fields: { ...parsed.fields, amount: total },
+        summary: `Create invoice: ${String(parsed.fields.name)}` };
+    }
+  }
+  // Duplicate-create guard: warn (still confirmable) if a same-name
+  // (or same-phone, for people) record already exists.
+  if (parsed.kind === "create" && parsed.entity) {
+    const dup = await duplicateWarning(org, supabase, parsed);
+    const guidedLines = guidedCreatePlanLines(parsed.entity, context?.guided);
+    if (dup)
+      return { parsed, warning: dup,
+        plan: [...guidedLines,
+          `Confirm creates it and opens it in ${destinationLabel(parsed.entity)}`] };
+    if (guidedLines.length)
+      return { parsed, plan: [...guidedLines,
+        `Confirm creates it and opens it in ${destinationLabel(parsed.entity)}`] };
   }
   if ((parsed.kind === "create" || parsed.kind === "update" || parsed.kind === "delete") && parsed.entity)
     return { parsed, plan: [parsed.kind === "delete"
@@ -1030,48 +1611,268 @@ async function previewUrbisInner(
   return { parsed };
 }
 
-async function answerQuery(orgId: string, parsed: ParsedAction) {
+async function answerQuery(
+  orgId: string, parsed: ParsedAction,
+  userId: string, manager: boolean
+) {
   const supabase = await createClient();
   const t = parsed.prompt.toLowerCase();
   const links: { label: string; href: string }[] = [];
-  if (/overdue|outstanding|pending.*invoice|invoice/.test(t)) {
-    const { data } = await supabase.from("invoices")
-      .select("id, number, customer_name, total_paise, amount_paid_paise, due_date, status")
-      .eq("org_id", orgId).in("status", ["sent", "partially_paid", "overdue"]).limit(200);
-    const rows = data ?? [];
-    const owed = rows.reduce((s, r) => s + Math.max(0, r.total_paise - (r.amount_paid_paise ?? 0)), 0);
-    rows.slice(0, 5).forEach((r) => links.push({ label: `${r.number} · ${r.customer_name}`, href: destinationFor("invoice", r.id) }));
-    return { answer: `${rows.length} open invoice(s), ₹${Math.round(owed / 100).toLocaleString("en-IN")} outstanding.`, answerLinks: links };
+  const filter = parseReportFilter(parsed.prompt);
+  const inr = (paise: number) =>
+    `₹${Math.round(paise / 100).toLocaleString("en-IN")}`;
+  // IST day bounds as timestamptz strings for starts_at/due_at.
+  const dayStart = (d: string) => `${d}T00:00:00+05:30`;
+  const dayEnd = (d: string) => `${d}T23:59:59+05:30`;
+  // Named search uses the named record: "find lead Sneha", "show
+  // deal Acme Website", "search task call bank", "find ticket wifi
+  // issue", "find page Salon", "search form Contact" return THAT
+  // record, not a workspace count.
+  if (parsed.kind === "search" && parsed.entity &&
+      TABLES[parsed.entity] && parsed.targetQuery) {
+    const entity = parsed.entity;
+    const meta = TABLES[entity];
+    const q = parsed.targetQuery.replace(/[,()]/g, " ").trim();
+    const cols = ["id", meta.nameCol, ...(DETAIL_COLS[entity] ?? [])].join(", ");
+    const { data } = await supabase.from(meta.table).select(cols)
+      .eq("org_id", orgId).order("created_at", { ascending: false }).limit(300)
+      .then((r) => r, () => ({ data: null }));
+    const rows = ((data ?? []) as unknown as Record<string, unknown>[])
+      .map((r) => {
+        const full = [r[meta.nameCol],
+          r.last_name && r.last_name !== "-" ? r.last_name : ""]
+          .filter(Boolean).join(" ");
+        return { r, full, score: Math.min(matchScore(full, q),
+          matchScore(String(r[meta.nameCol] ?? ""), q),
+          r.number ? matchScore(String(r.number), q) : 9,
+          r.slug ? matchScore(String(r.slug), q) : 9,
+          r.customer_email ? matchScore(String(r.customer_email), q) : 9) };
+      })
+      .filter((x) => x.score < 9)
+      .sort((a, b) => a.score - b.score).slice(0, 8);
+    if (!rows.length)
+      return { answer: `No ${entity} matching "${q}" in this workspace.`,
+        answerLinks: [{ label: `Open ${destinationLabel(entity)}`, href: meta.href }] };
+    rows.forEach(({ r, full }) => links.push({
+      label: `${entity === "invoice" && r.number ? `${full} · ${r.number}` : full || entity}${detailText(entity, r) ? " · " + detailText(entity, r) : ""}`,
+      href: destinationFor(entity, String(r.id),
+        { name: full, slug: r.slug ? String(r.slug) : null }),
+    }));
+    return { answer: rows.length === 1
+        ? `Found that ${entity}:`
+        : `${rows.length} ${entity}s matching "${q}":`,
+      answerLinks: links };
   }
-  if (/hot lead|lead/.test(t)) {
+  // Attendance report (People): who is present/absent on a day.
+  if (parsed.entity === "attendance") {
+    const day = filter.from ?? new Date(Date.now() + 5.5 * 3600_000)
+      .toISOString().slice(0, 10);
+    const [{ data: att }, { data: emps }] = await Promise.all([
+      supabase.from("attendance")
+        .select("employee_id, status, work_date")
+        .eq("org_id", orgId).eq("work_date", day).limit(500)
+        .then((r) => r, () => ({ data: null })),
+      supabase.from("employees").select("id, full_name")
+        .eq("org_id", orgId).limit(500)
+        .then((r) => r, () => ({ data: null })),
+    ]);
+    const names = new Map(((emps ?? []) as Record<string, unknown>[])
+      .map((e) => [String(e.id), String(e.full_name)]));
+    let rows = ((att ?? []) as unknown as Record<string, unknown>[]);
+    if (filter.status === "present" || filter.status === "absent")
+      rows = rows.filter((r) => r.status === filter.status);
+    const count = (st: string) => rows.filter((r) => r.status === st).length;
+    rows.slice(0, 8).forEach((r) => links.push({
+      label: `${names.get(String(r.employee_id)) ?? "Employee"} · ${String(r.status).replace("_", " ")}`,
+      href: "/dashboard/people",
+    }));
+    links.push({ label: "Open People", href: "/dashboard/people" });
+    return { answer: rows.length
+        ? `Attendance ${filter.label || day}: ${count("present")} present, ${count("absent")} absent, ${count("half_day")} half day (${rows.length} marked).`
+        : `No attendance marked for ${filter.label || day} yet — mark it in People or ask "mark attendance for <name> today".`,
+      answerLinks: links };
+  }
+  // Leave report (People): pending / on leave in a period.
+  if (parsed.entity === "leave") {
+    const { data } = await supabase.from("leave_requests")
+      .select("id, employee_id, leave_type, start_date, end_date, status, created_at")
+      .eq("org_id", orgId)
+      .order("start_date", { ascending: true }).limit(200)
+      .then((r) => r, () => ({ data: null }));
+    const { data: emps } = await supabase.from("employees")
+      .select("id, full_name").eq("org_id", orgId).limit(500)
+      .then((r) => r, () => ({ data: null }));
+    const names = new Map(((emps ?? []) as Record<string, unknown>[])
+      .map((e) => [String(e.id), String(e.full_name)]));
+    let rows = ((data ?? []) as unknown as Record<string, unknown>[]);
+    if (filter.status === "pending" || /\bpending\b/.test(t))
+      rows = rows.filter((r) => r.status === "pending");
+    if (filter.from && filter.to)
+      rows = rows.filter((r) =>
+        String(r.start_date) <= filter.to! &&
+        String(r.end_date ?? r.start_date) >= filter.from!);
+    rows.slice(0, 8).forEach((r) => links.push({
+      label: `${names.get(String(r.employee_id)) ?? "Employee"} · ${String(r.leave_type)} · ${String(r.start_date)} → ${String(r.end_date ?? r.start_date)} · ${String(r.status)}`,
+      href: "/dashboard/people",
+    }));
+    links.push({ label: "Open People", href: "/dashboard/people" });
+    return { answer: rows.length
+        ? `${rows.length} leave request(s)${filter.label ? ` ${filter.label}` : ""}:`
+        : `No leave requests${filter.label ? ` ${filter.label}` : ""} in this workspace.`,
+      answerLinks: links };
+  }
+  // Appointments in a period: "appointments tomorrow".
+  if (parsed.entity === "appointment" && filter.from && filter.to) {
+    const { data } = await supabase.from("appointments")
+      .select("id, customer_name, phone, starts_at, status")
+      .eq("org_id", orgId)
+      .gte("starts_at", dayStart(filter.from))
+      .lte("starts_at", dayEnd(filter.to))
+      .order("starts_at", { ascending: true }).limit(100)
+      .then((r) => r, () => ({ data: null }));
+    const rows = ((data ?? []) as unknown as Record<string, unknown>[])
+      .filter((r) => r.status !== "cancelled");
+    rows.slice(0, 8).forEach((r) => links.push({
+      label: `${String(r.customer_name)} · ${String(r.starts_at).slice(0, 16).replace("T", " ")}${r.status ? ` · ${String(r.status).replace("_", " ")}` : ""}`,
+      href: destinationFor("appointment", String(r.id)),
+    }));
+    links.push({ label: "Open Calendar", href: "/dashboard/calendar" });
+    return { answer: rows.length
+        ? `${rows.length} appointment(s) ${filter.label}:`
+        : `No appointments ${filter.label}.`,
+      answerLinks: links };
+  }
+  // Tasks: overdue / due in a period / open, own-scoped on "my".
+  if (parsed.entity === "task") {
+    let query = supabase.from("tasks")
+      .select("id, title, status, priority, due_at, owner_id")
+      .eq("org_id", orgId).in("status", ["open", "in_progress"]);
+    if (filter.own) query = query.eq("owner_id", userId);
+    if (/overdue/.test(t))
+      query = query.lt("due_at", new Date().toISOString());
+    else if (filter.from && filter.to)
+      query = query.gte("due_at", dayStart(filter.from))
+        .lte("due_at", dayEnd(filter.to));
+    const { data } = await query
+      .order("due_at", { ascending: true }).limit(100)
+      .then((r) => r, () => ({ data: null }));
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    const what = /overdue/.test(t) ? "overdue"
+      : filter.label ? `due ${filter.label}` : "open";
+    rows.slice(0, 8).forEach((r) => links.push({
+      label: `${String(r.title)}${r.due_at ? ` · due ${String(r.due_at).slice(0, 10)}` : ""} · ${String(r.priority)} priority`,
+      href: destinationFor("task", String(r.id)),
+    }));
+    links.push({ label: "Open Tasks", href: "/dashboard/tasks" });
+    return { answer: rows.length
+        ? what === "overdue"
+          ? `${rows.length} overdue task(s):`
+          : `${rows.length} ${filter.own ? "of your " : ""}${what} task(s):`
+        : `No ${filter.own ? "of your " : ""}${what} tasks.`,
+      answerLinks: links };
+  }
+  // Deals: won/lost/open + period + own scope. A non-manager
+  // asking workspace-wide gets their own deals, labelled as such —
+  // never workspace totals, never a dead-end refusal.
+  if (parsed.entity === "deal" ||
+      (!parsed.entity && /deal|pipeline/.test(t))) {
+    const ownScope = filter.own || !manager;
+    let query = supabase.from("deals")
+      .select("id, title, stage, amount_paise, owner_id, updated_at, expected_close_date")
+      .eq("org_id", orgId);
+    if (ownScope) query = query.eq("owner_id", userId);
+    if (filter.from && filter.to &&
+        (filter.status === "won" || filter.status === "lost"))
+      query = query.gte("updated_at", dayStart(filter.from))
+        .lte("updated_at", dayEnd(filter.to));
+    const { data } = await query
+      .order("amount_paise", { ascending: false }).limit(300)
+      .then((r) => r, () => ({ data: null }));
+    let rows = (data ?? []) as unknown as Record<string, unknown>[];
+    const stageOf = (r: Record<string, unknown>) =>
+      String(r.stage ?? "").toLowerCase();
+    let what = "open";
+    if (filter.status === "won") {
+      rows = rows.filter((r) => /won/.test(stageOf(r))); what = "won";
+    } else if (filter.status === "lost") {
+      rows = rows.filter((r) => /lost/.test(stageOf(r))); what = "lost";
+    } else rows = rows.filter((r) => !/closed|won|lost/.test(stageOf(r)));
+    const value = rows.reduce(
+      (sum, r) => sum + Number(r.amount_paise ?? 0), 0);
+    rows.slice(0, 5).forEach((r) => links.push({
+      label: `${String(r.title)} · ${String(r.stage)} · ${inr(Number(r.amount_paise ?? 0))}`,
+      href: `/dashboard/deals/${r.id}`,
+    }));
+    links.push({ label: "Open Deals", href: "/dashboard/deals" });
+    return { answer: `${rows.length} ${ownScope ? "of your " : ""}${what} deal(s)${filter.label && what !== "open" ? ` ${filter.label}` : ""} worth ${inr(value)}.${ownScope && !filter.own ? " (Your deals — workspace totals are manager-only.)" : ""}`,
+      answerLinks: links };
+  }
+  // Expenses: sum + period, own-scoped for non-managers.
+  if (parsed.entity === "expense") {
+    const ownScope = filter.own || !manager;
+    let query = supabase.from("expenses")
+      .select("id, description, category, amount_paise, spent_on, owner_id")
+      .eq("org_id", orgId);
+    if (ownScope) query = query.eq("owner_id", userId);
+    if (filter.from && filter.to)
+      query = query.gte("spent_on", filter.from).lte("spent_on", filter.to);
+    const { data } = await query
+      .order("spent_on", { ascending: false }).limit(500)
+      .then((r) => r, () => ({ data: null }));
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    const total = rows.reduce(
+      (sum, r) => sum + Number(r.amount_paise ?? 0), 0);
+    rows.slice(0, 8).forEach((r) => links.push({
+      label: `${String(r.description)} · ${String(r.category)} · ${inr(Number(r.amount_paise ?? 0))} · ${String(r.spent_on)}`,
+      href: "/dashboard/books",
+    }));
+    links.push({ label: "Open Books", href: "/dashboard/books" });
+    return { answer: rows.length
+        ? `${ownScope ? "Your expenses" : "Expenses"}${filter.label ? ` ${filter.label}` : ""}: ${rows.length} item(s), total ${inr(total)}.${ownScope && !filter.own ? " (Yours — workspace totals are manager-only.)" : ""}`
+        : `No ${ownScope ? "of your " : ""}expenses${filter.label ? ` ${filter.label}` : ""} recorded.`,
+      answerLinks: links };
+  }
+  if (parsed.entity === "invoice" ||
+      /overdue|outstanding|pending.*invoice|invoice/.test(t)) {
+    let query = supabase.from("invoices")
+      .select("id, number, customer_name, total_paise, amount_paid_paise, due_date, status, owner_id")
+      .eq("org_id", orgId);
+    if (filter.own) query = query.eq("owner_id", userId);
+    if (filter.status === "paid") query = query.eq("status", "paid");
+    else query = query.in("status", ["sent", "partially_paid", "overdue"]);
+    if (filter.from && filter.to)
+      query = query.gte("due_date", filter.from).lte("due_date", filter.to);
+    const { data } = await query.limit(200)
+      .then((r) => r, () => ({ data: null }));
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    const owed = rows.reduce((sum, r) => sum + Math.max(0,
+      Number(r.total_paise ?? 0) - Number(r.amount_paid_paise ?? 0)), 0);
+    rows.slice(0, 5).forEach((r) => links.push({
+      label: `${String(r.number)} · ${String(r.customer_name)} · ${String(r.status).replace("_", " ")}`,
+      href: destinationFor("invoice", String(r.id)) }));
+    links.push({ label: "Open Books", href: "/dashboard/books" });
+    return { answer: filter.status === "paid"
+        ? `${rows.length} paid invoice(s)${filter.label ? ` due ${filter.label}` : ""}.`
+        : `${rows.length} open invoice(s)${filter.label ? ` due ${filter.label}` : ""}, ${inr(owed)} outstanding.`,
+      answerLinks: links };
+  }
+  if (/hot lead|lead/.test(t) && parsed.entity !== "contact" &&
+      parsed.entity !== "account") {
     const { count } = await supabase.from("leads").select("id", { count: "exact", head: true })
       .eq("org_id", orgId).eq("rating", "hot").neq("status", "converted");
     const { count: total } = await supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", orgId);
     return { answer: `${count ?? 0} hot lead(s) out of ${total ?? 0} total.`, answerLinks: [{ label: "Open Leads", href: "/dashboard/leads" }] };
   }
-  if (/deal|pipeline|sales|revenue/.test(t)) {
-    const { data } = await supabase.from("deals").select("id, title, stage, amount_paise")
-      .eq("org_id", orgId).order("amount_paise", { ascending: false }).limit(100);
-    const rows = data ?? [];
-    const open = rows.filter((r) => !/closed/i.test(r.stage));
-    const value = open.reduce((s, r) => s + r.amount_paise, 0);
-    open.slice(0, 5).forEach((r) => links.push({ label: `${r.title} · ${r.stage}`, href: `/dashboard/deals/${r.id}` }));
-    return { answer: `${open.length} open deal(s) worth ₹${Math.round(value / 100).toLocaleString("en-IN")}.`, answerLinks: links };
-  }
-  if (/task/.test(t)) {
-    const { count } = await supabase.from("tasks").select("id", { count: "exact", head: true })
-      .eq("org_id", orgId).in("status", ["open", "in_progress"]);
-    return { answer: `${count ?? 0} open task(s).`, answerLinks: [{ label: "Open Tasks", href: "/dashboard/tasks" }] };
-  }
-  if (/ticket|case|complaint/.test(t)) {
+  if (parsed.entity === "ticket" || /ticket|case|complaint/.test(t)) {
     const { count } = await supabase.from("cases").select("id", { count: "exact", head: true })
       .eq("org_id", orgId).neq("status", "closed");
     return { answer: `${count ?? 0} open ticket(s).`, answerLinks: [{ label: "Open Desk", href: "/dashboard/cases" }] };
   }
-  // Entity search/report for every other app (campaign, project,
-  // quote, expense, order, supplier, sequence, product, employee,
-  // appointment, contact, account…): real rows, each linking
-  // straight to that record in its own app.
+  // Entity search/report for every other app (page, form, module,
+  // workflow, wiki, pos, campaign, project, quote, order, supplier,
+  // sequence, product, employee, contact, account…): real rows,
+  // status-filtered where the prompt named a status, each linking
+  // straight to that record in its own app (module by slug).
   if (parsed.entity && TABLES[parsed.entity]) {
     const entity = parsed.entity;
     const meta = TABLES[entity];
@@ -1079,7 +1880,24 @@ async function answerQuery(orgId: string, parsed: ParsedAction) {
     const { data } = await supabase.from(meta.table).select(cols)
       .eq("org_id", orgId).order("created_at", { ascending: false }).limit(200)
       .then((r) => r, () => ({ data: null }));
-    const rows = ((data ?? []) as unknown as Record<string, unknown>[]);
+    let rows = ((data ?? []) as unknown as Record<string, unknown>[]);
+    if (entity === "page" && filter.status === "published")
+      rows = rows.filter((r) => r.is_published === true);
+    if (entity === "page" && filter.status === "draft")
+      rows = rows.filter((r) => r.is_published !== true);
+    if ((entity === "form" || entity === "workflow") &&
+        filter.status === "active")
+      rows = rows.filter((r) => r.is_active === true);
+    if ((entity === "form" || entity === "workflow") &&
+        filter.status === "inactive")
+      rows = rows.filter((r) => r.is_active !== true);
+    if (filter.status && ["campaign", "project", "quote", "order",
+        "sequence", "employee"].includes(entity))
+      rows = rows.filter((r) =>
+        String(r.status ?? "").toLowerCase() === filter.status ||
+        (filter.status === "open" &&
+         !/closed|completed|cancelled|done/.test(
+           String(r.status ?? "").toLowerCase())));
     const q = (parsed.targetQuery ?? "").replace(/[,()]/g, " ").trim().toLowerCase();
     const generic = !q || /^(show|list|find|search|how many|total|all|my|the|open|pending)/.test(q)
       || q.split(/\s+/).every((w) => ["show","list","find","search","how","many","total","all","my","the","open","pending",entity,entity+"s"].includes(w));
@@ -1088,19 +1906,26 @@ async function answerQuery(orgId: string, parsed: ParsedAction) {
     const shown = matched.slice(0, 8);
     shown.forEach((r) => links.push({
       label: `${String(r[meta.nameCol] ?? entity)}${detailText(entity, r) ? " · " + detailText(entity, r) : ""}`,
-      href: destinationFor(entity, String(r.id), { name: String(r[meta.nameCol] ?? "") }),
+      href: destinationFor(entity, String(r.id), {
+        name: String(r[meta.nameCol] ?? ""),
+        slug: r.slug ? String(r.slug) : null }),
     }));
     links.push({ label: `Open ${destinationLabel(entity)}`, href: meta.href });
+    // Sales orders carry no owner column, so "my orders" cannot be
+    // own-filtered — say so instead of pretending the list is theirs.
+    const ownNote = entity === "order" && filter.own
+      ? " Sales orders do not record an owner, so this is the workspace list your Inventory access shows — not only yours."
+      : "";
     return {
       answer: matched.length
-        ? `${matched.length} ${entity}(s) in ${destinationLabel(entity)}${matched.length > shown.length ? ` (showing ${shown.length})` : ""}:`
-        : `No ${entity}s matching that in this workspace yet.`,
+        ? `${matched.length} ${entity}(s) in ${destinationLabel(entity)}${filter.status ? ` (${filter.status})` : ""}${matched.length > shown.length ? ` (showing ${shown.length})` : ""}:${ownNote}`
+        : `No ${entity}s matching that in this workspace yet.${ownNote}`,
       answerLinks: links,
     };
   }
   // Generic search across the main record types.
   const q = (parsed.targetQuery ?? parsed.prompt).replace(/[,()]/g, " ").trim().split(/\s+/).slice(-2).join(" ");
-  for (const e of ["lead", "deal", "contact", "account", "ticket", "campaign", "project", "product", "supplier"]) {
+  for (const e of ["lead", "deal", "contact", "account", "ticket", "campaign", "project", "product", "supplier", "wiki"]) {
     const meta = TABLES[e];
     const { data } = await supabase.from(meta.table).select(`id, ${meta.nameCol}`)
       .eq("org_id", orgId).ilike(meta.nameCol, `%${q.split(/\s+/)[0]}%`).limit(3)
@@ -1164,14 +1989,31 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
   // preview — calling execute directly must not bypass them.
   const unavailable = unavailableCapability(prompt);
   if (unavailable) return { ok: false, message: unavailable };
+  const redirect = honestRedirect(prompt);
+  if (redirect) return { ok: false, message: redirect.message,
+    href: redirect.href,
+    links: [{ label: `Open ${redirect.app}`, href: redirect.href }] };
   const supabase = await createClient();
   // Same universal routing as preview — confirm executes what was shown,
   // whatever surface the prompt was typed on.
   const routed = routePrompt(prompt).parsed;
   for (const [k, v] of Object.entries(edited)) if (v.trim()) routed.fields[k] = isNaN(Number(v)) || k === "phone" ? v.trim() : Number(v);
+  // A date typed on the card may be "tomorrow" / "25 Dec", not ISO.
+  if (routed.fields.date && !/^\d{4}-\d{2}-\d{2}$/.test(String(routed.fields.date)))
+    routed.fields.date = extractDate(String(routed.fields.date));
   let parsed = resolveGenerate(routed, org.orgName);
   const f = parsed.fields;
   const name = String(f.name ?? "").trim();
+  // Guided answers: pinned (preview) merged with execute-time
+  // answers (execute wins per slot) — neither is silently dropped.
+  const guidedAll = mergeGuidedAnswers(pinned?.guided, guided);
+  const ans = resolveGuidedAnswers(guidedAll);
+  const guidedItems = parseInvoiceItems(ans.items);
+  const guidedItemsTotal = guidedItems.reduce(
+    (s, i) => s + i.qty * i.unitPrice, 0);
+  if (parsed.entity === "invoice" && guidedItemsTotal > 0 &&
+      !(Number(f.amount) > 0))
+    f.amount = guidedItemsTotal;
   // A bare "create page" clarify confirmed with a real edited name
   // is a generate; without one it stays a clarify and fails below
   // rather than silently taking the workspace name.
@@ -1180,6 +2022,18 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         parsed.entity === "page" ? "page title" : "form name")) {
     parsed = { ...parsed, kind: "generate", clarify: undefined,
       summary: `Generate ${parsed.entity}: ${name}` };
+  }
+  // A required-field clarify confirmed with the missing amount/date
+  // typed on the card is a create; without it, it stays a clarify
+  // and fails below — never a ₹0 / tomorrow default.
+  if (parsed.kind === "clarify" && parsed.entity &&
+      (parsed.awaiting === "amount" || parsed.awaiting === "date") &&
+      name && !isJunkName(name) &&
+      (parsed.awaiting === "amount"
+        ? Number(f.amount) > 0
+        : Boolean(f.date))) {
+    parsed = { ...parsed, kind: "create", clarify: undefined,
+      summary: `Create ${parsed.entity}: ${name}` };
   }
   const fail = async (message: string) => { await logAction(org.orgId, org.userId, parsed, "failed", { message }); return { ok: false, message }; };
   // Confirm-card edits are re-validated server-side: editing the name
@@ -1191,16 +2045,32 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
   // or mark-paid an invoice by prompt).
   if (parsed.entity &&
       ["create", "update", "delete", "generate"].includes(parsed.kind)) {
-    const denied = entityPermissionError(org, parsed.entity, "edit");
+    const denied = entityPermissionError(org,
+      parsed.entity === "leave" ? "employee" : parsed.entity, "edit") ??
+      // attendance rides People, POS rides Inventory (permissionEntity)
+      (parsed.entity === "attendance" || parsed.entity === "pos"
+        ? entityPermissionError(org, permissionEntity(parsed.entity), "edit")
+        : null);
     if (denied) return fail(denied);
   }
+  if ((parsed.fields.action === "stock_set" ||
+       parsed.fields.action === "stock_delta") && !canManage(org.role))
+    return fail("Stock adjustments are manager-only (same rule as the Inventory screen) — nothing was changed.");
   if (parsed.kind === "generate" && parsed.entity === "workflow") {
     const dead = deadWorkflowTriggerError(
-      pinned?.workflow?.trigger ?? inferWorkflow(prompt).trigger);
+      pinned?.workflow?.trigger ?? inferWorkflow(prompt, guidedAll).trigger);
     if (dead) return fail(dead);
   }
   if (parsed.kind === "create" && parsed.entity === "task" && !name)
     return fail("Tell me what the task is first — nothing was created.");
+  if (parsed.kind === "create" && parsed.entity && name && isJunkName(name))
+    return fail(`Please give a real ${parsed.entity} name — at least 3 characters with letters. Nothing was created.`);
+  if (parsed.kind === "create" && parsed.entity &&
+      AMOUNT_REQUIRED.includes(parsed.entity) && !(Number(f.amount) > 0))
+    return fail(`Tell me the ${parsed.entity} amount first — I will not create it at ₹0. Nothing was created.`);
+  if (parsed.kind === "create" &&
+      (parsed.entity === "appointment" || parsed.entity === "leave") && !f.date)
+    return fail(`Tell me the ${parsed.entity} date first — I will not guess one. Nothing was created.`);
   if (parsed.kind === "clarify" && (parsed.entity === "page" || parsed.entity === "form")) {
     const invalid = titleValidationError(name, parsed.entity === "page" ? "page title" : "form name");
     if (invalid) return fail(invalid);
@@ -1250,7 +2120,8 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
   // build itself — the editor href is the primary destination.
   const buildProjectLink = async (
     type: "website" | "form" | "custom_app" | "workflow",
-    artifact: { pageId?: string; ref?: Record<string, unknown> },
+    artifact: { pageId?: string; ref?: Record<string, unknown>;
+      customAppPlan?: Record<string, unknown> },
     destinationHref: string
   ): Promise<{ label: string; href: string }[]> => {
     // BOTH links, always: the destination record AND its build
@@ -1267,7 +2138,13 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         name: (name || org.orgName).slice(0, 160), type,
         goal: prompt.slice(0, 4000), status: "needs_review",
         brief: { prompt: prompt.slice(0, 4000), schema_version: "1.0", source: "urbis-quick-ask" },
-        plan: { state: "built", schema_version: "1.0", steps: [] },
+        // Custom apps carry their plan so Studio shows/builds the
+        // same app the quick prompt created (state draft = module
+        // exists as a draft, matching Studio's savePlan states).
+        plan: artifact.customAppPlan
+          ? { state: "draft", schema_version: "1.0", steps: [],
+              customAppPlan: artifact.customAppPlan }
+          : { state: "built", schema_version: "1.0", steps: [] },
         summary: `Built from Urbis prompt; review the draft in ${destinationLabel(parsed.entity!)}.`,
         ...(artifact.pageId ? { page_id: artifact.pageId } : {}),
         artifact_ref: artifact.ref ?? {},
@@ -1301,33 +2178,297 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       const { data: before } = await supabase.from(meta.table).select("*").eq("id", targetId).eq("org_id", org.orgId).maybeSingle();
       if (!before) return fail(`That ${parsed.entity} was not found in this workspace — nothing was changed.`);
       const patch: Record<string, unknown> = {};
+      // Preview already validated patchability; execute re-checks so
+      // a direct call can never confirm-then-fail silently either.
+      if (!describeUpdatePatch(parsed).patchable)
+        return fail(describeUpdatePatch(parsed).reason ??
+          "I could not tell what to change — nothing was changed.");
+      const action = String(f.action ?? "");
+      const beforeRow = before as Record<string, unknown>;
+      const inrText = (paise: number) =>
+        `₹${Math.round(paise / 100).toLocaleString("en-IN")}`;
+      // Send invoice: real Resend email from Books data, status
+      // draft → sent only after the email actually went out.
+      if (action === "send_invoice" && parsed.entity === "invoice") {
+        const email = String(beforeRow.customer_email ?? "");
+        if (!email || !isValidEmail(email))
+          return fail(`Invoice ${String(beforeRow.number ?? "")} has no valid customer email in Books — add one on the invoice, then ask again. Nothing was sent.`);
+        if (!isEmailConfigured())
+          return fail("Email is not configured (RESEND_API_KEY / RESEND_FROM_EMAIL in Vercel), so the invoice was not sent. Configure Resend, then ask again.");
+        const total = Number(beforeRow.total_paise ?? 0);
+        const due = Math.max(0, total -
+          Number(beforeRow.amount_paid_paise ?? 0));
+        const subject = `Invoice ${String(beforeRow.number ?? "")} from ${org.orgName} — ${inrText(total)}`;
+        const res = await sendEmail({
+          to: email, subject,
+          html: emailShell(subject,
+            `<p>Hello ${escapeHtml(String(beforeRow.customer_name ?? "customer"))},</p>
+             <p>Here is invoice <b>${escapeHtml(String(beforeRow.number ?? ""))}</b> from <b>${escapeHtml(org.orgName)}</b>: total <b>${inrText(total)}</b> (incl. ${Number(beforeRow.tax_percent ?? 0)}% GST)${beforeRow.due_date ? `, due by ${escapeHtml(String(beforeRow.due_date))}` : ""}. Amount due: <b>${inrText(due)}</b>.</p>
+             <p>Thank you for your business.</p>`),
+        });
+        await supabase.from("email_logs").insert({
+          org_id: org.orgId, to_email: email, subject,
+          status: res.ok ? "sent" : "failed",
+          provider_id: res.providerId ?? null,
+          related_type: "invoice", related_id: targetId,
+        }).then(() => undefined, () => undefined);
+        if (!res.ok)
+          return fail(`Email failed (${res.error ?? "unknown error"}) — the invoice was not sent and its status is unchanged.`);
+        let statusNote = "";
+        if (beforeRow.status === "draft") {
+          const { error } = await supabase.from("invoices")
+            .update({ status: "sent" })
+            .eq("id", targetId).eq("org_id", org.orgId);
+          statusNote = error
+            ? ` Email sent, but the status could not move draft → sent (${error.message}) — update it in Books.`
+            : " Status moved draft → sent.";
+        }
+        return done(
+          `Invoice ${String(beforeRow.number ?? "")} emailed to ${email} from Books.${statusNote}`,
+          destinationFor("invoice", targetId),
+          { type: "update", table: "invoices", id: targetId,
+            prior: { status: beforeRow.status ?? null } });
+      }
+      // Record payment: mirrors Books recordInvoicePayment —
+      // payment row + balance/status + payment events. Records
+      // money received; never charges anything.
+      if (action === "record_payment" && parsed.entity === "invoice") {
+        const amountPaise = Math.round(Number(f.amount) * 100);
+        if (!(amountPaise > 0))
+          return fail("Tell me the payment amount first — nothing was recorded.");
+        if (beforeRow.status === "cancelled")
+          return fail("That invoice is cancelled — a payment cannot be recorded against it. Nothing was recorded.");
+        const total = Number(beforeRow.total_paise ?? 0);
+        const already = Number(beforeRow.amount_paid_paise ?? 0);
+        const method = ["upi", "bank", "cash", "card", "razorpay", "other"]
+          .includes(String(f.method ?? "")) ? String(f.method) : "other";
+        const { data: payment, error: paymentError } = await supabase
+          .from("invoice_payments").insert({
+            org_id: org.orgId, invoice_id: targetId,
+            amount_paise: amountPaise, method,
+            reference: "Recorded via Urbis",
+            paid_on: new Date().toISOString().slice(0, 10),
+          }).select("id").single()
+          .then((r) => r, () => ({ data: null, error: { message: "insert failed" } }));
+        if (paymentError || !payment)
+          return fail(`The payment could not be saved (${paymentError?.message ?? "unknown"}) — nothing was recorded.`);
+        const paidTotal = already + amountPaise;
+        const status = paidTotal >= total ? "paid" : "partially_paid";
+        const { error } = await supabase.from("invoices").update({
+          status,
+          amount_paid_paise: Math.min(paidTotal, total),
+          paid_at: status === "paid" ? new Date().toISOString() : null,
+          ...(status === "partially_paid"
+            ? { payment_link_id: null, payment_link_url: null } : {}),
+        }).eq("id", targetId).eq("org_id", org.orgId);
+        if (error) {
+          await supabase.from("invoice_payments").delete()
+            .eq("id", String(payment.id)).eq("org_id", org.orgId)
+            .then(() => undefined, () => undefined);
+          return fail(`Payment row saved but the invoice balance could not update (${error.message}) — the payment row was removed; record it in Books.`);
+        }
+        await emitSafe(supabase, {
+          orgId: org.orgId, eventType: "invoice.payment_recorded",
+          aggregateType: "invoice", aggregateId: targetId,
+          actorId: org.userId,
+          payload: { source: "urbis", amount_paise: amountPaise, method, status },
+        });
+        if (status === "paid")
+          await emitSafe(supabase, {
+            orgId: org.orgId, eventType: "invoice.paid",
+            aggregateType: "invoice", aggregateId: targetId,
+            actorId: org.userId, idempotencyKey: `invoice-paid:${targetId}`,
+            payload: { source: "urbis", total_paise: total },
+          });
+        const excess = paidTotal > total
+          ? ` That is ${inrText(paidTotal - total)} more than the invoice total — the balance is capped at the total; check the excess in Books.` : "";
+        return done(
+          `Payment of ${inrText(amountPaise)} recorded against invoice ${String(beforeRow.number ?? "")} — ${status === "paid" ? "now paid in full" : `${inrText(Math.max(0, total - paidTotal))} still due`}.${excess}`,
+          destinationFor("invoice", targetId),
+          { type: "update", table: "invoices", id: targetId,
+            prior: { status: beforeRow.status ?? null,
+              amount_paid_paise: beforeRow.amount_paid_paise ?? null,
+              paid_at: beforeRow.paid_at ?? null },
+            paymentId: String(payment.id) });
+      }
+      // Credit note: real credit_notes row + balance reduction
+      // capped at the invoice total, like Books createCreditNote.
+      if (action === "credit_note" && parsed.entity === "invoice") {
+        const amountPaise = Math.round(Number(f.amount) * 100);
+        if (!(amountPaise > 0))
+          return fail("Tell me the credit note amount first — nothing was issued.");
+        if (beforeRow.status === "cancelled")
+          return fail("That invoice is cancelled — a credit note cannot be issued against it. Nothing was issued.");
+        const { count } = await supabase.from("credit_notes")
+          .select("id", { count: "exact", head: true })
+          .eq("org_id", org.orgId)
+          .then((r) => r, () => ({ count: null }));
+        let note: { id: string; number: string } | null = null;
+        let noteError: { message: string } | null = null;
+        for (let attempt = 0; attempt < 5 && !note; attempt++) {
+          const number = `CN-${String((count ?? 0) + 1 + attempt).padStart(4, "0")}`;
+          const inserted = await supabase.from("credit_notes").insert({
+            org_id: org.orgId, invoice_id: targetId, number,
+            amount_paise: amountPaise,
+            reason: "Issued via Urbis",
+          }).select("id, number").single()
+            .then((r) => r, () => ({ data: null, error: { message: "insert failed" } }));
+          if (inserted.data) note = inserted.data as { id: string; number: string };
+          else {
+            noteError = inserted.error;
+            if (!/duplicate|unique/i.test(inserted.error?.message ?? "")) break;
+          }
+        }
+        if (!note)
+          return fail(`The credit note could not be saved (${noteError?.message ?? "unknown"}) — nothing was issued. Issue it in Books.`);
+        const total = Number(beforeRow.total_paise ?? 0);
+        const paid = Math.min(total,
+          Number(beforeRow.amount_paid_paise ?? 0) + amountPaise);
+        const { error } = await supabase.from("invoices").update({
+          amount_paid_paise: paid,
+          ...(paid >= total
+            ? { status: "paid", paid_at: new Date().toISOString() } : {}),
+        }).eq("id", targetId).eq("org_id", org.orgId);
+        if (error)
+          return fail(`Credit note ${note.number} was saved but the invoice balance could not update (${error.message}) — check Books before re-issuing.`);
+        await emitSafe(supabase, {
+          orgId: org.orgId, eventType: "invoice.updated",
+          aggregateType: "invoice", aggregateId: targetId,
+          actorId: org.userId,
+          payload: { source: "urbis", credit_note: note.number,
+            amount_paise: amountPaise },
+        });
+        if (paid >= total)
+          await emitSafe(supabase, {
+            orgId: org.orgId, eventType: "invoice.paid",
+            aggregateType: "invoice", aggregateId: targetId,
+            actorId: org.userId, idempotencyKey: `invoice-paid:${targetId}`,
+            payload: { source: "urbis", total_paise: total },
+          });
+        return done(
+          `Credit note ${note.number} for ${inrText(amountPaise)} issued against invoice ${String(beforeRow.number ?? "")} — balance now ${inrText(Math.max(0, total - paid))} due.`,
+          destinationFor("invoice", targetId),
+          { type: "update", table: "invoices", id: targetId,
+            prior: { status: beforeRow.status ?? null,
+              amount_paid_paise: beforeRow.amount_paid_paise ?? null,
+              paid_at: beforeRow.paid_at ?? null },
+            creditNoteId: note.id });
+      }
+      // Stock update: manager-only (checked above), adjustment
+      // logged with the actual delta, never below zero.
+      if ((action === "stock_set" || action === "stock_delta") &&
+          parsed.entity === "product") {
+        const current = Number(beforeRow.stock_quantity ?? 0);
+        const wanted = action === "stock_set"
+          ? Number(f.stockQty) : current + Number(f.stockDelta);
+        if (!Number.isFinite(wanted))
+          return fail("Tell me the stock quantity first — nothing was changed.");
+        const next = Math.max(0, Math.trunc(wanted));
+        const { error } = await supabase.from("products")
+          .update({ stock_quantity: next })
+          .eq("id", targetId).eq("org_id", org.orgId);
+        if (error) return fail(error.message);
+        const delta = next - current;
+        let logNote = "";
+        if (delta !== 0) {
+          const { error: logError } = await supabase
+            .from("stock_adjustments").insert({
+              org_id: org.orgId, product_id: targetId, delta,
+              reason: "audit",
+            }).then((r) => r, () => ({ error: { message: "insert failed" } }));
+          if (logError)
+            logNote = ` The adjustment history row could not be saved (${logError.message}).`;
+        }
+        await emitSafe(supabase, {
+          orgId: org.orgId, eventType: "product.updated",
+          aggregateType: "product", aggregateId: targetId,
+          actorId: org.userId,
+          payload: { source: "urbis", stock_quantity: next, delta },
+        });
+        const reorder = Number(beforeRow.reorder_level ?? 5);
+        const lowNote = next <= reorder
+          ? ` That is at/below the reorder level (${reorder}) — consider a purchase order.` : "";
+        const clampNote = wanted < 0
+          ? " Stock cannot go below 0, so it was set to 0." : "";
+        return done(
+          `Stock of ${String(beforeRow.name ?? name)} is now ${next} (was ${current}).${clampNote}${lowNote}${logNote}`,
+          destinationFor("product", targetId,
+            { name: String(beforeRow.name ?? name) }),
+          { type: "update", table: "products", id: targetId,
+            prior: { stock_quantity: beforeRow.stock_quantity ?? null } });
+      }
+      if (f.newName) {
+        const newName = String(f.newName).trim();
+        if (isJunkName(newName))
+          return fail("Please give a real new name — at least 3 characters with letters. Nothing was changed.");
+        if (parsed.entity === "lead" || parsed.entity === "contact") {
+          const { first, last } = splitName(newName);
+          patch.first_name = first; patch.last_name = last;
+        } else patch[meta.nameCol] = newName.slice(0, 200);
+      }
       if (parsed.entity === "deal" && f.stage) { patch.stage = f.stage; }
-      if (f.amount && ["deal", "product"].includes(parsed.entity)) {
+      if (f.amount && ["deal", "product", "campaign", "project"].includes(parsed.entity)) {
         const amount = Number(f.amount);
         if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000)
           return fail("That amount does not look right — nothing was changed.");
         if (parsed.entity === "deal") patch.amount_paise = Math.round(amount * 100);
-        else patch.price_paise = Math.round(amount * 100);
+        else if (parsed.entity === "product") patch.price_paise = Math.round(amount * 100);
+        else patch.budget_paise = Math.round(amount * 100);
       }
-      if (f.phone && ["lead", "contact", "account", "employee"].includes(parsed.entity)) {
+      if (f.phone && ["lead", "contact", "account", "employee", "supplier"].includes(parsed.entity)) {
         if (String(f.phone).replace(/\D/g, "").length < 7)
           return fail("That phone number does not look right — nothing was changed.");
         patch.phone = String(f.phone).slice(0, 20);
       }
-      if (f.email && ["lead", "contact", "employee"].includes(parsed.entity)) {
+      if (f.email && ["lead", "contact", "employee", "supplier"].includes(parsed.entity)) {
         if (!isValidEmail(String(f.email)))
           return fail("That email address does not look right — nothing was changed.");
         patch.email = String(f.email).trim().toLowerCase();
       }
       if (parsed.entity === "task" && /complete|finish|done|close/i.test(prompt)) patch.status = "done";
+      if (parsed.entity === "task" && /reopen/i.test(prompt)) patch.status = "open";
       // Mark-paid is not a bare status flip: it records the payment
       // for the remaining balance and emits the Books events, like
       // recordInvoicePayment in Books. Handled after patch checks.
       const markPaid = parsed.entity === "invoice" && /paid/i.test(prompt);
       if (parsed.entity === "ticket" && /close|resolve/i.test(prompt)) patch.status = "resolved";
+      if (parsed.entity === "ticket" && /reopen/i.test(prompt)) patch.status = "open";
       if (f.priority && ["task", "ticket"].includes(parsed.entity)) patch.priority = f.priority;
       if (f.date && parsed.entity === "task") patch.due_at = `${f.date}T10:00:00+05:30`;
       if (f.date && parsed.entity === "deal") patch.expected_close_date = f.date;
+      if (f.date && parsed.entity === "appointment")
+        patch.starts_at = `${f.date}T${/^[0-2]\d:[0-5]\d$/.test(String(f.time ?? "")) ? f.time : "10:00"}:00+05:30`;
+      if (f.date && parsed.entity === "project") patch.due_date = f.date;
+      if (f.date && parsed.entity === "campaign") patch.start_date = f.date;
+      // Status patches, validated against each table's check values.
+      const STATUS_OK: Record<string, string[]> = {
+        campaign: ["planned", "active", "paused", "completed"],
+        project: ["planned", "active", "on_hold", "completed", "cancelled"],
+        quote: ["draft", "sent", "accepted", "rejected", "expired"],
+        order: ["confirmed", "fulfilled", "invoiced", "cancelled"],
+        appointment: ["booked", "done", "no_show", "cancelled"],
+        sequence: ["active", "paused"],
+        task: ["open", "in_progress", "done"],
+        ticket: ["open", "in_progress", "waiting", "resolved", "closed"],
+      };
+      if (f.status && STATUS_OK[parsed.entity]) {
+        let status = String(f.status);
+        if (parsed.entity === "project" && status === "done") status = "completed";
+        if (parsed.entity === "campaign" && status === "done") status = "completed";
+        if (!STATUS_OK[parsed.entity].includes(status))
+          return fail(`"${status.replace(/_/g, " ")}" is not a valid ${parsed.entity} status (${STATUS_OK[parsed.entity].join(", ")}) — nothing was changed.`);
+        patch.status = status;
+      }
+      if (parsed.entity === "workflow" && /\b(pause|deactivate|disable|stop)\b/i.test(prompt))
+        patch.is_active = false;
+      if (parsed.entity === "workflow" && /\b(resume|activate|enable|start)\b/i.test(prompt))
+        patch.is_active = true;
+      if (parsed.entity === "form" && /\b(deactivate|disable|pause|close)\b/i.test(prompt))
+        patch.is_active = false;
+      if (parsed.entity === "form" && /\b(activate|enable|reopen)\b/i.test(prompt))
+        patch.is_active = true;
+      if (parsed.entity === "page" && /\bunpublish\b/i.test(prompt))
+        patch.is_published = false;
       if (markPaid) {
         const invoice = before as Record<string, unknown>;
         const plan = markPaidPlan(invoice);
@@ -1368,6 +2509,45 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
             },
             ...(paymentId ? { paymentId } : {}) });
       }
+      // Quote amount lives on its line items: update the single
+      // item, insert one if none, refuse honestly if several (the
+      // split between items is a human decision in Quotes).
+      if (parsed.entity === "quote" && f.amount) {
+        const amount = Number(f.amount);
+        if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000)
+          return fail("That amount does not look right — nothing was changed.");
+        const { data: items } = await supabase.from("quote_items")
+          .select("id, qty, unit_price_paise").eq("quote_id", targetId)
+          .then((r) => r, () => ({ data: null }));
+        const rows = (items ?? []) as unknown as Record<string, unknown>[];
+        if (rows.length > 1)
+          return fail(`That quote has ${rows.length} line items — change the amount per item in Quotes so the split stays right. Nothing was changed.`);
+        const priorItem = rows[0]
+          ? { id: String(rows[0].id), qty: rows[0].qty,
+              unit_price_paise: rows[0].unit_price_paise }
+          : null;
+        if (rows.length === 1) {
+          const { error } = await supabase.from("quote_items")
+            .update({ qty: 1, unit_price_paise: Math.round(amount * 100) })
+            .eq("id", String(rows[0].id));
+          if (error) return fail(error.message);
+        } else {
+          const { error } = await supabase.from("quote_items").insert({
+            quote_id: targetId, description: `Quote for ${name || "customer"}`,
+            qty: 1, unit_price_paise: Math.round(amount * 100),
+          });
+          if (error) return fail(error.message);
+        }
+        if (Object.keys(patch).length) {
+          const { error } = await supabase.from(meta.table).update(patch)
+            .eq("id", targetId).eq("org_id", org.orgId);
+          if (error) return fail(error.message);
+        }
+        return done(`Updated quote amount to ₹${amount.toLocaleString("en-IN")}.`,
+          destinationFor("quote", targetId),
+          { type: "update", table: meta.table, id: targetId,
+            prior: {}, quoteItem: priorItem });
+      }
       if (!Object.keys(patch).length) return fail("I could not tell what to change. Try: move <deal> to Proposal, or mark <task> complete.");
       const { error } = await supabase.from(meta.table).update(patch).eq("id", targetId).eq("org_id", org.orgId);
       if (error) return fail(error.message);
@@ -1377,7 +2557,10 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       })) await emitSafe(supabase, event);
       const prior: Record<string, unknown> = {};
       for (const k of Object.keys(patch)) prior[k] = (before as Record<string, unknown> | null)?.[k] ?? null;
-      return done(`Updated ${parsed.entity}.`, destinationFor(parsed.entity, targetId, { name }),
+      return done(`Updated ${parsed.entity}.`,
+        destinationFor(parsed.entity, targetId,
+          { name, slug: (before as Record<string, unknown>)?.slug
+              ? String((before as Record<string, unknown>).slug) : null }),
         { type: "update", table: meta.table, id: targetId, prior });
     }
     if (parsed.kind === "generate") {
@@ -1399,7 +2582,7 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         } else {
           const context = await workspacePageContext().catch(() => ({ orgName: org.orgName }));
           baseDraft = generateGuidedPage(prompt, name || org.orgName,
-            pinned?.guided ?? guided ?? {}, context,
+            guidedAll, context,
             { seed: pinned?.seed ?? guided?.seed });
         }
         const draft = await enrichPageDraftImages(baseDraft);
@@ -1417,21 +2600,26 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         // (previously this insert defaulted is_active=true = live).
         // buildAiFormDraft wraps the purpose engine with conditional
         // branches, consent, endings and the explicit CRM mapping.
-        const rawDraft = formDraftFor(prompt);
+        const rawDraft = formDraftFor(prompt, guidedAll);
         const enriched = rawDraft && rawDraft.theme && typeof rawDraft.theme === "object"
           ? await enrichFormDraftImage(rawDraft as never).catch(() => rawDraft)
           : rawDraft;
         // Exactly the previewed draft when pinned (fields, headline,
         // settings, slug); regeneration only for unpinned callers.
-        let aiDraft: ReturnType<typeof buildAiFormDraft>;
+        // Guided answers are (re-)applied either way — idempotent on
+        // a preview-applied draft, and execute-time answers that
+        // arrived after preview still land.
+        let baseDraft: ReturnType<typeof buildAiFormDraft>;
         if (pinned?.formDraft) {
           const pinnedDraft = pinnedFormDraft(pinned);
           if (!pinnedDraft)
             return fail("That preview could not be verified, so nothing was created — ask again and confirm the fresh preview.");
-          aiDraft = pinnedDraft as unknown as ReturnType<typeof buildAiFormDraft>;
+          baseDraft = pinnedDraft as unknown as ReturnType<typeof buildAiFormDraft>;
         } else {
-          aiDraft = buildAiFormDraft(prompt);
+          baseDraft = buildAiFormDraft(prompt);
         }
+        const { draft: aiDraft, notes: formNotes } =
+          applyGuidedFormDraft(baseDraft, prompt, guidedAll);
         const formName = name || aiDraft.name || "Enquiry form";
         const slug = pinned?.formSlug && /^[a-z0-9-]{3,80}$/.test(pinned.formSlug)
           ? pinned.formSlug
@@ -1452,9 +2640,23 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
           description: aiDraft.description, settings: aiDraft.settings,
         });
         if (!inserted.ok) return fail(inserted.error);
+        // Notify answer with a real address -> notify_email column
+        // (the submission path mails it). Best-effort: pre-migration
+        // column absence is reported, not hidden.
+        let notifyNote = "";
+        const notifyEmail = rawDraft?.notify?.mode === "email"
+          ? rawDraft.notify.email : undefined;
+        if (notifyEmail) {
+          const { error: notifyError } = await supabase.from("web_forms")
+            .update({ notify_email: notifyEmail })
+            .eq("id", inserted.data.id).eq("org_id", org.orgId)
+            .then((r) => r, () => ({ error: { message: "update failed" } }));
+          if (notifyError)
+            notifyNote = ` Notify email could not be saved (${notifyError.message}) — set it in Forms settings.`;
+        }
         const dest = destinationFor("form", inserted.data.id);
         return done(
-          `Form draft "${formName}" created with ${aiDraft.fields.length} fields — review the preview and Publish to go live. It is not public yet.`,
+          `Form draft "${formName}" created with ${aiDraft.fields.length} fields — review the preview and Publish to go live. It is not public yet.${formNotes.length ? " " + formNotes.join(" ") : ""}${notifyNote}`,
           dest,
           { type: "delete", table: "web_forms", id: inserted.data.id },
           await buildProjectLink("form", { ref: { form_id: inserted.data.id, form_slug: slug } }, dest));
@@ -1468,42 +2670,90 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
             pinned.moduleFields.every((x) => x && typeof x === "object" &&
               typeof x.label === "string")
           ? pinned.moduleFields
-          : inferModuleFields(prompt);
+          : inferModuleFields(prompt, guidedAll);
+        // Guided appUsers/appRecords/appStatus -> module config
+        // (permissions in the shape modulePermissions() reads).
+        const guidedConfig = moduleGuidedConfig(guidedAll);
+        const users = parseAppUsers(ans.appUsers);
+        const entities = parseAppRecordFields(ans.appRecords)
+          ? [] : parseAppRecords(ans.appRecords);
+        const moduleNotes = [
+          ...(entities.length ? [`Tracks: ${entities.join(", ")}.`] : []),
+          ...(users ? [`Access — ${users.summary}.`] : []),
+        ].join(" ");
+        // One app, two doors: the module row, the Studio plan and
+        // artifact_ref.module_ids all carry the same slug/app_key,
+        // so Studio shows this plan and its build reuses this
+        // module instead of creating a second one.
+        const moduleName = name || "Tracker";
+        const moduleSlug = slugify(moduleName);
+        const appPlan = customAppPlanFromModule({
+          name: moduleName, slug: moduleSlug, prompt,
+          fields: fields as Record<string, unknown>[], guidedConfig,
+        });
+        const storedConfig = {
+          ...appPlan.entities[0].config,
+          ...(guidedConfig ?? {}),
+          // Guided permissions already folded into the plan config;
+          // keep them winning over the raw guided blob shape.
+          permissions: appPlan.entities[0].config.permissions,
+          logicalSlug: moduleSlug,
+          appName: appPlan.appName, appKey: appPlan.appKey,
+        };
+        const projectArtifact = (moduleId: string) => ({
+          ref: {
+            kind: "custom_app", app_key: appPlan.appKey,
+            module_id: moduleId, module_slug: moduleSlug,
+            module_ids: { [moduleSlug]: moduleId },
+          },
+          customAppPlan: appPlan as unknown as Record<string, unknown>,
+        });
         let inserted = await supabase.from("custom_modules").insert({
-          org_id: org.orgId, name: name || "Tracker", slug: slugify(name || "tracker"),
+          org_id: org.orgId, name: moduleName, slug: moduleSlug,
           fields, draft_fields: fields, status: "draft",
+          app_key: appPlan.appKey,
+          config: storedConfig, draft_config: storedConfig,
         }).select("id").single();
-        if (inserted.error && /status|draft_|schema cache|column/i.test(inserted.error.message)) {
+        if (inserted.error && /status|app_key|draft_|config|schema cache|column/i.test(inserted.error.message)) {
           inserted = await supabase.from("custom_modules").insert({
-            org_id: org.orgId, name: name || "Tracker", slug: slugify(name || "tracker"), fields,
+            org_id: org.orgId, name: moduleName, slug: moduleSlug, fields,
           }).select("id").single();
           if (inserted.error) return fail(inserted.error.message);
-          const dest = destinationFor("module", inserted.data.id, { slug: canManage(org.role) ? slugify(name || "tracker") : null });
-          return done(`Module "${name}" created.`,
+          const dest = destinationFor("module", inserted.data.id, { slug: canManage(org.role) ? moduleSlug : null });
+          return done(`Module "${name}" created. Guided access/entities and Studio app linking could not be stored (custom-apps migration pending) — set permissions in Custom modules.`,
             dest,
             { type: "delete", table: "custom_modules", id: inserted.data.id },
-            await buildProjectLink("custom_app", { ref: { module_id: inserted.data.id, module_slug: slugify(name || "tracker") } }, dest));
+            await buildProjectLink("custom_app", projectArtifact(inserted.data.id), dest));
         }
         if (inserted.error) return fail(inserted.error.message);
-        const dest = destinationFor("module", inserted.data.id, { slug: canManage(org.role) ? slugify(name || "tracker") : null });
+        const dest = destinationFor("module", inserted.data.id, { slug: canManage(org.role) ? moduleSlug : null });
         return done(
-          `Module draft "${name}" created — it is NOT live yet. Review it in Custom modules and Publish, or build the full app as an Urbis AI build project.`,
+          `Module draft "${name}" created — it is NOT live yet. Review it in Custom modules and Publish, or open its build project in Studio (same app and plan — building there reuses this module).${moduleNotes ? " " + moduleNotes : ""}`,
           dest,
           { type: "delete", table: "custom_modules", id: inserted.data.id },
-          await buildProjectLink("custom_app", { ref: { module_id: inserted.data.id, module_slug: slugify(name || "tracker") } }, dest));
+          await buildProjectLink("custom_app", projectArtifact(inserted.data.id), dest));
       }
       if (parsed.entity === "workflow") {
         const w = pinned?.workflow?.trigger &&
             Array.isArray(pinned.workflow.actions) &&
             pinned.workflow.actions.length <= 20
           ? pinned.workflow
-          : inferWorkflow(prompt);
+          : inferWorkflow(prompt, guidedAll);
+        // Paused draft, like AI forms/modules: an Urbis-created
+        // workflow must never go live (fire on real records) before
+        // a human reviews it — the column default is active.
         const { data, error } = await supabase.from("workflows").insert({
-          org_id: org.orgId, name: `Urbis: ${prompt.slice(0, 60)}`, trigger_event: w.trigger, actions: w.actions,
+          org_id: org.orgId,
+          name: name && !isJunkName(name) ? name.slice(0, 120)
+            : `Urbis: ${prompt.slice(0, 60)}`,
+          trigger_event: w.trigger, actions: w.actions,
+          conditions: w.conditions ?? {},
+          is_active: false,
         }).select("id").single();
         if (error) return fail(error.message);
         const dest = destinationFor("workflow", data.id);
-        return done("Workflow created — review it in the Automation builder.",
+        return done(
+          `Workflow draft created on ${w.trigger} — it is PAUSED (inactive) and will not run yet. Review it in Automation and enable it there when it looks right.${w.summary?.length ? " " + w.summary.join(" ") : ""}`,
           dest,
           { type: "delete", table: "workflows", id: data.id },
           await buildProjectLink("workflow", { ref: { workflow_id: data.id } }, dest));
@@ -1560,36 +2810,106 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         }
         case "task": {
           const title = name || prompt.replace(/remind me to/i, "").trim();
+          const due = parseDueDate(ans.dueDate) ?? (f.date as string) ?? null;
           const { data, error } = await supabase.from("tasks").insert({
             org_id: org.orgId, owner_id: org.userId, title: title.slice(0, 200),
-            priority: (f.priority as string) ?? "medium",
-            due_at: f.date ? `${f.date}T10:00:00+05:30` : null,
+            priority: parsePriority(ans.priority) ??
+              (f.priority as string) ?? "medium",
+            due_at: due ? `${due}T10:00:00+05:30` : null,
           }).select("id").single();
           if (error) return fail(error.message);
           return done(`Task "${title}" created.`, destinationFor("task", data.id), { type: "delete", table: "tasks", id: data.id });
         }
         case "invoice": {
-          const gst = Number(f.gst ?? 18);
-          const subtotal = amountPaise;
-          const tax = Math.round(subtotal * gst / 100);
+          // Guided gst/dueDate/items override prompt parsing.
+          const gstAnswer = parseGstRate(ans.gst);
+          const gst = gstAnswer?.rate ?? Number(f.gst ?? 18);
+          const dueDate = parseDueDate(ans.dueDate) ?? (f.date as string) ?? null;
+          // Priced items are the subtotal source when given.
+          const grossPaise = guidedItemsTotal > 0
+            ? Math.round(guidedItemsTotal * 100) : amountPaise;
+          const subtotal = gstAnswer?.inclusive && gst > 0
+            ? Math.round(grossPaise / (1 + gst / 100)) : grossPaise;
+          const tax = gstAnswer?.inclusive && gst > 0
+            ? grossPaise - subtotal
+            : Math.round(subtotal * gst / 100);
           const number = `INV-${Date.now().toString().slice(-6)}`;
           const { data, error } = await supabase.from("invoices").insert({
             org_id: org.orgId, owner_id: org.userId, number, customer_name: name,
             customer_email: f.email ?? null, status: "draft", subtotal_paise: subtotal,
             tax_percent: gst, tax_paise: tax, total_paise: subtotal + tax,
-            due_date: f.date ?? null,
+            due_date: dueDate,
           }).select("id").single();
           if (error) return fail(error.message);
-          return done(`Draft invoice ${number} for ${name}: ₹${Math.round((subtotal + tax) / 100).toLocaleString("en-IN")} incl. ${gst}% GST. Review in Books before sending.`,
+          let itemsNote = "";
+          if (guidedItems.length) {
+            const { error: itemsError } = await supabase
+              .from("invoice_items").insert(guidedItems.map((i) => ({
+                invoice_id: data.id, description: i.description,
+                qty: i.qty, unit_price_paise: Math.round(i.unitPrice * 100),
+              }))).then((r) => r, () => ({ error: { message: "insert failed" } }));
+            itemsNote = itemsError
+              ? ` Line items could not be saved (${itemsError.message}) — add them in Books.`
+              : ` ${guidedItems.length} line item(s) added.`;
+            if (guidedItems.some((i) => !i.unitPrice))
+              itemsNote += " Items without a price are at ₹0 — set their prices in Books.";
+          }
+          const gstNote = ans.gst && !gstAnswer
+            ? ` GST answer “${ans.gst}” could not be read as a rate, so ${gst}% applies — check in Books.` : "";
+          const dueNote = ans.dueDate && !parseDueDate(ans.dueDate)
+            ? ` Due date “${ans.dueDate}” could not be read — set it in Books.` : "";
+          return done(`Draft invoice ${number} for ${name}: ₹${Math.round((subtotal + tax) / 100).toLocaleString("en-IN")} incl. ${gst}% GST${dueDate ? `, due ${dueDate}` : ""}. Review in Books before sending.${itemsNote}${gstNote}${dueNote}`,
             destinationFor("invoice", data.id), { type: "delete", table: "invoices", id: data.id });
         }
         case "ticket": {
+          // Guided priority + assignee (matched to a workspace
+          // member; an unmatched assignee creates nothing).
+          const priority = parsePriority(ans.priority) ??
+            (f.priority as string) ?? "medium";
+          f.priority = priority;
+          let ownerId: string | null = org.userId;
+          let assigneeNote = "";
+          if (ans.assignee) {
+            const wanted = ans.assignee.trim();
+            if (/^(me|myself|mine)$/i.test(wanted)) {
+              ownerId = org.userId;
+              assigneeNote = " Assigned to you.";
+            } else if (/^(unassigned|nobody|none|no one)$/i.test(wanted)) {
+              ownerId = null;
+              assigneeNote = " Left unassigned.";
+            } else {
+              const { data: members } = await supabase
+                .from("organization_members")
+                .select("profile_id, profiles(full_name, email)")
+                .eq("org_id", org.orgId).limit(200)
+                .then((r) => r, () => ({ data: null }));
+              const rows = ((members ?? []) as unknown as Record<string, unknown>[])
+                .map((m) => {
+                  const profile = m.profiles as
+                    { full_name?: string; email?: string } | null;
+                  const label = profile?.full_name ?? profile?.email ?? "";
+                  return { id: String(m.profile_id), label,
+                    score: Math.min(matchScore(label, wanted),
+                      matchScore(profile?.email ?? "", wanted)) };
+                })
+                .filter((r) => r.score < 9)
+                .sort((a, b) => a.score - b.score);
+              const exact = rows.filter((r) => r.score === 0);
+              if (!rows.length)
+                return fail(`Assignee “${wanted}” is not a member of this workspace — nothing was created. Invite them in Team, or answer with a member's exact name/email.`);
+              if (rows.length > 1 && exact.length !== 1)
+                return fail(`Several members match “${wanted}” (${rows.map((r) => r.label).join(", ")}) — answer with the exact email. Nothing was created.`);
+              ownerId = (exact[0] ?? rows[0]).id;
+              assigneeNote = ` Assigned to ${(exact[0] ?? rows[0]).label}.`;
+            }
+          }
           const { data, error } = await supabase.from("cases").insert({
-            org_id: org.orgId, owner_id: org.userId, subject: name,
-            priority: (f.priority as string) ?? "medium",
+            org_id: org.orgId, owner_id: ownerId, subject: name, priority,
           }).select("id").single();
           if (error) return fail(error.message);
-          return done(`Ticket "${name}" created.`, destinationFor("ticket", data.id), { type: "delete", table: "cases", id: data.id });
+          const priorityNote = ans.priority && !parsePriority(ans.priority)
+            ? ` Priority “${ans.priority}” is not a Desk priority, so ${priority} applies.` : "";
+          return done(`Ticket "${name}" created (${priority} priority).${assigneeNote}${priorityNote}`, destinationFor("ticket", data.id), { type: "delete", table: "cases", id: data.id });
         }
         case "product": {
           const { data, error } = await supabase.from("products").insert({
@@ -1608,22 +2928,40 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         case "appointment": {
           const { data, error } = await supabase.from("appointments").insert({
             org_id: org.orgId, customer_name: name, phone: f.phone ?? null, email: f.email ?? null,
-            starts_at: f.date ? `${f.date}T10:00:00+05:30` : new Date(Date.now() + 86400000).toISOString(),
+            starts_at: `${f.date}T${/^[0-2]\d:[0-5]\d$/.test(String(f.time ?? "")) ? f.time : "10:00"}:00+05:30`,
           }).select("id").single();
           if (error) return fail(error.message);
           return done(`Appointment for ${name} booked.`, destinationFor("appointment", data.id), { type: "delete", table: "appointments", id: data.id });
         }
         case "campaign": {
-          const type = /whatsapp/i.test(prompt) ? "whatsapp"
+          // Guided channel/audience win over prompt guessing; the
+          // audience is stored as the campaign segment.
+          const guided = guidedCampaign(ans.channel, ans.audience);
+          const type = ans.channel ? guided.type
+            : /whatsapp/i.test(prompt) ? "whatsapp"
             : /social|instagram|facebook/i.test(prompt) ? "social"
             : /event/i.test(prompt) ? "event" : "email";
-          const { data, error } = await supabase.from("campaigns").insert({
+          const row = {
             org_id: org.orgId, name, type, status: "planned",
             budget_paise: amountPaise, start_date: f.date ?? null,
-          }).select("id").single();
-          if (error) return fail(error.message);
-          return done(`Campaign "${name}" created (planned, not sent).`, destinationFor("campaign", data.id),
-            { type: "delete", table: "campaigns", id: data.id });
+          };
+          let inserted = await supabase.from("campaigns").insert(
+            (Object.keys(guided.segment).length
+              ? { ...row, segment: guided.segment } : row) as never,
+          ).select("id").single();
+          let segmentNote = "";
+          if (inserted.error && /segment|column|schema cache/i.test(inserted.error.message)) {
+            inserted = await supabase.from("campaigns").insert(row)
+              .select("id").single();
+            if (!inserted.error && Object.keys(guided.segment).length)
+              segmentNote = " Audience could not be stored (campaign segment migration pending) — set the segment in Campaigns.";
+          }
+          if (inserted.error || !inserted.data) return fail(inserted.error?.message ?? "Campaign could not be created.");
+          const notes = [...guided.notes].join(" ");
+          return done(
+            `Campaign "${name}" created (${type}, planned, not sent)${ans.audience ? ` for ${ans.audience}` : ""}.${notes ? " " + notes : ""}${segmentNote}`,
+            destinationFor("campaign", inserted.data.id),
+            { type: "delete", table: "campaigns", id: inserted.data.id });
         }
         case "project": {
           const { data, error } = await supabase.from("projects").insert({
@@ -1695,9 +3033,114 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
             org_id: org.orgId, name, status: "paused",
           }).select("id").single();
           if (error) return fail(error.message);
-          return done(`Sequence "${name}" created (paused) — add its steps in Sequences before activating.`,
+          // Guided steps/channel -> real sequence_steps rows.
+          const steps = parseSequenceSteps(ans.steps, ans.channel, name);
+          let stepsNote = " Add its steps in Sequences before activating.";
+          if (steps.length) {
+            const rows = steps.map((s) => ({ sequence_id: data.id, ...s }));
+            let stepError = (await supabase.from("sequence_steps")
+              .insert(rows).then((r) => r, () => ({ error: { message: "insert failed" } }))).error;
+            if (stepError && /step_kind|column|schema cache/i.test(stepError.message)) {
+              // Pre-migration: steps without step_kind (email-shaped).
+              stepError = (await supabase.from("sequence_steps").insert(
+                rows.map(({ step_kind: _kind, ...rest }) => rest),
+              ).then((r) => r, () => ({ error: { message: "insert failed" } }))).error;
+              if (!stepError && steps[0].step_kind !== "email")
+                stepsNote = ` ${steps.length} step(s) added, but the ${steps[0].step_kind} step kind could not be stored (cadence migration pending) — they will send as email until fixed in Sequences. Review before activating.`;
+            }
+            if (stepError)
+              stepsNote = ` Steps could not be saved (${stepError.message}) — add them in Sequences before activating.`;
+            else if (stepsNote.startsWith(" Add"))
+              stepsNote = ` ${steps.length} ${steps[0].step_kind} step(s) added — review the wording in Sequences before activating.`;
+          } else if (ans.steps) {
+            stepsNote = ` Steps answer “${ans.steps}” could not be read as a count or list — add steps in Sequences before activating.`;
+          }
+          return done(`Sequence "${name}" created (paused).${stepsNote}`,
             destinationFor("sequence", data.id),
             { type: "delete", table: "sequences", id: data.id });
+        }
+        case "leave": {
+          if (!targetId)
+            return fail("Pick the exact employee for this leave request first.");
+          const { data: employee } = await supabase.from("employees")
+            .select("id, full_name").eq("id", targetId)
+            .eq("org_id", org.orgId).maybeSingle();
+          if (!employee)
+            return fail("That employee was not found in this workspace — nothing was created.");
+          const leaveType = ["casual", "sick", "earned", "unpaid", "other"]
+            .includes(String(f.leaveType ?? "")) ? String(f.leaveType) : "casual";
+          const { data, error } = await supabase.from("leave_requests").insert({
+            org_id: org.orgId, employee_id: targetId, leave_type: leaveType,
+            start_date: f.date, end_date: f.endDate ?? f.date,
+            reason: prompt.slice(0, 300), status: "pending",
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(
+            `${leaveType} leave request for ${String(employee.full_name)} starting ${String(f.date)} created in People (pending approval).`,
+            destinationFor("leave", data.id),
+            { type: "delete", table: "leave_requests", id: data.id });
+        }
+        case "wiki": {
+          const { data, error } = await supabase.from("wiki_pages").insert({
+            org_id: org.orgId, title: name.slice(0, 160), body: null,
+          }).select("id").single();
+          if (error) return fail(error.message);
+          return done(
+            `Team Wiki page "${name}" created — add the SOP/playbook text in Team Wiki (this is internal, not a public Pages website).`,
+            destinationFor("wiki", data.id),
+            { type: "delete", table: "wiki_pages", id: data.id });
+        }
+        case "attendance": {
+          if (!targetId)
+            return fail("Pick the exact employee for this attendance mark first.");
+          const { data: employee } = await supabase.from("employees")
+            .select("id, full_name").eq("id", targetId)
+            .eq("org_id", org.orgId).maybeSingle();
+          if (!employee)
+            return fail("That employee was not found in this workspace — nothing was marked.");
+          const status = ["present", "absent", "half_day", "leave"]
+            .includes(String(f.status ?? ""))
+            ? String(f.status) : "present";
+          const workDate = String(f.date ??
+            new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10));
+          const { data, error } = await supabase.from("attendance").upsert(
+            { org_id: org.orgId, employee_id: targetId,
+              work_date: workDate, status },
+            { onConflict: "employee_id,work_date" })
+            .select("id").single()
+            .then((r) => r, () => ({ data: null, error: { message: "upsert failed" } }));
+          if (error || !data) return fail(error?.message ?? "Attendance could not be marked.");
+          return done(
+            `${String(employee.full_name)} marked ${status.replace("_", " ")} on ${workDate} in People.`,
+            destinationFor("attendance", data.id),
+            { type: "delete", table: "attendance", id: data.id });
+        }
+        case "pos": {
+          const qty = Math.max(1, Math.trunc(Number(f.qty ?? 1)) || 1);
+          const itemName = String(f.item ?? "").trim() || "Counter sale";
+          const mode = ["cash", "upi", "card", "khata"]
+            .includes(String(f.paymentMode ?? ""))
+            ? String(f.paymentMode) : "cash";
+          const { data, error } = await supabase.from("pos_sales").insert({
+            org_id: org.orgId,
+            customer_name: name && name !== "Counter sale" ? name : null,
+            items_json: [{ name: itemName, qty,
+              price_paise: Math.round(amountPaise / qty) }],
+            total_paise: amountPaise, payment_mode: mode,
+          }).select("id").single()
+            .then((r) => r, () => ({ data: null, error: { message: "sale failed" } }));
+          if (error || !data) return fail(error?.message ?? "POS sale could not be recorded.");
+          await emitSafe(supabase, {
+            orgId: org.orgId, eventType: "pos.order_settled",
+            aggregateType: "pos_sale", aggregateId: String(data.id),
+            actorId: org.userId, idempotencyKey: `pos-sale:${data.id}`,
+            payload: { source: "urbis", total_paise: amountPaise,
+              payment_mode: mode },
+          });
+          return done(
+            `POS counter sale recorded: ${qty} × ${itemName}, ₹${Number(f.amount).toLocaleString("en-IN")} by ${mode}${name && name !== "Counter sale" ? ` for ${name}` : ""}. This is a POS sale, not a sales order — table/KOT detail stays in POS.`,
+            destinationFor("pos", data.id),
+            { type: "delete", table: "pos_sales", id: data.id });
         }
         default:
           return fail(`Creating ${parsed.entity} by prompt is not supported yet — open the module instead.`);
@@ -1720,7 +3163,7 @@ export async function undoUrbis(actionId: string): Promise<UrbisResult> {
   // Phase 7: undo may only touch the tables Urbis itself writes, and
   // a restored row is forced into THIS workspace — a crafted
   // undo_payload can never aim at another table or tenant.
-  const UNDO_TABLES = new Set([...Object.values(TABLES).map((t) => t.table), "pages", "web_forms", "custom_modules", "workflows"]);
+  const UNDO_TABLES = new Set([...Object.values(TABLES).map((t) => t.table), "leave_requests", "attendance"]);
   if (!UNDO_TABLES.has(String(undo.table)))
     return { ok: false, message: "This action cannot be undone automatically." };
   let error: { message: string } | null = null;
@@ -1728,7 +3171,26 @@ export async function undoUrbis(actionId: string): Promise<UrbisResult> {
   else if (undo.type === "update") {
     const prior = { ...(undo.prior as Record<string, unknown>) };
     delete prior.org_id; delete prior.id;
-    ({ error } = await supabase.from(String(undo.table)).update(prior).eq("id", String(undo.id)).eq("org_id", org.orgId));
+    if (Object.keys(prior).length)
+      ({ error } = await supabase.from(String(undo.table)).update(prior).eq("id", String(undo.id)).eq("org_id", org.orgId));
+    // Quote-amount undo restores/removes the line item it touched.
+    if (!error && "quoteItem" in undo) {
+      const item = undo.quoteItem as
+        { id: string; qty: unknown; unit_price_paise: unknown } | null;
+      if (item)
+        await supabase.from("quote_items")
+          .update({ qty: item.qty, unit_price_paise: item.unit_price_paise })
+          .eq("id", item.id).then(() => undefined, () => undefined);
+      else
+        await supabase.from("quote_items").delete()
+          .eq("quote_id", String(undo.id))
+          .then(() => undefined, () => undefined);
+    }
+    // Credit-note undo also removes the note it issued.
+    if (!error && undo.creditNoteId)
+      await supabase.from("credit_notes").delete()
+        .eq("id", String(undo.creditNoteId)).eq("org_id", org.orgId)
+        .then(() => undefined, () => undefined);
     // Mark-paid undo also removes the payment row it recorded.
     if (!error && undo.paymentId)
       await supabase.from("invoice_payments").delete()

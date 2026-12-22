@@ -38,16 +38,30 @@ import {
 import type {
   AnalyticsEventName, FlowEmailStatus, FlowResult,
 } from "@/components/page-flows/types";
+import { emitAndProcess } from "@/lib/integration/events";
+import {
+  attributionPayload, createdIdempotencyKey,
+} from "@/lib/integration/events-core";
 
 type Svc = Awaited<ReturnType<typeof createServiceClient>>;
 const get = (fd: FormData, k: string) => cleanText(fd.get(k), 2000);
 const RETRY = "Your details are still filled in — please try again in a moment.";
 
-/** The page must exist, belong to this org, and be published. */
+/** The page must exist, belong to this org, be published, and not
+ *  be deleted. The deleted_at filter is dropped ONLY when that
+ *  column does not exist yet (pre Pages-pro migration). */
 async function verifiedPage(
   svc: Svc, orgId: string, pageId: string
 ): Promise<boolean> {
   if (!/^[0-9a-f-]{36}$/i.test(orgId) || !/^[0-9a-f-]{36}$/i.test(pageId))
+    return false;
+  const first = await svc.from("pages").select("id")
+    .eq("id", pageId).eq("org_id", orgId).eq("is_published", true)
+    .is("deleted_at", null)
+    .maybeSingle().then((r) => r, () => ({ data: null, error: { message: "query failed" } }));
+  if (first.data) return true;
+  const err = (first as { error?: { message: string } | null }).error;
+  if (!err || !/deleted_at|column|schema cache|PGRST204/i.test(err.message))
     return false;
   const { data } = await svc.from("pages").select("id")
     .eq("id", pageId).eq("org_id", orgId).eq("is_published", true)
@@ -196,6 +210,44 @@ async function runFlow(
   } catch {
     return unavailable("this form");
   }
+}
+
+/** Attribution facts (page/form/submission/UTM) for legacy events. */
+function legacyAttribution(pageId: string, fd: FormData) {
+  return attributionPayload({
+    pageId,
+    formId: get(fd, "form_id") || null,
+    submissionId: get(fd, "submission_id") || null,
+    utm: pickUtm((k) => fd.get(k)?.toString()),
+  });
+}
+
+/**
+ * Legacy enquiry/newsletter → the SAME domain events the flow
+ * modules emit (lead.created / lead.updated / subscriber.subscribed
+ * via the outbox), so Automation/webhooks/timeline fire identically
+ * whichever door the visitor used. Best-effort: the record already
+ * exists. Pre-migration (emit returns null) fall back to inline
+ * workflow fire — never both.
+ */
+async function emitLegacyEvent(
+  svc: Svc, orgId: string,
+  event: {
+    eventType: string; aggregateType: string; aggregateId: string;
+    idempotencyKey?: string | null; payload: Record<string, unknown>;
+  },
+  fallbackRecord: Record<string, unknown>
+): Promise<void> {
+  const emitted = await emitAndProcess(svc, { orgId, ...event })
+    .catch(() => null);
+  if (emitted) return;
+  try {
+    const { fireWorkflows } = await import("@/lib/workflows");
+    await fireWorkflows(
+      svc, orgId,
+      event.eventType as Parameters<typeof fireWorkflows>[2],
+      fallbackRecord);
+  } catch { /* best-effort, the record already saved */ }
 }
 
 const contactOf = (fd: FormData) => ({
@@ -426,6 +478,7 @@ export async function submitPageEnquiry(
   for (const [key, value] of fd.entries()) {
     if (["name", "phone", "email", "message", "website", "company_website",
          "consent", "form_started_at", "page_url", "submission_id",
+         "idempotency_key", "form_id",
          "utm_source", "utm_medium", "utm_campaign", "utm_term",
          "utm_content"].includes(key)) continue;
     const v = cleanText(value, 300);
@@ -439,6 +492,11 @@ export async function submitPageEnquiry(
   const validEmail = isValidEmail(email) ? email : null;
   try {
     const svc = await createServiceClient();
+    // org/page ids arrive from the browser and are never trusted:
+    // without this, anyone could inject leads into any workspace
+    // (or a draft/deleted page) with the service client.
+    if (!(await verifiedPage(svc, orgId, pageId)))
+      return { ok: false, error: "unavailable" };
     const parts = name.split(/\s+/);
     const lead = {
       org_id: orgId, first_name: parts[0], last_name: parts.slice(1).join(" ") || "-",
@@ -447,18 +505,54 @@ export async function submitPageEnquiry(
         hasCompany: false, daysSinceCreated: 0, activityCount: 0, lastActivityDaysAgo: 0 }).score,
       ...(message ? { company: message.slice(0, 120) } : {}),
     };
-    let { error } = await svc.from("leads").insert({ ...lead, page_id: pageId });
-    if (classifyLeadInsertError(error) === "missing-page-id") {
-      ({ error } = await svc.from("leads").insert(lead));
+    let inserted = await svc.from("leads")
+      .insert({ ...lead, page_id: pageId }).select("id").maybeSingle()
+      .then((r) => r, () => ({ data: null, error: { message: "insert failed" } }));
+    if (classifyLeadInsertError(inserted.error) === "missing-page-id") {
+      inserted = await svc.from("leads").insert(lead).select("id").maybeSingle()
+        .then((r) => r, () => ({ data: null, error: { message: "insert failed" } }));
     }
-    const kind = classifyLeadInsertError(error);
-    if (kind === "duplicate" && validEmail) {
+    const kind = classifyLeadInsertError(inserted.error);
+    const attribution = legacyAttribution(pageId, fd);
+    const eventPayload = {
+      flow: "enquiry_legacy", name, email: validEmail,
+      phone: phone || null, source: "website", ...attribution,
+    };
+    if (!kind && inserted.data?.id) {
+      await emitLegacyEvent(svc, orgId, {
+        eventType: "lead.created", aggregateType: "lead",
+        aggregateId: inserted.data.id,
+        idempotencyKey: createdIdempotencyKey("lead.created", inserted.data.id),
+        payload: eventPayload,
+      }, {
+        id: inserted.data.id, first_name: lead.first_name,
+        last_name: lead.last_name, email: validEmail,
+        phone: phone || null, source: "website", ...attribution,
+      });
+    } else if (kind === "duplicate" && validEmail) {
       const patch: Record<string, string> = { updated_at: new Date().toISOString() };
       if (phone) patch.phone = phone;
       if (message) patch.company = message.slice(0, 120);
-      await svc.from("leads").update(patch).eq("org_id", orgId)
+      const { data: existing } = await svc.from("leads")
+        .update(patch).eq("org_id", orgId)
         .ilike("email", validEmail.replace(/[%_\\]/g, "\\$&"))
-        .then(() => undefined, () => undefined);
+        .select("id").maybeSingle()
+        .then((r) => r, () => ({ data: null }));
+      // Returning enquirer: lead.updated, exactly like the enquiry
+      // flow — never a second lead.created for the same lead.
+      if (existing?.id) {
+        const submissionId = get(fd, "submission_id");
+        await emitLegacyEvent(svc, orgId, {
+          eventType: "lead.updated", aggregateType: "lead",
+          aggregateId: existing.id,
+          idempotencyKey: submissionId
+            ? `lead-updated:${existing.id}:${submissionId}` : null,
+          payload: { ...eventPayload, returning_enquirer: true },
+        }, {
+          id: existing.id, email: validEmail, phone: phone || null,
+          source: "website", ...attribution,
+        });
+      }
     } else if (kind) {
       return { ok: false, error: "unavailable" };
     }
@@ -552,19 +646,46 @@ async function newsletterCore(
       .select("id").eq("org_id", orgId)
       .ilike("email", email.replace(/[%_\\]/g, "\\$&"))
       .maybeSingle().then((r) => r, () => ({ data: null }));
+    let newContactId: string | null = null;
     if (!existing) {
       const parts = (name || email.split("@")[0]).split(/\s+/);
-      const { error } = await svc.from("contacts").insert({
+      const { data: created, error } = await svc.from("contacts").insert({
         org_id: orgId, first_name: parts[0] || "Subscriber",
         last_name: parts.slice(1).join(" ") || "-",
         email, lifecycle_stage: "lead",
-      });
+      }).select("id").maybeSingle()
+        .then((r) => r, () => ({ data: null, error: { code: "insert-failed" } }));
       if (error && error.code !== "23505")
         return { ok: false, error: "unavailable" };
+      // 23505 = a concurrent signup won the race; that path emits.
+      newContactId = created?.id ?? null;
     }
     await svc.from("email_suppressions").delete()
       .eq("org_id", orgId).ilike("email", email.replace(/[%_\\]/g, "\\$&"))
       .then(() => undefined, () => undefined);
+    // Same events as the newsletter flow's confirm step. Only a
+    // genuinely new subscriber emits — an existing contact
+    // re-subscribing must not re-fire welcome workflows. The
+    // idempotency key matches the flow's, so a later confirm of
+    // the same contact dedupes instead of double-firing.
+    if (newContactId) {
+      const attribution = legacyAttribution(pageId, fd);
+      const payload = {
+        flow: "newsletter_legacy", email, consent: true, ...attribution,
+      };
+      await emitLegacyEvent(svc, orgId, {
+        eventType: "subscriber.subscribed", aggregateType: "contact",
+        aggregateId: newContactId,
+        idempotencyKey: createdIdempotencyKey("subscriber.subscribed", newContactId),
+        payload,
+      }, { id: newContactId, email, ...attribution });
+      await emitAndProcess(svc, {
+        orgId, eventType: "contact.created", aggregateType: "contact",
+        aggregateId: newContactId,
+        idempotencyKey: createdIdempotencyKey("contact.created", newContactId),
+        payload,
+      }).catch(() => null);
+    }
   } catch {
     return { ok: false, error: "unavailable" };
   }

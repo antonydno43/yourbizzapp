@@ -13,7 +13,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
-import { getOrgContext, canManage } from "@/lib/org";
+import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { planById } from "@/lib/plans";
 import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { parseCsv, normalizeHeader } from "@/lib/csv";
@@ -22,11 +22,31 @@ import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
 import { logAudit } from "@/lib/audit";
 import { inr } from "@/lib/utils";
 import { isDoNotContact } from "@/lib/do-not-contact";
+import { emitSafe } from "@/lib/integration/emit";
+import {
+  IMPORT_EVENT_CAP, createdIdempotencyKey, planImportEvents,
+} from "@/lib/integration/events-core";
 
 async function ctx() {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   return org;
+}
+
+/** Redirect back with an honest banner (?done green / ?error red). */
+function back(path: string, kind: "done" | "error", message: string): never {
+  redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
+}
+
+type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
+
+/** Error text for a failed OR zero-row write (RLS-blocked writes
+ *  return no error and no rows — success would be a false success). */
+function writeError(result: WriteResult, what: string): string | null {
+  if (result.error) return `${what}: ${result.error.message}`;
+  if (Array.isArray(result.data) && result.data.length === 0)
+    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
+  return null;
 }
 
 async function auditSafe(orgId: string, actorId: string, action: string, targetType: string, targetId?: string | null) {
@@ -72,6 +92,51 @@ function splitName(full: string): { first: string; last: string } {
   return { first: parts[0], last: parts.slice(1).join(" ") };
 }
 
+const IMPORT_EVENTS: Record<ImportEntity, [string, string]> = {
+  leads: ["lead.created", "lead"],
+  contacts: ["contact.created", "contact"],
+  accounts: ["account.created", "account"],
+  products: ["product.created", "product"],
+};
+
+/**
+ * Created events for imported records, capped (IMPORT_EVENT_CAP):
+ * a 2,000-row import must not fire 2,000 welcome workflows /
+ * webhooks. Returns honest counts for the import banner — capped
+ * or failed events are reported, never silently dropped. No
+ * inline fallback here: if the outbox is unavailable the banner
+ * says events did not fire (firing workflows inline for a bulk
+ * import is exactly the spam the cap prevents).
+ */
+async function emitImportEvents(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  org: { orgId: string; userId: string },
+  entity: ImportEntity,
+  created: Record<string, unknown>[]
+): Promise<{ emitted: number; failed: number; capped: number }> {
+  const [eventType, aggregateType] = IMPORT_EVENTS[entity];
+  const { emit, cappedCount } = planImportEvents(created);
+  let emitted = 0, failed = 0;
+  for (const row of emit) {
+    const id = String(row.id);
+    const ok = await emitSafe(supabase, {
+      orgId: org.orgId, eventType, aggregateType, aggregateId: id,
+      actorId: org.userId,
+      idempotencyKey: createdIdempotencyKey(eventType, id),
+      payload: {
+        via: "csv_import", source: "csv_import",
+        email: (row.email as string) ?? null,
+        phone: (row.phone as string) ?? null,
+        name: (row.name as string) ??
+          ([row.first_name, row.last_name].filter(Boolean).join(" ") || null),
+        company: (row.company as string) ?? null,
+      },
+    });
+    if (ok) emitted++; else failed++;
+  }
+  return { emitted, failed, capped: cappedCount };
+}
+
 export async function importRecords(formData: FormData) {
   const org = await ctx();
   const entity = cleanText(formData.get("entity"), 20) as ImportEntity;
@@ -107,6 +172,7 @@ export async function importRecords(formData: FormData) {
 
   let inserted = 0;
   let skipped = 0;
+  const createdRows: Record<string, unknown>[] = [];
 
   if (entity === "leads" || entity === "contacts") {
     const { data: existing } = await supabase
@@ -131,9 +197,13 @@ export async function importRecords(formData: FormData) {
         : { ...base, title: cleanText(pick(row, "title"), 80) || null });
     }
     for (let i = 0; i < batch.length; i += 200) {
-      const { error } = await supabase.from(entity).insert(batch.slice(i, i + 200));
+      const { data: created, error } = await supabase.from(entity)
+        .insert(batch.slice(i, i + 200)).select("*");
       if (error) throw new Error(error.message);
-      inserted += Math.min(200, batch.length - i);
+      // Count/emit only rows the DB actually returned — a zero-row
+      // (RLS-blocked) insert is not an import success.
+      inserted += created?.length ?? 0;
+      createdRows.push(...((created ?? []) as Record<string, unknown>[]));
     }
   } else if (entity === "accounts") {
     const { data: existing } = await supabase
@@ -153,9 +223,13 @@ export async function importRecords(formData: FormData) {
       });
     }
     for (let i = 0; i < batch.length; i += 200) {
-      const { error } = await supabase.from("accounts").insert(batch.slice(i, i + 200));
+      const { data: created, error } = await supabase.from("accounts")
+        .insert(batch.slice(i, i + 200)).select("*");
       if (error) throw new Error(error.message);
-      inserted += Math.min(200, batch.length - i);
+      // Count/emit only rows the DB actually returned — a zero-row
+      // (RLS-blocked) insert is not an import success.
+      inserted += created?.length ?? 0;
+      createdRows.push(...((created ?? []) as Record<string, unknown>[]));
     }
   } else {
     const batch: Record<string, unknown>[] = [];
@@ -172,16 +246,28 @@ export async function importRecords(formData: FormData) {
       });
     }
     for (let i = 0; i < batch.length; i += 200) {
-      const { error } = await supabase.from("products").insert(batch.slice(i, i + 200));
+      const { data: created, error } = await supabase.from("products")
+        .insert(batch.slice(i, i + 200)).select("*");
       if (error) throw new Error(error.message);
-      inserted += Math.min(200, batch.length - i);
+      // Count/emit only rows the DB actually returned — a zero-row
+      // (RLS-blocked) insert is not an import success.
+      inserted += created?.length ?? 0;
+      createdRows.push(...((created ?? []) as Record<string, unknown>[]));
     }
   }
 
   await auditSafe(org.orgId, org.userId, `${entity}.imported`, entity);
+  const events = await emitImportEvents(supabase, org, entity, createdRows);
+  const eventNote = events.capped
+    ? ` Automation events fired for the first ${events.emitted} records only (cap ${IMPORT_EVENT_CAP} per import); ${events.capped} imported without events so workflows/webhooks were not spammed.`
+    : events.failed
+      ? ` Automation events could not be emitted for ${events.failed} record(s) — workflows/webhooks did not fire for them.`
+      : events.emitted
+        ? ` Automation events fired for ${events.emitted} record(s).`
+        : "";
   revalidatePath(`/dashboard/${entity}`);
   redirect(`/dashboard/import?done=${encodeURIComponent(
-    `Imported ${inserted} ${entity}${skipped ? ` · skipped ${skipped} duplicate/invalid rows` : ""}.`)}`);
+    `Imported ${inserted} ${entity}${skipped ? ` · skipped ${skipped} duplicate/invalid rows` : ""}.${eventNote}`)}`);
 }
 
 /* ================= BATCH 1: SAMPLE DATA ================= */
@@ -472,6 +558,20 @@ export async function createWhatsAppTemplate(formData: FormData) {
   redirect("/dashboard/whatsapp");
 }
 
+export async function deleteWhatsAppTemplate(id: string) {
+  const org = await ctx();
+  if (!canDelete(org.role))
+    back("/dashboard/whatsapp", "error", "You don't have permission to delete WhatsApp templates. Nothing was deleted.");
+  const supabase = await createClient();
+  const result = await supabase.from("whatsapp_templates").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id, name");
+  const failure = writeError(result, "Could not delete WhatsApp template");
+  if (failure) back("/dashboard/whatsapp", "error", `${failure} The template was NOT deleted.`);
+  await auditSafe(org.orgId, org.userId, "whatsapp.template_deleted", "whatsapp_template", id);
+  revalidatePath("/dashboard/whatsapp");
+  back("/dashboard/whatsapp", "done", "WhatsApp template deleted. (Delete it in Meta Business Manager too if it was approved there.)");
+}
+
 export async function broadcastWhatsAppTemplate(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can broadcast.");
@@ -606,12 +706,73 @@ export async function enrollInSequence(formData: FormData) {
 
 export async function toggleSequence(id: string, status: string) {
   const org = await ctx();
-  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can manage sequences.");
+  if (!canManage(org.role))
+    back("/dashboard/sequences", "error", "Only owners, admins and managers can manage sequences. Nothing was changed.");
+  const next = status === "active" ? "paused" : "active";
   const supabase = await createClient();
-  await supabase.from("sequences")
-    .update({ status: status === "active" ? "paused" : "active" })
-    .eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("sequences")
+    .update({ status: next })
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, next === "paused" ? "Could not pause sequence" : "Could not resume sequence");
+  if (failure) back("/dashboard/sequences", "error", `${failure} The sequence was NOT changed.`);
   revalidatePath("/dashboard/sequences");
+  back("/dashboard/sequences", "done", next === "paused" ? "Sequence paused — enrolled people will not receive further steps until resumed." : "Sequence resumed.");
+}
+
+/** Edit name + existing steps (subject/body/delay/channel). Steps
+ *  are matched by id AND sequence_id after the sequence itself is
+ *  verified in this org, so a foreign step id can never be edited.
+ *  Adding/removing steps stays create-a-new-sequence (enrollments
+ *  point at step positions; silently renumbering would mis-send). */
+export async function updateSequence(id: string, formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/sequences", "error", "Only owners, admins and managers can edit sequences. Nothing was changed.");
+  const name = cleanText(formData.get("name"), 120);
+  if (!name) back("/dashboard/sequences", "error", "Sequence name is required. Nothing was changed.");
+  const supabase = await createClient();
+  const { data: sequence } = await supabase.from("sequences")
+    .select("id").eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  if (!sequence) back("/dashboard/sequences", "error", "Sequence not found. Nothing was changed.");
+  const stepIds = formData.getAll("step_id")
+    .filter((v): v is string => typeof v === "string" && !!v).slice(0, 20);
+  const stepEdits: { id: string; patch: Record<string, unknown> }[] = [];
+  for (const stepId of stepIds) {
+    const subject = cleanText(formData.get(`subject_${stepId}`), 200);
+    const body = cleanText(formData.get(`body_${stepId}`), 5000);
+    if (!subject || !body)
+      back("/dashboard/sequences", "error", "Every step needs both a subject and a body. Nothing was changed.");
+    const delay = Math.trunc(Number(formData.get(`delay_${stepId}`)));
+    const kind = String(formData.get(`kind_${stepId}`) ?? "email");
+    stepEdits.push({
+      id: stepId,
+      patch: {
+        subject, body,
+        delay_days: Number.isFinite(delay) ? Math.min(365, Math.max(0, delay)) : 0,
+        ...(["email", "call", "whatsapp", "task"].includes(kind) ? { step_kind: kind } : {}),
+      },
+    });
+  }
+  const renamed = await supabase.from("sequences").update({ name })
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const renameFailure = writeError(renamed, "Could not update sequence");
+  if (renameFailure) back("/dashboard/sequences", "error", `${renameFailure} The sequence was NOT changed.`);
+  for (const edit of stepEdits) {
+    let result = await supabase.from("sequence_steps").update(edit.patch)
+      .eq("id", edit.id).eq("sequence_id", id).select("id");
+    if (result.error && /step_kind|column|schema cache/i.test(result.error.message)) {
+      const { step_kind: _dropped, ...withoutKind } = edit.patch;
+      result = await supabase.from("sequence_steps").update(withoutKind)
+        .eq("id", edit.id).eq("sequence_id", id).select("id");
+    }
+    const failure = writeError(result, "Could not update a sequence step");
+    if (failure)
+      back("/dashboard/sequences", "error",
+        `${failure} The sequence name was saved, but that step was NOT changed — check the steps and save again.`);
+  }
+  await auditSafe(org.orgId, org.userId, "sequence.updated", "sequence", id);
+  revalidatePath("/dashboard/sequences");
+  back("/dashboard/sequences", "done", `Sequence “${name}” updated.`);
 }
 
 /* ================= BATCH 3: AUTOMATION PRESETS ================= */
@@ -680,26 +841,64 @@ export async function installAutomationPreset(formData: FormData) {
 export async function cancelSubscription() {
   const org = await ctx();
   if (!["owner", "admin"].includes(org.role)) {
-    throw new Error("Only owners and admins can manage billing.");
+    back("/dashboard/billing", "error",
+      "Only owners and admins can manage billing. Your subscription was NOT cancelled.");
   }
   const supabase = await createClient();
-  const { data: sub } = await supabase.from("subscriptions")
-    .select("razorpay_subscription_id").eq("org_id", org.orgId).maybeSingle();
+  const { data: sub, error: subError } = await supabase.from("subscriptions")
+    .select("razorpay_subscription_id, status, cancel_at_period_end")
+    .eq("org_id", org.orgId).maybeSingle();
+  if (subError)
+    back("/dashboard/billing", "error",
+      `Could not load your subscription: ${subError.message} It was NOT cancelled.`);
+  if (!sub?.razorpay_subscription_id)
+    back("/dashboard/billing", "error",
+      "No recurring Razorpay subscription was found for this workspace, so there was nothing to cancel.");
+  if (sub.cancel_at_period_end || sub.status === "cancelled")
+    back("/dashboard/billing", "done",
+      "Your subscription is already set to cancel at the end of the current period. It will not renew.");
   const auth = razorpayAuth();
-  if (sub?.razorpay_subscription_id && auth) {
-    await fetch(
+  if (!auth)
+    back("/dashboard/billing", "error",
+      "Razorpay is not configured (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET), so the subscription could NOT be cancelled and would keep renewing. Add the keys in Vercel, then cancel again.");
+  // Razorpay first: marking it cancelled locally while Razorpay still
+  // charges would be a false success.
+  let res: Response;
+  try {
+    res = await fetch(
       `https://api.razorpay.com/v1/subscriptions/${sub.razorpay_subscription_id}/cancel`,
       {
         method: "POST",
-        headers: { Authorization: auth, "Content-Type": "application/json" },
+        headers: { Authorization: auth!, "Content-Type": "application/json" },
         body: JSON.stringify({ cancel_at_cycle_end: 1 }),
       }
-    ).catch(() => null);
+    );
+  } catch {
+    back("/dashboard/billing", "error",
+      "Could not reach Razorpay to cancel. Your subscription was NOT cancelled and will still renew — please try again.");
   }
-  const svc = await createServiceClient();
-  await svc.from("subscriptions")
-    .update({ status: "cancelled", cancel_at_period_end: true })
-    .eq("org_id", org.orgId);
+  if (!res!.ok) {
+    const json = (await res!.json().catch(() => ({}))) as
+      { error?: { description?: string } };
+    back("/dashboard/billing", "error",
+      `Razorpay refused the cancellation (${json.error?.description ?? `HTTP ${res!.status}`}). Your subscription was NOT cancelled and will still renew.`);
+  }
+  // Razorpay accepted — now the local record must match, or say so.
+  let localFailure: string | null = null;
+  try {
+    const svc = await createServiceClient();
+    const updated = await svc.from("subscriptions")
+      .update({ status: "cancelled", cancel_at_period_end: true })
+      .eq("org_id", org.orgId)
+      .select("org_id");
+    if (updated.error) localFailure = updated.error.message;
+    else if (!updated.data?.length) localFailure = "no local subscription row was updated";
+  } catch (err) {
+    localFailure = err instanceof Error ? err.message : "unknown error";
+  }
+  if (localFailure)
+    back("/dashboard/billing", "error",
+      `Razorpay accepted the cancellation, so it will not renew — but our local record could not be updated (${localFailure}). Billing may keep showing it as active until the Razorpay webhook syncs it.`);
   await auditSafe(org.orgId, org.userId, "billing.subscription_cancelled", "subscription");
   revalidatePath("/dashboard/billing");
   redirect("/dashboard/billing?done=" + encodeURIComponent(

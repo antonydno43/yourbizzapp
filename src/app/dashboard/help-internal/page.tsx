@@ -1,14 +1,15 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { addWikiPage } from "../batch5-actions";
+import { updateWikiPage, deleteWikiPage } from "../actions";
 
 export default async function WikiPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -23,9 +24,7 @@ export default async function WikiPage({
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Team wiki"
         sub="SOPs, playbooks and internal knowledge for your workspace." />
-      {params.done && (
-        <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{params.done}</p>
-      )}
+      <DoneErrorBanner done={params.done} error={params.error} />
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New page</h2>
         <form action={addWikiPage} className="mt-4 grid gap-3">
@@ -44,6 +43,21 @@ export default async function WikiPage({
           <Card key={p.id} className="p-5">
             <h3 className="font-bold text-slate-900">{p.title}</h3>
             {p.body && <p className="mt-2 whitespace-pre-wrap text-sm text-slate-600">{p.body}</p>}
+            <details className="mt-3">
+              <summary className="cursor-pointer text-xs font-semibold text-indigo-700">Edit page</summary>
+              <form action={updateWikiPage.bind(null, p.id)} className="mt-3 grid gap-3">
+                <Field label="Title"><input name="title" required defaultValue={p.title} className={inputCls} /></Field>
+                <Field label="Content"><textarea name="body" rows={4} defaultValue={p.body ?? ""} className={inputCls} /></Field>
+                <div><button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save page</button></div>
+              </form>
+              <details className="mt-3">
+                <summary className="cursor-pointer text-xs font-semibold text-red-600">Delete page</summary>
+                <form action={deleteWikiPage.bind(null, p.id)} className="mt-2">
+                  <p className="text-sm text-slate-600">Are you sure? This permanently deletes “{p.title}”.</p>
+                  <button className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, delete page</button>
+                </form>
+              </details>
+            </details>
           </Card>
         ))}
       </div>

@@ -6,14 +6,17 @@ import {
 } from "../src/lib/urbis/route.ts";
 import {
   generatePageDraft, generateGuidedPage, generateFormDraft, detectIndustry,
-  inferModuleFields, inferWorkflow, type PageDraft,
+  inferModuleFields, inferWorkflow, moduleGuidedConfig, parseAppStatus,
+  parseAppUsers, type PageDraft,
 } from "../src/lib/urbis/generate.ts";
+import { questionsForRequest, applyGuidedAnswers } from "../src/lib/urbis/questions.ts";
+import { routeDoPrompt, unavailableCapability } from "../src/lib/urbis/do-route.ts";
 
 /**
  * Urbis prompt trial harness (automation tester).
  *
  * Ram asked for trial-and-error over thousands of prompts; this is the
- * fast, deterministic slice of that: 500+ programmatically generated
+ * fast, deterministic slice of that: 900+ programmatically generated
  * cases crossing industries x intents x phrasings/synonyms (incl.
  * Tamil/Hindi transliteration and typos) x long briefs x junk x
  * ambiguity. Every case asserts the behaviour a user is entitled to
@@ -589,5 +592,510 @@ for (const [prompt, name, items] of PRICED) {
   });
 }
 
-test(`trial harness case count >= 500 (actual ${CASES})`, () =>
-  assert.ok(CASES >= 500, `only ${CASES} cases generated`));
+/* ============ O. per-app phrasings: every entity, polite forms ============ */
+// Phase 5 expansion: the same entitled behaviour in the words users
+// actually type ("please show…", "can you find…"), for EVERY entity
+// incl. leave/wiki/attendance/pos/note, not only the core 21.
+const ENTITIES2: [UrbisEntity, string, string][] = [
+  ...ENTITIES,
+  ["leave", "leaves", "Arun"], ["wiki", "wiki pages", "refund sop"],
+  ["pos", "pos sales", "today"],
+];
+for (const [entity, plural, name] of ENTITIES2) {
+  const ops: [string, string][] = [
+    [`please show ${plural}`, "search"],
+    [`can you find ${entity} ${name}`, "search"],
+    [`how many ${plural} do we have`, "report"],
+    [`show ${plural} summary`, "report"],
+    [`update ${entity} ${name} please`, "update"],
+    [`delete ${entity} ${name} please`, "delete"],
+  ];
+  for (const [prompt, kind] of ops) {
+    trial(`per-app phrasing: ${prompt}`, () => {
+      expectRoute(prompt, entity, kind);
+      expectDestination(entity, prompt);
+    });
+  }
+}
+// Attendance is mark/report shaped, not generic CRUD.
+for (const [prompt, kind] of [
+  ["please show attendance", "report"],
+  ["can you find attendance Arun", "report"],
+  ["how many attendance do we have", "report"],
+  ["show attendance summary", "report"],
+  ["update attendance Arun please", "update"],
+  ["delete attendance Arun please", "delete"],
+] as [string, string][]) {
+  trial(`per-app phrasing: ${prompt}`, () => {
+    expectRoute(prompt, "attendance", kind);
+    expectDestination("attendance", prompt);
+  });
+}
+const CREATE2: [string, UrbisEntity, string][] = [
+  ["please add lead Kavitha phone 9000011111", "lead", "create"],
+  ["can you create deal Zenith 3 lakh", "deal", "create"],
+  ["please add contact Meena phone 9876543210", "contact", "create"],
+  ["create account Zenith Traders", "account", "create"],
+  ["please add task send report tomorrow", "task", "create"],
+  ["can you create invoice Zenith 125000", "invoice", "create"],
+  ["please open ticket printer not working", "ticket", "create"],
+  ["add product Cotton Shirt price 999", "product", "create"],
+  ["please add employee Divya Nair", "employee", "create"],
+  ["book appointment for Kavitha tomorrow 11am", "appointment", "create"],
+  ["please create website for bakery in Salem", "page", "generate"],
+  ["can you make form for admission enquiry", "form", "generate"],
+  ["create module to track library books", "module", "generate"],
+  ["please create workflow when deal won send email", "workflow", "generate"],
+  ["launch campaign Pongal Offer budget 20000", "campaign", "create"],
+  ["please start project Office Move", "project", "create"],
+  ["prepare quote for Zenith 75000", "quote", "create"],
+  ["record expense petrol 2000", "expense", "create"],
+  ["log expense diesel 1500", "expense", "create"],
+  ["create order for Kavitha 3500", "order", "create"],
+  ["add supplier Fresh Farms phone 9876543210", "supplier", "create"],
+  ["create sequence Welcome Series", "sequence", "create"],
+  ["apply leave for Arun tomorrow", "leave", "create"],
+  ["create wiki page Refund SOP", "wiki", "create"],
+  ["mark attendance for Arun today", "attendance", "create"],
+  ["record pos sale 5000 cash", "pos", "create"],
+  // Notes attach to a record: honest clarify, never a floating note.
+  ["add note for lead Sneha", "note", "clarify"],
+  // POS sale without an amount asks, never invents ₹0.
+  ["start a pos sale for walk-in customer", "pos", "clarify"],
+];
+for (const [prompt, entity, kind] of CREATE2) {
+  trial(`per-app create: ${prompt}`, () => {
+    expectRoute(prompt, entity, kind);
+    expectDestination(entity, prompt);
+  });
+}
+trial("per-app: start pos sale is not hijacked to POS day summary", () => {
+  assert.equal(routeDoPrompt("start a pos sale for walk-in customer"), null,
+    "a sale being started must not answer with the day summary tool");
+});
+trial("per-app: add stock for product N units is a stock update", () => {
+  const p = parsePrompt("add stock for Rice Bag 50 units", NOW);
+  assert.equal(p.entity, "product");
+  assert.equal(p.kind, "update");
+  assert.equal(p.fields.action, "stock_delta");
+  assert.equal(p.fields.stockDelta, 50);
+  assert.match(String(p.targetQuery), /Rice Bag/i);
+  assert.equal(routeDoPrompt("add stock for Rice Bag 50 units"), null,
+    "stock update must not be hijacked to stock lookup");
+});
+
+/* ============ P. guided-question slots per request type ============ */
+// Only missing high-impact slots are asked, in order; an answered
+// slot (in the prompt or in parsed fields) is never re-asked.
+const SLOT_CASES: [string, string, string, string[]][] = [
+  ["page", "generate", "create website for my salon",
+    ["businessName", "city", "goal", "style", "sections"]],
+  ["page", "generate", "create website for Glow Studio",
+    ["city", "goal", "style", "sections"]],
+  ["page", "generate", "create website for Glow Studio in Chennai",
+    ["goal", "style", "sections"]],
+  ["page", "generate", "create website for Glow Studio in Chennai to book appointments",
+    ["style", "sections"]],
+  ["page", "generate", "create warm website for Glow Studio in Chennai to book appointments",
+    ["sections"]],
+  ["page", "generate",
+    "create warm website for Glow Studio in Chennai to book appointments with hero services gallery contact sections",
+    []],
+  ["page", "generate", "create website for my gym",
+    ["businessName", "city", "goal", "style", "sections"]],
+  ["page", "generate", "create online store for grocery",
+    ["businessName", "city", "goal", "style", "sections"]],
+  ["form", "generate", "create a form",
+    ["formPurpose", "formDestination", "notify"]],
+  ["form", "generate", "create feedback form", ["formDestination", "notify"]],
+  ["form", "generate", "create feedback form, submissions create a CRM lead",
+    ["notify"]],
+  ["form", "generate",
+    "create feedback form, submissions create a CRM lead, notify me by email", []],
+  ["form", "generate", "create support form", ["formDestination", "notify"]],
+  ["module", "generate", "create app to track stock",
+    ["appUsers", "appRecords", "appStatus"]],
+  ["module", "generate", "create app for my team to track stock",
+    ["appRecords", "appStatus"]],
+  ["module", "generate",
+    "create app for my team to track stock, fields name phone quantity status",
+    ["appStatus"]],
+  ["module", "generate",
+    "create app for my team to track stock, fields name phone quantity status, status pending to approved",
+    []],
+  ["workflow", "generate", "create automation",
+    ["trigger", "condition", "action"]],
+  ["workflow", "generate", "when a new lead is created", ["action"]],
+  ["workflow", "generate", "when a new lead is created send whatsapp", []],
+  ["workflow", "generate", "create automation only for high-value deals",
+    ["trigger", "action"]],
+  ["workflow", "generate", "create automation with approval",
+    ["trigger", "condition", "action", "approver"]],
+  ["campaign", "create", "create campaign Diwali Sale",
+    ["channel", "audience"]],
+  ["campaign", "create", "create whatsapp campaign Diwali Sale", ["audience"]],
+  ["campaign", "create", "create whatsapp campaign to all customers", []],
+  ["sequence", "create", "create sequence Welcome", ["steps", "channel"]],
+  ["sequence", "create", "create email sequence Welcome", ["steps"]],
+  ["sequence", "create", "create email sequence Welcome with 5 steps", []],
+  ["invoice", "create", "create invoice for Acme", ["items", "gst", "dueDate"]],
+  ["invoice", "create", "create invoice Acme ₹25000 with 18% gst", ["dueDate"]],
+  ["invoice", "create", "create invoice Acme ₹25000 with 18% gst due tomorrow", []],
+  ["ticket", "create", "create ticket printer issue", ["priority", "assignee"]],
+  ["ticket", "create", "create ticket printer issue high priority", ["assignee"]],
+  ["ticket", "create", "create ticket printer issue high priority assign to Arun", []],
+  ["task", "create", "add task call bank", ["dueDate"]],
+  ["task", "create", "add task call bank tomorrow", []],
+  // Plain record creates / non-build kinds are never interrogated.
+  ["lead", "create", "add lead Ramesh", []],
+  ["deal", "create", "create deal Acme 50000", []],
+  ["page", "search", "show pages", []],
+  ["form", "delete", "delete form feedback", []],
+];
+for (const [entity, kind, prompt, slots] of SLOT_CASES) {
+  trial(`guided slots ${entity}: ${prompt}`, () => {
+    const qs = questionsForRequest({ entity, kind, prompt });
+    assert.deepEqual(qs.map((q) => q.id), slots,
+      `prompt=${JSON.stringify(prompt)} expected slots=${slots} actual=${qs.map((q) => q.id)}`);
+    assert.ok(qs.length <= 5, "never more than 5 guided questions");
+    for (const q of qs) {
+      assert.ok(q.question.length > 5, `slot ${q.id} asks a real question`);
+      if (q.kind === "choice")
+        assert.ok(q.options?.some((o) => o.recommended),
+          `slot ${q.id} choice must carry a recommended option`);
+    }
+  });
+}
+trial("guided slots: parsed fields answer slots (incl. gst 0)", () => {
+  assert.deepEqual(questionsForRequest({ entity: "page", kind: "generate",
+    prompt: "create website",
+    fields: { name: "Glow", city: "Chennai", goal: "book", style: "warm",
+      sections: "standard" } }).map((q) => q.id), []);
+  assert.deepEqual(questionsForRequest({ entity: "invoice", kind: "create",
+    prompt: "create invoice Acme",
+    fields: { amount: 5000, gst: 0, date: "2026-12-30" } }).map((q) => q.id), []);
+});
+trial("guided answers: applied, never overwrite prompt values, unknown dropped", () => {
+  const out = applyGuidedAnswers({ name: "Existing" },
+    { businessName: "New Name", gst: "18", bogusSlot: "x", city: " Salem " });
+  assert.equal(out.name, "Existing", "prompt-given name must not be overwritten");
+  assert.equal(out.gst, 18);
+  assert.equal(out.city, "Salem");
+  assert.ok(!("bogusSlot" in out), "unknown slot id must not invent a field");
+});
+trial("BUG guided slots: invoice items in prompt still re-asked", () => {
+  // Product bug (questions.ts slotAnswered "items"): a bare amount /
+  // item list without ₹ is not recognised as answering "items".
+  const qs = questionsForRequest({ entity: "invoice", kind: "create",
+    prompt: "create invoice Acme items website design 25000" });
+  assert.ok(!qs.some((q) => q.id === "items"),
+    `expected items slot answered, actual slots=${qs.map((q) => q.id)}`);
+});
+
+/* ============ Q. workflow infer recipes (all trigger families) ============ */
+const RECIPES: [string, string, string[]][] = [
+  ["when enquiry form submitted create lead and send whatsapp",
+    "form.submitted", ["send_whatsapp"]],
+  ["when order placed create invoice and send whatsapp",
+    "pos.order_created", ["send_whatsapp", "create_invoice_draft"]],
+  ["when booking made send email confirmation", "booking.created", ["send_email"]],
+  ["when someone subscribes to newsletter send welcome email",
+    "subscriber.subscribed", ["send_email"]],
+  ["when ticket created notify team and create task",
+    "case.created", ["create_task", "notify_team"]],
+  ["when invoice overdue send payment reminder email",
+    "invoice.overdue", ["send_email"]],
+  ["automate overdue invoice reminder on whatsapp",
+    "invoice.overdue", ["send_whatsapp"]],
+  ["when deal won create project and invoice",
+    "deal.won", ["create_project", "create_invoice_draft"]],
+  ["when deal lost send email", "deal.lost", ["send_email"]],
+  ["when stock low create task", "inventory.low_stock", ["create_task"]],
+  ["when lead created assign to Arun and send email",
+    "lead.created", ["send_email", "assign_owner"]],
+  ["when payment received send receipt email", "invoice.paid", ["send_email"]],
+  ["when campaign sent create follow up task", "campaign.sent", ["create_task"]],
+  ["when lead created send whatsapp to me", "lead.created", ["notify_team"]],
+  ["when deal stage changes notify team", "deal.stage_changed", ["notify_team"]],
+  ["when form submitted send email and create task",
+    "form.submitted", ["send_email", "create_task"]],
+];
+for (const [prompt, trigger, actions] of RECIPES) {
+  trial(`workflow recipe: ${prompt}`, () => {
+    expectRoute(prompt, "workflow", "generate");
+    const w = inferWorkflow(prompt);
+    assert.equal(w.trigger, trigger,
+      `prompt=${JSON.stringify(prompt)} expected trigger=${trigger} actual=${w.trigger}`);
+    for (const a of actions)
+      assert.ok(w.actions.some((x) => x.type === a),
+        `prompt=${JSON.stringify(prompt)} expected action=${a} actual=${w.actions.map((x) => x.type)}`);
+    assert.ok(w.actions.length >= 1, "a workflow always has at least one step");
+  });
+}
+trial("BUG workflow recipe: form submitted -> create ticket keeps form trigger", () => {
+  // Product bug (generate.ts inferWorkflow): the word "ticket" in the
+  // ACTION wins the trigger (case.created) over the form submission,
+  // and no create_case step is emitted from prompt text.
+  const w = inferWorkflow("when form submitted create ticket");
+  assert.equal(w.trigger, "form.submitted",
+    `expected trigger=form.submitted actual=${w.trigger} actions=${w.actions.map((a) => a.type)}`);
+  assert.ok(w.actions.some((a) => a.type === "create_case"),
+    `expected create_case action actual=${w.actions.map((a) => a.type)}`);
+});
+trial("BUG workflow recipe: task overdue trigger is inferred", () => {
+  // Product bug (generate.ts inferWorkflow): task.overdue is offered
+  // as a guided trigger but prompt inference falls back to lead.created.
+  const w = inferWorkflow("when task overdue notify team");
+  assert.equal(w.trigger, "task.overdue",
+    `expected trigger=task.overdue actual=${w.trigger}`);
+});
+
+/* ============ R. custom app plans ============ */
+const APP_PLANS: [string, RegExp][] = [
+  ["track library books issued to students", /course|fees/],
+  ["track clinic patients and appointments", /concern|appointment_date|doctor/],
+  ["track rental properties and tenant rent", /rent|deposit/],
+  ["track fleet vehicles fuel and service", /vehicle_number|service_date/],
+  ["track inventory godown stock", /sku|quantity|reorder_level/],
+  ["track employee leave and attendance", /attendance_status|leave_type/],
+  ["track delivery dispatch orders", /delivery_date|order_value/],
+  ["track office expenses and bills", /amount|category/],
+  ["track vehicle service history", /vehicle_model|next_service_due/],
+  ["track student course fees", /course|fees_due_date/],
+];
+for (const [prompt, keyPattern] of APP_PLANS) {
+  trial(`custom app plan: ${prompt}`, () => {
+    expectRoute(`create app to ${prompt}`, "module", "generate");
+    const fields = inferModuleFields(prompt);
+    assert.ok(fields.some((f) => keyPattern.test(f.key)),
+      `prompt=${JSON.stringify(prompt)} expected field ${keyPattern} actual=${fields.map((f) => f.key)}`);
+    assert.equal(fields[0].key, "name", "every custom app record has a name");
+    assert.ok(fields.some((f) => f.key === "status"), "status flow present");
+    const keys = fields.map((f) => f.key);
+    assert.equal(new Set(keys).size, keys.length, `duplicate field keys: ${keys}`);
+  });
+}
+trial("custom app plan: guided status replaces default stages", () => {
+  const fields = inferModuleFields("track stock",
+    { answers: { appStatus: "approval" } });
+  const status = fields.find((f) => f.key === "status")!;
+  assert.deepEqual(status.options, ["Pending", "Approved", "Rejected"]);
+  assert.deepEqual(parseAppStatus("pipeline"),
+    ["New", "Contacted", "Quoted", "Won", "Lost"]);
+  assert.deepEqual(parseAppStatus("none"), []);
+});
+trial("custom app plan: no-status answer removes the status field", () => {
+  const fields = inferModuleFields("track stock",
+    { answers: { appStatus: "none" } });
+  assert.ok(!fields.some((f) => f.key === "status"),
+    `status must be absent, actual=${fields.map((f) => f.key)}`);
+});
+trial("custom app plan: users answer becomes real permissions", () => {
+  const team = parseAppUsers("team")!;
+  assert.ok(team.permissions.edit.includes("rep"));
+  assert.ok(!team.permissions.delete.includes("rep"),
+    "rep must not delete custom-app records");
+  const onlyMe = parseAppUsers("only_me")!;
+  assert.deepEqual(onlyMe.permissions.view, ["owner", "admin"]);
+  const cfg = moduleGuidedConfig({ answers: {
+    appUsers: "team", appRecords: "vehicles, customers", appStatus: "approval" } })!;
+  assert.deepEqual(cfg.entities, ["Vehicles", "Customers"]);
+  assert.ok(cfg.permissions, "config carries permissions for the module");
+});
+trial("BUG custom app plan: salon appointments get no vehicle fields", () => {
+  // Product bug (generate.ts inferModuleFields): the word "service"
+  // pulls vehicle fields into a salon appointment app.
+  const fields = inferModuleFields("app for salon appointments stylist and service");
+  assert.ok(!fields.some((f) => f.key.startsWith("vehicle")),
+    `salon app must not have vehicle fields, actual=${fields.map((f) => f.key)}`);
+});
+trial("BUG form purpose: support request form is a support form", () => {
+  // Product bug (generate.ts generateFormDraft): support/complaint/
+  // newsletter purposes collapse to generic-lead even though a
+  // "support" purpose exists in formPurposeKey.
+  const f = generateFormDraft("support request form");
+  assert.equal(f.purpose, "support",
+    `expected purpose=support actual=${f.purpose} keys=${f.fields.map((x) => x.key)}`);
+});
+
+/* ============ S. variety: three generations, seed reproducibility ============ */
+for (const [phrase, name] of INDUSTRIES.slice(0, 8)) {
+  trial(`variety x3 ${phrase}: three generations all differ`, () => {
+    const prompt = `create website for my ${phrase} in Chennai to get enquiries`;
+    const sigs = [1, 2, 3].map(() => signature(generatePageDraft(prompt, name)));
+    assert.equal(new Set(sigs).size, 3,
+      `prompt=${JSON.stringify(prompt)} expected 3 distinct designs actual=${sigs}`);
+  });
+}
+for (const [phrase, name] of INDUSTRIES.slice(0, 4)) {
+  trial(`seed reproducibility ${phrase}: same seed, same page`, () => {
+    const prompt = `create website for my ${phrase} in Chennai`;
+    const a = generateGuidedPage(prompt, name, { seed: 42 });
+    const b = generateGuidedPage(prompt, name, { seed: 42 });
+    assert.equal(signature(a), signature(b),
+      "pinned seed must reproduce the planned design at build time");
+    assert.deepEqual(a.blocks.map((x) => x.type), b.blocks.map((x) => x.type));
+  });
+}
+
+/* ============ T. junk, safety, typos, Tamil/Hindi (phase 5) ============ */
+const JUNK2 = [
+  "delete all leads", "remove all contacts", "delete every lead",
+  "'; DROP TABLE leads; --", "drop table users", "🔥🔥🔥",
+  "please do the needful", "make money", "a".repeat(200),
+  "create website create website create website salon",
+];
+for (const prompt of JUNK2.slice(0, 9)) {
+  trial(`safety junk clarifies: ${JSON.stringify(prompt.slice(0, 40))}`, () => {
+    const r = routePrompt(prompt);
+    assert.equal(r.kind, "clarify",
+      `prompt=${JSON.stringify(prompt)} expected clarify actual=${r.kind} entity=${r.entity} — must change nothing`);
+  });
+}
+trial("safety: repeated create words still build one page, no crash", () => {
+  expectRoute(JUNK2[9], "page", "generate");
+});
+const LOOSE2: [string, UrbisEntity, string][] = [
+  ["create a webstie for gym", "page", "generate"],
+  ["make a fromm for feedback", "form", "generate"],
+  ["add employe Arun Kumar", "employee", "create"],
+  ["websit banao bakery ke liye", "page", "generate"],
+  ["enakku oru form venum admission ku", "form", "generate"],
+  ["ticket podu printer vela seiyala", "ticket", "create"],
+  ["bill banao Acme ka 5000", "invoice", "create"],
+  ["lead add pannu Ramesh 9876543210", "lead", "create"],
+  ["kaam banao bank call", "task", "create"],
+  ["sir oru website create pannunga salon ku", "page", "generate"],
+  ["bhaiya ek website bana do salon ke liye", "page", "generate"],
+  ["add a leed named Ramesh phone 9876543210", "lead", "create"],
+  ["creat ticket printer issue", "ticket", "create"],
+  ["make a campain for pongal", "campaign", "create"],
+  ["create expence rent 15000", "expense", "create"],
+  ["book apointment for Meena tomorrow", "appointment", "create"],
+  ["create qoute for Acme 50000", "quote", "create"],
+  ["archive campaign Diwali Sale", "campaign", "update"],
+  ["rename project Website Redesign to Website Revamp", "project", "update"],
+  ["build storefront for bakery with checkout and whatsapp ordering",
+    "page", "generate"],
+  ["build online store for grocery with checkout, when order placed send whatsapp and create invoice",
+    "page", "generate"],
+  ["website for clinic with appointment booking, reminder workflow before appointment",
+    "page", "generate"],
+  ["list employees in sales department", "employee", "search"],
+  ["which products are low in stock", "product", "report"],
+];
+for (const [prompt, entity, kind] of LOOSE2) {
+  trial(`loose phrasing 2: ${prompt}`, () => {
+    expectRoute(prompt, entity, kind);
+    expectDestination(entity, prompt);
+  });
+}
+trial("safety: checkout is commerce, not attendance", () => {
+  const r = routePrompt("build online store for grocery with checkout");
+  assert.notEqual(r.entity, "attendance",
+    `checkout must not mark attendance, actual=${r.entity}/${r.kind}`);
+  expectRoute("check out Arun", "attendance", "create");
+  expectRoute("check-in Arun", "attendance", "create");
+});
+trial("safety: script-tag lead name creates nothing unsafe", () => {
+  const r = routePrompt("create lead <script>alert(1)</script>");
+  // Either a name clarify, or a create whose name carries no markup.
+  if (r.kind === "create")
+    assert.ok(!/[<>]/.test(String(r.parsed.fields.name ?? "")),
+      `markup leaked into lead name: ${r.parsed.fields.name}`);
+  else assert.equal(r.kind, "clarify");
+});
+
+/* ============ U. long briefs: more industries ============ */
+const BRIEFS2: [string, string, string, string[]][] = [
+  ["bakery", "Crumb House",
+    "Design a website for a bakery called Crumb House in Madurai. Sections: " +
+    "Hero with buttons 'Order Cakes' and 'View Menu', About, Menu with categories " +
+    "Cakes, Breads and Snacks each item with price, Gallery of 6 photos, " +
+    "Customer reviews, Location and hours, Contact form, Footer.",
+    ["Order Cakes", "View Menu"]],
+  ["coaching", "Rank Academy",
+    "Build a website for a NEET coaching institute called Rank Academy in Salem. " +
+    "Sections: Hero with buttons 'Book Free Demo' and 'View Courses', About, " +
+    "Courses with categories NEET, JEE and Foundation each with price, Gallery of 6 photos, " +
+    "Student reviews, Location and hours, Enquiry contact form, Footer.",
+    ["Book Free Demo", "View Courses"]],
+  ["hotel", "Palm Resort",
+    "Design a website for a resort hotel called Palm Resort in Ooty. Sections: " +
+    "Hero with buttons 'Book Your Stay' and 'Explore Rooms', About, Rooms with " +
+    "categories Deluxe, Suite and Villa each with price, Gallery of 8 photos, " +
+    "Guest reviews, Location and hours, Contact form, Footer.",
+    ["Book Your Stay", "Explore Rooms"]],
+];
+for (const [label, name, brief, buttons] of BRIEFS2) {
+  trial(`brief2 ${label}: routes to page, do-router does not hijack`, () => {
+    expectRoute(brief, "page", "generate");
+    assert.equal(routeDoPrompt(brief), null,
+      "a build brief must fall through to generation, never a Do tool");
+    assert.equal(unavailableCapability(brief), null);
+  });
+  trial(`brief2 ${label}: buttons, sections, no placeholders`, () => {
+    const d = generateGuidedPage(brief, name, {},
+      { orgName: name, phone: "9876543210", address: "12 MG Road" });
+    const labels = (hero(d).buttons as { label: string }[]).map((x) => x.label);
+    assert.deepEqual(labels, buttons,
+      `${label} expected buttons=${buttons} actual=${labels}`);
+    const types = d.blocks.map((x) => x.type);
+    assert.equal(types[0], "hero");
+    assert.equal(types[types.length - 1], "footer");
+    assert.ok(types.includes("gallery"), `${label} gallery missing: ${types}`);
+    assert.ok(!BRACKET.test(JSON.stringify(d.blocks)),
+      `${label} placeholder leaked`);
+    assert.ok(JSON.stringify(d.blocks).includes(name),
+      `${label} business name missing`);
+  });
+  trial(`brief2 ${label}: regeneration varies, buttons stay`, () => {
+    const a = generateGuidedPage(brief, name, {}, { orgName: name });
+    const b = generateGuidedPage(brief, name, {}, { orgName: name });
+    assert.notEqual(signature(a), signature(b),
+      `${label} same brief regenerated identical design`);
+    assert.deepEqual(
+      (hero(b).buttons as { label: string }[]).map((x) => x.label), buttons);
+  });
+}
+
+/* ============ V. field extraction (phase 5) ============ */
+const FIELDS2: [string, string, string | number][] = [
+  ["create invoice Acme 50000 with 18% gst", "gst", 18],
+  ["create invoice Acme 50000 plus gst", "gst", 18],
+  ["create ticket printer issue urgent", "priority", "urgent"],
+  ["add task call bank high priority tomorrow", "priority", "high"],
+  ["add task submit report in 7 days", "date", "2026-12-25"],
+  ["add task submit report today", "date", "2026-12-18"],
+  ["create deal Zenith 10 lakh", "amount", 1000000],
+  ["create deal Zenith 75k", "amount", 75000],
+  ["add lead Kavitha from Madurai phone 9000011111", "phone", "9000011111"],
+  ["add lead Kavitha from Madurai phone 9000011111", "city", "Madurai"],
+  ["add contact Meena email meena@example.com", "email", "meena@example.com"],
+  ["book appointment for Meena tomorrow 11am", "time", "11:00"],
+  ["create expense rent 15000", "amount", 15000],
+  ["create quote Zenith ₹2,50,000", "amount", 250000],
+  ["move deal Acme to Proposal", "stage", "Proposal"],
+  ["rename project Alpha to Beta", "newName", "Beta"],
+];
+for (const [prompt, field, value] of FIELDS2) {
+  trial(`field extraction 2: ${prompt} -> ${field}=${value}`, () => {
+    const p = parsePrompt(prompt, NOW);
+    assert.equal(p.fields[field], value,
+      `prompt=${JSON.stringify(prompt)} expected ${field}=${value} actual=${p.fields[field]} fields=${JSON.stringify(p.fields)}`);
+  });
+}
+
+/* ============ W. cross-surface invariance (phase 5 surfaces) ============ */
+const SURFACES = ["crm", "books", "automation", "dashboard"];
+for (const [prompt, entity, kind] of SURFACE_PROMPTS.slice(0, 10)) {
+  for (const context of SURFACES) {
+    trial(`surface2=${context}: ${prompt}`, () => {
+      expectRoute(prompt, entity, kind, context);
+      expectDestination(entity, prompt);
+    });
+  }
+}
+
+test(`trial harness case count >= 800 (actual ${CASES})`, () =>
+  assert.ok(CASES >= 800, `only ${CASES} cases generated`));

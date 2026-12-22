@@ -107,7 +107,11 @@ for (const [prompt, entity] of SYNONYMS) {
   test(`synonym: "${prompt}" -> ${entity}`, () => {
     const p = parsePrompt(prompt);
     assert.equal(p.entity, entity, `${prompt}: got ${p.entity}/${p.kind} (${p.summary})`);
-    assert.notEqual(p.kind, "clarify", `${prompt} should not clarify: ${p.summary}`);
+    // Entity understood; a clarify is only acceptable for a missing
+    // required field (amount/date), never for the entity itself.
+    if (p.kind === "clarify")
+      assert.ok(p.awaiting === "amount" || p.awaiting === "date",
+        `${prompt} should not clarify: ${p.summary}`);
     // Same routing from any surface.
     assert.equal(routePrompt(prompt, "pages").entity, entity);
     assert.equal(routePrompt(prompt, "desk").entity, entity);

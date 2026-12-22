@@ -6,6 +6,7 @@ import { PageHeader } from "@/components/ui";
 import { PageBuilder } from "@/components/page-builder";
 import { CreatedBanner } from "@/components/created-banner";
 import { effectivePageTheme } from "@/lib/urbis/generate";
+import { canManage } from "@/lib/org";
 
 export default async function PageBuilderPage({ params, searchParams }: {
   params: Promise<{ id: string }>;
@@ -18,16 +19,31 @@ export default async function PageBuilderPage({ params, searchParams }: {
   const supabase = await createClient();
   const { data: page } = await supabase.from("pages").select("*").eq("id", id).eq("org_id", org.orgId).maybeSingle();
   if (!page) notFound();
+  if ((page as Record<string, unknown>).deleted_at)
+    redirect("/dashboard/pages?error=That page is deleted — restore it from Recently deleted before editing.");
   const [{ data: forms }, { count: enquiries }, { data: siblings }, buildProject] = await Promise.all([
     supabase.from("web_forms").select("name, slug").eq("org_id", org.orgId).eq("is_active", true)
       .order("created_at", { ascending: false }).limit(50).then((r) => r, () => ({ data: [] })),
     supabase.from("leads").select("id", { count: "exact", head: true })
       .eq("org_id", org.orgId).eq("page_id", id).then((r) => r, () => ({ count: 0 })),
-    // All workspace pages (incl. this one + drafts): button link
-    // targets and the site-navigation menu in the canvas editor.
-    supabase.from("pages").select("id, slug, title, is_published")
-      .eq("org_id", org.orgId).order("created_at").limit(100)
-      .then((r) => r, () => ({ data: [] })),
+    // All workspace pages (incl. this one + drafts, never deleted):
+    // button link targets and the site-navigation menu in the editor.
+    // deleted_at filter dropped only if the column does not exist yet.
+    (async () => {
+      const withDeleted = await supabase.from("pages")
+        .select("id, slug, title, is_published, deleted_at")
+        .eq("org_id", org.orgId).order("created_at").limit(100)
+        .then((r) => r, () => ({ data: null, error: { message: "query failed" } }));
+      if (withDeleted.data)
+        return { data: (withDeleted.data as Record<string, unknown>[])
+          .filter((r) => !r.deleted_at) };
+      const err = (withDeleted as { error?: { message: string } | null }).error;
+      if (!err || !/deleted_at|column|schema cache|PGRST204/i.test(err.message))
+        return { data: [] };
+      return supabase.from("pages").select("id, slug, title, is_published")
+        .eq("org_id", org.orgId).order("created_at").limit(100)
+        .then((r) => r, () => ({ data: [] }));
+    })(),
     // The Urbis build project that produced this page, if any —
     // the canvas links back to it (history/versions live there).
     supabase.from("builder_projects").select("id, name")
@@ -53,7 +69,7 @@ export default async function PageBuilderPage({ params, searchParams }: {
       {sp.created === "1" && (
         <CreatedBanner kind="page" undoActionId={sp.undo} listHref="/dashboard/pages" />
       )}
-      <PageBuilder page={{ ...page, theme: effectivePageTheme(page.theme, ((page as Record<string, unknown>).draft_design ?? (page as Record<string, unknown>).design) as Record<string, unknown> | null) }} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
+      <PageBuilder canEdit={canManage(org.role)} page={{ ...page, theme: effectivePageTheme(page.theme, ((page as Record<string, unknown>).draft_design ?? (page as Record<string, unknown>).design) as Record<string, unknown> | null) }} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
         forms={(forms ?? []) as { name: string; slug: string }[]}
         siblings={(siblings ?? []) as { id: string; slug: string; title: string; is_published: boolean }[]}
         analytics={{ views: Number(page.views ?? 0), enquiries: enquiries ?? 0 }} />

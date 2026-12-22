@@ -4,19 +4,21 @@ import { Customer360Card } from "@/components/customer-360";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Card, Badge, Field, inputCls } from "@/components/ui";
+import { Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime, inrShort } from "@/lib/utils";
-import { addNote, deleteContact, sendWhatsAppMessage, sendRecordEmail } from "../../actions";
+import { addNote, deleteContact, updateContact, sendWhatsAppMessage, sendRecordEmail } from "../../actions";
 import { startChurnPlaybook } from "../../batch2-actions";
 
 export default async function ContactDetailPage({
-  params,
+  params, searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
+  const query = await searchParams;
   const supabase = await createClient();
   const { data: contact } = await supabase
     .from("contacts")
@@ -25,10 +27,11 @@ export default async function ContactDetailPage({
     .eq("org_id", org.orgId)
     .single();
   if (!contact) notFound();
-  const [{ data: deals }, { data: notes }, { data: activities }] = await Promise.all([
+  const [{ data: deals }, { data: notes }, { data: activities }, { data: accountOptions }] = await Promise.all([
     supabase.from("deals").select("id, title, stage, amount_paise").eq("org_id", org.orgId).eq("contact_id", id).order("created_at", { ascending: false }),
     supabase.from("notes").select("*").eq("org_id", org.orgId).eq("related_type", "contact").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
     supabase.from("activities").select("*").eq("org_id", org.orgId).eq("related_type", "contact").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
+    supabase.from("accounts").select("id, name").eq("org_id", org.orgId).order("name").limit(200),
   ]);
 
   return (
@@ -48,6 +51,7 @@ export default async function ContactDetailPage({
           </form>
         </div>
       </div>
+      <DoneErrorBanner done={query.done} error={query.error} />
       {(() => {
         const dealList = deals ?? [];
         const wonValue = dealList
@@ -133,12 +137,40 @@ export default async function ContactDetailPage({
               <button className="w-full rounded-xl border border-slate-300 bg-white py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Send email</button>
             </form>
           </Card>
+          <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Edit contact</h2>
+            <form action={updateContact.bind(null, contact.id)} className="mt-4 grid gap-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="First name"><input name="first_name" required defaultValue={contact.first_name} className={inputCls} /></Field>
+                <Field label="Last name"><input name="last_name" required defaultValue={contact.last_name} className={inputCls} /></Field>
+              </div>
+              <Field label="Email"><input name="email" type="email" defaultValue={contact.email ?? ""} className={inputCls} /></Field>
+              <Field label="Phone"><input name="phone" defaultValue={contact.phone ?? ""} className={inputCls} /></Field>
+              <Field label="Title"><input name="title" defaultValue={contact.title ?? ""} className={inputCls} /></Field>
+              <Field label="Account">
+                <select name="account_id" defaultValue={contact.account_id ?? ""} className={inputCls}>
+                  <option value="">No account</option>
+                  {(accountOptions ?? []).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              </Field>
+              <Field label="Lifecycle stage">
+                <select name="lifecycle_stage" defaultValue={contact.lifecycle_stage} className={inputCls}>
+                  {["lead", "mql", "sql", "customer", "churned"].map((x) => <option key={x} value={x}>{x}</option>)}
+                </select>
+              </Field>
+              <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save contact</button>
+            </form>
+          </Card>
           <CustomFieldsCard orgId={org.orgId} entity="contact" recordId={contact.id} values={contact.custom_values as Record<string, unknown> | null} />
           <Card className="p-5">
             <h2 className="font-semibold text-red-700">Danger zone</h2>
-            <form action={deleteContact.bind(null, contact.id)} className="mt-3">
-              <button className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700">Delete contact</button>
-            </form>
+            <details className="mt-3">
+              <summary className="cursor-pointer rounded-xl bg-red-600 px-4 py-2 text-center text-sm font-semibold text-white hover:bg-red-700">Delete contact</summary>
+              <form action={deleteContact.bind(null, contact.id)} className="mt-3">
+                <p className="text-sm text-slate-600">Are you sure? This permanently deletes {contact.first_name} {contact.last_name}.</p>
+                <button className="mt-2 rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800">Yes, delete contact</button>
+              </form>
+            </details>
           </Card>
         </div>
       </div>

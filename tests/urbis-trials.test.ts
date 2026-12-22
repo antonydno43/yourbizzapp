@@ -78,7 +78,8 @@ const ROWS: Row[] = [
   ["register staff member Arun Kumar", "create", "employee"],
   ["book appointment for Meena tomorrow", "create", "appointment", { date: "2026-12-19" }],
   ["schedule meeting with Sri Corp on 25 Dec", "create", "appointment", { date: "2026-12-25" }],
-  ["add appointment Ramesh 9876543210", "create", "appointment", { phone: "9876543210" }],
+  // No date = clarify, never a silent "tomorrow" booking.
+  ["add appointment Ramesh 9876543210", "clarify", "appointment", { phone: "9876543210" }],
   // --- delete / disambiguation safety ---
   ["delete lead Sneha", "delete", "lead", { name: "Sneha" }],
   ["remove contact Sneha R", "delete", "contact"],

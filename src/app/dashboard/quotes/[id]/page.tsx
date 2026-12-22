@@ -2,20 +2,22 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Card, Badge, Btn } from "@/components/ui";
+import { Card, Badge, Btn, DoneErrorBanner } from "@/components/ui";
 import { fmtDate, inr } from "@/lib/utils";
-import { updateQuoteStatus } from "../../actions";
+import { updateQuoteStatus, deleteQuote } from "../../actions";
 import { convertQuoteToInvoice } from "../../suite-actions";
 import { SubmitButton } from "@/components/submit-button";
 
 export default async function QuoteDetailPage({
-  params,
+  params, searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
+  const query = await searchParams;
   const supabase = await createClient();
   const { data: quote } = await supabase
     .from("quotes")
@@ -58,6 +60,7 @@ export default async function QuoteDetailPage({
         </div>
       </div>
 
+      <DoneErrorBanner done={query.done} error={query.error} />
       <Card className="overflow-hidden">
         <div className="overflow-x-auto">
         <table className="w-full min-w-[560px] text-left text-sm">
@@ -103,6 +106,17 @@ export default async function QuoteDetailPage({
           <p className="mt-2 text-sm text-slate-600">{quote.notes}</p>
         </Card>
       )}
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-red-700">Danger zone</h2>
+        <details className="mt-3">
+          <summary className="cursor-pointer rounded-xl bg-red-600 px-4 py-2 text-center text-sm font-semibold text-white hover:bg-red-700">Delete quote</summary>
+          <form action={deleteQuote.bind(null, quote.id)} className="mt-3">
+            <p className="text-sm text-slate-600">Are you sure? This permanently deletes this quote and its line items. Any invoice already created from it stays.</p>
+            <button className="mt-2 rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800">Yes, delete quote</button>
+          </form>
+        </details>
+      </Card>
 
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Change status</h2>

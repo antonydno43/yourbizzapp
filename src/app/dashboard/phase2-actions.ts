@@ -22,6 +22,22 @@ async function ctx() {
   return org;
 }
 
+/** Redirect back with an honest banner (?done green / ?error red). */
+function back(path: string, kind: "done" | "error", message: string): never {
+  redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
+}
+
+type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
+
+/** Error text for a failed OR zero-row write (RLS-blocked writes return
+ *  no error and no rows — reporting those as success is a false success). */
+function writeError(result: WriteResult, what: string): string | null {
+  if (result.error) return `${what}: ${result.error.message}`;
+  if (Array.isArray(result.data) && result.data.length === 0)
+    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
+  return null;
+}
+
 function rupeesToPaise(v: FormDataEntryValue | null): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.round(Math.min(n, 100_000_000) * 100) : 0;
@@ -216,7 +232,7 @@ export async function createCustomRole(formData: FormData) {
   });
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/team");
-  redirect("/dashboard/team");
+  back("/dashboard/team", "done", `Custom role "${name}" created.`);
 }
 
 export async function assignCustomRole(formData: FormData) {
@@ -225,12 +241,14 @@ export async function assignCustomRole(formData: FormData) {
   const memberId = cleanText(formData.get("member_id"), 60);
   const customRoleId = cleanText(formData.get("custom_role_id"), 60) || null;
   const supabase = await createClient();
-  const { error } = await supabase.from("organization_members")
+  const result = await supabase.from("organization_members")
     .update({ custom_role_id: customRoleId })
-    .eq("id", memberId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("id", memberId).eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeError(result, "Could not assign custom role");
+  if (failure) back("/dashboard/team", "error", `${failure} The role was NOT assigned.`);
   revalidatePath("/dashboard/team");
-  redirect("/dashboard/team");
+  back("/dashboard/team", "done", customRoleId ? "Custom role assigned." : "Custom role removed — standard role only.");
 }
 
 /* ---------- Phase 8: approvals ---------- */
@@ -243,51 +261,133 @@ export async function requestApproval(formData: FormData) {
   if (!["discount", "expense", "leave", "other"].includes(kind)) throw new Error("Invalid kind.");
   const amount = rupeesToPaise(formData.get("amount_rupees"));
   const supabase = await createClient();
-  const { error } = await supabase.from("approvals").insert({
+  const { data, error } = await supabase.from("approvals").insert({
     org_id: org.orgId, kind, title,
     detail: cleanText(formData.get("detail"), 500) || null,
     amount_paise: amount > 0 ? amount : null,
     requested_by: org.userId,
-  });
-  if (error) throw new Error(error.message);
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not send approval request.");
   revalidatePath("/dashboard/approvals");
-  redirect("/dashboard/approvals");
+  redirect(`/dashboard/approvals?done=${encodeURIComponent("Approval request sent.")}&highlight=${data.id}&created=1`);
 }
 
 export async function decideApproval(id: string, decision: "approved" | "rejected") {
   const org = await ctx();
-  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can decide approvals.");
+  if (!canManage(org.role))
+    back("/dashboard/approvals", "error",
+      "Only owners, admins and managers can decide approvals. Nothing was changed.");
   const supabase = await createClient();
-  const { data: approval } = await supabase.from("approvals")
+  const { data: approval, error: loadError } = await supabase.from("approvals")
     .select("*").eq("id", id).eq("org_id", org.orgId).eq("status", "pending")
     .maybeSingle();
-  await supabase.from("approvals")
+  if (loadError)
+    back("/dashboard/approvals", "error",
+      `Could not load the approval: ${loadError.message} Nothing was changed.`);
+  if (!approval)
+    back("/dashboard/approvals", "error",
+      "That approval is no longer pending (already decided, or not in this workspace). Nothing was changed again.");
+  // Claim it first (conditional on still-pending) so two managers
+  // cannot both apply the side effects.
+  const claimed = await supabase.from("approvals")
     .update({ status: decision, decided_by: org.userId, decided_at: new Date().toISOString() })
-    .eq("id", id).eq("org_id", org.orgId).eq("status", "pending");
+    .eq("id", id).eq("org_id", org.orgId).eq("status", "pending")
+    .select("id");
+  const claimFailure = writeError(claimed, "Could not record the decision");
+  if (claimFailure)
+    back("/dashboard/approvals", "error", `${claimFailure} The approval was NOT decided.`);
+
+  const sideEffects: string[] = [];
+  let sideFailure: string | null = null;
   // Approved expense posts straight into Books — one engine, no re-entry.
-  if (decision === "approved" && approval?.kind === "expense" && approval.amount_paise) {
-    await supabase.from("expenses").insert({
+  if (decision === "approved" && approval!.kind === "expense" && approval!.amount_paise) {
+    const posted = await supabase.from("expenses").insert({
       org_id: org.orgId,
-      owner_id: approval.requested_by,
+      owner_id: approval!.requested_by,
       category: "other",
-      description: approval.title,
-      amount_paise: approval.amount_paise,
-    }).then(() => undefined, () => undefined);
-    revalidatePath("/dashboard/books");
-  }
-  if (approval?.kind === "discount" && approval.detail) {
-    const quoteId = /quote_id=([0-9a-f-]{36})/i.exec(approval.detail)?.[1];
-    const percent = Number(/discount_percent=([0-9.]+)/.exec(approval.detail)?.[1]);
-    if (quoteId && Number.isFinite(percent)) {
-      await supabase.from("quotes")
-        .update({ discount_percent: decision === "approved" ? percent : 0 })
-        .eq("id", quoteId).eq("org_id", org.orgId)
-        .then(() => undefined, () => undefined);
-      revalidatePath("/dashboard/quotes");
-      revalidatePath(`/dashboard/quotes/${quoteId}`);
+      description: approval!.title,
+      amount_paise: approval!.amount_paise,
+    }).select("id");
+    sideFailure = writeError(posted, "Could not post the approved expense to Books");
+    if (!sideFailure) {
+      sideEffects.push("expense posted to Books");
+      revalidatePath("/dashboard/books");
     }
   }
+  if (!sideFailure && approval!.kind === "discount" && approval!.detail) {
+    const quoteId = /quote_id=([0-9a-f-]{36})/i.exec(approval!.detail)?.[1];
+    const percent = Number(/discount_percent=([0-9.]+)/.exec(approval!.detail)?.[1]);
+    if (quoteId && Number.isFinite(percent)) {
+      const applied = await supabase.from("quotes")
+        .update({ discount_percent: decision === "approved" ? percent : 0 })
+        .eq("id", quoteId).eq("org_id", org.orgId)
+        .select("id");
+      sideFailure = writeError(applied,
+        decision === "approved" ? "Could not apply the discount to the quote" : "Could not clear the quote discount");
+      if (!sideFailure) {
+        sideEffects.push(decision === "approved" ? `${percent}% discount applied to the quote` : "quote discount cleared");
+        revalidatePath("/dashboard/quotes");
+        revalidatePath(`/dashboard/quotes/${quoteId}`);
+      }
+    }
+  }
+  if (sideFailure) {
+    // Put it back to pending so the decision can be retried instead of
+    // half-applying silently; if even that fails, say exactly that.
+    const reverted = await supabase.from("approvals")
+      .update({ status: "pending", decided_by: null, decided_at: null })
+      .eq("id", id).eq("org_id", org.orgId).eq("status", decision)
+      .select("id");
+    const revertFailure = writeError(reverted, "revert");
+    revalidatePath("/dashboard/approvals");
+    back("/dashboard/approvals", "error",
+      `${sideFailure}.` + (revertFailure
+        ? ` The approval is still marked ${decision} — apply the change manually; do not decide it again.`
+        : " The approval is back to pending, so you can retry the decision."));
+  }
+  // Resume any automation parked behind this approval (Phase 3):
+  // approved runs the remaining steps, rejected cancels them.
+  // If the service client is unavailable (SUPABASE_SECRET_KEY not
+  // set) the parked steps do NOT resume — say so plainly instead
+  // of a bare "Approval approved." Do not resume with the user
+  // client: parked rows are claimed before executing, so steps
+  // RLS blocks would be marked done and lost; pending is honest
+  // and recoverable, half-run is not.
+  try {
+    const { createServiceClient } = await import("@/lib/supabase/server");
+    const svc = await createServiceClient().catch(() => null);
+    if (svc) {
+      const { resumeWorkflowApproval } = await import("@/lib/workflows");
+      const resumed = await resumeWorkflowApproval(svc, org.orgId, id);
+      if (resumed.resumed) sideEffects.push(
+        decision === "approved"
+          ? `automation resumed (${resumed.results.join("; ")})`
+          : "parked automation cancelled");
+    } else {
+      // Only warn when automation is actually parked behind this
+      // approval (org members can read delayed runs); a read
+      // failure means unknown, so warn then too.
+      const { data: parked, error: parkedError } = await supabase
+        .from("workflow_delayed_runs").select("actions")
+        .eq("org_id", org.orgId).eq("status", "pending").limit(200)
+        .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+      const mine = ((parked ?? []) as { actions?: unknown }[]).some((run) =>
+        Array.isArray(run.actions) && run.actions.some((a) => {
+          const action = a as { type?: string; approval_id?: string };
+          return action.type === "approval_gate" &&
+            String(action.approval_id ?? "") === id;
+        }));
+      if (mine || parkedError) sideEffects.push(
+        "automation resume PENDING — the service client is unavailable " +
+        "(SUPABASE_SECRET_KEY is not set in Vercel), so the parked steps " +
+        "have not run. Set SUPABASE_SECRET_KEY in Vercel and redeploy, " +
+        "then check Automation runs: the parked run stays pending until " +
+        "resume is triggered (deciding this approval again will not do it)");
+    }
+  } catch { sideEffects.push("automation resume could not run — check Automation runs"); }
   revalidatePath("/dashboard/approvals");
+  back("/dashboard/approvals", "done",
+    `Approval ${decision}.` + (sideEffects.length ? ` (${sideEffects.join("; ")}.)` : ""));
 }
 
 /* ---------- Phase 9: customer portal + branding + referral ---------- */

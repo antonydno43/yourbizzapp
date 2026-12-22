@@ -2,19 +2,21 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Card, Badge, Field, inputCls } from "@/components/ui";
+import { Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime, inrShort } from "@/lib/utils";
-import { addNote, deleteAccount } from "../../actions";
+import { addNote, deleteAccount, updateAccount } from "../../actions";
 import { CustomFieldsCard } from "@/components/custom-fields-card";
 
 export default async function AccountDetailPage({
-  params,
+  params, searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
+  const query = await searchParams;
   const supabase = await createClient();
   const { data: account } = await supabase
     .from("accounts")
@@ -43,6 +45,24 @@ export default async function AccountDetailPage({
           <Badge tone="indigo">{inrShort(totalValue)} in deals</Badge>
         </div>
       </div>
+      <DoneErrorBanner done={query.done} error={query.error} />
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Edit account</h2>
+        <form action={updateAccount.bind(null, account.id)} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <Field label="Name"><input name="name" required defaultValue={account.name} className={inputCls} /></Field>
+          <Field label="Type">
+            <select name="type" defaultValue={account.type} className={inputCls}>
+              {["customer", "prospect", "partner", "vendor"].map((x) => <option key={x} value={x}>{x}</option>)}
+            </select>
+          </Field>
+          <Field label="Industry"><input name="industry" defaultValue={account.industry ?? ""} className={inputCls} /></Field>
+          <Field label="Website"><input name="website" defaultValue={account.website ?? ""} className={inputCls} /></Field>
+          <Field label="Phone"><input name="phone" defaultValue={account.phone ?? ""} className={inputCls} /></Field>
+          <Field label="Billing city"><input name="billing_city" defaultValue={account.billing_city ?? ""} className={inputCls} /></Field>
+          <Field label="Billing country"><input name="billing_country" defaultValue={account.billing_country ?? ""} className={inputCls} /></Field>
+          <div className="flex items-end"><button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save account</button></div>
+        </form>
+      </Card>
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Contacts</h2>
@@ -95,9 +115,13 @@ export default async function AccountDetailPage({
             <input name="body" required placeholder="Add a private note…" className={`${inputCls} flex-1`} />
             <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Add</button>
           </form>
-          <form action={deleteAccount.bind(null, account.id)} className="mt-6 border-t border-slate-100 pt-4">
-            <button className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700">Delete account</button>
-          </form>
+          <details className="mt-6 border-t border-slate-100 pt-4">
+            <summary className="cursor-pointer rounded-xl bg-red-600 px-4 py-2 text-center text-sm font-semibold text-white hover:bg-red-700">Delete account</summary>
+            <form action={deleteAccount.bind(null, account.id)} className="mt-3">
+              <p className="text-sm text-slate-600">Are you sure? This permanently deletes {account.name}. Linked contacts/deals stay, unlinked.</p>
+              <button className="mt-2 rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800">Yes, delete account</button>
+            </form>
+          </details>
         </Card>
         </div>
       </div>

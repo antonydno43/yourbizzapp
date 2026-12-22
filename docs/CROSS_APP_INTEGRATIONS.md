@@ -48,7 +48,12 @@ instead of writing unapproved.
 Emitters wired now: form submission (`form.submitted` + mapped
 record's created event), tool executions (`deal.created`,
 `lead.qualified`, `quote.created/accepted`, `invoice.created`,
-`task.created`), quote accept + quote→invoice legacy actions.
+`task.created`), quote accept + quote→invoice legacy actions —
+and since Dec 21–22, domain events from every app door
+(`2ff4f4f`), page-flow events, page/manual/API/import events
+(Phase 3), custom-record events (Phase 2) and cron overdue
+producers (Phase 4). Only the 23 `WORKFLOW_TRIGGERS` have
+workflow consumers; the rest are timeline/webhook/audit.
 
 ## 2. Typed tool registry
 
@@ -57,7 +62,9 @@ record's created event), tool executions (`deal.created`,
 placeholder features, payroll runs, payment collection or deletes.
 Phase 6 added 18 tools (Books/Inventory/POS/Desk/WhatsApp/Campaigns/
 Projects/People/Analytics) incl. consent-gated, approval-bound sends;
-see `docs/URBIS_DO_INSIGHTS.md` for that table. Phase 7 added rate
+the registry is now 25 allowlisted tools after the Dec 21–22
+sweeps — `docs/INTEGRATION_MATRIX.md` is the current per-app
+truth, `docs/URBIS_DO_INSIGHTS.md` the Dec 19 table. Phase 7 added rate
 limits + daily quota on plan/execute and `audit_events` entries.
 
 | Tool | App(s) | Risk | Effect |
@@ -141,14 +148,18 @@ Provenance lands in `form_submissions.mapped_target/record_id/action`
 
 ## 6. Honest limits
 
-- Events are emitted from the wired paths above plus the Phase 6
+- Events are emitted from the wired paths above, the Phase 6
   emitters (POS settle/sale, low-stock crossing, invoice
-  payment/paid, ticket assign/status, campaign sent, WhatsApp sent;
-  see `docs/URBIS_DO_INSIGHTS.md`). Other older actions still do not
-  emit.
-- Workflow consumer re-delivery after a crash can re-run a workflow
-  (same semantics as the old inline fire, now logged); timeline and
-  webhook consumers are dedupe-safe.
+  payment/paid, ticket assign/status, campaign sent, WhatsApp
+  sent) and the Dec 21–22 every-door/page-flow/manual/API/
+  import/overdue emitters. Wiki pages and attendance still emit
+  no domain event (none defined yet).
+- Workflow consumer re-delivery: fixed in code Dec 22
+  (run-claim + `workflow_runs.event_id` unique index) but only
+  live once ram applies
+  `20261222100000_workflow_triggers_widen.sql`; before that,
+  re-delivery after a crash can re-run a workflow. Timeline and
+  webhook consumers are dedupe-safe either way.
 - Invoice numbering is count-based (pre-existing); two simultaneous
   conversions of *different* quotes could collide on the unique
   number and one would error — unchanged from before, not worsened.
@@ -159,4 +170,6 @@ Provenance lands in `form_submissions.mapped_target/record_id/action`
   Phase 6 (`docs/URBIS_DO_INSIGHTS.md`); the journey UI remains for
   quote line items.
 - Live behaviour depends on ram applying
-  `20261219160000_cross_app_events.sql` (after 140000 + 150000).
+  `20261219160000_cross_app_events.sql` (after 140000 + 150000)
+  and the Dec 22 migrations; applied status is unconfirmed in
+  docs — see `docs/IMPLEMENTATION_STATUS.md`.

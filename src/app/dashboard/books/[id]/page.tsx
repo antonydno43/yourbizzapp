@@ -2,9 +2,10 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Badge, Card, Field, inputCls } from "@/components/ui";
+import { Badge, Card, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { RecordFiles } from "@/components/record-files";
 import { recordInvoicePayment } from "../../phase2-actions";
+import { voidInvoice } from "../../suite-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { inr, fmtDate } from "@/lib/utils";
 import { PrintButton } from "./print-button";
@@ -24,12 +25,12 @@ export default async function InvoicePage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ lang?: string }>;
+  searchParams: Promise<{ lang?: string; done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
-  const { lang } = await searchParams;
+  const { lang, done, error } = await searchParams;
   const L = LABELS[lang ?? "en"] ?? LABELS.en;
   const supabase = await createClient();
   const [{ data: invoice }, { data: orgRow }, { data: payments }] = await Promise.all([
@@ -72,6 +73,19 @@ export default async function InvoicePage({
         </div>
       </div>
 
+      <div className="print:hidden"><DoneErrorBanner done={done} error={error} /></div>
+      {invoice.status !== "paid" && invoice.status !== "cancelled" && (
+        <Card className="p-5 print:hidden">
+          <h2 className="font-semibold text-red-700">Void invoice</h2>
+          <details className="mt-3">
+            <summary className="cursor-pointer rounded-xl bg-red-600 px-4 py-2 text-center text-sm font-semibold text-white hover:bg-red-700">Void this invoice</summary>
+            <form action={voidInvoice.bind(null, invoice.id)} className="mt-3">
+              <p className="text-sm text-slate-600">Void invoice {invoice.number}? It stays on record as cancelled and cannot be paid. Paid invoices cannot be voided.</p>
+              <button className="mt-2 rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800">Yes, void invoice</button>
+            </form>
+          </details>
+        </Card>
+      )}
       <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm print:border-0 print:shadow-none">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-6">
           <div>

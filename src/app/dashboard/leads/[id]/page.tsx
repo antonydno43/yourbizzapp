@@ -7,7 +7,7 @@ import { Customer360Card } from "@/components/customer-360";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { Card, Badge, Btn, Field, inputCls } from "@/components/ui";
+import { Card, Badge, Btn, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDateTime, daysAgo } from "@/lib/utils";
 import { scoreLead } from "@/lib/ai-engine";
 import { updateLead, deleteLead, convertLead, addNote, sendWhatsAppMessage, sendRecordEmail } from "../../actions";
@@ -17,12 +17,15 @@ import { toggleLeadVip, toggleDoNotContact } from "../../batch4-actions";
 
 export default async function LeadDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const { id } = await params;
+  const query = await searchParams;
   const supabase = await createClient();
 
   const { data: lead } = await supabase
@@ -69,6 +72,8 @@ export default async function LeadDetailPage({
           </Badge>
         </div>
       </div>
+
+      <DoneErrorBanner done={query.done} error={query.error} />
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">

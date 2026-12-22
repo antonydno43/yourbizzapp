@@ -38,10 +38,142 @@ export async function createAppointment(formData: FormData) {
   redirect("/dashboard/calendar?done=" + encodeURIComponent("Appointment booked."));
 }
 
+
+/* ---- Phase 4: POS -> Inventory + Books ----
+ * After a bill settles (or a quick sale records), deduct stock for
+ * items linked to a catalogue product and post a Books invoice.
+ * Idempotent: settle is guarded by the atomic status flip, and the
+ * invoice is keyed by a deterministic number + source marker in
+ * notes, so a retry never double-posts. Partial failures are
+ * returned as plain notes for the redirect — never fake success.
+ * (Mirrored in the other POS action file: "use server" modules
+ * cannot share non-action exports.) */
+interface PosLine {
+  name: string; qty: number; price_paise: number; product_id?: string | null;
+}
+async function posStockAndBooks(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  org: { orgId: string; userId: string },
+  input: {
+    source: string; sourceId: string; customerName: string | null;
+    items: PosLine[]; subtotalPaise: number; taxPaise: number;
+    totalPaise: number; taxPercent: number; paymentMode: string;
+    discountPaise?: number;
+  }
+): Promise<string[]> {
+  const notes: string[] = [];
+  // Aggregate quantities per product (id when known, else exact name).
+  const wanted = new Map<string, { line: PosLine; qty: number }>();
+  for (const line of input.items) {
+    if (!line || !(Number(line.qty) > 0)) continue;
+    const key = line.product_id ? `id:${line.product_id}` : `name:${line.name}`;
+    const prev = wanted.get(key);
+    if (prev) prev.qty += Number(line.qty);
+    else wanted.set(key, { line, qty: Number(line.qty) });
+  }
+  const productIdByKey = new Map<string, string>();
+  for (const [key, { line, qty }] of wanted) {
+    let query = supabase.from("products")
+      .select("id, name, stock_quantity, reorder_level")
+      .eq("org_id", org.orgId);
+    query = line.product_id
+      ? query.eq("id", line.product_id)
+      : query.eq("name", line.name);
+    const { data: matches } = await query.limit(2)
+      .then((r) => r, () => ({ data: null }));
+    if (!matches?.length) {
+      notes.push(`stock not changed for “${line.name}” (no matching inventory item)`);
+      continue;
+    }
+    if (matches.length > 1) {
+      notes.push(`stock not changed for “${line.name}” (more than one inventory item has that name)`);
+      continue;
+    }
+    const product = matches[0];
+    productIdByKey.set(key, product.id);
+    const before = product.stock_quantity ?? 0;
+    const after = Math.max(0, before - qty);
+    // Optimistic guard: only deduct from the level we read.
+    const { data: updated, error } = await supabase.from("products")
+      .update({ stock_quantity: after })
+      .eq("id", product.id).eq("org_id", org.orgId)
+      .eq("stock_quantity", before)
+      .select("id").maybeSingle()
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (error || !updated) {
+      notes.push(`stock for “${line.name}” could not be updated — adjust it in Inventory`);
+      continue;
+    }
+    if (before < qty)
+      notes.push(`“${line.name}” stock was ${before}, now 0 (sold ${qty} — check inventory)`);
+    const reorder = product.reorder_level ?? 5;
+    if (before > reorder && after <= reorder) {
+      await emitSafe(supabase, {
+        orgId: org.orgId, eventType: "inventory.low_stock",
+        aggregateType: "product", aggregateId: product.id,
+        actorId: org.userId,
+        idempotencyKey: `low-stock:${input.source}:${input.sourceId}:${product.id}`,
+        payload: { name: product.name, stock_quantity: after, reorder_level: reorder },
+      });
+    }
+  }
+  // Books invoice, once per POS source record.
+  const marker = `pos_source:${input.source}:${input.sourceId}`;
+  const { data: existing } = await supabase.from("invoices").select("id, number")
+    .eq("org_id", org.orgId).eq("notes", marker).limit(1).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (existing) {
+    notes.push(`Books invoice ${existing.number} already posted`);
+    return notes;
+  }
+  const paid = input.paymentMode !== "khata";
+  const { data: invoice, error: invError } = await supabase.from("invoices").insert({
+    org_id: org.orgId, owner_id: org.userId,
+    number: `POS-${input.sourceId.replace(/-/g, "").slice(0, 12).toUpperCase()}`,
+    customer_name: input.customerName || "Walk-in",
+    status: paid ? "paid" : "sent",
+    subtotal_paise: input.subtotalPaise, tax_percent: input.taxPercent,
+    tax_paise: input.taxPaise, total_paise: input.totalPaise,
+    amount_paid_paise: paid ? input.totalPaise : 0,
+    paid_at: paid ? new Date().toISOString() : null,
+    due_date: paid ? null
+      : new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+    notes: marker,
+  }).select("id, number").single()
+    .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  if (invError || !invoice) {
+    notes.push("Books invoice could not be posted — add it in Books");
+    return notes;
+  }
+  const lines = input.items
+    .filter((l) => l && Number(l.qty) > 0)
+    .map((l) => ({
+      invoice_id: invoice.id,
+      product_id: productIdByKey.get(
+        l.product_id ? `id:${l.product_id}` : `name:${l.name}`) ?? l.product_id ?? null,
+      description: String(l.name).slice(0, 200),
+      qty: Math.round(Number(l.qty)),
+      unit_price_paise: Math.max(0, Math.round(Number(l.price_paise) || 0)),
+    }));
+  if (lines.length) {
+    const { error: linesError } = await supabase.from("invoice_items")
+      .insert(lines).then((r) => r, () => ({ error: { message: "x" } }));
+    if (linesError)
+      notes.push(`Books invoice ${invoice.number} posted without line items`);
+    else notes.push(`Books invoice ${invoice.number} posted${paid ? " (paid)" : " (khata, due in 7 days)"}`);
+  }
+  if ((input.discountPaise ?? 0) > 0)
+    notes.push(`discount ₹${((input.discountPaise ?? 0) / 100).toLocaleString("en-IN")} applied on the invoice total`);
+  return notes;
+}
+
 export async function createPosSale(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
   const itemName = cleanText(formData.get("item_name"), 120) || "Item";
+  // Optional catalogue link (when the form offers a product picker);
+  // without it we match inventory by exact name, else say so plainly.
+  const productId = cleanText(formData.get("product_id"), 60) || null;
   const qty = Math.max(1, Number(formData.get("qty")) || 1);
   const pricePaise = rupees(formData, "price_rupees");
   const paymentMode = ["cash", "upi", "card", "khata"].includes(
@@ -50,7 +182,7 @@ export async function createPosSale(formData: FormData) {
   const { data: sale, error } = await supabase.from("pos_sales").insert({
     org_id: org.orgId,
     customer_name: cleanText(formData.get("customer_name"), 120) || null,
-    items_json: [{ name: itemName, qty, price_paise: pricePaise }],
+    items_json: [{ name: itemName, qty, price_paise: pricePaise, product_id: productId }],
     total_paise: qty * pricePaise,
     payment_mode: paymentMode,
   }).select("id").single()
@@ -62,8 +194,18 @@ export async function createPosSale(formData: FormData) {
     actorId: org.userId, idempotencyKey: `pos-sale:${sale.id}`,
     payload: { total_paise: qty * pricePaise, payment_mode: paymentMode },
   });
+  const notes = await posStockAndBooks(supabase, org, {
+    source: "pos_sale", sourceId: String(sale.id),
+    customerName: cleanText(formData.get("customer_name"), 120) || null,
+    items: [{ name: itemName, qty, price_paise: pricePaise, product_id: productId }],
+    subtotalPaise: qty * pricePaise, taxPaise: 0,
+    totalPaise: qty * pricePaise, taxPercent: 0, paymentMode,
+  });
   revalidatePath("/dashboard/pos");
-  redirect("/dashboard/pos?done=" + encodeURIComponent("Sale recorded."));
+  revalidatePath("/dashboard/books");
+  revalidatePath("/dashboard/inventory");
+  redirect("/dashboard/pos?done=" + encodeURIComponent(
+    "Sale recorded." + (notes.length ? ` ${notes.join("; ")}.` : "")));
 }
 
 export async function addVerticalRecord(formData: FormData) {

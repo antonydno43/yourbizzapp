@@ -1,4 +1,8 @@
-# Security & Permissions — Urbis / Studio (Phase 7, 2026-12-19)
+# Security & Permissions — Urbis (Phase 7, 2026-12-19; labels corrected 2026-12-22)
+
+"Studio" was merged into Urbis AI Build projects Dec 19
+(`c7bdd69`) — one prompt surface. Labels below say "build
+project"; `builder_*` tables are the internal substrate.
 
 Spec: Master Prompt v2 §15. Companion: `docs/SECURITY.md` (platform
 threat table), `docs/URBIS_ARCHITECTURE.md`. Test suite:
@@ -36,7 +40,7 @@ Roles owner/admin/manager/rep/viewer + optional custom role
   analytics, headcount, campaign send, PO draft, reminder draft)
   manager+. The legacy chat report path enforces the same manager+
   finance gate, so phrasing cannot route around the tools.
-- Studio projects: editor roles only (owner/admin/manager) for
+- Build projects: editor roles only (owner/admin/manager) for
   create/message/generate/publish; destructive custom-app schema
   changes need an explicit approval tick, never auto.
 - Consent: WhatsApp sends need explicit opt-in + not-do-not-contact,
@@ -89,16 +93,16 @@ global hard cap — same honesty as `src/lib/rate-limit.ts`):
 |---|---|
 | Urbis preview / tool plan | 30/min |
 | Urbis execute / tool execute | 20/min |
-| Studio message | 20/min |
-| Studio generate (plan/build/form/app/samples) | 10/min |
-| Studio publish | 10/min |
+| Build-project message | 20/min |
+| Build-project generate (plan/build/form/app/samples) | 10/min |
+| Build-project publish | 10/min |
 | Live image search (process-wide, cache hits exempt) | 60/min |
 
 Daily quota per workspace, plan-aware (effective plan; trial =
 Growth), counted from the existing audit trails (`ai_actions` +
 executed `tool_runs` + `builder_runs`, IST day): Free 100, Starter
 300, Growth 1,000, Scale 5,000 Urbis actions/day. Enforced on Urbis
-execute, tool execute and Studio generate/publish/message. Fails
+execute, tool execute and build-project generate/publish/message. Fails
 **open** pre-migration/on count error so a missing table never locks
 a workspace out. No new table or migration was needed.
 
@@ -108,17 +112,17 @@ a workspace out. No new table or migration was needed.
 |---|---|
 | Urbis chat create/update/delete/generate/report/undo | `ai_actions` (prompt, intent, result, undo payload, status) |
 | Tool proposal/execute/fail | `tool_runs` (payload+hash, expiry, result/error) + `audit_events` entry on execute/fail when service client available |
-| Studio plan/build/edit/publish/rollback | `builder_runs` + `builder_messages` + `builder_versions` |
+| Build-project plan/build/edit/publish/rollback | `builder_runs` + `builder_messages` + `builder_versions` |
 | Cross-app side effects | `domain_events` + `event_outbox` + `event_consumer_runs` |
 | Form submissions | `form_submissions` (version, consent, mapped target/action) |
 | Admin/security actions | `audit_events` (append-only; detail redacted: secret-looking keys dropped at any depth, strings capped) |
 
 Known gap: older non-Urbis actions do not all emit domain events or
-audit rows; the trails above cover the Urbis/Studio/tool paths.
+audit rows; the trails above cover the Urbis/build-project/tool paths.
 
 ## Performance / accessibility (Phase 7 checks)
 
-- No N+1 in new paths: Studio publish loads all project pages in one
+- No N+1 in new paths: build-project publish loads all project pages in one
   `.in()` query; slug-clash check is one query for all candidates;
   Customer 360/search/insights batch with `Promise.all`; suggestion
   context is one parallel batch, request-cached. Bounded loops remain
@@ -126,7 +130,7 @@ audit rows; the trails above cover the Urbis/Studio/tool paths.
   custom-app entities) — sizes are plan-bounded.
 - Accessibility basics: Urbis input labelled, thinking/preview/result
   are live regions, errors `role="alert"`, guided options
-  `aria-pressed`, floating button `aria-expanded`; Studio brief/type/
+  `aria-pressed`, floating button `aria-expanded`; build-project brief/type/
   follow-up labelled, done/error banners `role="status"/"alert"`,
   file input labelled with `accept` list. Not a full WCAG audit;
   canvas editor keyboard/contrast audit remains open.

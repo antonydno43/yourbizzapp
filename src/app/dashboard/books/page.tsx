@@ -4,7 +4,7 @@ import { BooksDepth } from "@/components/depth2/books-depth";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Stat, inputCls } from "@/components/ui";
 import { inr, fmtDate, istToday } from "@/lib/utils";
-import { createInvoice, createExpense, markInvoicePaid } from "../suite-actions";
+import { createInvoice, createExpense, markInvoicePaid, voidInvoice, deleteExpense } from "../suite-actions";
 import { createInvoicePaymentLink, emailInvoice } from "../growth-actions";
 import { emailInvoiceWithPaymentLink } from "../batch-actions";
 import { createRecurringInvoice, toggleRecurringInvoice, createCreditNote } from "../phase-actions";
@@ -274,6 +274,13 @@ export default async function BooksPage({
                             Mark paid
                           </button>
                         </form>
+                        <details>
+                          <summary className="cursor-pointer rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100">Void</summary>
+                          <form action={voidInvoice.bind(null, i.id)} className="mt-2">
+                            <p className="text-sm text-slate-600">Void invoice {i.number}? It stays on record as cancelled and cannot be paid.</p>
+                            <button className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, void invoice</button>
+                          </form>
+                        </details>
                       </>
                     )}
                   </div>
@@ -296,6 +303,13 @@ export default async function BooksPage({
                 </div>
                 {params.highlight === e.id && <JustCreatedBadge updated={params.updated === "1"} />}
                 <span className="text-sm font-semibold text-slate-700">{inr(e.amount_paise)}</span>
+                <details>
+                  <summary className="cursor-pointer rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100">Delete</summary>
+                  <form action={deleteExpense.bind(null, e.id)} className="mt-2">
+                    <p className="text-sm text-slate-600">Are you sure? This permanently deletes this expense.</p>
+                    <button className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, delete expense</button>
+                  </form>
+                </details>
               </div>
             ))}
           </div>

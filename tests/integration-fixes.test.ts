@@ -129,16 +129,16 @@ test("delete emits record.deleted audit event; urbis-actions emits via emitSafe"
 
 /* ---------- 2. Dead workflow triggers ---------- */
 
-test("form.submitted fires workflows; overdue triggers are dead and unoffered", () => {
+test("form.submitted fires workflows; overdue triggers have cron producers and are offered", () => {
   assert.equal(EVENT_DEFS["form.submitted"].workflowEvent, "form.submitted");
   assert.ok(EVENT_DEFS["form.submitted"].consumers.includes("workflows"));
   assert.ok(buildOutboxRows({ id: ID, org_id: ORG, event_type: "form.submitted" })
     .some((r) => r.consumer === "workflows"));
 
-  for (const dead of ["invoice.overdue", "task.overdue"]) {
-    assert.equal(isDeadWorkflowTrigger(dead), true, dead);
-    assert.ok(!(WORKFLOW_TRIGGERS as readonly string[]).includes(dead), dead);
-    assert.match(deadWorkflowTriggerError(dead) ?? "", /never fire/);
+  for (const live of ["invoice.overdue", "task.overdue", "leave.requested"]) {
+    assert.equal(isDeadWorkflowTrigger(live), false, live);
+    assert.ok((WORKFLOW_TRIGGERS as readonly string[]).includes(live), live);
+    assert.equal(deadWorkflowTriggerError(live), null, live);
   }
   assert.ok((WORKFLOW_TRIGGERS as readonly string[]).includes("form.submitted"));
   assert.ok((WORKFLOW_TRIGGERS as readonly string[]).includes("pos.order_created"));
@@ -240,7 +240,7 @@ test("Books=none cannot create or mark-paid an invoice by prompt", () => {
   // Execute (not only preview) enforces it + unavailable capabilities.
   const actions = src("src/app/dashboard/urbis-actions.ts");
   const execute = actions.slice(actions.indexOf("export async function executeUrbis"));
-  assert.match(execute, /entityPermissionError\(org, parsed\.entity, "edit"\)/);
+  assert.match(execute, /entityPermissionError\(org,\s*parsed\.entity === "leave" \? "employee" : parsed\.entity, "edit"\)/);
   assert.match(execute, /unavailableCapability\(prompt\)/);
 });
 

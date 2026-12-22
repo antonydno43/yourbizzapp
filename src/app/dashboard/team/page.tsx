@@ -1,16 +1,21 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { Avatar } from "@/components/ui";
 import { createInvite, removeMember, revokeInvite, resendInvite, changeMemberRole, transferOwnership } from "../actions";
 import { isEmailConfigured } from "@/lib/email";
 import { createCustomRole, assignCustomRole } from "../phase2-actions";
 import { SubmitButton } from "@/components/submit-button";
 
-export default async function TeamPage() {
+export default async function TeamPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ done?: string; error?: string }>;
+}) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
+  const params = await searchParams;
   const supabase = await createClient();
   const membersRes = await supabase
     .from("organization_members")
@@ -56,6 +61,7 @@ export default async function TeamPage() {
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <PageHeader title="Team" sub={`${(members ?? []).length} members in ${org.orgName}. Roles control what people can see and do.`} />
+      <DoneErrorBanner done={params.done} error={params.error} />
       {canInvite && (
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Invite a teammate</h2>

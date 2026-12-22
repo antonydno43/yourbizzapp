@@ -4,6 +4,10 @@ import { createServiceClient } from "@/lib/supabase/server";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { scoreLead } from "@/lib/ai-engine";
 import { pickAssignee } from "@/lib/assignment";
+import { emitAndProcess } from "@/lib/integration/events";
+import {
+  attributionPayload, createdIdempotencyKey,
+} from "@/lib/integration/events-core";
 
 /**
  * Generic lead-capture webhook for IndiaMART / JustDial / Facebook Lead
@@ -59,6 +63,38 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true, duplicate: true });
     }
     return NextResponse.json({ error: "could not create lead" }, { status: 500 });
+  }
+  // Domain event via outbox (workflows/webhooks/timeline), same as
+  // every other lead door. Duplicate-webhook retries returned
+  // above, so this fires once per created lead. Pre-migration
+  // fallback: inline workflow fire only — never both.
+  const utm = (payload.utm && typeof payload.utm === "object")
+    ? payload.utm as Record<string, string>
+    : payload as Record<string, string>;
+  const attribution = attributionPayload({
+    pageId: cleanText(payload.page_id ?? payload.pageId, 60) || null,
+    formId: cleanText(payload.form_id ?? payload.formId, 60) || null,
+    submissionId: cleanText(
+      payload.submission_id ?? payload.submissionId ?? payload.external_id, 80) || null,
+    utm,
+  });
+  const emitted = await emitAndProcess(svc, {
+    orgId, eventType: "lead.created",
+    aggregateType: "lead", aggregateId: lead.id,
+    idempotencyKey: createdIdempotencyKey("lead.created", lead.id),
+    payload: {
+      name, email, phone, company, source, via: "inbound_webhook",
+      owner_id: ownerId, ...attribution,
+    },
+  }).catch(() => null);
+  if (!emitted) {
+    try {
+      const { fireWorkflows } = await import("@/lib/workflows");
+      await fireWorkflows(svc, orgId, "lead.created", {
+        id: lead.id, first_name: firstName, email, phone, company,
+        source, owner_id: ownerId, ...attribution,
+      });
+    } catch { /* best-effort, lead already created */ }
   }
   await svc.from("automation_runs").insert({
     org_id: orgId, rule_name: `lead-capture:${source}`,

@@ -15,6 +15,9 @@ import { escapeHtml, isValidEmail } from "@/lib/security";
 import { isDoNotContact, DO_NOT_CONTACT_ERROR } from "@/lib/do-not-contact";
 import { createTicketCore, updateTicketStatusCore } from "@/lib/desk-ticket";
 import { emitSafe } from "@/lib/integration/emit";
+import {
+  createdIdempotencyKey, dealStageEventType,
+} from "@/lib/integration/events-core";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -36,9 +39,66 @@ async function afterMutationSafe(input: Parameters<typeof afterMutation>[1]) {
   }
 }
 
+/**
+ * Domain event via the outbox (its workflow consumer fires
+ * Automation, plus webhooks/timeline). Only when the event could
+ * not persist (pre-migration) fall back to the legacy inline
+ * fireWorkflows — never both, so workflows cannot double-fire.
+ * Callers must therefore NOT pass `event` to afterMutationSafe for
+ * the same mutation (audit only there).
+ */
+async function emitDomainOrFire(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  org: { orgId: string; userId: string },
+  event: {
+    eventType: string; aggregateType: string; aggregateId: string;
+    idempotencyKey?: string | null; payload?: Record<string, unknown>;
+  },
+  fallbackRecord: Record<string, unknown>
+): Promise<void> {
+  const emitted = await emitSafe(supabase, {
+    orgId: org.orgId, actorId: org.userId, ...event,
+  });
+  if (emitted) return;
+  try {
+    const svc = await createServiceClient();
+    const { fireWorkflows } = await import("@/lib/workflows");
+    await fireWorkflows(
+      svc, org.orgId,
+      event.eventType as Parameters<typeof fireWorkflows>[2],
+      fallbackRecord);
+  } catch { /* best-effort, the record already saved */ }
+}
+
 function num(v: FormDataEntryValue | null, fallback = 0): number {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
+}
+
+/** Redirect back with an honest banner (?done green / ?error red). */
+function back(path: string, kind: "done" | "error", message: string): never {
+  redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
+}
+
+type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
+
+/** Error text for a failed OR zero-row write (RLS-blocked writes return
+ *  no error and no rows — reporting those as success is a false success). */
+function writeError(result: WriteResult, what: string): string | null {
+  if (result.error) return `${what}: ${result.error.message}`;
+  if (Array.isArray(result.data) && result.data.length === 0)
+    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
+  return null;
+}
+
+
+/** Viewers are read-only everywhere; reps may edit records RLS lets
+ *  them (owned rows), managers+ edit managed tables. The checked
+ *  write below is the backstop — a 0-row update is an error banner,
+ *  never a green "saved". */
+function viewerBlocked(role: string, path: string, what: string): void {
+  if (role === "viewer")
+    back(path, "error", `Viewers cannot change ${what}. Nothing was changed.`);
 }
 
 /* ================================ LEADS ================================ */
@@ -75,10 +135,18 @@ export async function createLead(formData: FormData) {
   if (error) throw new Error(error.message);
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "lead.created", targetType: "lead",
-    targetId: data.id, event: "lead.created", record: data as unknown as Record<string, unknown>,
+    targetId: data.id,
   });
+  await emitDomainOrFire(supabase, org, {
+    eventType: "lead.created", aggregateType: "lead", aggregateId: data.id,
+    idempotencyKey: createdIdempotencyKey("lead.created", data.id),
+    payload: {
+      source, email, phone, first_name: first, last_name: last,
+      company, owner_id: org.userId, via: "manual",
+    },
+  }, data as unknown as Record<string, unknown>);
   revalidatePath("/dashboard/leads");
-  redirect("/dashboard/leads");
+  redirect(`/dashboard/leads?done=${encodeURIComponent("Lead created.")}&highlight=${data.id}&created=1`);
 }
 
 export async function updateLead(id: string, formData: FormData) {
@@ -123,72 +191,184 @@ export async function deleteLead(id: string) {
   const org = await ctx();
   if (!canDelete(org.role)) throw new Error("You don't have permission to delete.");
   const supabase = await createClient();
-  const { error } = await supabase.from("leads").delete().eq("id", id).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+  const result = await supabase.from("leads").delete().eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete lead");
+  if (failure) back("/dashboard/leads", "error", `${failure} The lead was NOT deleted.`);
   revalidatePath("/dashboard/leads");
   redirect("/dashboard/leads?done=" + encodeURIComponent("Lead deleted."));
 }
 
-/** Convert a lead into contact + account (+ optional deal). */
+/** Convert a lead into contact + account (+ optional deal).
+ *  Every insert is checked; on any failure the rows created so far are
+ *  rolled back and the lead stays unconverted, so retrying can never
+ *  duplicate the conversion. The final lead update is conditional on
+ *  the lead not already being converted (double-submit guard). */
 export async function convertLead(id: string, formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { data: lead } = await supabase
+  const leadPath = `/dashboard/leads/${id}`;
+  const { data: lead, error: leadError } = await supabase
     .from("leads")
     .select("*")
     .eq("id", id)
     .eq("org_id", org.orgId)
-    .single();
-  if (!lead) throw new Error("Lead not found.");
-  if (lead.status === "converted") throw new Error("Lead is already converted.");
+    .maybeSingle();
+  if (leadError) back(leadPath, "error", `Could not load the lead: ${leadError.message} Nothing was converted.`);
+  if (!lead) back("/dashboard/leads", "error", "Lead not found. Nothing was converted.");
+  if (lead.status === "converted" || lead.converted_contact_id)
+    back(leadPath, "error", "This lead is already converted — no duplicate contact was created.");
 
-  let accountId: string | null = null;
-  if (lead.company) {
-    const { data: account } = await supabase
-      .from("accounts")
-      .insert({ org_id: org.orgId, owner_id: org.userId, name: lead.company, type: "customer" })
+  const created: { table: string; id: string }[] = [];
+  const fail = async (message: string): Promise<never> => {
+    // Roll back newest-first (deal → contact → account) so FKs clear.
+    const leftovers: string[] = [];
+    for (const row of [...created].reverse()) {
+      const { data: removed, error } = await supabase
+        .from(row.table).delete().eq("id", row.id).eq("org_id", org.orgId).select("id");
+      if (error || !removed?.length) leftovers.push(row.table.replace(/s$/, ""));
+    }
+    back(leadPath, "error",
+      `${message} The lead was NOT converted.` +
+      (leftovers.length
+        ? ` Warning: the partly-created ${leftovers.join(", ")} could not be removed — delete it manually before retrying, or the retry will duplicate it.`
+        : " Nothing was left behind; you can safely retry."));
+  };
+
+  // Customer dedupe: converting a lead who is already a customer
+  // must reuse that contact (matched by email, else phone) and the
+  // existing account of the same name — never insert duplicates.
+  // Reused rows are NOT in `created`, so a later failure rolls back
+  // only rows this conversion actually created.
+  const leadEmail = String(lead.email ?? "").trim().toLowerCase();
+  const leadPhoneDigits = String(lead.phone ?? "").replace(/\D/g, "");
+  type ExistingContact = { id: string; account_id: string | null; email: string | null; phone: string | null };
+  let existingContact: ExistingContact | null = null;
+  if (leadEmail) {
+    const pattern = leadEmail.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+    const { data } = await supabase.from("contacts")
+      .select("id, account_id, email, phone")
+      .eq("org_id", org.orgId).ilike("email", pattern).limit(5);
+    existingContact = ((data ?? []) as ExistingContact[])
+      .find((c) => String(c.email ?? "").trim().toLowerCase() === leadEmail) ?? null;
+  }
+  if (!existingContact && leadPhoneDigits.length >= 7) {
+    const suffix = leadPhoneDigits.slice(-10);
+    const { data } = await supabase.from("contacts")
+      .select("id, account_id, email, phone")
+      .eq("org_id", org.orgId).ilike("phone", `%${suffix}%`).limit(10);
+    existingContact = ((data ?? []) as ExistingContact[]).find((c) => {
+      const digits = String(c.phone ?? "").replace(/\D/g, "");
+      return digits.length >= 7 && digits.slice(-10) === suffix;
+    }) ?? null;
+  }
+
+  let accountId: string | null = existingContact?.account_id ?? null;
+  if (lead.company && !accountId) {
+    const pattern = String(lead.company).trim()
+      .replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+    const { data: existingAccounts } = await supabase.from("accounts")
+      .select("id, name").eq("org_id", org.orgId).ilike("name", pattern).limit(5);
+    const match = (existingAccounts ?? []).find(
+      (a) => String(a.name).trim().toLowerCase() === String(lead.company).trim().toLowerCase());
+    if (match) {
+      accountId = match.id;
+    } else {
+      const { data: account, error } = await supabase
+        .from("accounts")
+        .insert({ org_id: org.orgId, owner_id: org.userId, name: lead.company, type: "customer" })
+        .select("id")
+        .single();
+      if (error || !account) await fail(`Could not create the account: ${error?.message ?? "unknown error"}.`);
+      accountId = account!.id;
+      created.push({ table: "accounts", id: account!.id });
+    }
+  }
+
+  let contactId: string;
+  const reusedContact = !!existingContact;
+  if (existingContact) {
+    contactId = existingContact.id;
+    // Link the account + mark customer on the reused contact; a
+    // checked write, and the pre-existing row is never rolled back.
+    const linked = await supabase.from("contacts").update({
+      lifecycle_stage: "customer",
+      ...(accountId && !existingContact.account_id ? { account_id: accountId } : {}),
+    }).eq("id", contactId).eq("org_id", org.orgId).select("id");
+    const linkFailure = writeError(linked, "Could not link the existing contact");
+    if (linkFailure) await fail(`${linkFailure}.`);
+  } else {
+    const { data: contact, error: contactError } = await supabase
+      .from("contacts")
+      .insert({
+        org_id: org.orgId, owner_id: org.userId, account_id: accountId,
+        first_name: lead.first_name, last_name: lead.last_name,
+        email: lead.email, phone: lead.phone, lifecycle_stage: "customer",
+      })
       .select("id")
       .single();
-    accountId = account?.id ?? null;
+    if (contactError || !contact) await fail(`Could not create the contact: ${contactError?.message ?? "unknown error"}.`);
+    contactId = contact!.id;
+    created.push({ table: "contacts", id: contact!.id });
   }
-  const { data: contact } = await supabase
-    .from("contacts")
-    .insert({
-      org_id: org.orgId, owner_id: org.userId, account_id: accountId,
-      first_name: lead.first_name, last_name: lead.last_name,
-      email: lead.email, phone: lead.phone, lifecycle_stage: "customer",
-    })
-    .select("id")
-    .single();
-  if (!contact) throw new Error("Could not create contact.");
 
   const makeDeal = formData.get("make_deal") === "on";
   let dealId: string | null = null;
   if (makeDeal) {
-    const { data: deal } = await supabase
+    const { data: deal, error } = await supabase
       .from("deals")
       .insert({
-        org_id: org.orgId, owner_id: org.userId, account_id: accountId, contact_id: contact.id,
+        org_id: org.orgId, owner_id: org.userId, account_id: accountId, contact_id: contactId,
         title: `${lead.company ?? lead.last_name} — New deal`,
         stage: "Qualification", amount_paise: Math.round(num(formData.get("amount_rupees")) * 100),
         probability: 10,
       })
       .select("id")
       .single();
-    dealId = deal?.id ?? null;
+    if (error || !deal) await fail(`Could not create the deal: ${error?.message ?? "unknown error"}.`);
+    dealId = deal!.id;
+    created.push({ table: "deals", id: deal!.id });
   }
 
-  await supabase
+  const marked = await supabase
     .from("leads")
-    .update({ status: "converted", converted_contact_id: contact.id, converted_account_id: accountId })
-    .eq("id", id);
+    .update({ status: "converted", converted_contact_id: contactId, converted_account_id: accountId })
+    .eq("id", id)
+    .eq("org_id", org.orgId)
+    .neq("status", "converted")
+    .select("id");
+  const markFailure = writeError(marked, "Could not mark the lead converted");
+  if (markFailure) await fail(`${markFailure}.`);
 
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "lead.converted", targetType: "lead",
-    targetId: id, detail: { contact_id: contact.id, account_id: accountId, deal_id: dealId },
+    targetId: id, detail: { contact_id: contactId, account_id: accountId, deal_id: dealId },
   });
+  // Conversion creates real contact/deal records — same created
+  // events as the manual doors, emitted only after the conversion
+  // is fully committed (never for rolled-back rows).
+  if (!reusedContact) await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "contact.created",
+    aggregateType: "contact", aggregateId: contactId, actorId: org.userId,
+    idempotencyKey: createdIdempotencyKey("contact.created", contactId),
+    payload: { email: lead.email, phone: lead.phone, lead_id: id, via: "lead_conversion" },
+  });
+  if (dealId) {
+    await emitDomainOrFire(supabase, org, {
+      eventType: "deal.created", aggregateType: "deal", aggregateId: dealId,
+      idempotencyKey: createdIdempotencyKey("deal.created", dealId),
+      payload: {
+        stage: "Qualification", contact_id: contactId,
+        account_id: accountId, lead_id: id, via: "lead_conversion",
+      },
+    }, { id: dealId, stage: "Qualification", contact_id: contactId, account_id: accountId });
+  }
   revalidatePath("/dashboard/leads");
-  redirect(dealId ? `/dashboard/deals/${dealId}` : `/dashboard/contacts/${contact.id}`);
+  const doneMsg = encodeURIComponent(reusedContact
+    ? "Lead converted — matched the existing customer, no duplicate contact created."
+    : "Lead converted.");
+  redirect(dealId
+    ? `/dashboard/deals/${dealId}?done=${doneMsg}`
+    : `/dashboard/contacts/${contactId}?done=${doneMsg}`);
 }
 
 /* ============================== CONTACTS =============================== */
@@ -196,7 +376,7 @@ export async function convertLead(id: string, formData: FormData) {
 export async function createContact(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("contacts").insert({
+  const { data, error } = await supabase.from("contacts").insert({
     org_id: org.orgId, owner_id: org.userId,
     first_name: String(formData.get("first_name") ?? "").trim(),
     last_name: String(formData.get("last_name") ?? "").trim(),
@@ -204,17 +384,62 @@ export async function createContact(formData: FormData) {
     phone: String(formData.get("phone") ?? "").trim() || null,
     title: String(formData.get("title") ?? "").trim() || null,
     account_id: String(formData.get("account_id") ?? "") || null,
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not create contact.");
+  await emitSafe(supabase, {
+    orgId: org.orgId, eventType: "contact.created",
+    aggregateType: "contact", aggregateId: data.id, actorId: org.userId,
+    idempotencyKey: createdIdempotencyKey("contact.created", data.id),
+    payload: {
+      email: String(formData.get("email") ?? "").trim() || null,
+      phone: String(formData.get("phone") ?? "").trim() || null,
+      via: "manual",
+    },
   });
-  if (error) throw new Error(error.message);
   revalidatePath("/dashboard/contacts");
-  redirect("/dashboard/contacts");
+  redirect(`/dashboard/contacts?done=${encodeURIComponent("Contact created.")}&highlight=${data.id}&created=1`);
+}
+
+
+export async function updateContact(id: string, formData: FormData) {
+  const org = await ctx();
+  const path = `/dashboard/contacts/${id}`;
+  viewerBlocked(org.role, path, "contacts");
+  const first = String(formData.get("first_name") ?? "").trim().slice(0, 80);
+  const last = String(formData.get("last_name") ?? "").trim().slice(0, 80);
+  const email = String(formData.get("email") ?? "").trim().slice(0, 254) || null;
+  if (!first || !last) back(path, "error", "First and last name are required. Nothing was changed.");
+  if (email && !isValidEmail(email)) back(path, "error", "That email is not valid. Nothing was changed.");
+  const stage = String(formData.get("lifecycle_stage") ?? "lead");
+  const supabase = await createClient();
+  const accountId = String(formData.get("account_id") ?? "") || null;
+  if (accountId) {
+    const { data: account } = await supabase.from("accounts").select("id")
+      .eq("id", accountId).eq("org_id", org.orgId).maybeSingle();
+    if (!account) back(path, "error", "That account is not in this workspace. Nothing was changed.");
+  }
+  const result = await supabase.from("contacts").update({
+    first_name: first, last_name: last, email,
+    phone: String(formData.get("phone") ?? "").trim().slice(0, 30) || null,
+    title: String(formData.get("title") ?? "").trim().slice(0, 120) || null,
+    lifecycle_stage: ["lead", "mql", "sql", "customer", "churned"].includes(stage) ? stage : "lead",
+    ...(formData.has("account_id") ? { account_id: accountId } : {}),
+  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not update contact");
+  if (failure) back(path, "error", `${failure} The contact was NOT changed.`);
+  await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "contact.updated", targetType: "contact", targetId: id });
+  revalidatePath("/dashboard/contacts"); revalidatePath(path);
+  back(path, "done", "Contact updated.");
 }
 
 export async function deleteContact(id: string) {
   const org = await ctx();
-  if (!canDelete(org.role)) throw new Error("No permission.");
+  if (!canDelete(org.role))
+    back("/dashboard/contacts", "error", "You don't have permission to delete contacts. Nothing was deleted.");
   const supabase = await createClient();
-  await supabase.from("contacts").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("contacts").delete().eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete contact");
+  if (failure) back("/dashboard/contacts", "error", `${failure} The contact was NOT deleted.`);
   revalidatePath("/dashboard/contacts");
   redirect("/dashboard/contacts?done=" + encodeURIComponent("Contact deleted."));
 }
@@ -224,7 +449,7 @@ export async function deleteContact(id: string) {
 export async function createAccount(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("accounts").insert({
+  const { data, error } = await supabase.from("accounts").insert({
     org_id: org.orgId, owner_id: org.userId,
     name: String(formData.get("name") ?? "").trim(),
     type: String(formData.get("type") ?? "prospect"),
@@ -233,17 +458,45 @@ export async function createAccount(formData: FormData) {
     phone: String(formData.get("phone") ?? "").trim() || null,
     billing_city: String(formData.get("billing_city") ?? "").trim() || null,
     billing_country: String(formData.get("billing_country") ?? "").trim() || null,
-  });
-  if (error) throw new Error(error.message);
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not create account.");
   revalidatePath("/dashboard/accounts");
-  redirect("/dashboard/accounts");
+  redirect(`/dashboard/accounts?done=${encodeURIComponent("Account created.")}&highlight=${data.id}&created=1`);
+}
+
+
+export async function updateAccount(id: string, formData: FormData) {
+  const org = await ctx();
+  const path = `/dashboard/accounts/${id}`;
+  viewerBlocked(org.role, path, "accounts");
+  const name = String(formData.get("name") ?? "").trim().slice(0, 160);
+  if (!name) back(path, "error", "Account name is required. Nothing was changed.");
+  const type = String(formData.get("type") ?? "prospect");
+  const supabase = await createClient();
+  const result = await supabase.from("accounts").update({
+    name,
+    type: ["customer", "prospect", "partner", "vendor"].includes(type) ? type : "prospect",
+    industry: String(formData.get("industry") ?? "").trim().slice(0, 120) || null,
+    website: String(formData.get("website") ?? "").trim().slice(0, 300) || null,
+    phone: String(formData.get("phone") ?? "").trim().slice(0, 30) || null,
+    billing_city: String(formData.get("billing_city") ?? "").trim().slice(0, 120) || null,
+    billing_country: String(formData.get("billing_country") ?? "").trim().slice(0, 120) || null,
+  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not update account");
+  if (failure) back(path, "error", `${failure} The account was NOT changed.`);
+  await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "account.updated", targetType: "account", targetId: id });
+  revalidatePath("/dashboard/accounts"); revalidatePath(path);
+  back(path, "done", "Account updated.");
 }
 
 export async function deleteAccount(id: string) {
   const org = await ctx();
-  if (!canDelete(org.role)) throw new Error("No permission.");
+  if (!canDelete(org.role))
+    back("/dashboard/accounts", "error", "You don't have permission to delete accounts. Nothing was deleted.");
   const supabase = await createClient();
-  await supabase.from("accounts").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("accounts").delete().eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete account");
+  if (failure) back("/dashboard/accounts", "error", `${failure} The account was NOT deleted.`);
   revalidatePath("/dashboard/accounts");
   redirect("/dashboard/accounts?done=" + encodeURIComponent("Account deleted."));
 }
@@ -293,19 +546,34 @@ export async function createDeal(formData: FormData) {
     if (retry.error || !retry.data) throw new Error(retry.error?.message ?? "Could not create deal.");
     await afterMutationSafe({
       orgId: org.orgId, actorId: org.userId, action: "deal.created", targetType: "deal",
-      targetId: retry.data.id, event: "deal.created",
-      record: retry.data as unknown as Record<string, unknown>,
+      targetId: retry.data.id,
     });
+    await emitDomainOrFire(supabase, org, {
+      eventType: "deal.created", aggregateType: "deal", aggregateId: retry.data.id,
+      idempotencyKey: createdIdempotencyKey("deal.created", retry.data.id),
+      payload: {
+        title: retry.data.title, stage: retry.data.stage,
+        amount_paise: retry.data.amount_paise, owner_id: org.userId, via: "manual",
+      },
+    }, retry.data as unknown as Record<string, unknown>);
     revalidatePath("/dashboard/deals");
-    redirect("/dashboard/deals");
+    redirect(`/dashboard/deals?done=${encodeURIComponent("Deal created.")}&highlight=${retry.data.id}&created=1`);
   }
   if (error || !data) throw new Error(error?.message ?? "Could not create deal.");
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "deal.created", targetType: "deal",
-    targetId: data.id, event: "deal.created", record: data as unknown as Record<string, unknown>,
+    targetId: data.id,
   });
+  await emitDomainOrFire(supabase, org, {
+    eventType: "deal.created", aggregateType: "deal", aggregateId: data.id,
+    idempotencyKey: createdIdempotencyKey("deal.created", data.id),
+    payload: {
+      title: data.title, stage: data.stage,
+      amount_paise: data.amount_paise, owner_id: org.userId, via: "manual",
+    },
+  }, data as unknown as Record<string, unknown>);
   revalidatePath("/dashboard/deals");
-  redirect(pipelineId ? `/dashboard/deals?pipeline=${pipelineId}` : "/dashboard/deals");
+  redirect(`/dashboard/deals?${pipelineId ? `pipeline=${pipelineId}&` : ""}done=${encodeURIComponent("Deal created.")}&highlight=${data.id}&created=1`);
 }
 
 /** Move a deal to another stage (kanban drag or detail action).
@@ -376,24 +644,46 @@ export async function moveDealStage(
       ["commit", "best_case", "pipeline", "omitted"].includes(stageInfo.forecast_category)) {
     update.forecast_category = stageInfo.forecast_category;
   }
-  const { error: updateError } = await supabase.from("deals")
-    .update(update).eq("id", id).eq("org_id", org.orgId);
-  if (updateError) {
+  const previousStage = String(dealRow.stage ?? "");
+  const moved = await supabase.from("deals")
+    .update(update).eq("id", id).eq("org_id", org.orgId).select("id");
+  if (moved.error || !moved.data?.length) {
     // Pre-migration fallback (forecast_category column may not exist yet).
-    await supabase.from("deals").update({ stage, probability })
-      .eq("id", id).eq("org_id", org.orgId);
+    const retry = await supabase.from("deals").update({ stage, probability })
+      .eq("id", id).eq("org_id", org.orgId).select("id");
+    if (retry.error || !retry.data?.length)
+      return { ok: false, error: "Deal stage was NOT changed (record not found, or your role cannot change it)." };
   }
 
-  const event = stageInfo?.is_closed_won
-    ? "deal.won"
-    : stageInfo?.is_closed_lost
-      ? "deal.lost"
-      : "deal.stage_changed";
-  await afterMutationSafe({
-    orgId: org.orgId, actorId: org.userId, action: `deal.${event.split(".")[1]}`,
-    targetType: "deal", targetId: id, event,
-    record: { ...dealRow, stage, probability },
+  const event = dealStageEventType({
+    stage,
+    isClosedWon: stageInfo?.is_closed_won ?? null,
+    isClosedLost: stageInfo?.is_closed_lost ?? null,
   });
+  // Same-stage "move" (double-click / re-drop on the same column)
+  // is not a transition — no event, so deal.won etc. cannot
+  // double-fire. A real transition's idempotency key is unique per
+  // move (A→B→A→B are three real events), while the same-stage
+  // guard above stops the accidental repeat.
+  if (previousStage !== stage) {
+    await afterMutationSafe({
+      orgId: org.orgId, actorId: org.userId, action: `deal.${event.split(".")[1]}`,
+      targetType: "deal", targetId: id,
+      detail: { from_stage: previousStage, to_stage: stage },
+    });
+    await emitDomainOrFire(supabase, org, {
+      eventType: event, aggregateType: "deal", aggregateId: id,
+      idempotencyKey:
+        `${event.replace(".", "-")}:${id}:${previousStage}->${stage}:${Date.now()}`,
+      payload: {
+        title: dealRow.title, stage, previous_stage: previousStage,
+        amount_paise: dealRow.amount_paise, probability,
+        contact_id: dealRow.contact_id ?? null,
+        account_id: dealRow.account_id ?? null,
+        owner_id: dealRow.owner_id ?? null, via: "manual",
+      },
+    }, { ...dealRow, stage, probability, previous_stage: previousStage });
+  }
 
   // Catering Deal-Won -> fulfilment project (prep/bake/deliver tasks).
   // Only for Catering-pipeline deals (or page-catering deals whose
@@ -451,11 +741,43 @@ export async function moveDealStage(
 
 export async function deleteDeal(id: string) {
   const org = await ctx();
-  if (!canDelete(org.role)) throw new Error("No permission.");
+  if (!canDelete(org.role))
+    back("/dashboard/deals", "error", "You don't have permission to delete deals. Nothing was deleted.");
   const supabase = await createClient();
-  await supabase.from("deals").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("deals").delete().eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete deal");
+  if (failure) back("/dashboard/deals", "error", `${failure} The deal was NOT deleted.`);
   revalidatePath("/dashboard/deals");
   redirect("/dashboard/deals?done=" + encodeURIComponent("Deal deleted."));
+}
+
+
+/** Core deal fields (title/amount/close date/probability). Stage
+ *  moves stay in moveDealStage (stage gates + events); CRM detail
+ *  fields stay in updateDealCrmFields — no duplicate editors. */
+export async function updateDeal(id: string, formData: FormData) {
+  const org = await ctx();
+  const path = `/dashboard/deals/${id}`;
+  viewerBlocked(org.role, path, "deals");
+  const title = String(formData.get("title") ?? "").trim().slice(0, 200);
+  if (!title) back(path, "error", "Deal title is required. Nothing was changed.");
+  const amountRupees = Number(formData.get("amount_rupees"));
+  if (!Number.isFinite(amountRupees) || amountRupees < 0)
+    back(path, "error", "Deal amount must be ₹0 or more. Nothing was changed.");
+  const probability = Math.trunc(Number(formData.get("probability")));
+  const supabase = await createClient();
+  const result = await supabase.from("deals").update({
+    title,
+    amount_paise: Math.round(Math.min(amountRupees, 100_000_000) * 100),
+    expected_close_date: String(formData.get("expected_close_date") ?? "") || null,
+    ...(Number.isFinite(probability)
+      ? { probability: Math.min(100, Math.max(0, probability)) } : {}),
+  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not update deal");
+  if (failure) back(path, "error", `${failure} The deal was NOT changed.`);
+  await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "deal.updated", targetType: "deal", targetId: id });
+  revalidatePath("/dashboard/deals"); revalidatePath(path);
+  back(path, "done", "Deal updated.");
 }
 
 /* ========================== TASKS & ACTIVITIES ========================= */
@@ -463,7 +785,7 @@ export async function deleteDeal(id: string) {
 export async function createTask(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("tasks").insert({
+  const { data, error } = await supabase.from("tasks").insert({
     org_id: org.orgId, owner_id: org.userId,
     title: String(formData.get("title") ?? "").trim(),
     description: String(formData.get("description") ?? "").trim() || null,
@@ -471,21 +793,25 @@ export async function createTask(formData: FormData) {
     priority: String(formData.get("priority") ?? "medium"),
     related_type: String(formData.get("related_type") ?? "") || null,
     related_id: String(formData.get("related_id") ?? "") || null,
-  });
-  if (error) throw new Error(error.message);
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not create task.");
   revalidatePath("/dashboard/tasks");
-  redirect("/dashboard/tasks");
+  redirect(`/dashboard/tasks?done=${encodeURIComponent("Task created.")}&highlight=${data.id}&created=1`);
 }
 
 export async function toggleTask(id: string, done: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase
+  const result = await supabase
     .from("tasks")
     .update({ status: done ? "done" : "open" })
     .eq("id", id)
-    .eq("org_id", org.orgId);
+    .eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeError(result, done ? "Could not complete task" : "Could not reopen task");
+  if (failure) back("/dashboard/tasks", "error", `${failure} The task was NOT changed.`);
   revalidatePath("/dashboard/tasks");
+  back("/dashboard/tasks", "done", done ? "Task completed." : "Task reopened.");
 }
 
 export async function logActivity(formData: FormData) {
@@ -544,16 +870,42 @@ export async function addNote(formData: FormData) {
 export async function createProduct(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("products").insert({
+  const { data, error } = await supabase.from("products").insert({
     org_id: org.orgId,
     name: String(formData.get("name") ?? "").trim(),
     sku: String(formData.get("sku") ?? "").trim() || null,
     price_paise: Math.round(num(formData.get("price_rupees")) * 100),
     description: String(formData.get("description") ?? "").trim() || null,
-  });
-  if (error) throw new Error(error.message);
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not create product.");
   revalidatePath("/dashboard/products");
-  redirect("/dashboard/products");
+  redirect(`/dashboard/products?done=${encodeURIComponent("Product created.")}&highlight=${data.id}&created=1`);
+}
+
+
+/** Name/price/SKU/description. Stock stays in adjustStock and
+ *  batch/barcode meta in updateProductMeta — no duplicate editors.
+ *  Products are a managed table (RLS: managers+), so gate here too. */
+export async function updateProduct(id: string, formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/inventory", "error", "Only owners, admins and managers can edit products. Nothing was changed.");
+  const name = String(formData.get("name") ?? "").trim().slice(0, 160);
+  if (!name) back("/dashboard/inventory", "error", "Product name is required. Nothing was changed.");
+  const priceRupees = Number(formData.get("price_rupees"));
+  if (!Number.isFinite(priceRupees) || priceRupees < 0)
+    back("/dashboard/inventory", "error", "Product price must be ₹0 or more. Nothing was changed.");
+  const supabase = await createClient();
+  const result = await supabase.from("products").update({
+    name,
+    sku: String(formData.get("sku") ?? "").trim().slice(0, 80) || null,
+    price_paise: Math.round(Math.min(priceRupees, 100_000_000) * 100),
+    description: String(formData.get("description") ?? "").trim().slice(0, 500) || null,
+  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not update product");
+  if (failure) back("/dashboard/inventory", "error", `${failure} The product was NOT changed.`);
+  revalidatePath("/dashboard/inventory"); revalidatePath("/dashboard/products");
+  back("/dashboard/inventory", "done", `Product “${name}” updated.`);
 }
 
 /* =============================== QUOTES ================================ */
@@ -596,8 +948,14 @@ export async function createQuote(formData: FormData) {
 
 export async function updateQuoteStatus(id: string, status: string) {
   const org = await ctx();
+  if (!["draft", "sent", "accepted", "rejected", "expired"].includes(status))
+    back("/dashboard/quotes", "error", `Unknown quote status "${status}". Nothing was changed.`);
   const supabase = await createClient();
-  await supabase.from("quotes").update({ status }).eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("quotes").update({ status })
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not update quote status");
+  // No status save → no quote.accepted event, no green banner.
+  if (failure) back("/dashboard/quotes", "error", `${failure} The quote status was NOT changed.`);
   if (status === "accepted") {
     // Cross-app event (Phase 4); best-effort, pre-migration no-op.
     const svc = await createServiceClient().catch(() => null);
@@ -611,6 +969,23 @@ export async function updateQuoteStatus(id: string, status: string) {
     }
   }
   revalidatePath("/dashboard/quotes");
+  revalidatePath(`/dashboard/quotes/${id}`);
+  back("/dashboard/quotes", "done", `Quote marked ${status}.`);
+}
+
+
+export async function deleteQuote(id: string) {
+  const org = await ctx();
+  if (!canDelete(org.role))
+    back("/dashboard/quotes", "error", "You don't have permission to delete quotes. Nothing was deleted.");
+  const supabase = await createClient();
+  const result = await supabase.from("quotes").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete quote");
+  if (failure) back("/dashboard/quotes", "error", `${failure} The quote was NOT deleted.`);
+  await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "quote.deleted", targetType: "quote", targetId: id });
+  revalidatePath("/dashboard/quotes");
+  back("/dashboard/quotes", "done", "Quote deleted.");
 }
 
 /* ============================== CAMPAIGNS ============================== */
@@ -618,7 +993,7 @@ export async function updateQuoteStatus(id: string, status: string) {
 export async function createCampaign(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("campaigns").insert({
+  const { data, error } = await supabase.from("campaigns").insert({
     org_id: org.orgId,
     name: String(formData.get("name") ?? "").trim(),
     type: String(formData.get("type") ?? "email"),
@@ -627,10 +1002,57 @@ export async function createCampaign(formData: FormData) {
     end_date: String(formData.get("end_date") ?? "") || null,
     budget_paise: Math.round(num(formData.get("budget_rupees")) * 100),
     subject_b: String(formData.get("subject_b") ?? "").trim() || null,
-  });
-  if (error) throw new Error(error.message);
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not create campaign.");
   revalidatePath("/dashboard/campaigns");
-  redirect("/dashboard/campaigns");
+  redirect(`/dashboard/campaigns?done=${encodeURIComponent("Campaign created.")}&highlight=${data.id}&created=1`);
+}
+
+
+export async function deleteCampaign(id: string) {
+  const org = await ctx();
+  if (!canDelete(org.role))
+    back("/dashboard/campaigns", "error", "You don't have permission to delete campaigns. Nothing was deleted.");
+  const supabase = await createClient();
+  const result = await supabase.from("campaigns").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete campaign");
+  if (failure) back("/dashboard/campaigns", "error", `${failure} The campaign was NOT deleted.`);
+  await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "campaign.deleted", targetType: "campaign", targetId: id });
+  revalidatePath("/dashboard/campaigns");
+  back("/dashboard/campaigns", "done", "Campaign deleted.");
+}
+
+/** Duplicate as a fresh planned campaign: content/segment/A-B copied,
+ *  members and sent stats are NOT (a copy must never look sent). */
+export async function duplicateCampaign(id: string) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/campaigns", "error", "Only owners, admins and managers can duplicate campaigns. Nothing was created.");
+  const supabase = await createClient();
+  const { data: source, error: loadError } = await supabase.from("campaigns")
+    .select("*").eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  if (loadError || !source)
+    back("/dashboard/campaigns", "error", "Campaign not found. Nothing was created.");
+  const row = source as unknown as Record<string, unknown>;
+  const copy: Record<string, unknown> = {
+    org_id: org.orgId,
+    name: `${String(row.name ?? "Campaign")} (copy)`.slice(0, 200),
+    type: row.type ?? "email", status: "planned",
+    start_date: row.start_date ?? null, end_date: row.end_date ?? null,
+    budget_paise: row.budget_paise ?? 0,
+  };
+  // Optional depth columns: copy only when the row actually has them
+  // (pre-migration workspaces simply get the core copy).
+  for (const key of ["subject", "subject_b", "body", "blocks", "segment", "ab_split_percent"])
+    if (key in row) copy[key] = row[key];
+  const { data: created, error } = await supabase.from("campaigns")
+    .insert(copy).select("id").single();
+  if (error || !created)
+    back("/dashboard/campaigns", "error", `Could not duplicate campaign: ${error?.message ?? "unknown error"} Nothing was created.`);
+  await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "campaign.duplicated", targetType: "campaign", targetId: created!.id, detail: { source_id: id } });
+  revalidatePath("/dashboard/campaigns");
+  back("/dashboard/campaigns", "done", `Campaign duplicated as “${String(copy.name)}” (planned, no members copied).`);
 }
 
 /* ================================ CASES ================================ */
@@ -682,11 +1104,28 @@ export async function createCase(formData: FormData) {
 export async function updateCaseStatus(id: string, status: string) {
   const org = await ctx();
   const supabase = await createClient();
+  const casePath = `/dashboard/cases/${id}`;
   // Shared core with Urbis desk.update_ticket_status: consent-checked
-  // customer WhatsApp on resolved/closed/in_progress.
-  const result = await updateTicketStatusCore(supabase, {
-    orgId: org.orgId, orgName: org.orgName, caseId: id, status,
-  }).catch(() => null);
+  // customer WhatsApp on resolved/closed/in_progress. Its errors are
+  // surfaced, never swallowed into a silent "success".
+  let result;
+  try {
+    result = await updateTicketStatusCore(supabase, {
+      orgId: org.orgId, orgName: org.orgName, caseId: id, status,
+    });
+  } catch (err) {
+    back(casePath, "error",
+      `Could not update ticket status: ${err instanceof Error ? err.message : "unknown error"} The ticket was NOT changed.`);
+  }
+  // The core's update can match zero rows under RLS without erroring —
+  // verify the saved status before claiming success or emitting.
+  const { data: saved, error: verifyError } = await supabase
+    .from("cases").select("status").eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  if (verifyError || !saved || saved.status !== status) {
+    back(casePath, "error",
+      `Ticket status was NOT changed to ${status.replace("_", " ")}` +
+      (verifyError ? `: ${verifyError.message}` : " (record not found, or your role cannot change it)."));
+  }
   if (result && result.previousStatus !== status) {
     await emitSafe(supabase, {
       orgId: org.orgId, eventType: "case.status_changed",
@@ -698,6 +1137,8 @@ export async function updateCaseStatus(id: string, status: string) {
     });
   }
   revalidatePath("/dashboard/cases");
+  revalidatePath(casePath);
+  back(casePath, "done", `Ticket marked ${status.replace("_", " ")}.`);
 }
 
 /* ============================== WORKFLOWS ============================== */
@@ -722,18 +1163,27 @@ export async function createWorkflow(formData: FormData) {
 
 export async function toggleWorkflow(id: string, active: boolean) {
   const org = await ctx();
-  if (!canManage(org.role)) throw new Error("No permission.");
+  if (!canManage(org.role))
+    back("/dashboard/automation", "error", "Only owners, admins and managers can change workflows. Nothing was changed.");
   const supabase = await createClient();
-  await supabase.from("workflows").update({ is_active: active }).eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("workflows").update({ is_active: active })
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, active ? "Could not activate workflow" : "Could not pause workflow");
+  if (failure) back("/dashboard/automation", "error", `${failure} The workflow was NOT changed.`);
   revalidatePath("/dashboard/automation");
+  back("/dashboard/automation", "done", active ? "Workflow activated." : "Workflow paused.");
 }
 
 export async function deleteWorkflow(id: string) {
   const org = await ctx();
-  if (!canManage(org.role)) throw new Error("No permission.");
+  if (!canManage(org.role))
+    back("/dashboard/automation", "error", "Only owners, admins and managers can delete workflows. Nothing was deleted.");
   const supabase = await createClient();
-  await supabase.from("workflows").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("workflows").delete().eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete workflow");
+  if (failure) back("/dashboard/automation", "error", `${failure} The workflow was NOT deleted.`);
   revalidatePath("/dashboard/automation");
+  back("/dashboard/automation", "done", "Workflow deleted.");
 }
 
 /* ============================ WHATSAPP & EMAIL ========================= */
@@ -932,6 +1382,7 @@ export async function createInvite(formData: FormData) {
       `Invite saved for ${email}, but email is not configured (RESEND_API_KEY / RESEND_FROM_EMAIL), so no invite email was sent. Configure Resend, then use Resend on the pending invite.`);
   }
   revalidatePath("/dashboard/team");
+  back("/dashboard/team", "done", `Invite sent to ${email}.`);
 }
 
 /** Revoke a pending invite (owner/admin). A revoked link can never be accepted. */
@@ -939,14 +1390,17 @@ export async function revokeInvite(inviteId: string) {
   const org = await ctx();
   if (!["owner", "admin"].includes(org.role)) throw new Error("Only the owner or an admin can revoke invites.");
   const supabase = await createClient();
-  const { error } = await supabase
+  const result = await supabase
     .from("organization_invites")
     .update({ revoked_at: new Date().toISOString() })
     .eq("id", inviteId)
     .eq("org_id", org.orgId)
-    .is("accepted_at", null);
-  if (error) throw new Error(error.message);
+    .is("accepted_at", null)
+    .select("id");
+  const failure = writeError(result, "Could not revoke invite");
+  if (failure) back("/dashboard/team", "error", `${failure} The invite was NOT revoked.`);
   revalidatePath("/dashboard/team");
+  back("/dashboard/team", "done", "Invite revoked.");
 }
 
 /** Resend a live pending invite email (owner/admin). Expired/revoked invites are not resent — create a fresh one instead. */
@@ -993,6 +1447,7 @@ export async function resendInvite(inviteId: string) {
   });
   if (!res.ok) throw new Error(res.error ?? "Could not resend the invite.");
   revalidatePath("/dashboard/team");
+  back("/dashboard/team", "done", `Invite resent to ${invite.email}.`);
 }
 
 /** Change a member's role. Same strict rules as invites: owner is never changed here, only the owner can grant admin, admins cannot touch owners/admins. */
@@ -1014,13 +1469,16 @@ export async function changeMemberRole(memberId: string, formData: FormData) {
   if (org.role === "admin" && !["manager", "rep", "viewer"].includes(target.role)) {
     throw new Error("Admins can only change managers, reps and viewers.");
   }
-  const { error } = await supabase
+  const result = await supabase
     .from("organization_members")
     .update({ role: targetRole })
     .eq("id", memberId)
-    .eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeError(result, "Could not change role");
+  if (failure) back("/dashboard/team", "error", `${failure} The role was NOT changed.`);
   revalidatePath("/dashboard/team");
+  back("/dashboard/team", "done", `Role changed to ${targetRole}.`);
 }
 
 /**
@@ -1041,19 +1499,26 @@ export async function transferOwnership(memberId: string) {
   if (!target) throw new Error("Member not found.");
   if (target.profile_id === org.userId) throw new Error("You already own this workspace.");
   if (target.role === "owner") throw new Error("That member is already an owner.");
-  const { error: promoteError } = await supabase
+  const promoted = await supabase
     .from("organization_members")
     .update({ role: "owner" })
     .eq("id", memberId)
-    .eq("org_id", org.orgId);
-  if (promoteError) throw new Error(promoteError.message);
-  const { error: demoteError } = await supabase
+    .eq("org_id", org.orgId)
+    .select("id");
+  const promoteFailure = writeError(promoted, "Could not transfer ownership");
+  if (promoteFailure) back("/dashboard/team", "error", `${promoteFailure} Ownership was NOT transferred.`);
+  const demoted = await supabase
     .from("organization_members")
     .update({ role: "admin" })
     .eq("org_id", org.orgId)
     .eq("profile_id", org.userId)
-    .eq("role", "owner");
-  if (demoteError) throw new Error(demoteError.message);
+    .eq("role", "owner")
+    .select("id");
+  const demoteFailure = writeError(demoted, "New owner saved, but your own role could not be changed to admin");
+  if (demoteFailure)
+    back("/dashboard/team", "error",
+      `${demoteFailure} The workspace now has two owners — the new owner should set your role to admin.`);
+
   try {
     const svc = await createServiceClient();
     await logAudit(svc, {
@@ -1065,6 +1530,7 @@ export async function transferOwnership(memberId: string) {
     /* audit is best-effort; the transfer itself already succeeded */
   }
   revalidatePath("/dashboard/team");
+  back("/dashboard/team", "done", "Ownership transferred. You are now an admin.");
 }
 
 /** Strict removal: owners are never removed; admins can only remove non-admins. */
@@ -1100,13 +1566,16 @@ export async function removeMember(memberId: string) {
   } else {
     throw new Error("Only the owner or an admin can remove members.");
   }
-  const { error } = await supabase
+  const result = await supabase
     .from("organization_members")
     .delete()
     .eq("id", memberId)
-    .eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeError(result, "Could not remove member");
+  if (failure) back("/dashboard/team", "error", `${failure} The member was NOT removed.`);
   revalidatePath("/dashboard/team");
+  back("/dashboard/team", "done", "Member removed.");
 }
 
 /** Switch the active workspace (cookie honored only for real memberships). */
@@ -1171,7 +1640,7 @@ export async function refreshDealProbability(id: string) {
     .eq("id", id)
     .eq("org_id", org.orgId)
     .maybeSingle();
-  if (!deal) return;
+  if (!deal) back(`/dashboard/deals/${id}`, "error", "Deal not found. Probability was NOT refreshed.");
   const { data: stageRow } = await supabase
     .from("deal_stages")
     .select("probability_default")
@@ -1196,6 +1665,89 @@ export async function refreshDealProbability(id: string) {
     hasContact: !!deal.contact_id,
     hasAccount: !!deal.account_id,
   });
-  await supabase.from("deals").update({ probability }).eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("deals").update({ probability })
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not refresh win probability");
+  if (failure) back(`/dashboard/deals/${id}`, "error", `${failure} The probability was NOT changed.`);
   revalidatePath("/dashboard/deals");
+  revalidatePath(`/dashboard/deals/${id}`);
+  back(`/dashboard/deals/${id}`, "done", `Win probability refreshed to ${probability}%.`);
+}
+
+/* ===================== APPOINTMENTS & TEAM WIKI ======================
+ * Create lives in batch5-actions; edit/cancel/delete live here with
+ * the other core CRUD. Both tables are can_edit_org (managers+) in
+ * RLS, so the app layer gates the same way and every write is
+ * checked (0 rows = error banner, never false success). */
+
+export async function updateAppointment(id: string, formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/calendar", "error", "Only owners, admins and managers can change appointments. Nothing was changed.");
+  const customer = String(formData.get("customer_name") ?? "").trim().slice(0, 160);
+  const startsAt = String(formData.get("starts_at") ?? "");
+  const status = String(formData.get("status") ?? "booked");
+  if (!customer) back("/dashboard/calendar", "error", "Customer name is required. Nothing was changed.");
+  if (!startsAt || Number.isNaN(new Date(startsAt).getTime()))
+    back("/dashboard/calendar", "error", "Appointment date/time is not valid. Nothing was changed.");
+  const email = String(formData.get("email") ?? "").trim().slice(0, 254) || null;
+  if (email && !isValidEmail(email))
+    back("/dashboard/calendar", "error", "That email is not valid. Nothing was changed.");
+  const supabase = await createClient();
+  const result = await supabase.from("appointments").update({
+    customer_name: customer,
+    phone: String(formData.get("phone") ?? "").trim().slice(0, 30) || null,
+    email,
+    service: String(formData.get("service") ?? "").trim().slice(0, 200) || null,
+    starts_at: new Date(startsAt).toISOString(),
+    status: ["booked", "done", "no_show", "cancelled"].includes(status) ? status : "booked",
+  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not update appointment");
+  if (failure) back("/dashboard/calendar", "error", `${failure} The appointment was NOT changed.`);
+  revalidatePath("/dashboard/calendar");
+  back("/dashboard/calendar", "done", "Appointment updated.");
+}
+
+export async function cancelAppointment(id: string) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/calendar", "error", "Only owners, admins and managers can cancel appointments. Nothing was changed.");
+  const supabase = await createClient();
+  const result = await supabase.from("appointments")
+    .update({ status: "cancelled" })
+    .eq("id", id).eq("org_id", org.orgId).neq("status", "cancelled").select("id");
+  const failure = writeError(result, "Could not cancel appointment");
+  if (failure) back("/dashboard/calendar", "error", `${failure} The appointment was NOT cancelled (it may already be cancelled).`);
+  revalidatePath("/dashboard/calendar");
+  back("/dashboard/calendar", "done", "Appointment cancelled.");
+}
+
+export async function updateWikiPage(id: string, formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    back("/dashboard/help-internal", "error", "Only owners, admins and managers can edit wiki pages. Nothing was changed.");
+  const title = String(formData.get("title") ?? "").trim().slice(0, 200);
+  if (!title) back("/dashboard/help-internal", "error", "Wiki page title is required. Nothing was changed.");
+  const supabase = await createClient();
+  const result = await supabase.from("wiki_pages").update({
+    title,
+    body: String(formData.get("body") ?? "").trim().slice(0, 20000) || null,
+  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not update wiki page");
+  if (failure) back("/dashboard/help-internal", "error", `${failure} The wiki page was NOT changed.`);
+  revalidatePath("/dashboard/help-internal");
+  back("/dashboard/help-internal", "done", "Wiki page updated.");
+}
+
+export async function deleteWikiPage(id: string) {
+  const org = await ctx();
+  if (!canDelete(org.role))
+    back("/dashboard/help-internal", "error", "You don't have permission to delete wiki pages. Nothing was deleted.");
+  const supabase = await createClient();
+  const result = await supabase.from("wiki_pages").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete wiki page");
+  if (failure) back("/dashboard/help-internal", "error", `${failure} The wiki page was NOT deleted.`);
+  revalidatePath("/dashboard/help-internal");
+  back("/dashboard/help-internal", "done", "Wiki page deleted.");
 }

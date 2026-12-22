@@ -12,15 +12,50 @@
  * Nothing here ever publishes by itself, and destructive schema
  * changes (remove entity/field, change type, drop an option, tighten
  * required, widen permissions) always need explicit approval.
+ *
+ * Phase 2 (Power Apps depth): declarative expression AST for field
+ * visibility + record validation rules (./expressions.ts, allowlisted
+ * ops, no eval), computed fields (safe arithmetic formula over sibling
+ * numeric fields), multi-select / datetime / user (assignee) field
+ * types, defaults, unique flag, min/max/length/pattern validation
+ * spec, and a screens spec (list/detail/form/dashboard) in config.
+ * All additions are optional keys inside the existing fields/config
+ * JSONB, so old stored schemas keep working unchanged. A file field
+ * type is deliberately NOT added: there is no storage/upload wiring
+ * for custom records yet, and a name-only field would fake it.
  */
+
+import {
+  cmp, evaluateExpression, evaluateFormula, fieldEq, fieldRef, isBlank,
+  or, parseFormula, validateExpression, validateFormula,
+  type Expr, type ExprContext,
+} from "./expressions.ts";
+
+export type { Expr, ExprContext } from "./expressions.ts";
 
 export const CUSTOM_APPS_MIGRATION_FILE = "20261219170000_custom_apps.sql";
 
 export const FIELD_TYPES = [
   "text", "textarea", "number", "currency", "date",
   "select", "checkbox", "email", "phone", "lookup",
+  // Phase 2: computed (formula), multi-select, datetime, user/assignee.
+  "computed", "multi-select", "datetime", "user",
 ] as const;
 export type FieldType = (typeof FIELD_TYPES)[number];
+
+/** Per-field validation spec (all optional; enforced in validateRecordValues). */
+export interface FieldValidation {
+  /** Numeric bounds for number/currency/computed. */
+  min?: number;
+  max?: number;
+  /** String length bounds for text-ish fields. */
+  minLength?: number;
+  maxLength?: number;
+  /** Regex source the value must match (length-capped, plan-validated). */
+  pattern?: string;
+  /** Custom error message replacing the generated one. */
+  message?: string;
+}
 
 export interface AppField {
   key: string;
@@ -30,6 +65,15 @@ export interface AppField {
   required?: boolean;
   /** For lookup fields: slug of the entity it points at. */
   lookupEntity?: string;
+  /** Computed only: arithmetic over sibling numeric fields, e.g. "quantity * unit_price". Read-only; user input is ignored. */
+  formula?: string;
+  /** Show this field only when the expression holds (Power Apps Visible). Hidden fields are not required and submitted values are dropped. */
+  visibleIf?: Expr;
+  /** Value applied when the record leaves the field blank (array for multi-select). */
+  defaultValue?: string | boolean | string[];
+  /** No two live records of the entity may share this value (checked when existing values are supplied). */
+  unique?: boolean;
+  validation?: FieldValidation;
 }
 
 export interface EntityPermissions {
@@ -38,13 +82,42 @@ export interface EntityPermissions {
   delete: string[];
 }
 
+export interface DashboardWidget {
+  kind: "count" | "group_by" | "sum";
+  field?: string;
+  label: string;
+}
+
+/**
+ * One screen of the generated app (Power Apps screen-as-data). The
+ * renderer walks this list; field keys must exist on the entity.
+ * `mode` is for form screens (new/edit/view). Optional in stored
+ * config so pre-Phase-2 JSONB stays valid — configFor always sets it.
+ */
+export interface ScreenSpec {
+  kind: "list" | "detail" | "form" | "dashboard";
+  title: string;
+  fields: string[];
+  mode?: "new" | "edit" | "view";
+  widgets?: DashboardWidget[];
+}
+
+/** Record-level rule: saving is rejected unless `mustHold` evaluates true. */
+export interface ValidationRule {
+  id: string;
+  message: string;
+  mustHold: Expr;
+}
+
 export interface EntityConfig {
   relationships: { field: string; toEntity: string; kind: "lookup" }[];
   views: { listColumns: string[]; detailFields: string[]; searchable: string[] };
   form: { fields: string[] };
-  dashboard: { widgets: { kind: "count" | "group_by" | "sum"; field?: string; label: string }[] };
+  dashboard: { widgets: DashboardWidget[] };
   permissions: EntityPermissions;
   workflows: { name: string; trigger: string; action: string }[];
+  screens?: ScreenSpec[];
+  validationRules?: ValidationRule[];
 }
 
 export interface AppEntity {
@@ -84,36 +157,77 @@ const F = (
 const SEL = (label: string, options: string[], required = false) =>
   F(label, "select", { options, required });
 
+/** Date-order rules the schema itself implies (end ≥ start, due ≥ issued). */
+function impliedRules(fields: AppField[]): ValidationRule[] {
+  const rules: ValidationRule[] = [];
+  const has = (key: string) => fields.some((f) => f.key === key);
+  const label = (key: string) => fields.find((f) => f.key === key)?.label ?? key;
+  const order = (later: string, earlier: string) => {
+    if (!has(later) || !has(earlier) || later === earlier) return;
+    rules.push({
+      id: `${later}_after_${earlier}`,
+      message: `“${label(later)}” cannot be before “${label(earlier)}”.`,
+      mustHold: or(
+        isBlank(fieldRef(later)), isBlank(fieldRef(earlier)),
+        cmp("gte", fieldRef(later), fieldRef(earlier))
+      ),
+    });
+  };
+  for (const f of fields)
+    if (f.key.endsWith("_end")) order(f.key, f.key.replace(/_end$/, "_start"));
+  order("due_date", "issued_date");
+  order("returned_date", "issued_date");
+  order("due_date", "start_date");
+  return rules;
+}
+
 function configFor(name: string, slug: string, fields: AppField[]): EntityConfig {
   const firstSelect = fields.find((f) => f.type === "select");
-  const firstMoney = fields.find((f) => f.type === "currency" || f.type === "number");
+  const firstMoney = fields.find((f) =>
+    ["currency", "number", "computed"].includes(f.type));
+  const widgets: DashboardWidget[] = [
+    { kind: "count", label: `Total ${name}` },
+    ...(firstSelect
+      ? [{ kind: "group_by" as const, field: firstSelect.key, label: `${name} by ${firstSelect.label}` }]
+      : []),
+    ...(firstMoney
+      ? [{ kind: "sum" as const, field: firstMoney.key, label: `Total ${firstMoney.label}` }]
+      : []),
+  ];
+  const listColumns = fields
+    .filter((f) => !["textarea", "multi-select"].includes(f.type))
+    .slice(0, 4).map((f) => f.key);
+  const detailFields = fields.map((f) => f.key);
+  // Computed fields are read-only: shown on list/detail, never on the form.
+  const formFields = fields.filter((f) => f.type !== "computed").map((f) => f.key);
+  const singular = name.replace(/s$/, "");
   return {
     relationships: fields
       .filter((f) => f.type === "lookup" && f.lookupEntity)
       .map((f) => ({ field: f.key, toEntity: f.lookupEntity!, kind: "lookup" as const })),
     views: {
-      listColumns: fields.filter((f) => f.type !== "textarea").slice(0, 4).map((f) => f.key),
-      detailFields: fields.map((f) => f.key),
-      searchable: fields.filter((f) => ["text", "email", "phone", "select"].includes(f.type)).map((f) => f.key),
+      listColumns,
+      detailFields,
+      searchable: fields
+        .filter((f) => ["text", "email", "phone", "select", "multi-select", "user"].includes(f.type))
+        .map((f) => f.key),
     },
-    form: { fields: fields.map((f) => f.key) },
-    dashboard: {
-      widgets: [
-        { kind: "count", label: `Total ${name}` },
-        ...(firstSelect
-          ? [{ kind: "group_by" as const, field: firstSelect.key, label: `${name} by ${firstSelect.label}` }]
-          : []),
-        ...(firstMoney
-          ? [{ kind: "sum" as const, field: firstMoney.key, label: `Total ${firstMoney.label}` }]
-          : []),
-      ],
-    },
+    form: { fields: formFields },
+    dashboard: { widgets },
     permissions: structuredClone(DEFAULT_PERMISSIONS),
     workflows: [{
-      name: `New ${name.replace(/s$/, "")} → follow-up task`,
+      name: `New ${singular} → follow-up task`,
       trigger: "custom_record.created",
       action: "create_task",
     }],
+    screens: [
+      { kind: "list", title: name, fields: listColumns },
+      { kind: "detail", title: singular, fields: detailFields },
+      { kind: "form", title: `New ${singular}`, fields: formFields, mode: "new" },
+      { kind: "form", title: `Edit ${singular}`, fields: formFields, mode: "edit" },
+      { kind: "dashboard", title: `${name} dashboard`, fields: [], widgets },
+    ],
+    validationRules: impliedRules(fields),
   };
 }
 
@@ -161,7 +275,7 @@ const PACKS: Pack[] = [
     appName: "Library Manager",
     entities: () => [
       entity("Books", "📚", [
-        F("Author", "text", { required: true }), F("ISBN", "text"),
+        F("Author", "text", { required: true }), F("ISBN", "text", { unique: true }),
         SEL("Genre", ["Fiction", "Non-fiction", "Children", "Reference", "Comics"]),
         F("Copies", "number"), SEL("Status", ["Available", "Issued", "Lost"]),
       ]),
@@ -182,7 +296,7 @@ const PACKS: Pack[] = [
     appName: "Fleet & Service Manager",
     entities: () => [
       entity("Vehicles", "🚗", [
-        F("Reg number", "text", { required: true }), F("Model", "text"),
+        F("Reg number", "text", { required: true, unique: true }), F("Model", "text"),
         F("Owner phone", "phone"), F("Service due", "date"),
         SEL("Status", ["In service", "Ready", "Delivered", "On road"]),
       ]),
@@ -193,7 +307,7 @@ const PACKS: Pack[] = [
         SEL("Status", ["Booked", "In progress", "Ready", "Delivered"]),
       ]),
       entity("Drivers", "🧑", [
-        F("Phone", "phone", { required: true }), F("Licence number", "text"),
+        F("Phone", "phone", { required: true }), F("Licence number", "text", { unique: true }),
         F("Licence expiry", "date"), SEL("Status", ["Active", "On leave", "Inactive"]),
       ]),
     ],
@@ -247,7 +361,7 @@ const PACKS: Pack[] = [
     appName: "Asset & Maintenance Manager",
     entities: () => [
       entity("Assets", "🏭", [
-        F("Serial number", "text"), F("Location", "text"),
+        F("Serial number", "text", { unique: true }), F("Location", "text"),
         F("Purchase date", "date"), F("Value", "currency"),
         SEL("Status", ["Working", "Under repair", "Retired"]),
       ]),
@@ -333,6 +447,114 @@ function explicitEntities(brief: string): string[] {
 }
 
 /**
+ * Phase 2 enrichment: when the brief implies it, add the Power Apps
+ * pieces a hand-built app would have — a computed Total
+ * (quantity × unit price), a show-only-when visibility rule, an
+ * assignee (user) field, tags (multi-select), a datetime field — plus
+ * a sensible default on status/stage selects. Mutates the freshly
+ * built entities, then rebuilds each touched entity's config so
+ * screens/rules always match its fields.
+ */
+function enrichFromPrompt(entities: AppEntity[], brief: string, assumptions: string[]): void {
+  const text = brief.toLowerCase();
+  const touched = new Set<AppEntity>();
+  const addField = (e: AppEntity, f: AppField) => {
+    if (e.fields.some((x) => x.key === f.key)) return;
+    e.fields.push(f);
+    touched.add(e);
+  };
+
+  for (const e of entities)
+    for (const f of e.fields)
+      if (f.type === "select" && /^(status|stage)$/.test(f.key) &&
+          f.defaultValue === undefined && f.options?.length) {
+        f.defaultValue = f.options[0];
+        touched.add(e);
+      }
+
+  // Computed total: "total = quantity * price", "quantity and unit price
+  // with a total", "amount calculated automatically", …
+  const wantsTotal =
+    /\btotal\b[^.]{0,40}\b(quantity|qty|price|rate|calculated|automatic)/.test(text) ||
+    /\b(quantity|qty)\s*[*x×]\s*(unit\s*)?(price|rate)/.test(text) ||
+    /\b(quantity|qty)\b[^.]{0,60}\b(price|rate)\b[^.]{0,60}\btotal\b/.test(text) ||
+    /\bcalculat\w*\b[^.]{0,40}\b(total|amount)\b/.test(text);
+  if (wantsTotal) {
+    // Prefer an entity that already has a quantity/price-like field.
+    const target = entities.find((e) => e.fields.some((f) =>
+      /^(quantity|qty|units|unit_price|price|rate)$/.test(f.key))) ?? entities[0];
+    if (target && !target.fields.some((f) => f.type === "computed")) {
+      const qty = target.fields.find((f) => /^(quantity|qty|units)$/.test(f.key) &&
+        ["number", "currency"].includes(f.type));
+      const price = target.fields.find((f) => /^(unit_price|price|rate)$/.test(f.key) &&
+        ["number", "currency"].includes(f.type));
+      if (!qty) addField(target, F("Quantity", "number",
+        { required: true, defaultValue: "1", validation: { min: 0 } }));
+      if (!price) addField(target, F("Unit price", "currency",
+        { required: true, validation: { min: 0 } }));
+      const qKey = qty?.key ?? "quantity";
+      const pKey = price?.key ?? "unit_price";
+      addField(target, F("Total", "computed", { formula: `${qKey} * ${pKey}` }));
+      assumptions.push(
+        `${target.name}.Total is computed automatically (${qKey} × ${pKey}) — it is read-only on the form.`);
+    }
+  }
+
+  // Visibility: "show discount only when status is approved".
+  const showIf = brief.match(
+    /\b(?:show|display)\s+(?:the\s+)?([a-z][a-z ]{1,30}?)\s+(?:only\s+)?(?:when|if)\s+(?:the\s+)?([a-z][a-z ]{1,30}?)\s+(?:is|=)\s+([a-z][a-z ]{1,30}?)(?:\.|,|;|$)/i);
+  if (showIf) {
+    const [, shownRaw, condRaw, valueRaw] = showIf;
+    const condKey = fieldKey(condRaw);
+    const host = entities.find((e) => e.fields.some((f) => f.key === condKey)) ??
+      entities.find((e) => e.fields.some((f) => f.type === "select"));
+    const cond = host?.fields.find((f) => f.key === condKey) ??
+      host?.fields.find((f) => f.type === "select");
+    if (host && cond) {
+      const value = cond.options?.find(
+        (o) => o.toLowerCase() === valueRaw.trim().toLowerCase()) ??
+        titleCase(valueRaw);
+      const shownKey = fieldKey(shownRaw);
+      let shown = host.fields.find((f) => f.key === shownKey);
+      if (!shown) {
+        shown = F(titleCase(shownRaw),
+          /discount|amount|price|cost|fee/.test(shownKey) ? "currency" : "text");
+        addField(host, shown);
+      }
+      shown.visibleIf = fieldEq(cond.key, value);
+      touched.add(host);
+      assumptions.push(
+        `${host.name}.${shown.label} is shown only when ${cond.label} is “${value}”.`);
+    }
+  } else if (/\b(show|visible|hide)\b[^.]{0,50}\b(only when|when|if|unless)\b/.test(text)) {
+    // Implied but not parseable into field/value: demonstrate with an
+    // approval note gated on the status select, and say so honestly.
+    const host = entities.find((e) =>
+      e.fields.some((f) => f.type === "select" && /^(status|stage)$/.test(f.key)));
+    const status = host?.fields.find((f) => /^(status|stage)$/.test(f.key));
+    if (host && status?.options?.length) {
+      const gate = status.options.find((o) =>
+        /approved|rejected|done|completed|resolved|paid/i.test(o)) ??
+        status.options[status.options.length - 1];
+      addField(host, F("Approval note", "textarea",
+        { visibleIf: fieldEq(status.key, gate) }));
+      assumptions.push(
+        `You asked for conditional visibility; ${host.name}.Approval note shows only when ${status.label} is “${gate}” — adjust the rule in review if you meant another field.`);
+    }
+  }
+
+  if (/\b(assignee|assigned to|assign(ed)? (to|owner)|owner field)\b/.test(text))
+    addField(entities[0], F("Assigned to", "user"));
+  if (/\b(tags?|multi-?select|multiple (categories|options|choices))\b/.test(text))
+    addField(entities[0], F("Tags", "multi-select",
+      { options: ["Urgent", "Follow-up", "VIP", "Internal"] }));
+  if (/\b(date and time|datetime|starts? at|scheduled at|appointment time)\b/.test(text))
+    addField(entities[0], F("Scheduled at", "datetime"));
+
+  for (const e of touched) e.config = configFor(e.name, e.slug, e.fields);
+}
+
+/**
  * Describe → reviewable plan. Deterministic own engine (no paid API):
  * a domain pack when the brief matches one, else entities parsed from
  * the brief itself, else a single tracker entity named from the brief.
@@ -371,6 +593,7 @@ export function planCustomApp(brief: string): CustomAppPlan {
     entities = [entity(name.slice(0, 60), "🧩", inferredFields(name))];
     assumptions.push("One starting entity — ask in chat to add more (e.g. “add a Payments entity”).");
   }
+  enrichFromPrompt(entities, text, assumptions);
   assumptions.push(
     "Records link to CRM contacts/accounts as well as to each other (lookup fields).",
     "Everyone can view; reps can add/edit; only owner/admin/manager can delete. Change this in review.",
@@ -411,12 +634,112 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
       keys.add(f.key);
       if (!FIELD_TYPES.includes(f.type))
         issues.push({ severity: "error", message: `${e.name}.${f.label}: unknown type “${f.type}”.` });
-      if (f.type === "select" && !(f.options?.length))
-        issues.push({ severity: "error", message: `${e.name}.${f.label}: select needs options.` });
+      if ((f.type === "select" || f.type === "multi-select") && !(f.options?.length))
+        issues.push({ severity: "error", message: `${e.name}.${f.label}: ${f.type} needs options.` });
+      if (f.type === "computed") {
+        if (!f.formula)
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: computed field needs a formula.` });
+        else {
+          for (const err of validateFormula(f.formula, e.fields))
+            issues.push({ severity: "error", message: `${e.name}.${f.label}: ${err}` });
+          const parsed = parseFormula(f.formula);
+          if (!("error" in parsed) && parsed.refs.includes(f.key))
+            issues.push({ severity: "error", message: `${e.name}.${f.label}: formula references itself.` });
+        }
+        if (f.required)
+          issues.push({ severity: "warning", message: `${e.name}.${f.label}: computed fields are read-only; required has no effect.` });
+      } else if (f.formula) {
+        issues.push({ severity: "error", message: `${e.name}.${f.label}: only computed fields may carry a formula.` });
+      }
+      if (f.visibleIf)
+        for (const err of validateExpression(f.visibleIf,
+            { fieldKeys: e.fields.map((x) => x.key) }))
+          issues.push({ severity: "error", message: `${e.name}.${f.label} visibleIf: ${err}` });
+      if (f.unique && ["textarea", "multi-select", "checkbox", "computed"].includes(f.type))
+        issues.push({ severity: "error", message: `${e.name}.${f.label}: unique does not apply to ${f.type} fields.` });
+      if (f.defaultValue !== undefined) {
+        if (f.type === "select" && typeof f.defaultValue === "string" &&
+            !(f.options ?? []).includes(f.defaultValue))
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: default “${f.defaultValue}” is not one of its options.` });
+        if (f.type === "multi-select") {
+          const vals = Array.isArray(f.defaultValue) ? f.defaultValue : [f.defaultValue];
+          for (const v of vals)
+            if (!(f.options ?? []).includes(String(v)))
+              issues.push({ severity: "error", message: `${e.name}.${f.label}: default “${v}” is not one of its options.` });
+        }
+        if (f.type === "computed")
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: computed fields cannot have a default (the formula decides).` });
+      }
+      const v = f.validation;
+      if (v) {
+        if (v.min !== undefined && v.max !== undefined && v.min > v.max)
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: validation min is greater than max.` });
+        if ((v.min !== undefined || v.max !== undefined) &&
+            !["number", "currency", "computed"].includes(f.type))
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: min/max validation needs a numeric field.` });
+        if (v.minLength !== undefined && v.maxLength !== undefined && v.minLength > v.maxLength)
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: validation minLength is greater than maxLength.` });
+        if (v.pattern !== undefined) {
+          if (v.pattern.length > 200)
+            issues.push({ severity: "error", message: `${e.name}.${f.label}: validation pattern is too long (max 200 chars).` });
+          else {
+            try { new RegExp(v.pattern); } catch {
+              issues.push({ severity: "error", message: `${e.name}.${f.label}: validation pattern is not a valid regex.` });
+            }
+          }
+        }
+      }
       if (f.type === "lookup" && (!f.lookupEntity || !plan.entities.some((x) => x.slug === f.lookupEntity)))
         issues.push({ severity: "error", message: `${e.name}.${f.label}: lookup target “${f.lookupEntity}” is not an entity in this app.` });
       if (f.type === "lookup" && f.lookupEntity === e.slug)
         issues.push({ severity: "warning", message: `${e.name}.${f.label}: self-lookup (parent record).` });
+    }
+    // Computed fields may chain (total → tax) but never cycle.
+    const computedRefs = new Map<string, string[]>();
+    for (const f of e.fields)
+      if (f.type === "computed" && f.formula) {
+        const parsed = parseFormula(f.formula);
+        if (!("error" in parsed))
+          computedRefs.set(f.key, parsed.refs.filter((r) => computedRefs.has(r) ||
+            e.fields.some((x) => x.key === r && x.type === "computed")));
+      }
+    const visiting = new Set<string>();
+    const done = new Set<string>();
+    const hasCycle = (key: string): boolean => {
+      if (done.has(key)) return false;
+      if (visiting.has(key)) return true;
+      visiting.add(key);
+      for (const r of computedRefs.get(key) ?? [])
+        if (hasCycle(r)) return true;
+      visiting.delete(key);
+      done.add(key);
+      return false;
+    };
+    for (const key of computedRefs.keys())
+      if (hasCycle(key))
+        issues.push({ severity: "error", message: `${e.name}: computed fields form a cycle at “${key}”.` });
+
+    const fieldKeys = e.fields.map((f) => f.key);
+    for (const screen of e.config.screens ?? []) {
+      if (!["list", "detail", "form", "dashboard"].includes(screen.kind))
+        issues.push({ severity: "error", message: `${e.name}: unknown screen kind “${screen.kind}”.` });
+      for (const key of screen.fields ?? [])
+        if (!fieldKeys.includes(key))
+          issues.push({ severity: "error", message: `${e.name}: ${screen.kind} screen references unknown field “${key}”.` });
+      if (screen.kind === "form")
+        for (const key of screen.fields ?? [])
+          if (e.fields.find((f) => f.key === key)?.type === "computed")
+            issues.push({ severity: "error", message: `${e.name}: form screen includes computed field “${key}” (read-only).` });
+    }
+    const ruleIds = new Set<string>();
+    for (const rule of e.config.validationRules ?? []) {
+      if (!rule.id || ruleIds.has(rule.id))
+        issues.push({ severity: "error", message: `${e.name}: duplicate or empty validation rule id “${rule.id}”.` });
+      ruleIds.add(rule.id);
+      if (!rule.message?.trim())
+        issues.push({ severity: "error", message: `${e.name}: validation rule “${rule.id}” needs a message.` });
+      for (const err of validateExpression(rule.mustHold, { fieldKeys }))
+        issues.push({ severity: "error", message: `${e.name} rule “${rule.id}”: ${err}` });
     }
     for (const action of ["view", "edit", "delete"] as const)
       for (const role of e.config.permissions[action])
@@ -469,6 +792,12 @@ export function diffSchema(
       if (!of_.required && nf.required)
         changes.push({ kind: "destructive", entity: old.slug,
           detail: `Make ${next.name}.${of_.label} required (existing records may not have it)` });
+      if (!of_.unique && nf.unique)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Make ${next.name}.${of_.label} unique (existing records may already duplicate it)` });
+      if (of_.type === "computed" && nf.type === "computed" && of_.formula !== nf.formula)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Change ${next.name}.${of_.label} formula “${of_.formula}” → “${nf.formula}” (stored values are recomputed on next save)` });
       for (const opt of of_.options ?? [])
         if (!(nf.options ?? []).includes(opt))
           changes.push({ kind: "destructive", entity: old.slug,
@@ -531,29 +860,154 @@ export function canModuleAccess(input: {
 
 /* ---------------- records: validation, samples, analytics, search ---------------- */
 
+/** Is this field shown for these values / this user? No rule = shown. */
+export function isFieldVisible(
+  field: AppField, values: Record<string, unknown>,
+  user?: ExprContext["user"]
+): boolean {
+  if (!field.visibleIf) return true;
+  return evaluateExpression(field.visibleIf, { field: values, this: values, user });
+}
+
+export const visibleFields = (
+  fields: AppField[], values: Record<string, unknown>, user?: ExprContext["user"]
+): AppField[] => fields.filter((f) => isFieldVisible(f, values, user));
+
+export interface ValidateRecordOptions {
+  user?: ExprContext["user"];
+  /** Entity validation rules (config.validationRules). */
+  rules?: ValidationRule[];
+  /**
+   * Values of the OTHER live records, for unique checks. Without this
+   * a unique flag cannot be enforced here — callers that persist must
+   * pass it (the flag alone is not a database constraint).
+   */
+  existingValues?: Record<string, unknown>[];
+}
+
+export type CleanValues = Record<string, string | boolean | string[]>;
+
 export function validateRecordValues(
-  fields: AppField[], values: Record<string, unknown>
-): { ok: boolean; errors: string[]; clean: Record<string, string | boolean> } {
+  fields: AppField[], values: Record<string, unknown>,
+  opts: ValidateRecordOptions = {}
+): { ok: boolean; errors: string[]; clean: CleanValues } {
   const errors: string[] = [];
-  const clean: Record<string, string | boolean> = {};
+  const clean: CleanValues = {};
+
+  // Defaults first, so visibility/required see the effective record.
+  const effective: Record<string, unknown> = { ...values };
+  for (const f of fields)
+    if (f.type === "computed") delete effective[f.key]; // never trust submitted computed values
   for (const f of fields) {
-    const raw = values[f.key];
-    if (f.type === "checkbox") { clean[f.key] = raw === true || raw === "on" || raw === "true"; continue; }
+    const raw = effective[f.key];
+    const blank = raw == null || (typeof raw === "string" && raw.trim() === "") ||
+      (Array.isArray(raw) && raw.length === 0);
+    if (blank && f.defaultValue !== undefined && f.type !== "computed")
+      effective[f.key] = f.defaultValue;
+  }
+
+  for (const f of fields) {
+    if (f.type === "computed") continue; // filled below, input ignored
+    if (!isFieldVisible(f, effective, opts.user)) continue; // hidden: not required, value dropped
+    const raw = effective[f.key];
+    if (f.type === "checkbox") {
+      clean[f.key] = raw === true || raw === "on" || raw === "true";
+      continue;
+    }
+    if (f.type === "multi-select") {
+      const list = (Array.isArray(raw) ? raw
+        : typeof raw === "string" && raw.trim() ? raw.split(",") : [])
+        .map((x) => String(x).trim()).filter(Boolean);
+      const deduped = [...new Set(list)].slice(0, 20);
+      if (!deduped.length) {
+        if (f.required) errors.push(`“${f.label}” is required.`);
+        continue;
+      }
+      for (const v of deduped)
+        if (!(f.options ?? []).includes(v))
+          errors.push(`“${f.label}” must be chosen from: ${(f.options ?? []).join(", ")}.`);
+      clean[f.key] = deduped;
+      continue;
+    }
     const v = raw == null ? "" : String(raw).trim();
     if (!v) {
       if (f.required) errors.push(`“${f.label}” is required.`);
       continue;
     }
+    const spec = f.validation;
+    const fail = (msg: string) => errors.push(spec?.message ?? msg);
     if (f.type === "select" && !(f.options ?? []).includes(v))
       errors.push(`“${f.label}” must be one of: ${(f.options ?? []).join(", ")}.`);
-    if ((f.type === "number" || f.type === "currency") && !Number.isFinite(Number(v)))
-      errors.push(`“${f.label}” must be a number.`);
+    if ((f.type === "number" || f.type === "currency")) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) errors.push(`“${f.label}” must be a number.`);
+      else {
+        if (spec?.min !== undefined && n < spec.min)
+          fail(`“${f.label}” must be at least ${spec.min}.`);
+        if (spec?.max !== undefined && n > spec.max)
+          fail(`“${f.label}” must be at most ${spec.max}.`);
+      }
+    }
     if (f.type === "email" && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v))
       errors.push(`“${f.label}” must be a valid email.`);
-    if (f.type === "date" && Number.isNaN(Date.parse(v)))
-      errors.push(`“${f.label}” must be a valid date.`);
+    if ((f.type === "date" || f.type === "datetime") && Number.isNaN(Date.parse(v)))
+      errors.push(`“${f.label}” must be a valid ${f.type === "datetime" ? "date and time" : "date"}.`);
+    if (f.type === "user" && v.length > 100)
+      errors.push(`“${f.label}” must be a team member.`);
+    if (spec?.minLength !== undefined && v.length < spec.minLength)
+      fail(`“${f.label}” must be at least ${spec.minLength} characters.`);
+    if (spec?.maxLength !== undefined && v.length > spec.maxLength)
+      fail(`“${f.label}” must be at most ${spec.maxLength} characters.`);
+    if (spec?.pattern) {
+      let re: RegExp | null = null;
+      try { re = new RegExp(spec.pattern); } catch { /* fail closed below */ }
+      if (!re) errors.push(`“${f.label}” has an invalid validation pattern configured.`);
+      else if (!re.test(v)) fail(`“${f.label}” is not in the expected format.`);
+    }
     clean[f.key] = v.slice(0, 1000);
   }
+
+  // Computed fields, in dependency order (chains allowed, cycles were
+  // rejected at plan validation; the loop cap keeps runtime safe too).
+  const computed = fields.filter((f) => f.type === "computed" && f.formula);
+  for (let pass = 0; pass <= computed.length; pass++) {
+    let progressed = false;
+    for (const f of computed) {
+      if (f.key in clean) continue;
+      const parsed = parseFormula(f.formula!);
+      if ("error" in parsed) continue;
+      if (!parsed.refs.every((r) => r in clean || !(r in effective))) continue;
+      const result = evaluateFormula(parsed, { ...effective, ...clean });
+      if (result != null) {
+        if (isFieldVisible(f, { ...effective, ...clean }, opts.user))
+          clean[f.key] = String(result);
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  // Unique: only enforceable against the other records' values.
+  if (opts.existingValues)
+    for (const f of fields) {
+      if (!f.unique || clean[f.key] === undefined) continue;
+      const mine = String(clean[f.key]).trim().toLowerCase();
+      const clash = opts.existingValues.some((other) => {
+        const theirs = other[f.key];
+        return theirs != null && String(theirs).trim().toLowerCase() === mine;
+      });
+      if (clash)
+        errors.push(`“${f.label}” must be unique — another record already has “${String(clean[f.key])}”.`);
+    }
+
+  // Record-level rules see the cleaned record (computed included).
+  const ruleCtx: ExprContext = {
+    field: { ...effective, ...clean }, this: { ...effective, ...clean },
+    user: opts.user,
+  };
+  for (const rule of opts.rules ?? [])
+    if (!evaluateExpression(rule.mustHold, ruleCtx)) errors.push(rule.message);
+
   return { ok: errors.length === 0, errors, clean };
 }
 
@@ -561,20 +1015,29 @@ const SAMPLE_WORDS = ["Alpha", "Beta", "Gamma"];
 /** Clearly-marked sample records — test environment only, never live. */
 export function sampleRecordsFor(e: AppEntity, count = 3) {
   return SAMPLE_WORDS.slice(0, count).map((word, i) => {
-    const values: Record<string, string | boolean> = {};
+    const values: Record<string, string | boolean | string[]> = {};
     for (const f of e.fields) {
       switch (f.type) {
         case "select": values[f.key] = f.options?.[i % (f.options?.length || 1)] ?? ""; break;
+        case "multi-select": values[f.key] = f.options?.length ? [f.options[i % f.options.length]] : []; break;
         case "number": values[f.key] = String((i + 1) * 2); break;
         case "currency": values[f.key] = String((i + 1) * 5000); break;
         case "date": values[f.key] = `2027-01-${String(10 + i)}`; break;
+        case "datetime": values[f.key] = `2027-01-${String(10 + i)}T10:00`; break;
+        case "user": values[f.key] = "sample-user"; break;
         case "email": values[f.key] = `sample${i + 1}@example.invalid`; break;
         case "phone": values[f.key] = `900000000${i}`; break;
         case "checkbox": values[f.key] = i % 2 === 0; break;
         case "lookup": break; // linked by the seeder when a target sample exists
+        case "computed": break; // derived below from the sample siblings
         default: values[f.key] = `Sample ${f.label} ${word}`;
       }
     }
+    for (const f of e.fields)
+      if (f.type === "computed" && f.formula) {
+        const result = evaluateFormula(f.formula, values);
+        if (result != null) values[f.key] = String(result);
+      }
     return {
       title: `[Sample] ${e.name.replace(/s$/, "")} ${word}`,
       values, environment: "test" as const, is_sample: true,
@@ -599,14 +1062,17 @@ export function moduleAnalytics(fields: AppField[], records: RecordLike[]) {
   const groupBy: Record<string, Record<string, number>> = {};
   const sums: Record<string, number> = {};
   for (const f of fields) {
-    if (f.type === "select") {
+    if (f.type === "select" || f.type === "multi-select") {
       groupBy[f.key] = {};
       for (const r of live) {
-        const v = String(r.values?.[f.key] ?? "—");
-        groupBy[f.key][v] = (groupBy[f.key][v] ?? 0) + 1;
+        const raw = r.values?.[f.key];
+        const vals = Array.isArray(raw) ? raw.map(String)
+          : [String(raw ?? "—")];
+        for (const v of vals.length ? vals : ["—"])
+          groupBy[f.key][v] = (groupBy[f.key][v] ?? 0) + 1;
       }
     }
-    if (f.type === "currency" || f.type === "number")
+    if (["currency", "number", "computed"].includes(f.type))
       sums[f.key] = live.reduce((s, r) => s + (Number(r.values?.[f.key]) || 0), 0);
   }
   return { total: live.length, testCount: records.length - live.length, groupBy, sums };
@@ -633,19 +1099,49 @@ export function applyAppEditIntent(
           e.slug === slugify(`${name}s`))
       : next.entities[0];
 
+  const addComputed = text.match(
+    /add (?:a |an )?(.+?) (?:computed )?field (?:computed as|calculated as|=)\s*(.+?)(?: to (.+?))?$/i);
+  if (addComputed) {
+    const label = titleCase(addComputed[1].replace(/\bcomputed\b/i, "").trim() || addComputed[1]);
+    const target = findEntity(addComputed[3]);
+    if (!target) return { clarification: `Which entity should get the ${label} field? Entities: ${next.entities.map((e) => e.name).join(", ")}.` };
+    if (target.fields.some((f) => f.key === fieldKey(label)))
+      return { clarification: `${target.name} already has a ${label} field.` };
+    // Formula words → sibling field keys ("quantity times unit price").
+    const formula = addComputed[2].trim()
+      .replace(/\b(times|multiplied by)\b/gi, "*")
+      .replace(/\b(plus)\b/gi, "+").replace(/\b(minus)\b/gi, "-")
+      .replace(/\b(divided by)\b/gi, "/")
+      .replace(/[a-z][a-z ]*[a-z]|[a-z]/gi, (words) => {
+        const key = fieldKey(words);
+        return target.fields.some((f) => f.key === key) ? key : words;
+      });
+    const errs = validateFormula(formula, target.fields);
+    if (errs.length)
+      return { clarification: `I could not build that formula: ${errs.join(" ")} Numeric fields on ${target.name}: ${target.fields.filter((f) => ["number", "currency", "computed"].includes(f.type)).map((f) => f.key).join(", ") || "none yet"}.` };
+    target.fields.push(F(label, "computed", { formula }));
+    target.config = configFor(target.name, target.slug, target.fields);
+    return { plan: next, summary: [`Add ${label} (computed: ${formula}) field to ${target.name}`] };
+  }
   const addField = text.match(/add (?:a |an )?(.+?) field(?: to (.+?))?$/i);
   if (addField) {
     const label = titleCase(addField[1].replace(/\b(date|number|amount|phone|email)\b/i, "").trim() || addField[1]);
     const target = findEntity(addField[2]);
     if (!target) return { clarification: `Which entity should get the ${label} field? Entities: ${next.entities.map((e) => e.name).join(", ")}.` };
-    const type: FieldType = /date/i.test(addField[1]) ? "date"
+    if (/\bcomputed\b/i.test(addField[1]))
+      return { clarification: `What should ${label} compute? Try “add a ${label.toLowerCase()} field computed as quantity * unit_price”.` };
+    const type: FieldType = /date and time|datetime/i.test(addField[1]) ? "datetime"
+      : /multi-?select|tags/i.test(addField[1]) ? "multi-select"
+      : /assignee|assigned|owner/i.test(addField[1]) ? "user"
+      : /date/i.test(addField[1]) ? "date"
       : /amount|price|cost|fee/i.test(addField[1]) ? "currency"
       : /phone/i.test(addField[1]) ? "phone"
       : /email/i.test(addField[1]) ? "email"
       : /number|count|qty/i.test(addField[1]) ? "number" : "text";
     if (target.fields.some((f) => f.key === fieldKey(label)))
       return { clarification: `${target.name} already has a ${label} field.` };
-    target.fields.push(F(label, type));
+    target.fields.push(F(label, type,
+      type === "multi-select" ? { options: ["Option 1", "Option 2"] } : {}));
     target.config = configFor(target.name, target.slug, target.fields);
     return { plan: next, summary: [`Add ${label} (${type}) field to ${target.name}`] };
   }

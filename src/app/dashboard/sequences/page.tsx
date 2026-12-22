@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
-import { createSequence, enrollInSequence, toggleSequence } from "../growth-actions";
+import { createSequence, enrollInSequence, toggleSequence, updateSequence } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { JustCreatedBadge } from "@/components/urbis";
 
@@ -23,7 +23,7 @@ export default async function SequencesPage({
     await Promise.all([
       supabase
         .from("sequences")
-        .select("*, sequence_steps(id), sequence_enrollments(id, status)")
+        .select("*, sequence_steps(id, position, delay_days, subject, body), sequence_enrollments(id, status)")
         .eq("org_id", org.orgId)
         .order("created_at", { ascending: false }),
       supabase
@@ -37,6 +37,15 @@ export default async function SequencesPage({
         .select("id", { count: "exact", head: true })
         .eq("org_id", org.orgId),
     ]);
+  // step_kind arrives with the CRM-depth migration; read it
+  // separately so a pre-migration workspace still lists sequences.
+  const { data: stepKinds } = await supabase.from("sequence_steps")
+    .select("id, step_kind")
+    .in("sequence_id", (sequences ?? []).map((s) => s.id))
+    .then((r) => r, () => ({ data: null }));
+  const kindByStepId = new Map(
+    ((stepKinds ?? []) as { id: string; step_kind?: string }[])
+      .map((r) => [r.id, r.step_kind ?? "email"]));
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -148,7 +157,9 @@ export default async function SequencesPage({
       ) : (
         <div className="grid gap-4 sm:grid-cols-2">
           {(sequences ?? []).map((s) => {
-            const steps = (s.sequence_steps as unknown as unknown[] | null)?.length ?? 0;
+            const stepRows = [...((s.sequence_steps as unknown as { id: string; position: number; delay_days: number; subject: string; body: string; step_kind?: string }[] | null) ?? [])]
+              .sort((a, b) => a.position - b.position);
+            const steps = stepRows.length;
             const enrolled = (s.sequence_enrollments as unknown as { status: string }[] | null) ?? [];
             return (
               <Card key={s.id} className={`p-5 ${params.highlight === s.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
@@ -165,6 +176,31 @@ export default async function SequencesPage({
                     {s.status === "active" ? "Pause" : "Resume"}
                   </button>
                 </form>
+                <details className="mt-3">
+                  <summary className="cursor-pointer text-xs font-semibold text-indigo-700">Edit sequence</summary>
+                  <form action={updateSequence.bind(null, s.id)} className="mt-3 grid gap-3">
+                    <Field label="Sequence name"><input name="name" required defaultValue={s.name} className={inputCls} /></Field>
+                    {stepRows.map((step, i) => (
+                      <fieldset key={step.id} className="rounded-2xl border border-slate-200 p-3">
+                        <legend className="px-1 text-xs font-bold uppercase tracking-widest text-slate-400">Step {i + 1}</legend>
+                        <input type="hidden" name="step_id" value={step.id} />
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <Field label="Channel">
+                            <select name={`kind_${step.id}`} defaultValue={kindByStepId.get(step.id) ?? "email"} className={inputCls}>
+                              <option value="email">Email</option><option value="call">Call task</option>
+                              <option value="whatsapp">WhatsApp task</option><option value="task">General task</option>
+                            </select>
+                          </Field>
+                          <Field label="After (days)"><input name={`delay_${step.id}`} type="number" min={0} max={365} defaultValue={step.delay_days} className={inputCls} /></Field>
+                        </div>
+                        <Field label="Subject"><input name={`subject_${step.id}`} required defaultValue={step.subject} className={inputCls} /></Field>
+                        <Field label="Body"><textarea name={`body_${step.id}`} required rows={3} defaultValue={step.body} className={inputCls} /></Field>
+                      </fieldset>
+                    ))}
+                    <p className="text-xs text-slate-400">Editing steps changes what enrolled people receive next. To add or remove steps, create a new sequence so enrollments never skip or repeat a step.</p>
+                    <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save sequence</button>
+                  </form>
+                </details>
               </Card>
             );
           })}

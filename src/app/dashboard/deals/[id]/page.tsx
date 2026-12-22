@@ -6,7 +6,7 @@ import { ensureDefaultPipeline } from "@/lib/pipeline-heal";
 import { Card, Badge, Field, inputCls } from "@/components/ui";
 import { fmtDate, fmtDateTime, inr, inrShort, daysAgo } from "@/lib/utils";
 import { winProbability, nextBestActions } from "@/lib/ai-engine";
-import { moveDealStage, deleteDeal, addNote, refreshDealProbability, sendWhatsAppMessage } from "../../actions";
+import { moveDealStage, deleteDeal, updateDeal, addNote, refreshDealProbability, sendWhatsAppMessage } from "../../actions";
 import { addDealItem, deleteDealItem } from "../../phase2-actions";
 import { togglePlaybookItem, updateDealCrmFields } from "../../crm-actions";
 import { forecastMeta } from "@/lib/crm";
@@ -187,6 +187,19 @@ export default async function DealDetailPage({
           )}
 
           <Card className="p-5">
+            <h2 className="font-semibold text-slate-900">Edit deal</h2>
+            <form action={updateDeal.bind(null, deal.id)} className="mt-4 grid gap-3 sm:grid-cols-2">
+              <Field label="Title"><input name="title" required defaultValue={deal.title} className={inputCls} /></Field>
+              <Field label="Amount (₹)"><input name="amount_rupees" type="number" min={0} step="0.01" required defaultValue={deal.amount_paise / 100} className={inputCls} /></Field>
+              <Field label="Expected close date"><input name="expected_close_date" type="date" defaultValue={deal.expected_close_date ?? ""} className={inputCls} /></Field>
+              <Field label="Probability (%)"><input name="probability" type="number" min={0} max={100} defaultValue={deal.probability} className={inputCls} /></Field>
+              <div className="sm:col-span-2">
+                <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save deal</SubmitButton>
+              </div>
+            </form>
+          </Card>
+
+          <Card className="p-5">
             <h2 className="font-semibold text-slate-900">Deal details</h2>
             <p className="mt-1 text-xs text-slate-500">
               Next step and decision maker can be required by stage rules before a deal moves.
@@ -254,9 +267,13 @@ export default async function DealDetailPage({
           </Card>
           <Card className="p-5">
             <h2 className="font-semibold text-red-700">Danger zone</h2>
-            <form action={deleteDeal.bind(null, deal.id)} className="mt-3">
-              <button className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700">Delete deal</button>
-            </form>
+            <details className="mt-3">
+              <summary className="cursor-pointer rounded-xl bg-red-600 px-4 py-2 text-center text-sm font-semibold text-white hover:bg-red-700">Delete deal</summary>
+              <form action={deleteDeal.bind(null, deal.id)} className="mt-3">
+                <p className="text-sm text-slate-600">Are you sure? This permanently deletes “{deal.title}”.</p>
+                <button className="mt-2 rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800">Yes, delete deal</button>
+              </form>
+            </details>
           </Card>
         </div>
       </div>

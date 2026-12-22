@@ -31,7 +31,8 @@ import { pickAssignee } from "@/lib/assignment";
 import type { FormField } from "@/lib/form-fields";
 import { normalizeSettings } from "@/lib/forms/schema";
 import {
-  bookingStartFromAnswers, findDuplicateLead, leadDecision, mappingDecision,
+  bookingStartFromAnswers, findDuplicateLead, isStoreOnlyForm,
+  leadDecision, mappingDecision,
   normalizePhone, processSubmission, type LeadAction,
 } from "@/lib/forms/submission";
 import { emitAndProcess } from "@/lib/integration/events";
@@ -44,6 +45,7 @@ interface FormRow {
   status?: string;
   fields?: unknown;
   settings?: unknown;
+  theme?: unknown;
   closes_at?: string | null;
   submission_limit?: number | null;
   published_version_id?: string | null;
@@ -54,20 +56,27 @@ interface FormRow {
 
 export async function submitWebForm(slug: string, formData: FormData) {
   const safeSlug = cleanText(slug, 120);
-  const returnTo = cleanText(formData.get("return_to"), 60);
-  const base = returnTo === "widget" ? `/widget/${safeSlug}` : `/f/${safeSlug}`;
+  const returnTo = cleanText(formData.get("return_to"), 200);
+  // Connected form on a public page: return the visitor to that page
+  // instead of throwing them to /f. Only a strict /p/<org>/<page>
+  // path is honoured — never an arbitrary/open redirect.
+  const pageReturn = /^\/p\/[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(returnTo)
+    ? returnTo : null;
+  const base = returnTo === "widget" ? `/widget/${safeSlug}`
+    : pageReturn ?? `/f/${safeSlug}`;
+  const anchor = pageReturn ? "#enquire" : "";
   const done = (endingId?: string | null) =>
-    redirect(`${base}?sent=1${endingId ? `&ending=${encodeURIComponent(endingId)}` : ""}`);
+    redirect(`${base}?sent=1${endingId ? `&ending=${encodeURIComponent(endingId)}` : ""}${anchor}`);
 
   let svc;
   try {
     svc = await createServiceClient();
   } catch {
-    redirect(`${base}?error=unavailable`);
+    redirect(`${base}?error=unavailable${anchor}`);
   }
 
   const full = await svc.from("web_forms")
-    .select("id, org_id, name, is_active, status, fields, settings, closes_at, submission_limit, published_version_id, notify_email, respondent_email, lead_magnet_url")
+    .select("id, org_id, name, is_active, status, fields, settings, theme, closes_at, submission_limit, published_version_id, notify_email, respondent_email, lead_magnet_url")
     .eq("slug", safeSlug).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   const form = (full.data ?? (await svc.from("web_forms")
@@ -79,10 +88,10 @@ export async function submitWebForm(slug: string, formData: FormData) {
   // Draft/archived forms are never publicly submittable, even if a
   // stale link or embed points at them.
   if (!form || !form.is_active || (form.status && form.status !== "published")) {
-    redirect(`${base}?error=closed`);
+    redirect(`${base}?error=closed${anchor}`);
   }
   if (form.closes_at && new Date(form.closes_at).getTime() < Date.now()) {
-    redirect(`${base}?error=closed`);
+    redirect(`${base}?error=closed${anchor}`);
   }
 
   const bot = looksLikeBot({
@@ -105,12 +114,19 @@ export async function submitWebForm(slug: string, formData: FormData) {
       .eq("form_id", form.id)
       .then((r) => r, () => ({ count: null }));
     if (count != null && count >= form.submission_limit) {
-      redirect(`${base}?error=closed`);
+      redirect(`${base}?error=closed${anchor}`);
     }
   }
 
   const builderFields = (Array.isArray(form.fields) ? form.fields : []) as FormField[];
   const settings = normalizeSettings(form.settings, builderFields);
+  // Store-only ("just store responses in Forms"): normalizeSettings
+  // coerces the unknown store_only target to "lead", so restore it
+  // from the raw settings/theme marker. With target store_only the
+  // mapping/lead decisions below return "none" and neither the
+  // lead branch nor the ticket branch runs — truly no CRM record.
+  if (isStoreOnlyForm(form.settings, form.theme))
+    settings.crmMapping.target = "store_only" as typeof settings.crmMapping.target;
   const raw: Record<string, string> = {};
   for (const field of builderFields) {
     const value = formData.get(`ans_${field.id}`);
@@ -121,10 +137,10 @@ export async function submitWebForm(slug: string, formData: FormData) {
   }
   const processed = processSubmission({ fields: builderFields, raw, settings });
   if (builderFields.length > 0 && processed.missingRequired.length > 0) {
-    redirect(`${base}?error=invalid`);
+    redirect(`${base}?error=invalid${anchor}`);
   }
   if (settings.crmMapping.requireConsent && processed.consent !== true) {
-    redirect(`${base}?error=consent`);
+    redirect(`${base}?error=consent${anchor}`);
   }
 
   const mapped = processed.mapped;
@@ -147,9 +163,9 @@ export async function submitWebForm(slug: string, formData: FormData) {
   const utmCampaign = cleanText(formData.get("utm_campaign"), 80) || null;
   if (builderFields.length === 0 &&
       (!name || (email && !isValidEmail(email)) || (!email && !phone))) {
-    redirect(`${base}?error=invalid`);
+    redirect(`${base}?error=invalid${anchor}`);
   }
-  if (email && !isValidEmail(email)) redirect(`${base}?error=invalid`);
+  if (email && !isValidEmail(email)) redirect(`${base}?error=invalid${anchor}`);
   const safeName = name || "Form respondent";
 
   const [firstName, ...rest] = safeName.split(/\s+/);

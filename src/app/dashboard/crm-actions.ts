@@ -13,7 +13,7 @@ import { appAccess } from "@/lib/integration/permissions";
 import { canModuleAccess } from "@/lib/custom-apps/plan";
 import {
   createCustomRecordChecked, loadModuleBySlug, modulePermissions,
-  moduleStatus,
+  moduleStatus, parseManualModuleFields,
 } from "@/lib/custom-apps/service";
 
 async function ctx() {
@@ -191,22 +191,14 @@ export async function createCustomModule(formData: FormData) {
   const name = cleanText(formData.get("name"), 60);
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
   if (!name || !slug) redirect("/dashboard/modules?error=" + encodeURIComponent("Give the module a name."));
-  const types = ["text", "number", "date", "select", "checkbox", "textarea"];
-  const fields = cleanText(formData.get("fields"), 4000).split("\n")
-    .map((line) => line.trim()).filter(Boolean).slice(0, 30)
-    .map((line) => {
-      const [labelRaw, typeRaw, optionsRaw] = line.split("|").map((s) => s?.trim());
-      const label = (labelRaw ?? "").slice(0, 60);
-      const type = types.includes(typeRaw ?? "") ? typeRaw : "text";
-      return {
-        key: label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""),
-        label, type,
-        options: type === "select"
-          ? (optionsRaw ?? "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 30)
-          : [],
-        required: (optionsRaw ?? "").includes("*required") || label.endsWith("*"),
-      };
-    }).filter((f) => f.key && f.label);
+  // Shared manual-field parser (same field types/validation as
+  // Urbis/Pages-built modules) — parse errors are shown, never
+  // silently dropped into a half-built module.
+  const parsed = parseManualModuleFields(cleanText(formData.get("fields"), 4000));
+  if (parsed.errors.length)
+    redirect("/dashboard/modules?error=" + encodeURIComponent(
+      `Module NOT created: ${parsed.errors.join(" ")}`));
+  const fields = parsed.fields;
   const supabase = await createClient();
   const { error } = await supabase.from("custom_modules").insert({
     org_id: org.orgId, name, slug,
@@ -226,7 +218,11 @@ export async function deleteCustomModule(formData: FormData) {
   if (!canDelete(org.role)) throw new Error("No permission.");
   const id = cleanText(formData.get("module_id"), 60);
   const supabase = await createClient();
-  await supabase.from("custom_modules").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("custom_modules").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  if (result.error || !result.data?.length)
+    redirect("/dashboard/modules?error=" + encodeURIComponent(
+      `Module was NOT deleted${result.error ? `: ${result.error.message}` : " (not found, or your role cannot delete it)"}.`));
   revalidatePath("/dashboard/modules");
   redirect("/dashboard/modules?done=" + encodeURIComponent("Module deleted."));
 }
@@ -272,8 +268,11 @@ export async function deleteCustomRecord(slug: string, formData: FormData) {
     crmAccess: appAccess(org, "crm"),
   })) throw new Error("Your role cannot delete these records.");
   const id = cleanText(formData.get("record_id"), 60);
-  await supabase.from("custom_records").delete()
-    .eq("id", id).eq("org_id", org.orgId).eq("module_id", mod!.id);
+  const result = await supabase.from("custom_records").delete()
+    .eq("id", id).eq("org_id", org.orgId).eq("module_id", mod!.id).select("id");
+  if (result.error || !result.data?.length)
+    redirect(`/dashboard/modules/${slug}?error=` + encodeURIComponent(
+      `Record was NOT deleted${result.error ? `: ${result.error.message}` : " (not found, or your role cannot delete it)"}.`));
   revalidatePath(`/dashboard/modules/${slug}`);
   redirect(`/dashboard/modules/${slug}?done=` + encodeURIComponent("Record deleted."));
 }
@@ -325,14 +324,18 @@ export async function togglePlaybookItem(
 
 export async function updateDealCrmFields(dealId: string, formData: FormData) {
   const org = await ctx();
+  if (org.role === "viewer")
+    redirect(`/dashboard/deals/${dealId}?error=` + encodeURIComponent("Viewers cannot change deals. Nothing was changed."));
   const supabase = await createClient();
-  const { error } = await supabase.from("deals").update({
+  const result = await supabase.from("deals").update({
     next_step: cleanText(formData.get("next_step"), 300) || null,
     decision_maker: cleanText(formData.get("decision_maker"), 120) || null,
     competitors: cleanText(formData.get("competitors"), 300) || null,
     territory: cleanText(formData.get("territory"), 80) || null,
-  }).eq("id", dealId).eq("org_id", org.orgId);
-  if (error) throw new Error(MIGRATION_HINT);
+  }).eq("id", dealId).eq("org_id", org.orgId).select("id");
+  if (result.error || !result.data?.length)
+    redirect(`/dashboard/deals/${dealId}?error=` + encodeURIComponent(
+      result.error ? MIGRATION_HINT : "Deal details were NOT saved (record not found, or your role cannot change it)."));
   revalidatePath(`/dashboard/deals/${dealId}`);
   redirect(`/dashboard/deals/${dealId}?done=` + encodeURIComponent("Deal details saved."));
 }

@@ -76,8 +76,8 @@ function editedAgo(iso: string): string {
   return new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 }
 
-export function PageCard({ page, orgSlug, enquiries }: {
-  page: PageCardData; orgSlug: string; enquiries: number;
+export function PageCard({ page, orgSlug, enquiries, canEdit = true }: {
+  page: PageCardData; orgSlug: string; enquiries: number; canEdit?: boolean;
 }) {
   const publicPath = `/p/${orgSlug}/${page.slug}`;
   return (
@@ -101,7 +101,7 @@ export function PageCard({ page, orgSlug, enquiries }: {
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1">
             <Icon name="clock" className="h-3.5 w-3.5" /> Edited {editedAgo(page.updated_at)}</span>
         </p>
-        <PageCardActions id={page.id} title={page.title}
+        <PageCardActions id={page.id} title={page.title} canEdit={canEdit}
           isPublished={page.is_published} publicPath={publicPath} />
       </div>
     </article>

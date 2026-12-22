@@ -4,7 +4,7 @@ import { PeopleDepth } from "@/components/depth3/people-depth";
 import { getOrgContext, canManage } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, Avatar, inputCls, DoneErrorBanner } from "@/components/ui";
 import { fmtDate, istToday } from "@/lib/utils";
-import { createEmployee, updateEmployee, createLeaveRequest, decideLeaveRequest } from "../suite-actions";
+import { createEmployee, updateEmployee, createLeaveRequest, decideLeaveRequest, deactivateEmployee, reactivateEmployee } from "../suite-actions";
 import { markAttendance } from "../phase-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { RecordFiles } from "@/components/record-files";
@@ -215,6 +215,19 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
                     </form>
                   </details>
                 )}
+                {manager && (e.status === "exited" ? (
+                  <form action={reactivateEmployee.bind(null, e.id)} className="mt-2">
+                    <button className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100">Reactivate employee</button>
+                  </form>
+                ) : (
+                  <details className="mt-2">
+                    <summary className="cursor-pointer text-xs font-semibold text-red-600">Deactivate employee</summary>
+                    <form action={deactivateEmployee.bind(null, e.id)} className="mt-2">
+                      <p className="text-sm text-slate-600">Mark {e.full_name} as exited? Their leave and payroll history stays, and you can reactivate them later.</p>
+                      <button className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, deactivate</button>
+                    </form>
+                  </details>
+                ))}
               </div>
               );
             })}

@@ -31,6 +31,8 @@ import {
 } from "@/app/dashboard/urbis-actions";
 import type { UrbisChip } from "@/lib/urbis/suggestions";
 import { guidedQuestions, type GuidedAnswers } from "@/lib/urbis/generate";
+import { questionsForRequest, type GuidedSlot } from "@/lib/urbis/questions";
+import { coreFieldsFor, AMOUNT_REQUIRED } from "@/lib/urbis/parser";
 import { AutoGrowTextarea } from "@/components/auto-grow-textarea";
 import { Icon } from "@/components/icons";
 import { UrbisOrb } from "./urbis/orb";
@@ -83,6 +85,489 @@ export function urbisResultLinks(
     return [{ label: "Open destination", href: result.href }, ...links];
   if (links.length) return links;
   return result.href ? [{ label: "Open", href: result.href }] : [];
+}
+
+/**
+ * Confirm-card fields: the entity's CORE fields always render —
+ * empty ones included — so a missing amount/date is filled on the
+ * card instead of silently defaulting to ₹0 / tomorrow. Parsed
+ * fields overlay the empty core slots.
+ */
+export function urbisEditedFields(
+  preview: UrbisPreview
+): Record<string, string> {
+  const p = preview.parsed;
+  const ed: Record<string, string> = {};
+  if (["create", "generate", "clarify"].includes(p.kind))
+    for (const k of coreFieldsFor(p.entity, p.kind)) ed[k] = "";
+  for (const [k, v] of Object.entries(p.fields))
+    if (v != null) ed[k] = String(v);
+  return ed;
+}
+
+/** Why Confirm is blocked, or null. Required amount/date/name and
+ *  an unpicked record (duplicate/leave picker) block; a clarify
+ *  that is not amount/date is answered in chat, not confirmed. */
+export function urbisConfirmBlocked(
+  preview: UrbisPreview,
+  edited: Record<string, string>,
+  targetId?: string
+): string | null {
+  const p = preview.parsed;
+  if (preview.error) return preview.error;
+  if (p.kind === "clarify" &&
+      p.awaiting !== "amount" && p.awaiting !== "date")
+    return "Answer the question above first.";
+  if ((preview.matches?.length ?? 0) > 0 && !targetId &&
+      !preview.toolRunId)
+    return "Pick the exact record first.";
+  if ((p.kind === "update" || p.kind === "delete" || preview.toolPending) &&
+      !targetId && !preview.toolRunId)
+    return "Pick the exact record first.";
+  if ((p.kind === "create" || p.kind === "clarify") && p.entity &&
+      AMOUNT_REQUIRED.includes(p.entity) &&
+      !(Number(edited.amount) > 0))
+    return "Enter the amount first — Urbis will not create it at ₹0.";
+  if ((p.kind === "create" || p.kind === "clarify") &&
+      (p.entity === "appointment" || p.entity === "leave") &&
+      !edited.date?.trim())
+    return "Enter the date first — Urbis will not guess one.";
+  return null;
+}
+
+/* ================= sequential guided questioning =================
+ * Phase 1 customised questioning: ONE shared flow for the console,
+ * the compact panel and the guided-page wizard — never a second
+ * questioning UI. Slots come from the engine
+ * (questionsForRequest in src/lib/urbis/questions.ts); for pages the
+ * legacy guidedQuestions (variant/goal/style + bracket name/city)
+ * merge in, deduped by id and by alias (engine "city" replaces the
+ * legacy "location", engine "businessName" replaces the bracket
+ * name question). Answers are a plain Record<string,string> merged
+ * over the existing GuidedAnswers fields, so executeUrbis /
+ * previewUrbis keep receiving one guided object, backward compatible.
+ */
+
+/** Guided answers as the UI carries them: existing GuidedAnswers
+ *  string fields plus any engine slot id. */
+export type GuidedAnswerMap = Record<string, string>;
+
+/** Requests that get tailored questioning before/within Confirm. */
+const QUESTIONED: Record<string, string[]> = {
+  generate: ["page", "form", "module", "workflow"],
+  // ticket (priority/assignee) and task (dueDate) slots already
+  // exist in the engine and execute consumes the answers — they
+  // were simply never asked because this gate excluded them.
+  create: ["campaign", "sequence", "invoice", "ticket", "task"],
+};
+
+/** Legacy page-question labels/placeholders for the slot shape. */
+const LEGACY_SLOT_META: Record<string, { label: string; placeholder: string }> = {
+  variant: { label: "Type", placeholder: "e.g. ladies-only bridal studio" },
+  goal: { label: "Main goal", placeholder: "e.g. get WhatsApp orders" },
+  style: { label: "Look", placeholder: "e.g. soft pastel, lots of white space" },
+  businessName: { label: "Business name", placeholder: "e.g. Sri Salon" },
+  location: { label: "City", placeholder: "e.g. Chennai" },
+};
+
+/** Slot ids that mean the same thing — only one is ever asked. */
+const SLOT_ALIASES: string[][] = [["location", "city"]];
+
+function slotAliasTaken(id: string, taken: Set<string>): boolean {
+  if (taken.has(id)) return true;
+  const group = SLOT_ALIASES.find((g) => g.includes(id));
+  return !!group && group.some((g) => taken.has(g));
+}
+
+/**
+ * The questions for one parsed request, or [] (straight to Confirm).
+ * Callers freeze the result when the preview first arrives — answers
+ * re-preview with merged fields, and the flow must not shrink or
+ * reorder under the user's finger.
+ */
+export function urbisQuestionSlots(request: {
+  entity: string | null;
+  kind: string;
+  prompt: string;
+  fields: Record<string, string | number | null>;
+}): GuidedSlot[] {
+  const { entity, kind, prompt, fields } = request;
+  if (!entity || !QUESTIONED[kind]?.includes(entity)) return [];
+  let slots: GuidedSlot[] = [];
+  try {
+    slots = questionsForRequest({ entity, kind, prompt, fields }) ?? [];
+  } catch {
+    slots = []; // engine hiccup must never block the confirm card
+  }
+  const seen = new Set<string>();
+  slots = slots.filter((s) => {
+    if (!s?.id || slotAliasTaken(s.id, seen)) return false;
+    seen.add(s.id);
+    return true;
+  });
+  if (entity === "page") {
+    for (const q of guidedQuestions(prompt)) {
+      if (slotAliasTaken(q.id, seen)) continue;
+      seen.add(q.id);
+      const meta = LEGACY_SLOT_META[q.id];
+      slots.push({
+        id: q.id,
+        label: meta?.label ?? q.id,
+        question: q.question,
+        kind: q.freeText || q.inputType === "text" ? "text" : "choice",
+        options: q.options,
+        placeholder: meta?.placeholder,
+      });
+    }
+  }
+  return slots;
+}
+
+/**
+ * Set/clear one answer, keeping the city/location alias in sync so
+ * both the engine (city) and page generation (location) see it.
+ * An empty value is a skip: the key is removed, never sent blank.
+ */
+export function withGuidedAnswer(
+  answers: GuidedAnswerMap,
+  id: string,
+  value: string,
+): GuidedAnswerMap {
+  const next = { ...answers };
+  const ids = SLOT_ALIASES.find((g) => g.includes(id)) ?? [id];
+  for (const key of ids) {
+    if (value.trim()) next[key] = value;
+    else delete next[key];
+  }
+  return next;
+}
+
+/** Human label for an answer value (option label when it matches). */
+function guidedAnswerLabel(slot: GuidedSlot, value: string): string {
+  return slot.options?.find((o) => o.value === value)?.label ?? value;
+}
+
+/**
+ * Sequential questioning: one question at a time, "2 of 4" progress,
+ * option cards (recommended marked), typed text for text slots,
+ * Next/Back, Skip question, a secondary "Just build" escape, and an
+ * editable answers summary chip row. Commits each answer through
+ * onAnswers as the user advances (the parent re-previews with the
+ * same seed / stores it for the build); onComplete fires when the
+ * last question is answered or skipped, onJustBuild when the escape
+ * is used — both receive the full answer map. Without those
+ * callbacks the flow simply collapses to the summary above Confirm.
+ */
+export function GuidedQuestionFlow({
+  slots,
+  answers,
+  onAnswers,
+  onComplete,
+  onJustBuild,
+  disabled = false,
+  refreshing = false,
+  allowOwnWords = false,
+  autoFocusText = false,
+  completeLabel = "Done",
+  justBuildLabel = "Just build",
+  heading = "A few quick questions first — tailored to this request",
+}: {
+  slots: GuidedSlot[];
+  answers: GuidedAnswerMap;
+  onAnswers: (next: GuidedAnswerMap) => void;
+  onComplete?: (next: GuidedAnswerMap) => void;
+  onJustBuild?: (next: GuidedAnswerMap) => void;
+  disabled?: boolean;
+  refreshing?: boolean;
+  /** Choice slots also accept typed own words (guided-page wizard). */
+  allowOwnWords?: boolean;
+  /** Focus the typed-answer field (modal wizard only — never steal
+   *  focus on a confirm card). */
+  autoFocusText?: boolean;
+  completeLabel?: string;
+  justBuildLabel?: string;
+  heading?: string;
+}) {
+  const [step, setStep] = useState(0);
+  const [done, setDone] = useState(false);
+  const [skipped, setSkipped] = useState<Set<string>>(new Set());
+  const slot = slots[Math.min(step, slots.length - 1)];
+  const isLast = step >= slots.length - 1;
+
+  // Draft for the current question: the committed answer, else the
+  // recommended option preselected so Next always works.
+  const [selected, setSelected] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const slotId = slot?.id;
+  useEffect(() => {
+    if (!slot) return;
+    const current = answers[slot.id] ?? "";
+    const matchesOption = slot.options?.some((o) => o.value === current);
+    if (current && !matchesOption) {
+      setText(current);
+      setSelected(null);
+    } else {
+      setText("");
+      // ?? (not ||): a recommended "" option ("add later") is a
+      // real preselection, not a missing one.
+      setSelected(
+        current || (slot.options?.find((o) => o.recommended)?.value ?? null),
+      );
+    }
+    // Re-seed only when the question changes — committed answers
+    // arriving from the parent must not fight the user's typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slotId, done]);
+
+  if (!slot) return null;
+
+  const draftValue = text.trim() ? text.trim() : selected ?? "";
+  // Summary chips: every answered slot except the one on screen
+  // (its chip would jump to itself); all of them once done.
+  const answeredSlots = slots.filter(
+    (s) => (answers[s.id] ?? "").trim() && (done || s.id !== slot.id),
+  );
+
+  function commit(value: string): GuidedAnswerMap {
+    const next = withGuidedAnswer(answers, slot.id, value);
+    setSkipped((prev) => {
+      const copy = new Set(prev);
+      if (value.trim()) copy.delete(slot.id);
+      else copy.add(slot.id);
+      return copy;
+    });
+    onAnswers(next);
+    return next;
+  }
+
+  function advance(next: GuidedAnswerMap) {
+    if (isLast) {
+      setDone(true);
+      onComplete?.(next);
+    } else {
+      setStep(step + 1);
+    }
+  }
+
+  const summary = (answeredSlots.length > 0 || done) && (
+    <div className="flex flex-wrap items-center gap-1.5" aria-label="Your answers so far">
+      {answeredSlots.map((s) => (
+        <button
+          key={s.id}
+          type="button"
+          disabled={disabled}
+          onClick={() => {
+            setDone(false);
+            setStep(slots.indexOf(s));
+          }}
+          title={`Change ${s.label}`}
+          aria-label={`Change ${s.label}: ${guidedAnswerLabel(s, answers[s.id])}`}
+          className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-[#eef6ee] py-1 pl-2.5 pr-2 text-xs font-medium text-[#0b3820] ring-1 ring-[#b9dfc2] transition hover:bg-[#dcefe0] active:scale-[0.98] disabled:opacity-50"
+        >
+          <span className="shrink-0 font-bold">{s.label}:</span>
+          <span className="truncate">{guidedAnswerLabel(s, answers[s.id])}</span>
+          <Icon name="edit" className="h-3 w-3 shrink-0 text-[#176b3a]" />
+        </button>
+      ))}
+      {done && answeredSlots.length === 0 && (
+        <span className="text-xs text-[#7d7260]">
+          No direction added — Urbis will use its best judgement.
+        </span>
+      )}
+      {done && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => {
+            setDone(false);
+            setStep(0);
+          }}
+          className="rounded-full border border-[#d8cdb6] bg-white px-3 py-1 text-xs font-semibold text-[#12572f] transition hover:border-[#176b3a] active:scale-[0.98] disabled:opacity-50"
+        >
+          {answeredSlots.length ? "Review questions" : "Answer questions"}
+        </button>
+      )}
+    </div>
+  );
+
+  if (done) {
+    return (
+      <div className="space-y-2 rounded-2xl bg-[#faf6ec] p-3.5 ring-1 ring-[#e7dfd0] sm:p-4">
+        <p className="text-xs font-bold uppercase tracking-wide text-[#7d7260]">
+          Your direction{refreshing ? " · updating preview…" : ""}
+        </p>
+        {summary}
+      </div>
+    );
+  }
+
+  const showTextInput = slot.kind === "text" || allowOwnWords;
+  return (
+    <div className="space-y-3 rounded-2xl bg-[#faf6ec] p-3.5 ring-1 ring-[#e7dfd0] sm:p-4">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <p className="text-xs font-bold uppercase tracking-wide text-[#7d7260]">
+          {heading}
+          {refreshing ? " · updating preview…" : ""}
+        </p>
+        <span className="ml-auto shrink-0 text-xs font-bold text-[#12572f]" aria-live="polite">
+          {step + 1} of {slots.length}
+        </span>
+      </div>
+      <div
+        className="h-1.5 overflow-hidden rounded-full bg-[#e7dfd0]"
+        role="progressbar"
+        aria-valuemin={1}
+        aria-valuemax={slots.length}
+        aria-valuenow={step + 1}
+        aria-label={`Question ${step + 1} of ${slots.length}`}
+      >
+        <div
+          className="h-full rounded-full bg-[#176b3a] transition-all"
+          style={{ width: `${((step + 1) / slots.length) * 100}%` }}
+        />
+      </div>
+      {summary}
+
+      <div aria-live="polite">
+        <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#176b3a]">
+          {slot.label}
+        </p>
+        <p className="mt-0.5 text-[15px] font-semibold leading-snug text-[#1b1c19]">
+          {slot.question}
+        </p>
+      </div>
+
+      {slot.options && slot.options.length > 0 && (
+        <div
+          role="radiogroup"
+          aria-label={slot.question}
+          className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2"
+        >
+          {slot.options.map((o) => {
+            const active = !text.trim() && selected === o.value;
+            return (
+              <button
+                key={o.value || "later"}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={disabled}
+                onClick={() => {
+                  setSelected(o.value);
+                  setText("");
+                }}
+                className={`flex min-h-11 items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-left text-sm font-medium transition active:scale-[0.99] disabled:opacity-50 ${
+                  active
+                    ? "bg-[#eef6ee] text-[#0b3820] ring-2 ring-[#176b3a]"
+                    : "bg-white text-[#453f33] ring-1 ring-[#d8cdb6] hover:ring-[#176b3a]"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span
+                    aria-hidden
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 text-[11px] ${
+                      active
+                        ? "border-[#176b3a] bg-[#176b3a] text-[#ffd964]"
+                        : "border-[#d8cdb6] text-transparent"
+                    }`}
+                  >
+                    ✓
+                  </span>
+                  <span className="min-w-0">{o.label}</span>
+                </span>
+                {o.recommended && (
+                  <span className="shrink-0 rounded-full bg-[#ffd964]/70 px-2 py-0.5 text-[11px] font-bold text-[#0b3820]">
+                    ★ Recommended
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {showTextInput && (
+        <label className="block">
+          <span className="text-xs font-semibold text-[#5d5546]">
+            {slot.kind === "text"
+              ? slot.options?.length
+                ? "…or type your own answer"
+                : "Type your answer"
+              : "…or describe it in your own words"}
+          </span>
+          <input
+            type="text"
+            autoFocus={autoFocusText && slot.kind === "text"}
+            value={text}
+            disabled={disabled}
+            aria-label={slot.question}
+            placeholder={slot.placeholder ?? "Type here…"}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (!disabled) advance(commit(draftValue));
+              }
+            }}
+            className="mt-1 w-full rounded-xl border border-[#e7dfd0] bg-white px-3 py-2.5 text-sm text-[#1b1c19] outline-none transition focus:border-[#176b3a] focus:ring-2 focus:ring-[#ffd964]/60 disabled:opacity-50"
+          />
+          {text.trim() && (
+            <span className="mt-1 block text-xs font-medium text-[#176b3a]">
+              We&rsquo;ll use “{text.trim()}”.
+            </span>
+          )}
+        </label>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 border-t border-dashed border-[#e7dfd0] pt-3">
+        {step > 0 && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => setStep(step - 1)}
+            className="rounded-full border border-[#d8cdb6] bg-white px-4 py-2.5 text-sm font-semibold text-[#453f33] transition hover:bg-[#fffdf7] active:scale-[0.98] disabled:opacity-50"
+          >
+            ← Back
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => advance(commit(draftValue))}
+          className="inline-flex items-center gap-1.5 rounded-full bg-[#0b3820] px-5 py-2.5 text-sm font-bold text-[#ffd964] shadow-sm transition hover:bg-[#12572f] active:scale-[0.98] disabled:opacity-50"
+        >
+          {isLast ? completeLabel : "Next →"}
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => advance(commit(""))}
+          className="rounded-full px-3 py-2.5 text-sm font-semibold text-[#5d5546] underline decoration-[#d8cdb6] decoration-2 underline-offset-2 transition hover:text-[#0b3820] disabled:opacity-50"
+        >
+          Skip question
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => {
+            const next = commit(draftValue);
+            setDone(true);
+            if (onJustBuild) onJustBuild(next);
+            else onComplete?.(next);
+          }}
+          className="ml-auto rounded-full border border-[#d8cdb6] bg-white px-4 py-2.5 text-sm font-semibold text-[#12572f] transition hover:border-[#176b3a] hover:bg-[#eef6ee] active:scale-[0.98] disabled:opacity-50"
+        >
+          {justBuildLabel}
+        </button>
+      </div>
+      {skipped.size > 0 && (
+        <p className="text-xs text-[#a89a7d]">
+          Skipped questions use Urbis&rsquo;s best judgement — tap an answer
+          above anytime to change it.
+        </p>
+      )}
+    </div>
+  );
 }
 
 export function announceUrbisArrival(href: string) {
@@ -339,7 +824,10 @@ export function UrbisPanel({
   const [result, setResult] = useState<UrbisResult | null>(null);
   const [listening, setListening] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [guided, setGuided] = useState<GuidedAnswers>({});
+  const [guided, setGuided] = useState<GuidedAnswerMap>({});
+  /** Question slots frozen at first preview (answers re-preview
+   *  with merged fields; the flow must not shrink mid-answer). */
+  const [questionSlots, setQuestionSlots] = useState<GuidedSlot[]>([]);
   /** Clarify memory: the question the next typed message answers. */
   const [pendingClarify, setPendingClarify] =
     useState<UrbisPendingClarify | null>(null);
@@ -375,6 +863,7 @@ export function UrbisPanel({
     setPreview(null);
     setTargetId(undefined);
     setGuided({});
+    setQuestionSlots([]);
     setNotice(null);
     setUndoError(null);
     setPreviewStale(false);
@@ -390,11 +879,8 @@ export function UrbisPanel({
       // Confirm executes the merged prompt when this answered a
       // clarify question, else the prompt as typed.
       setAskedPrompt(pv.effectivePrompt ?? p);
-      const ed: Record<string, string> = {};
-      for (const [k, v] of Object.entries(pv.parsed.fields)) {
-        if (v != null) ed[k] = String(v);
-      }
-      setEdited(ed);
+      setEdited(urbisEditedFields(pv));
+      setQuestionSlots(pv.answer ? [] : urbisQuestionSlots(pv.parsed));
       if (pv.matches?.length === 1) setTargetId(pv.matches[0].id);
       setPhase(pv.answer ? "done" : "card");
     } catch {
@@ -423,7 +909,7 @@ export function UrbisPanel({
         askedPrompt || preview.parsed.prompt,
         edited,
         targetId,
-        guided,
+        guided as GuidedAnswers,
         preview.toolRunId,
         // Exactly the previewed draft (seed + guided baked in).
         preview.pinned,
@@ -457,7 +943,7 @@ export function UrbisPanel({
    * the plan and pinned draft always include them — Confirm builds
    * exactly what the card shows, never a fresh regeneration.
    */
-  async function refreshPreview(nextGuided: GuidedAnswers) {
+  async function refreshPreview(nextGuided: GuidedAnswerMap) {
     if (!preview || result) return;
     const seq = ++refreshSeq.current;
     setGuided(nextGuided);
@@ -465,12 +951,20 @@ export function UrbisPanel({
     try {
       const pv = await previewUrbis(askedPrompt || preview.parsed.prompt,
         undefined, {
-          guided: nextGuided,
+          guided: nextGuided as GuidedAnswers,
           seed: preview.pinned?.seed,
           nameOverride: edited.name?.trim() || undefined,
         });
       if (refreshSeq.current !== seq) return;
       setPreview(pv);
+      // Answers may supply detail fields (amount/date/…): fill the
+      // still-empty ones from the re-preview, never clobber edits.
+      setEdited((prev) => {
+        const filled = { ...prev };
+        for (const [k, v] of Object.entries(urbisEditedFields(pv)))
+          if (!filled[k]?.trim() && v.trim()) filled[k] = v;
+        return filled;
+      });
       setPreviewStale(false);
     } catch {
       if (refreshSeq.current !== seq) return;
@@ -722,6 +1216,37 @@ export function UrbisPanel({
                       Cancel question
                     </button>
                   </div>
+                  {(p.awaiting === "amount" || p.awaiting === "date") && !result && (
+                    <div className="mt-3">
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                        {Object.entries(edited).map(([k, v]) => (
+                          <label key={k} className="text-xs font-semibold capitalize text-[#5d5546]">
+                            {k.replace(/_/g, " ")}
+                            <input
+                              value={v}
+                              inputMode={k === "amount" ? "numeric" : undefined}
+                              placeholder={k === "amount" ? "e.g. 5000" : k === "date" ? "YYYY-MM-DD" : ""}
+                              onChange={(e) => setEdited({ ...edited, [k]: e.target.value })}
+                              className="mt-1 w-full rounded-xl border border-[#e7dfd0] bg-white px-2.5 py-1.5 text-sm font-normal normal-case text-[#1b1c19] outline-none transition focus:border-[#176b3a] focus:ring-2 focus:ring-[#ffd964]/60"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void confirm()}
+                        disabled={!!urbisConfirmBlocked(preview, edited, targetId)}
+                        className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#0b3820] px-4 py-2 text-sm font-bold text-[#ffd964] shadow-sm transition hover:bg-[#12572f] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Icon name="check" className="h-4 w-4" /> Confirm
+                      </button>
+                      {urbisConfirmBlocked(preview, edited, targetId) && (
+                        <span className="ml-2 text-xs text-[#a89a7d]">
+                          {urbisConfirmBlocked(preview, edited, targetId)}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <p className="mt-2 text-xs text-[#a89a7d]">
                     Or type your answer above — Urbis remembers this question.
                   </p>
@@ -755,53 +1280,14 @@ export function UrbisPanel({
                   )}
                   <AnswerLinks links={preview.answerLinks} />
 
-                  {p?.kind === "generate" && p?.entity === "page" && !result && guidedQuestions(p.prompt).length > 0 && (
-                    <div className="mt-3 space-y-3 rounded-2xl bg-[#faf6ec] p-3 ring-1 ring-[#e7dfd0]">
-                      <p className="text-xs font-bold uppercase tracking-wide text-[#7d7260]">
-                        A little direction first — optional, or just Confirm
-                        {refreshing ? " · updating preview…" : ""}
-                      </p>
-                      {guidedQuestions(p.prompt).map((q) => (
-                        <div key={q.id}>
-                          <p className="text-[13px] font-semibold text-[#2e2a22]">{q.question}</p>
-                          <div className="mt-1 flex flex-wrap gap-1.5">
-                            {q.options.map((o) => {
-                              const selected = guided[q.id as keyof GuidedAnswers] === o.value;
-                              return (
-                                <button
-                                  key={o.value}
-                                  type="button"
-                                  aria-pressed={selected}
-                                  disabled={refreshing}
-                                  onClick={() => void refreshPreview({ ...guided, [q.id]: o.value })}
-                                  className={`rounded-full px-2.5 py-1 text-xs font-medium transition active:scale-[0.98] ${
-                                    selected
-                                      ? "bg-[#0b3820] text-[#ffd964]"
-                                      : "border border-[#d8cdb6] bg-white text-[#453f33] hover:border-[#176b3a]"
-                                  }`}
-                                >
-                                  {o.label}
-                                  {o.recommended ? " ★" : ""}
-                                </button>
-                              );
-                            })}
-                          </div>
-                          {q.freeText && (
-                            <input
-                              type="text"
-                              aria-label={q.question}
-                              placeholder="…or type your own answer"
-                              value={(() => {
-                                const v = String(guided[q.id as keyof GuidedAnswers] ?? "");
-                                return q.options.some((o) => o.value === v) ? "" : v;
-                              })()}
-                              onChange={(e) => setGuided({ ...guided, [q.id]: e.target.value })}
-                              onBlur={() => void refreshPreview(guided)}
-                              className="mt-1.5 w-full rounded-xl border border-[#e7dfd0] bg-white px-3 py-1.5 text-sm outline-none transition focus:border-[#176b3a] focus:ring-2 focus:ring-[#ffd964]/60 sm:max-w-sm"
-                            />
-                          )}
-                        </div>
-                      ))}
+                  {!result && questionSlots.length > 0 && !preview.toolRunId && (
+                    <div className="mt-3">
+                      <GuidedQuestionFlow
+                        slots={questionSlots}
+                        answers={guided}
+                        refreshing={refreshing}
+                        onAnswers={(next) => void refreshPreview(next)}
+                      />
                     </div>
                   )}
 
@@ -899,10 +1385,8 @@ export function UrbisPanel({
                         type="button"
                         onClick={() => void confirm()}
                         disabled={
-                          !!preview.error || refreshing || previewStale ||
-                          ((p?.kind === "update" || isDelete || preview.toolPending) &&
-                            !targetId &&
-                            !preview.toolRunId)
+                          refreshing || previewStale ||
+                          !!urbisConfirmBlocked(preview, edited, targetId)
                         }
                         className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-bold shadow-sm transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 ${
                           isDelete

@@ -2,15 +2,17 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge } from "@/components/ui";
+import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { ProjectBoard, type BoardTask } from "@/components/project-board";
 import { inr } from "@/lib/utils";
+import { updateProject } from "../../suite-actions";
+import { SubmitButton } from "@/components/submit-button";
 
 export default async function ProjectDetailPage({
   params, searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ done?: string }>;
+  searchParams: Promise<{ done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -61,7 +63,7 @@ export default async function ProjectDetailPage({
         action={<Link href="/dashboard/projects"
           className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700">
           ← Projects</Link>} />
-      {query.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{query.done}</p>}
+      <DoneErrorBanner done={query.done} error={query.error} />
 
       <div className="grid gap-4 sm:grid-cols-4">
         {[
@@ -77,6 +79,28 @@ export default async function ProjectDetailPage({
           </div>
         ))}
       </div>
+
+      <Card className="p-5">
+        <details>
+          <summary className="cursor-pointer font-semibold text-slate-900">Edit project</summary>
+          <form action={updateProject.bind(null, project.id)} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="Name"><input name="name" required defaultValue={project.name} className={inputCls} /></Field>
+            <Field label="Client"><input name="client_name" defaultValue={project.client_name ?? ""} className={inputCls} /></Field>
+            <Field label="Status">
+              <select name="status" defaultValue={project.status} className={inputCls}>
+                {["planned", "active", "on_hold", "completed", "cancelled"].map((x) => <option key={x} value={x}>{x.replace("_", " ")}</option>)}
+              </select>
+            </Field>
+            <Field label="Start date"><input name="start_date" type="date" defaultValue={project.start_date ?? ""} className={inputCls} /></Field>
+            <Field label="Due date"><input name="due_date" type="date" defaultValue={project.due_date ?? ""} className={inputCls} /></Field>
+            <Field label="Budget (₹)"><input name="budget_rupees" type="number" min={0} step="0.01" defaultValue={project.budget_paise ? project.budget_paise / 100 : ""} className={inputCls} /></Field>
+            <div className="sm:col-span-2 lg:col-span-3">
+              <Field label="Description"><textarea name="description" rows={2} defaultValue={project.description ?? ""} className={inputCls} /></Field>
+            </div>
+            <div><SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Save project</SubmitButton></div>
+          </form>
+        </details>
+      </Card>
 
       <Card className="p-5">
         <h2 className="mb-4 font-semibold text-slate-900">Kanban board</h2>

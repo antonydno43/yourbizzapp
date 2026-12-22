@@ -1,4 +1,13 @@
-# Urbis Architecture (Phases 0–7 complete in code, 2026-12-19)
+# Urbis Architecture (Dec 19 rebuild + Dec 22 six-phase program)
+
+> **Corrected 2026-12-22:** "Studio" below is internal substrate
+> naming (`builder_*`, `src/lib/studio/`), not a second AI — the
+> Studio list merged into Urbis AI Build projects Dec 19
+> (`c7bdd69`). Dec 22 Phases 0–4 (error hunt, customised
+> questioning, Power Apps depth, Pages+Automation, integration
+> sweep) are committed; Phase 5 proof is in progress. Status:
+> `docs/IMPLEMENTATION_STATUS.md`; per-app truth:
+> `docs/INTEGRATION_MATRIX.md`.
 
 Spec: ram's `YourBizz_Codex_Master_Prompt_v2.md` (controlling) +
 `YourBizz_Urbis_Complete_Codex_Rebuild_Spec_v2.md`. Audit:
@@ -12,7 +21,7 @@ Spec: ram's `YourBizz_Codex_Master_Prompt_v2.md` (controlling) +
 - **Urbis Do/Ask (existing)**: deterministic semantic parser
   (`src/lib/urbis/parser.ts`, `semantics.ts`, `route.ts`) → confirm card →
   direct org-scoped writes + `ai_actions` log/undo. No LLM, no paid API.
-- **Studio Build (new)**: persistent projects (`builder_projects/threads/
+- **Build projects (Urbis AI)**: persistent projects (`builder_projects/threads/
   messages/runs/versions`, migration `20261219140000`), provider adapter
   (`src/lib/studio/provider.ts`), structured-output validation
   (`validate-output.ts`), site plan/generation (`src/lib/urbis/site-plan.ts`),
@@ -31,7 +40,7 @@ per-request cost. External LLM adapter is env-gated OFF
 (`URBIS_LLM_PROVIDER` + `URBIS_LLM_API_KEY` names only); when configured the
 UI states the provider charges per use, and `generate()` currently refuses
 rather than faking — live external calls are a later phase. Image generation
-provider: none configured; Studio uses verified licence-safe live image
+provider: none configured; build projects use verified licence-safe live image
 search (Openverse/Wikimedia CC) with attribution, else text-led design.
 Never fake generation, never claim no-cost for a charging provider.
 
@@ -53,8 +62,9 @@ the registry, consent-gated sends, payroll/finance role gates
 `docs/SECURITY_AND_PERMISSIONS.md`): tenant-isolation/XSS/SSRF/upload
 test suite, per-user rate limits, plan-aware daily quotas counted
 from the audit trails, audit redaction/completeness, N+1 removal in
-Studio publish/slug paths, accessibility basics. No Phase 7
-migration was needed. Status + acceptance: `docs/IMPLEMENTATION_STATUS.md`.
+build-project publish/slug paths, accessibility basics. No Dec 19
+Phase 7 migration was needed (Dec 22 migrations are listed in
+`docs/IMPLEMENTATION_STATUS.md`). Status + acceptance: `docs/IMPLEMENTATION_STATUS.md`.
 
 ## Not built / partial (honest)
 Image-generation provider (licence-safe live search + attribution

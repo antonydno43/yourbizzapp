@@ -126,6 +126,52 @@ export function findDuplicateLead<T extends LeadLike>(
 export type LeadAction = "created" | "updated" | "review" | "none";
 
 /**
+ * "Just store the responses in Forms" (guided formDestination=
+ * store_only). The schema's MappingTarget does not carry store_only
+ * yet, so the guided draft stores it as crmMapping.target=
+ * "store_only" plus theme.formDestination="store_only" (theme
+ * survives publish, which normalises settings and would otherwise
+ * coerce the target back to "lead"). Every decision path checks
+ * this FIRST: a store-only submission creates no CRM lead, contact,
+ * ticket, subscriber or booking — duplicate or not. (The old
+ * onDuplicate:"review" encoding still created a lead whenever
+ * there was no duplicate.)
+ */
+export const isStoreOnlyTarget = (target: unknown): boolean =>
+  target === "store_only";
+
+/**
+ * Detect a store-only form from the RAW stored settings/theme,
+ * before normalizeSettings coerces an unknown target to "lead".
+ * Legacy guided drafts encoded it as guidedDestination/
+ * formDestination "store" + onDuplicate "review" (store/orders
+ * drafts share "store" but keep onDuplicate "update", so the pair
+ * is unambiguous). An explicit non-lead mapping target chosen in
+ * the builder wins over a stale theme marker.
+ */
+export function isStoreOnlyForm(rawSettings: unknown, rawTheme?: unknown): boolean {
+  const s = (rawSettings && typeof rawSettings === "object"
+    ? rawSettings : {}) as Record<string, unknown>;
+  const mapping = (s.crmMapping && typeof s.crmMapping === "object"
+    ? s.crmMapping : {}) as Record<string, unknown>;
+  const theme = (rawTheme && typeof rawTheme === "object"
+    ? rawTheme : {}) as Record<string, unknown>;
+  const target = typeof mapping.target === "string" ? mapping.target : null;
+  if (isStoreOnlyTarget(target)) return true;
+  if (target && target !== "lead") return false;
+  if (isStoreOnlyTarget(s.guidedDestination) ||
+      isStoreOnlyTarget(theme.formDestination)) return true;
+  const legacyStore = s.guidedDestination === "store" ||
+    theme.formDestination === "store";
+  return legacyStore && mapping.onDuplicate === "review";
+}
+
+const STORE_ONLY_DECISION = {
+  action: "none" as LeadAction,
+  reason: "store-only form — responses stored in Forms, no CRM lead or ticket created",
+};
+
+/**
  * What a submission may do to CRM, before any DB write. Consent gate
  * first (never create a lead the mapping forbids), then duplicate rule.
  */
@@ -135,6 +181,7 @@ export function leadDecision(input: {
   duplicate: { matchedBy: "email" | "phone" } | null;
 }): { action: LeadAction; reason: string } {
   const { mapping, consent, duplicate } = input;
+  if (isStoreOnlyTarget(mapping.target)) return { ...STORE_ONLY_DECISION };
   if (mapping.requireConsent && consent !== true)
     return { action: "none", reason: "consent not given and the mapping requires it" };
   if (!duplicate) return { action: "created", reason: "no duplicate lead" };
@@ -160,6 +207,7 @@ export function mappingDecision(input: {
   bookingStartsAt?: string | null;
 }): { action: LeadAction; reason: string } {
   const { mapping, consent, duplicate } = input;
+  if (isStoreOnlyTarget(mapping.target)) return { ...STORE_ONLY_DECISION };
   if (mapping.target === "subscriber") {
     if (consent !== true)
       return { action: "none", reason: "subscriber needs explicit consent" };

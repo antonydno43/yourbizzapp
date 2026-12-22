@@ -1,4 +1,10 @@
-# Urbis Do/Insights — Phase 6 (2026-12-19)
+# Urbis Do/Insights — Phase 6 (2026-12-19; corrected 2026-12-22)
+
+> Dec 21–22 sweeps grew the registry to 25 allowlisted tools
+> and added send-invoice, record payment, credit note, stock
+> adjustment, wiki, leave/attendance (Phase 4). Current per-app
+> truth: `docs/INTEGRATION_MATRIX.md`. The Dec 19 table below
+> is the original slice, not the full current set.
 
 Spec: Master Prompt v2 §11–12, §16 Phase 6. Urbis chat now routes
 Do/Insights prompts to the Phase-4 typed tool registry — no second
@@ -60,17 +66,26 @@ behind both the app UI buttons and the Urbis tools.
 
 ## Honestly unavailable (no tool, no pretending)
 
-`UNAVAILABLE_CAPABILITIES` in `tools.ts`: running/paying payroll,
-charging/collecting/refunding payments, deleting
-Books/Inventory/Campaigns/People/Projects records, bulk WhatsApp
-broadcasts, bulk email outside a campaign, and adjusting stock
-quantities. Urbis says so and points at the app where it is done
-deliberately.
+Still unavailable by prompt: running/paying payroll, refunds/
+charging cards, deleting Books/Inventory/Campaigns/People/
+Projects records (app-only by design), bulk WhatsApp
+broadcasts, bulk email outside a campaign, page publish,
+template/pipeline/team/billing changes. Urbis says so and
+points at the app where it is done deliberately.
+
+**No longer unavailable (Dec 22 Phase 4):** adjusting stock
+quantities (manager-only set/delta, adjustment logged, never
+below 0), recording a customer-invoice payment (partial/full),
+sending an invoice by email, and issuing a credit note against
+a named invoice — all confirm-card + picker + undo.
 
 ## Event emitters extended (Phase-4 outbox)
 
 New event types with workflow consumers (also added to the
-Automation trigger list): `pos.order_settled` (POS settle + counter
+Automation trigger list; note 7 of them could not actually be
+saved as workflows until the DB check widening in
+`20261222100000_workflow_triggers_widen.sql` — pending ram
+applying it, see `docs/IMPLEMENTATION_STATUS.md`): `pos.order_settled` (POS settle + counter
 sale), `inventory.low_stock` (only on crossing into low territory
 in `adjustStock`), `invoice.payment_recorded` + `invoice.paid`
 (record payment, mark paid, Razorpay payment-link webhook —

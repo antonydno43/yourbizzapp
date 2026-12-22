@@ -1,11 +1,12 @@
 # Custom App Builder (Phase 5, spec §10 + §18.10)
 
-Describe a small custom app in Studio → reviewable plan → draft →
+Describe a small custom app to Urbis AI (one prompt surface;
+no separate Studio since Dec 19, `c7bdd69`) → reviewable plan → draft →
 test → publish → rollback. Built **on the existing custom modules /
 records store** (`custom_modules` / `custom_records`, CRM depth) —
 no duplicate schema engine, no second record store.
 
-## Lifecycle (Studio project, type `custom_app`)
+## Lifecycle (Urbis build project, type `custom_app`)
 
 1. **Plan** — `planCustomApp(brief)` (deterministic own engine, no
    paid API): domain blueprints (rental, library, fleet, clinic,
@@ -34,7 +35,7 @@ no duplicate schema engine, no second record store.
    publish until the “I approve these destructive changes” tick.
    Removed entities are **archived, never deleted**; removed fields
    keep their stored values. Each publish bumps the entity version
-   and snapshots the app into Studio `builder_versions`. Suggested
+   and snapshots the app into `builder_versions`. Suggested
    workflows are installed **inactive** for review in Automation.
 5. **Rollback** — any version snapshot restores into the **draft**;
    publishing the rollback goes through the same destructive gate.
@@ -50,11 +51,13 @@ published as before.
 
 - **Global search** (`/api/search`): live records of published
   modules whose per-entity view permission allows the role.
-- **Automation**: `custom_record.created` / `custom_record.updated`
-  triggers (existing workflow engine; conditions can match
-  `module_slug` or field values). Live record creation emits the
-  Phase-4 domain event → outbox → workflows, with inline fallback
-  pre-migration.
+- **Automation**: `custom_record.created` / `.updated` /
+  `.deleted` triggers (existing workflow engine; conditions can
+  match `module_slug` or field values). Record create/update/
+  delete emit domain events → outbox → workflows (Dec 22
+  Phase 2/4); the `.deleted` trigger needs migration
+  `20261222110000_custom_record_deleted_trigger.sql` applied
+  before such a workflow can be saved.
 - **Analytics**: module-page dashboard widgets (count / group-by /
   sum) and a Reports “Custom modules & apps” section — live only.
 - **Urbis tools**: `custom.search_records` (read) and
@@ -90,7 +93,10 @@ probes the new column.
   workspace RLS only.
 - No per-entity custom detail-page layout designer; detail view is
   the field list. Dashboard widgets are count/group-by/sum only.
-- `custom_record.updated` trigger exists in vocabulary/Automation;
-  there is no record-edit UI yet, so only creation fires today.
-- Live behaviour pending ram applying the migration (plus Phases
-  1/3/4 migrations) and retesting.
+- Dec 22 Phase 2 added the expression/computed/visibility
+  engine, visual schema editor, screens/dashboard and
+  roles/validation; record updated/deleted events now fire
+  (the old "only creation fires" limit is gone).
+- Live behaviour pending ram applying the migrations
+  (Dec 19 + Dec 22 lists in `docs/IMPLEMENTATION_STATUS.md`)
+  and retesting.

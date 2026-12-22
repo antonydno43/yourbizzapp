@@ -102,6 +102,10 @@ export const ENTITY_DESTINATIONS: Record<UrbisEntity, EntityDestination> = {
   order:       { app: "Inventory",   list: "/dashboard/inventory" },
   supplier:    { app: "Inventory",   list: "/dashboard/inventory" },
   sequence:    { app: "Sequences",   list: "/dashboard/sequences" },
+  leave:       { app: "People",      list: "/dashboard/people" },
+  wiki:        { app: "Team Wiki",   list: "/dashboard/help-internal" },
+  attendance:  { app: "People",      list: "/dashboard/people" },
+  pos:         { app: "POS",         list: "/dashboard/pos" },
 };
 
 /** Module records live under their slug, not their id. */

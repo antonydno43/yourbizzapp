@@ -38,15 +38,21 @@ async function loadPage(orgSlug: string, pageSlug: string) {
   try { supabase = await createServiceClient(); } catch { supabase = await createClient(); }
   const { data: org } = await supabase.from("organizations").select("id, name, slug").eq("slug", orgSlug).maybeSingle();
   if (!org) return null;
-  let { data: page } = await supabase.from("pages").select("*")
+  const first = await supabase.from("pages").select("*")
     .eq("org_id", org.id).eq("slug", pageSlug).eq("is_published", true).is("deleted_at", null).maybeSingle()
-    .then((r) => r, () => ({ data: null }));
+    .then((r) => r, () => ({ data: null, error: { message: "query failed" } }));
+  let page = first.data;
   if (!page) {
-    // Pre Pages-pro migration fallback (no deleted_at column).
-    ({ data: page } = await supabase.from("pages").select("*")
-      .eq("org_id", org.id).eq("slug", pageSlug).eq("is_published", true).maybeSingle());
+    // Fallback ONLY when deleted_at does not exist yet (pre Pages-pro
+    // migration). A deleted/unpublished/missing page must 404, never
+    // resurface through an unfiltered retry.
+    const err = (first as { error?: { message: string } | null }).error;
+    if (err && /deleted_at|column|schema cache|PGRST204/i.test(err.message)) {
+      ({ data: page } = await supabase.from("pages").select("*")
+        .eq("org_id", org.id).eq("slug", pageSlug).eq("is_published", true).maybeSingle());
+    }
   }
-  if (!page) return null;
+  if (!page || (page as Record<string, unknown>).deleted_at) return null;
   const allBlocks = (Array.isArray(page.blocks) ? page.blocks : []) as PageBlock[];
   const hasBlock = (...types: string[]) =>
     allBlocks.some((b) => types.includes(b?.type));
@@ -157,10 +163,22 @@ async function loadPage(orgSlug: string, pageSlug: string) {
   }
   // Sibling pages + forms of THIS workspace: page/form links resolve
   // only to targets that really exist and are live (dead links drop).
-  const [{ data: siblingPages }, { data: activeForms }] = await Promise.all([
-    supabase.from("pages").select("slug, title")
+  const loadSiblings = async () => {
+    // Public nav/link targets: published AND not deleted. The
+    // deleted_at filter is dropped only if the column is missing.
+    const withDeleted = await supabase.from("pages").select("slug, title")
+      .eq("org_id", org.id).eq("is_published", true).is("deleted_at", null).limit(100)
+      .then((r) => r, () => ({ data: null, error: { message: "query failed" } }));
+    if (withDeleted.data) return withDeleted;
+    const err = (withDeleted as { error?: { message: string } | null }).error;
+    if (!err || !/deleted_at|column|schema cache|PGRST204/i.test(err.message))
+      return { data: [] as { slug: string; title: string }[] };
+    return supabase.from("pages").select("slug, title")
       .eq("org_id", org.id).eq("is_published", true).limit(100)
-      .then((r) => r, () => ({ data: [] })),
+      .then((r) => r, () => ({ data: [] }));
+  };
+  const [{ data: siblingPages }, { data: activeForms }] = await Promise.all([
+    loadSiblings(),
     supabase.from("web_forms").select("slug")
       .eq("org_id", org.id).eq("is_active", true).limit(100)
       .then((r) => r, () => ({ data: [] })),
@@ -315,7 +333,12 @@ export default async function PublicPage({ params, searchParams }: {
     qa = { ownerEmail: owner.email, data: qaData };
   }
   const inr = (n: number) => `₹${Number(n).toLocaleString("en-IN")}`;
-  const errorMessage = enquiryErrorMessage(sp.error);
+  const errorMessage = enquiryErrorMessage(sp.error) ??
+    (sp.error === "invalid" || sp.error === "consent"
+      ? "Please check the form — a required field is missing or invalid."
+      : sp.error === "closed"
+        ? "This form is closed and no longer accepting submissions."
+        : null);
   const hasEnquiryForm = blocks.some((b) => b.type === "form" || b.type === "enquiry") ||
     blocks.some((b) => b.type === "contact" && b.showForm === true);
   // Duplicate-form dedupe: functional enquiry/newsletter blocks win
@@ -917,13 +940,18 @@ export default async function PublicPage({ params, searchParams }: {
                     <>{showNlBanner && newsletterBanner}
                       {newsletterForm(formId, fields.some((f) => (str(f.key) || str(f.id)) === "name"))}</>
                   ) : connectedForm && (str(b.formSlug) === connectedForm.slug || !str(b.formSlug)) ? (
+                    <>{formBlockCount === 1 && enquiryBanner}
                     <form action={submitWebForm.bind(null, connectedForm.slug)}
                       className="relative mt-5 space-y-4">
                       <HoneypotFields />
+                      {/* Stay on this page after submitting (validated
+                          server-side as a /p/... path) instead of being
+                          thrown to the standalone /f form page. */}
+                      <input type="hidden" name="return_to" value={back} />
                       <DynamicFormFields fields={connectedForm.fields}
                         mode={connectedForm.mode} submitLabel={connectedForm.submitLabel}
                         startSlug={connectedForm.slug} />
-                    </form>
+                    </form></>
                   ) : fields.length ? (
                     <>{formBlockCount === 1 && enquiryBanner}
                     <form action={submitEnquiry.bind(null, org.id, String(page.id), back)}

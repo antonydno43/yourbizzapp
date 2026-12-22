@@ -3,7 +3,8 @@
 Routes: `/dashboard/forms` (list) → `/dashboard/forms/[id]/builder`
 (build/preview/mapping/endings/versions) → `/dashboard/forms/[id]/responses`
 (analytics + submissions). Public: `/f/[slug]`, embed `/widget/[slug]`.
-Studio: form projects at `/dashboard/studio/[id]`.
+Form build projects live under Urbis AI (one prompt surface;
+the old separate Studio list was merged Dec 19, `c7bdd69`).
 Requires migration `20261219150000_forms_versions.sql` applied by ram
 (after `20261219140000_builder_projects.sql`); code degrades truthfully
 before it (drafts still never auto-publish — `is_active=false` on every
@@ -12,11 +13,11 @@ creation path).
 ## Lifecycle: draft → review → publish (never auto-publish)
 
 - Every creation path starts as a **draft**: manual create, Urbis chat
-  generate, Studio generate. (Before Phase 3, Urbis inserts defaulted
+  generate, build-project generate. (Before Phase 3, Urbis inserts defaulted
   `is_active=true` — AI forms went live immediately. Fixed.)
 - `web_forms.fields`/`settings` are the **live published** schema;
   `draft_fields`/`draft_settings` are the working copy. Builder saves,
-  Studio chat edits and version restores only touch the draft.
+  build-project chat edits and version restores only touch the draft.
 - **Publish** (`src/lib/forms/publish.ts`) is the only path live:
   registry validation → immutable `form_versions` snapshot (v1, v2, …)
   → draft copied to live → `status=published`, `is_active=true`,
@@ -34,7 +35,7 @@ company/website/budget/timeline/goals/target-locations/attachment
 mentions, consent, **conditional branches** ("if they select SEO, ask
 about current search traffic" → follow-up field shown only for that
 option), multi-step page break, card (one-at-a-time) mode, default
-thank-you ending, and the explicit CRM mapping. In Studio the draft
+thank-you ending, and the explicit CRM mapping. In a build project the draft
 belongs to the builder project/thread (plan, messages, runs, builder
 versions, `artifact_ref.form_id`); chat follow-ups ("add a budget
 field", "make phone required", "rename …", "remove …") are preview
@@ -62,7 +63,7 @@ proposals applied to the draft only.
 
 ## Submissions → CRM (explicit mapping, dedupe, consent)
 
-- Mapping is reviewable before publish (builder card + Studio plan):
+- Mapping is reviewable before publish (builder card + build-project plan):
   per-field `mapTo` slots (name/email/phone/company/message) plus
   `settings.crmMapping` = target Lead, dedupe by email and/or phone,
   on-duplicate = update (fill blanks, keep history) / review (store

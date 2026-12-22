@@ -1,5 +1,16 @@
 # YourBizz — Phase 0 Audit: Urbis AI + Studio (Pages/Forms) Rebuild
 
+> **Historical record (2026-12-19), superseded as current status.**
+> "Studio" was merged into Urbis AI Build projects the same day
+> (`c7bdd69`) — one prompt surface, no duplicate AI. Dec 21–22
+> work (variety engine, direct routing, every-door events, and
+> the six-phase program Phases 0–4) changed several findings
+> below, incl. POS settle → stock + Books and the workflow
+> trigger set (23 live triggers; 7+3 need Dec 22 migrations to
+> save). Current truth: `docs/IMPLEMENTATION_STATUS.md` +
+> `docs/INTEGRATION_MATRIX.md`. Findings below are kept as the
+> audit evidence they were, not current claims.
+
 > Audit date: 2026-12-19 (IST). Scope: Master Prompt v2 §2 + §16 Phase 0, and
 > Complete Spec v2 Part I §36.1 inventory. Method: repository evidence only
 > (code, migrations, tests run locally). **No live database, Vercel deployment,
@@ -447,7 +458,7 @@ Action files are under `src/app/dashboard/` unless noted.
 |---|---|---|---|---|
 | Books | `/dashboard/books`, `/[id]` | invoices, invoice_items, invoice_payments, expenses, vendor_bills, credit_notes, recurring_invoices/expenses, cash_book, cheques, journal_entries, fixed_assets, loans, instalments, expense_budgets/claims | `suite-actions.ts` createInvoice, markInvoicePaid, createExpense, convertQuoteToInvoice; `depth2-actions.ts` vendor bills; `growth-actions.ts` payment links, emailInvoice; `batch3-actions.ts` cash book/cheques/budgets/reconcileBankCsv; `components/depth2/books-depth.tsx` | partial — GST invoice/bills/TDS/GSTR-3B summary UI exists; no bank-feed auto-reconciliation, no IRN e-invoicing; payment-live depends on Razorpay keys (**unknown live**) |
 | Inventory | `/dashboard/inventory`, `/labels` | products, warehouses, warehouse_stock, stock_adjustments/transfers, suppliers, purchase_orders/receives, sales_orders, bundle_items, serial_units, price_tiers/history | `suite-actions.ts` adjustStock, createInventoryItem; `depth2-actions.ts` warehouses, receivePurchase, transferStock, autoReorder; `batch2-actions.ts` suppliers, sales orders; `batch-actions.ts` createLowStockPO | working (barcode labels page exists; scanner flows unknown) |
-| POS | `/dashboard/pos` | pos_tables, pos_orders, pos_sales | `depth3-actions.ts` createPosTable/Order, addPosItem, sendKot, settlePosOrder; `batch5-actions.ts` createPosSale; `components/depth3/pos-depth.tsx` | partial — tables/KOT/split/khata/Z-report UI + actions; no offline mode, no aggregator integration; stock/accounting coupling unverified |
+| POS | `/dashboard/pos` | pos_tables, pos_orders, pos_sales | `depth3-actions.ts` createPosTable/Order, addPosItem, sendKot, settlePosOrder; `batch5-actions.ts` createPosSale; `components/depth3/pos-depth.tsx` | partial — tables/KOT/split/khata/Z-report UI + actions; no offline mode, no aggregator integration; stock/accounting coupling unverified **(Dec 22 Phase 4: POS settle now deducts stock + writes Books in code, live-unproven; offline/aggregator limits unchanged)** |
 | Desk | `/dashboard/cases`, `/[id]` | cases, case_messages, case_views, departments, macros, canned_replies, sla_policies, kb_articles | `actions.ts` createCase, updateCaseStatus; `desk-actions.ts` replyToCase, applyMacro, createChildTicket, addCaseTime…; `batch2-actions.ts` autoAssignTickets, mergeTickets | working (no live chat; SLA clock depth unverified) |
 | Desk settings | `/dashboard/cases/settings` | departments, sla_policies, macros, case_views | `desk-actions.ts` create/deleteDepartment, updateSlaPolicies, macro/view CRUD | working |
 | WhatsApp | `/dashboard/whatsapp` | whatsapp_conversations, whatsapp_messages, whatsapp_templates, whatsapp_auto_replies, whatsapp_quick_replies | `actions.ts` sendWhatsAppMessage; `depth2-actions.ts` replyWhatsApp, conversation state, quick/auto replies; `growth-actions.ts` template broadcast; webhook `api/webhooks/whatsapp` | partial — one global Meta number/credential for all workspaces (env vars), not per-workspace; live depends on Meta config (**unknown**) |
