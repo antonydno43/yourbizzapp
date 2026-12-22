@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui";
 import { Icon } from "@/components/icons";
 import { PageCardActions } from "./page-card-actions";
 import { PAGE_THEMES, resolveDesign, type PageBlock, type PageDesign } from "@/lib/urbis/generate";
+import { PageImg } from "@/components/public-page/PageImg";
 
 export interface PageCardData {
   id: string; title: string; slug: string; theme: string;
@@ -33,8 +34,10 @@ function Thumbnail({ page }: { page: PageCardData }) {
     return (
       <div className="relative aspect-[16/10] overflow-hidden"
         style={{ background: `linear-gradient(135deg, ${d.primary}, ${d.accent})` }}>
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={image} alt="" loading="lazy" className="absolute inset-0 h-full w-full object-cover" />
+        {/* PageImg hides a broken/blocked URL and shows the themed
+            gradient placeholder — never a broken icon or letter tile. */}
+        <PageImg src={image} alt="" primary={d.primary} accent={d.accent}
+          className="absolute inset-0 h-full w-full" />
         <span className="absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/60 to-transparent px-4 pb-2.5 pt-8 text-sm font-bold text-white"
           style={{ fontFamily: d.headingFont }}>
           {str(hero?.heading) || page.title}

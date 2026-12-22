@@ -69,7 +69,8 @@ export default async function PagePreviewPage({ params }: { params: Promise<{ id
           <b>Private preview</b> — only your workspace can see this link.{" "}
           {live
             ? "You're viewing the latest draft; the live page updates when you publish."
-            : "This page is a draft and not public yet — publish it to get a shareable link."}
+            : "This page is a draft and not public yet — publish it to get a shareable link."}{" "}
+          Preview visits do not count in Analytics — only public visits to the published page do.
         </p>
         <Link href={`/dashboard/pages/${id}`}
           className="rounded-lg bg-emerald-900 px-3.5 py-1.5 text-sm font-semibold text-yellow-200">Edit page</Link>

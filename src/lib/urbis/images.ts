@@ -48,6 +48,25 @@ export interface ImageSearchOptions {
 }
 
 const UA = "YourBizz-Urbis/1.0 (https://yourbizzapp.vercel.app; page generation image search)";
+/** Origin a visitor's browser sends as Referer on the public page. */
+const PAGE_ORIGIN = "https://yourbizzapp.vercel.app/";
+
+/**
+ * Hosts whose images do not load when hotlinked from a visitor's
+ * browser, whatever a server-side check says. StockSnap (aggregated
+ * into Openverse results as cdn.stocksnap.io) is the proven case:
+ * generated hero/gallery URLs from it rendered as gradient
+ * initial-letter tiles in Ram's screenshots while passing checks
+ * that sent no browser Referer. Never store these URLs; a relevant
+ * verified replacement or an elegant placeholder beats a tile.
+ */
+const BLOCKED_IMAGE_HOSTS = ["stocksnap.io"];
+export function isBlockedImageHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return BLOCKED_IMAGE_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch { return false; }
+}
 
 /* ---------------- licence policy ---------------- */
 
@@ -76,7 +95,7 @@ function attributionFor(creator: string, licence: string, source: string): strin
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const NEGATIVE_TTL_MS = 5 * 60 * 1000;
 const cache = new Map<string,
-  { at: number; images: LiveImage[]; exhausted: boolean }>();
+  { at: number; images: LiveImage[]; exhausted: boolean; ttlMs?: number }>();
 let searchWindowStart = 0;
 let searchWindowCount = 0;
 /** Process-wide live-search budget; cache hits never count. */
@@ -108,7 +127,7 @@ export function parseOpenverse(json: unknown): LiveImage[] {
   const results = (json as { results?: OpenverseResult[] })?.results ?? [];
   const out: LiveImage[] = [];
   for (const r of results) {
-    if (!r.url || !isPublicHttpsUrl(r.url) || !r.license || !licenceAllowed(r.license)) continue;
+    if (!r.url || !isPublicHttpsUrl(r.url) || isBlockedImageHost(r.url) || !r.license || !licenceAllowed(r.license)) continue;
     const licence = licenceLabel(r.license, r.license_version);
     out.push({
       url: r.url, title: r.title ?? "",
@@ -137,7 +156,7 @@ export function parseWikimedia(json: unknown): LiveImage[] {
   const out: LiveImage[] = [];
   for (const page of Object.values(pages)) {
     const info = page.imageinfo?.[0];
-    if (!info?.url || !isPublicHttpsUrl(info.thumburl ?? info.url)) continue;
+    if (!info?.url || !isPublicHttpsUrl(info.thumburl ?? info.url) || isBlockedImageHost(info.thumburl ?? info.url)) continue;
     const meta = info.extmetadata ?? {};
     const licenceRaw = meta.LicenseShortName?.value ?? meta.License?.value ?? "";
     if (!licenceRaw || !licenceAllowed(licenceRaw)) continue;
@@ -251,36 +270,78 @@ async function fetchPublic(
   throw new Error("too many redirects");
 }
 
+/** Image magic bytes (JPEG/PNG/GIF/WebP/AVIF/BMP/SVG). A hotlink
+ *  block often answers 200 with an HTML/text error page; headers
+ *  alone cannot tell, the first bytes can. */
+function looksLikeImageBytes(b: Uint8Array): boolean {
+  if (b.length < 4) return false;
+  const ascii = (from: number, to: number) =>
+    String.fromCharCode(...b.slice(from, to));
+  return (b[0] === 0xff && b[1] === 0xd8)                       // JPEG
+    || ascii(0, 4) === "\x89PNG" || ascii(0, 3) === "GIF"
+    || (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP")
+    || ascii(4, 8) === "ftyp"                                    // AVIF/HEIC
+    || ascii(0, 2) === "BM"
+    || ascii(0, Math.min(b.length, 256)).trimStart().startsWith("<svg")
+    || ascii(0, Math.min(b.length, 256)).trimStart().startsWith("<?xml");
+}
+
 async function verifyUrl(url: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<ImageCheck> {
-  if (!isPublicHttpsUrl(url)) return "broken";
-  const isImage = (res: Response) =>
-    (res.headers.get("content-type") ?? "image/").startsWith("image/");
+  if (!isPublicHttpsUrl(url) || isBlockedImageHost(url)) return "broken";
+  // Verify the way a visitor's browser loads it: requests carry the
+  // public page as Referer and an image Accept header. A bare
+  // server check (no Referer) passed hotlink-blocked URLs that
+  // then failed in the browser and rendered as letter tiles.
+  // HEAD first (cheap); when HEAD is refused (403/405) or its
+  // content-type does not prove image/*, fall through to a range
+  // GET and sniff the first bytes — a hotlink block often answers
+  // 200 with an HTML error page. A missing content-type is never
+  // treated as proof of an image.
+  const headers = {
+    "User-Agent": UA, Referer: PAGE_ORIGIN,
+    Accept: "image/avif,image/webp,image/png,image/jpeg,image/*",
+  };
+  const isImageCt = (res: Response) =>
+    (res.headers.get("content-type") ?? "").toLowerCase().startsWith("image/");
   try {
-    const head = await fetchPublic(url, { method: "HEAD", signal, headers: { "User-Agent": UA } }, fetchImpl);
-    if (head.ok) return isImage(head) ? "ok" : "broken";
+    const head = await fetchPublic(url, { method: "HEAD", signal, headers }, fetchImpl);
+    if (head.ok && isImageCt(head)) return "ok";
     if (head.status === 404 || head.status === 410) return "broken";
-    if (head.status !== 405 && head.status !== 403) {
-      return head.status >= 500 ? "unknown" : "broken";
+    if (head.ok || head.status === 403 || head.status === 405) {
+      // Inconclusive HEAD: prove it with real bytes.
+      for (const range of [true, false]) {
+        const get = await fetchPublic(url, {
+          signal,
+          headers: { ...headers, ...(range ? { Range: "bytes=0-1023" } : {}) },
+        }, fetchImpl);
+        if (!get.ok) {
+          if (range && (get.status === 405 || get.status === 416)) continue;
+          return get.status >= 500 ? "unknown" : "broken";
+        }
+        if (!isImageCt(get)) return "broken";
+        try {
+          const reader = get.body?.getReader();
+          if (reader) {
+            const { value } = await reader.read();
+            await reader.cancel().catch(() => {});
+            if (value?.length && !looksLikeImageBytes(value)) return "broken";
+          }
+        } catch { /* body unreadable: headers already proved image/* */ }
+        return "ok";
+      }
+      return "broken";
     }
+    return head.status >= 500 ? "unknown" : "broken";
   } catch (e) {
     // Redirecting to a private/metadata host is definitive, not a
     // network hiccup — the URL must be pruned, never kept as unknown.
-    return e instanceof Error && e.message === "NON_PUBLIC_URL" ? "broken" : "unknown";
-  }
-  try {
-    const get = await fetchPublic(url, {
-      signal, headers: { "User-Agent": UA, Range: "bytes=0-1023" },
-    }, fetchImpl);
-    if (get.ok) return isImage(get) ? "ok" : "broken";
-    return get.status >= 500 ? "unknown" : "broken";
-  } catch (e) {
     return e instanceof Error && e.message === "NON_PUBLIC_URL" ? "broken" : "unknown";
   }
 }
 
 /** Placeholder/non-HTTPS URLs are never loadable gallery material. */
 export const isPlaceholderImageUrl = (url: string): boolean =>
-  !url || !/^https:\/\//i.test(url) ||
+  !url || !/^https:\/\//i.test(url) || isBlockedImageHost(url) ||
   /(placehold\.co|placeholder|dummyimage|loremflickr|lorempixel|picsum\.photos|fakeimg|unsplash\.source)/i.test(url);
 
 /**
@@ -321,7 +382,7 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
   const count = opts.count ?? 4;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const cached = cache.get(q);
-  if (cached && Date.now() - cached.at < (cached.images.length ? CACHE_TTL_MS : NEGATIVE_TTL_MS)) {
+  if (cached && Date.now() - cached.at < (cached.ttlMs ?? (cached.images.length ? CACHE_TTL_MS : NEGATIVE_TTL_MS))) {
     // A cached list truncated by an earlier smaller `count` must not
     // cap a later larger request (gallery 6-8 after a hero search).
     if (cached.exhausted || cached.images.length >= count)
@@ -346,20 +407,37 @@ export async function searchLiveImages(query: string, opts: ImageSearchOptions =
       .filter((i) => imageMatchesQuery(i, q))
       .sort((a, b) => relevance(b, q) - relevance(a, q));
     let chosen = ranked.slice(0, count * 2);
-    if (opts.verify !== false && chosen.length) {
-      const checks = await Promise.all(
-        chosen.map(async (img) => ({ img, check: await verifyUrl(img.url, controller.signal, fetchImpl) })));
-      const verified = checks.filter((c) => c.check === "ok").map((c) => c.img);
-      if (verified.length) chosen = verified;
-      // All definitively broken -> no live images (curated fallback
-      // beats letter tiles). All unknown (budget/offline) -> keep the
-      // ranked list rather than discarding good candidates.
-      else if (checks.every((c) => c.check === "broken")) chosen = [];
+    let unverified = false;
+    if (opts.verify !== false && ranked.length) {
+      // Verify in ranked batches until `count` loadable images are
+      // found or the pool (capped) is exhausted: the first batch
+      // being broken must not end the search while later relevant
+      // candidates would load. Definitively-broken URLs are ALWAYS
+      // dropped — a mixed broken+unknown batch previously kept the
+      // broken ones, which is how dead URLs reached hero/gallery.
+      const cap = Math.min(ranked.length, Math.max(count * 4, count + 8));
+      const ok: LiveImage[] = [];
+      const unknown: LiveImage[] = [];
+      for (let at = 0; at < cap && ok.length < count; at += Math.max(count, 4)) {
+        const batch = ranked.slice(at, Math.min(cap, at + Math.max(count, 4)));
+        const checks = await Promise.all(batch.map(async (img) =>
+          ({ img, check: await verifyUrl(img.url, controller.signal, fetchImpl) })));
+        for (const c of checks) {
+          if (c.check === "ok") ok.push(c.img);
+          else if (c.check === "unknown") unknown.push(c.img);
+        }
+      }
+      // Verified first; unknowns only top up (offline/budget proves
+      // nothing) and are cached briefly so a dead URL is rechecked
+      // soon instead of being served from cache for 6 hours.
+      chosen = [...ok, ...unknown];
+      unverified = unknown.length > 0 && ok.length < count;
     }
     // Cache every verified candidate, not just this call's slice.
     if (cache.size > 100) cache.clear();
     cache.set(q, { at: Date.now(), images: chosen,
-      exhausted: ranked.length <= count * 2 });
+      exhausted: ranked.length <= count * 2,
+      ...(unverified ? { ttlMs: NEGATIVE_TTL_MS } : {}) });
     return chosen.slice(0, count);
   } catch {
     cache.set(q, { at: Date.now(), images: [], exhausted: true });
@@ -468,22 +546,51 @@ export async function pruneDraftImages(
   draft: PageDraft, opts: ImageSearchOptions = {},
 ): Promise<PageDraft> {
   const urls: string[] = [];
+  const urlOf = (v: unknown): string =>
+    typeof v === "string" ? v
+    : v && typeof v === "object"
+      ? String((v as Record<string, unknown>).src
+          ?? (v as Record<string, unknown>).url ?? "")
+      : "";
   for (const b of draft.blocks) {
     if (typeof b.image === "string" && b.image) urls.push(b.image);
-    if (Array.isArray(b.images)) {
-      for (const u of b.images) if (typeof u === "string" && u) urls.push(u);
-    }
+    if (Array.isArray(b.images))
+      for (const u of b.images) { const url = urlOf(u); if (url) urls.push(url); }
+    if (Array.isArray(b.items))
+      for (const item of b.items as Record<string, unknown>[])
+        if (item && typeof item.image === "string" && item.image)
+          urls.push(item.image);
   }
   if (!urls.length) return draft;
   const checks = await verifyImageUrls(urls, opts);
   const broken = (url: string) => checks.get(url) === "broken";
   if (!urls.some(broken)) return draft;
+  // Replacement pool: this draft's own verified-loadable photos
+  // (same business, already relevant). A broken hero/about takes a
+  // verified sibling photo before giving up its image layout.
+  const verifiedPool = [...new Set(urls.filter((u) => checks.get(u) === "ok"))];
+  const usedAsReplacement = new Set<string>();
+  const replacementFor = (exclude: string): string | undefined => {
+    const pick = verifiedPool.find((u) => u !== exclude && !usedAsReplacement.has(u));
+    if (pick) usedAsReplacement.add(pick);
+    return pick;
+  };
   const assumptions = [...(draft.meta.assumptions ?? [])];
   const blocks: PageBlock[] = [];
   for (const b of draft.blocks) {
-    if (b.type === "gallery" && Array.isArray(b.images)) {
-      const keep = (b.images as string[])
-        .map((url, i) => ({ url, i })).filter(({ url }) => url && !broken(url));
+    let block = b;
+    // Item-level images (services/products/menu cards): drop broken.
+    if (Array.isArray(block.items)
+        && (block.items as Record<string, unknown>[]).some(
+          (i) => i && typeof i.image === "string" && broken(i.image))) {
+      block = { ...block, items: (block.items as Record<string, unknown>[]).map(
+        (i) => i && typeof i.image === "string" && broken(i.image)
+          ? { ...i, image: undefined } : i) };
+    }
+    if (block.type === "gallery" && Array.isArray(block.images)) {
+      const keep = (block.images as unknown[])
+        .map((entry, i) => ({ entry, i, url: urlOf(entry) }))
+        .filter(({ url }) => url && !broken(url));
       if (keep.length < 2) {
         const want = draft.meta.brief?.galleryCount;
         if (want) assumptions.push(
@@ -499,18 +606,31 @@ export async function pruneDraftImages(
         `more photos to reach ${want.min}.`);
       const pick = <T,>(v: unknown): T[] | undefined =>
         Array.isArray(v) ? keep.map(({ i }) => (v as T[])[i]).filter(Boolean) : undefined;
-      blocks.push({ ...b, images: keep.map(({ url }) => url),
-        alts: pick<string>(b.alts), credits: pick<string>(b.credits) });
+      blocks.push({ ...block, images: keep.map(({ entry }) => entry),
+        alts: pick<string>(block.alts), credits: pick<string>(block.credits) });
       continue;
     }
-    if (typeof b.image === "string" && b.image && broken(b.image)) {
-      const { image: _image, imageCredit: _c, ...rest } = b;
-      if (b.type === "hero" && ["split", "banner", "grid"].includes(String(b.layout))) {
+    // Non-gallery image arrays (hero grid): keep only loadable ones.
+    if (Array.isArray(block.images)
+        && (block.images as unknown[]).some((u) => broken(urlOf(u)))) {
+      block = { ...block, images: (block.images as unknown[])
+        .filter((u) => urlOf(u) && !broken(urlOf(u))) };
+    }
+    if (typeof block.image === "string" && block.image && broken(block.image)) {
+      const replacement = replacementFor(block.image);
+      if (replacement) {
+        blocks.push({ ...block, image: replacement,
+          imageCredit: undefined, imageLicence: undefined,
+          imageSourceUrl: undefined });
+        continue;
+      }
+      const { image: _image, imageCredit: _c, ...rest } = block;
+      if (block.type === "hero" && ["split", "banner", "grid"].includes(String(block.layout))) {
         blocks.push({ ...rest, layout: "center", align: "center", images: [] });
       } else blocks.push(rest);
       continue;
     }
-    blocks.push(b);
+    blocks.push(block);
   }
   return { ...draft, blocks,
     meta: { ...draft.meta,
@@ -592,12 +712,18 @@ export async function enrichPageDraftImages(
         alts: picks.map((i) => i.title || String(b.heading ?? "Gallery photo")) });
     } else blocks.push(b);
   }
+  // Blocks live search did not replace (services/products/items…)
+  // still carry curated URLs — prune any definitively broken ones
+  // so no stored URL can render as a placeholder tile.
+  const pruned = await pruneDraftImages({ ...draft, blocks }, opts);
   return {
-    ...draft, blocks, imageSource: "live",
+    ...pruned, blocks: pruned.blocks, imageSource: "live",
     meta: { ...draft.meta,
       imageAttributions: images.map((i) => i.attribution),
       imageQuery: query,
-      ...(assumptions.length ? { assumptions } : {}) } as PageDraft["meta"],
+      ...((pruned.meta.assumptions?.length || assumptions.length)
+        ? { assumptions: [...new Set(
+            [...assumptions, ...(pruned.meta.assumptions ?? [])])] } : {}) } as PageDraft["meta"],
   };
 }
 
@@ -607,7 +733,16 @@ export async function enrichFormDraftImage(
 ): Promise<FormDraft & { imageSource: "live" | "curated" }> {
   const [img] = !draft.subject
     ? [] : await searchLiveImages(draft.imageQuery, { count: 1, ...opts });
-  if (!img) return { ...draft, imageSource: "curated" };
+  if (!img) {
+    // Curated header image ships only if it actually loads.
+    if (draft.theme.image) {
+      const checks = await verifyImageUrls([draft.theme.image], opts);
+      if (checks.get(draft.theme.image) === "broken")
+        return { ...draft, imageSource: "curated",
+          theme: { ...draft.theme, image: undefined, imageCredit: undefined } };
+    }
+    return { ...draft, imageSource: "curated" };
+  }
   return {
     ...draft, imageSource: "live",
     theme: { ...draft.theme, image: img.url, imageCredit: img.attribution },

@@ -4,7 +4,9 @@
  * the editor shows the diff summary and only applies on confirm.
  */
 import { blockId, type PageBlock, type PageDesign, type PageTheme } from "./generate.ts";
-import { applyEditIntent, type EditIntentOptions } from "./edit-intents.ts";
+import {
+  applyEditIntent, splitEditClauses, type EditIntentOptions,
+} from "./edit-intents.ts";
 
 export interface TransformResult {
   blocks: PageBlock[];
@@ -12,6 +14,10 @@ export interface TransformResult {
   /** Page-level theme/design change (colour intents) to persist. */
   theme?: PageTheme;
   design?: PageDesign;
+  /** New page title when a name/title rename changed it — the
+   *  editor persists this alongside the blocks. */
+  pageTitle?: string;
+  changedSectionIds?: string[];
   intent?: string;
 }
 const clone = (blocks: PageBlock[]): PageBlock[] =>
@@ -300,6 +306,41 @@ export function addSection(blocks: PageBlock[], type: string, afterId?: string):
  */
 export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?: string,
   opts: EditIntentOptions = {}): TransformResult | null {
+  // Compound prompts apply every clause in order, including mixes
+  // the edit engine alone cannot do ("improve copy and add FAQ and
+  // change the name from srii ro sri"). A clause that cannot be
+  // understood is named in the summary, never silently dropped.
+  const clauses = splitEditClauses(prompt);
+  if (clauses.length > 1) {
+    let current = blocks;
+    let pageTitle = opts.pageTitle;
+    const summary: string[] = [];
+    const intents: string[] = [];
+    const changed = new Set<string>();
+    let theme: PageTheme | undefined;
+    let design: PageDesign | undefined;
+    const failed: string[] = [];
+    for (const clause of clauses) {
+      const r = applyPagePrompt(current, clause, selectedId,
+        { ...opts, pageTitle });
+      if (!r) { failed.push(clause); continue; }
+      current = r.blocks;
+      summary.push(...r.summary);
+      if (r.intent) intents.push(r.intent);
+      r.changedSectionIds?.forEach((id) => changed.add(id));
+      if (r.theme) theme = r.theme;
+      if (r.design) design = { ...design, ...r.design };
+      if (r.pageTitle !== undefined) pageTitle = r.pageTitle;
+    }
+    if (!summary.length) return null;
+    for (const clause of failed) {
+      summary.push(`I couldn't do “${clause}” — try that part on its own.`);
+    }
+    return { blocks: current, summary, theme, design,
+      pageTitle: pageTitle !== opts.pageTitle ? pageTitle : undefined,
+      changedSectionIds: [...changed],
+      intent: intents.length ? [...new Set(intents)].join("+") : "multi-edit" };
+  }
   const t = prompt.toLowerCase();
   if (/improve (the )?copy|rewrite|better (words|copy|text)/.test(t)) return improveCopy(blocks, selectedId);
   if (/improve (the )?layout|better layout|rearrange|tidy/.test(t)) return improveLayout(blocks, selectedId);
@@ -310,7 +351,8 @@ export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?
   const edit = applyEditIntent(blocks, prompt, selectedId, opts);
   if (!edit.needsClarification) {
     return { blocks: edit.blocks, summary: edit.summary,
-      theme: edit.theme, design: edit.design, intent: edit.intent };
+      theme: edit.theme, design: edit.design, pageTitle: edit.pageTitle,
+      changedSectionIds: edit.changedSectionIds, intent: edit.intent };
   }
   const addMatch = t.match(/add (?:a |an |the )?(faq|pricing|gallery|testimonials?|services?|form|contact|whatsapp|cta|call to action|about|products?|hero|footer)/);
   if (addMatch) {
@@ -320,14 +362,14 @@ export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?
   const next = clone(blocks);
   const scope = selectedId ? next.filter((b) => b.id === selectedId) : next;
   const summary: string[] = [];
-  const headingMatch = prompt.match(/(?:change|set|rename)(?: the)? heading to ["']?(.+?)["']?$/i);
+  const headingMatch = prompt.match(/(?:change|set|rename)(?: the)? heading (?:to|ro|into) ["']?(.+?)["']?$/i);
   if (headingMatch && scope.length) {
     const target = scope.find((b) => "heading" in b) ?? scope[0];
     summary.push(`Heading “${String(target.heading ?? "")}” → “${headingMatch[1].trim()}”`);
     target.heading = headingMatch[1].trim();
     return { blocks: next, summary };
   }
-  const ctaMatch = prompt.match(/(?:change|set)(?: the)? button(?: text)? to ["']?(.+?)["']?$/i);
+  const ctaMatch = prompt.match(/(?:change|set)(?: the)? button(?: text)? (?:to|ro|into) ["']?(.+?)["']?$/i);
   if (ctaMatch && scope.length) {
     const target = scope.find((b) => "cta" in b) ?? scope[0];
     summary.push(`Button text → “${ctaMatch[1].trim()}”`);

@@ -13,11 +13,19 @@
  * them render exactly as before. Unknown values fall back to defaults.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
 import { savePageDraft, publishPageDraft, syncSiteNavToSiblings } from "@/app/dashboard/pages/actions";
 import {
-  BLOCK_TYPES, PAGE_THEMES, FONT_CHOICES, blockId, pageThemeDesign, resolveDesign,
+  BLOCK_VARIANTS, PAGE_THEMES, FONT_CHOICES, SECTION_ALIGNS, SECTION_BGS,
+  SECTION_BG_LABELS, SECTION_CARD_LABELS, SECTION_CARD_STYLES, blockId,
+  pageThemeDesign, resolveDesign, sectionStyleFor,
   type PageBlock, type PageDesign,
 } from "@/lib/urbis/generate";
+import { BlockPalette } from "@/components/block-palette";
+import { SitePagesPanel } from "@/components/site-pages-panel";
+import { CarouselBlock } from "@/components/public-page/Carousel";
+import { CustomListBlock } from "@/components/public-page/CustomListBlock";
+import { PageImg } from "@/components/public-page/PageImg";
 import {
   improveCopy, improveLayout, addSection, suggestSections, applyPagePrompt,
   reorderBlocks, SECTION_LABELS, type TransformResult,
@@ -28,7 +36,7 @@ import {
   encodeLinkTarget,
   otherPages, storedNavPageRows, withSelfNavRow, type NavPageRow,
 } from "@/lib/page-links";
-import { loadPageChat, appendPageChat } from "@/app/dashboard/pages/editor-actions";
+import { loadPageChat, appendPageChat, loadPageAnalytics } from "@/app/dashboard/pages/editor-actions";
 import {
   quickEditEmbeddedForm, convertInlineFormToForms,
   type EmbeddedFormSummary,
@@ -54,38 +62,58 @@ export interface PageEditorData {
   connected_form_slug?: string | null;
   is_published: boolean; views?: number | null;
 }
-const LABELS = SECTION_LABELS;
+const LABELS: Record<string, string> = {
+  ...SECTION_LABELS,
+  carousel: "Carousel", quote: "Quote request",
+  appointment: "Appointment", "custom-list": "Custom list",
+  "live-menu": "Live menu", order: "Order online",
+  reservation: "Reservation", enquiry: "Enquiry",
+  catering: "Catering", support: "Support",
+  "reviews-submit": "Leave a review", newsletter: "Newsletter",
+  "whatsapp-cta": "WhatsApp button", location: "Location & hours",
+  reviews: "Reviews",
+};
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const strArr = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()) : []);
 const HERO_LAYOUTS = ["center", "left", "split", "banner", "minimal", "grid"] as const;
-const VARIANTS: Record<string, string[]> = {
-  services: ["cards", "list", "grid"],
-  pricing: ["grid", "cards", "list"],
-  testimonials: ["quotes", "grid", "list"],
-  faq: ["accordion", "open", "grid"],
-  gallery: ["grid", "masonry", "list"],
-};
+// One variant catalogue (generate.ts) for builder + both renderers —
+// local copies are how "carousel" existed in data but not in the UI.
+const VARIANTS: Record<string, string[]> = BLOCK_VARIANTS;
+/** Types whose Style picker variant a renderer actually honours
+ *  (hero uses its layout picker; form/quote/appointment card|split
+ *  is not rendered yet, so offering it would be a dead control). */
+const VARIANT_TYPES = new Set([
+  "about", "services", "pricing", "products", "gallery",
+  "testimonials", "reviews", "faq", "carousel", "custom-list",
+  "live-menu",
+]);
 type Device = "desktop" | "tablet" | "mobile";
-// Fixed frame widths so switching device visibly resizes the canvas
-// (the 10px device border sits inside the 768/390 frame).
+// Logical device widths. The canvas lays out at the logical width
+// (768/390) and is zoom-scaled to a VISUAL width that is always
+// visibly narrower than the next device up. The old code scaled the
+// 768px tablet frame to fill the available canvas column, so on a
+// typical editor column (~460-700px between the two side panels)
+// Desktop (100% of the column) and Tablet (768 scaled to fit) came
+// out exactly the same visual width — ram's "Desktop/Tablet look
+// same" screenshot. Capping tablet at 82% and mobile at 62% of the
+// column keeps the three frames distinct at every column width,
+// while still reaching true 768/390 when the column is wide enough.
+const DEVICE_LOGICAL: Record<Device, number> = { desktop: 0, tablet: 768, mobile: 390 };
 const DEVICE_WIDTH: Record<Device, string> = { desktop: "100%", tablet: "768px", mobile: "390px" };
 const DEVICE_LABEL: Record<Device, string> = { desktop: "Desktop · full width", tablet: "Tablet · 768px", mobile: "Mobile · 390px" };
-
-function blankBlock(type: string): PageBlock {
-  const base: PageBlock = { id: blockId(), type, heading: LABELS[type] ?? type };
-  if (type === "services") { base.items = [{ name: "Service", price: 999, desc: "", features: [] }]; base.variant = "cards"; }
-  if (type === "pricing") { base.items = [{ name: "Plan", price: 999, desc: "", features: [] }]; base.variant = "grid"; }
-  if (type === "faq") { base.items = [{ q: "Question?", a: "Answer." }]; base.variant = "accordion"; }
-  if (type === "testimonials") { base.items = []; base.variant = "quotes"; }
-  if (type === "gallery") { base.images = []; base.variant = "grid"; }
-  if (type === "form") base.formSlug = "";
-  if (type === "whatsapp" || type === "contact") { base.phone = ""; base.email = ""; base.address = ""; }
-  if (type === "hero") { base.sub = ""; base.cta = "Book your slot"; base.layout = "center"; base.image = ""; }
-  if (type === "cta") { base.sub = ""; base.cta = "Book your slot"; }
-  if (type === "about") { base.text = ""; base.image = ""; }
-  if (type === "footer") base.text = "";
-  return base;
+/** Visual (on-screen) frame width for a canvas column of `avail` px. */
+function deviceVisualWidth(device: Device, avail: number): number {
+  if (device === "desktop" || avail <= 0) return avail;
+  if (device === "tablet") return Math.min(768, Math.round(avail * 0.82));
+  return Math.min(390, Math.max(Math.min(300, avail), Math.round(avail * 0.62)));
 }
+/** Preview-overlay iframe width: same distinctness rule in CSS. */
+const PREVIEW_WIDTH: Record<Device, string> = {
+  desktop: "100%",
+  tablet: "min(768px, 84%)",
+  mobile: "min(390px, max(300px, 68%))",
+};
+
 const inr = (n: number) => `₹${Number(n).toLocaleString("en-IN")}`;
 
 /**
@@ -146,24 +174,15 @@ function InlineEdit({ value, onCommit, placeholder, multiline = false, className
   );
 }
 
-/** Image with a gradient fallback: broken/empty src never shows a broken icon. */
-function SafeImg({ src, alt, className, from, to, label }: {
-  src: string; alt: string; className: string; from: string; to: string; label: string;
+/** Canvas image: shared PageImg — broken/empty/blocked src shows the
+ *  themed gradient placeholder, never an initial-letter tile. The
+ *  old `label` prop (whose first letter was drawn) is kept in the
+ *  signature for call sites but no longer rendered. */
+function SafeImg({ src, alt, className, from, to }: {
+  src: string; alt: string; className: string; from: string; to: string; label?: string;
 }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => { setFailed(false); }, [src]);
-  if (!src || failed) {
-    return (
-      <div aria-hidden className={`flex items-center justify-center ${className}`}
-        style={{ background: `linear-gradient(135deg, ${from}, ${to})` }}>
-        <span className="text-5xl font-bold text-white/70">{(label.trim()[0] ?? "✦").toUpperCase()}</span>
-      </div>
-    );
-  }
-  return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img src={src} alt={alt} loading="lazy" onError={() => setFailed(true)} className={className} />
-  );
+  return <PageImg src={src} alt={alt} className={className}
+    primary={from} accent={to} />;
 }
 
 const PICKER_INPUT = "w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm";
@@ -389,8 +408,10 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   forms?: EmbeddedFormOption[];
   /** Other pages of this workspace — link targets + site navigation. */
   siblings?: { id: string; slug: string; title: string; is_published?: boolean }[];
-  analytics?: { views: number; enquiries: number };
+  analytics?: { views: number; enquiries: number; orders?: number };
 }) {
+  const router = useRouter();
+  const orgSlug = publicUrl.split("/")[2] ?? "";
   const initialBlocks = page.draft_blocks ?? page.blocks ?? [];
   const [tab, setTab] = useState<"build" | "design" | "settings" | "analytics">("build");
   const [title, setTitle] = useState(page.title);
@@ -412,7 +433,30 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   const [blocks, setBlocksState] = useState<PageBlock[]>(initialBlocks);
   // First section selected on load so the right panel is useful immediately.
   const [selectedId, setSelectedId] = useState<string | null>(initialBlocks[0]?.id ?? null);
-  const [device, setDevice] = useState<Device>("desktop");
+  const [device, setDeviceState] = useState<Device>("desktop");
+  // Canvas site-nav hamburger (tablet/mobile frames).
+  const [navOpen, setNavOpen] = useState(false);
+  const setDevice = useCallback((next: Device) => {
+    setDeviceState(next); setNavOpen(false);
+  }, []);
+  // Fresh analytics, re-read from the server each time the tab opens
+  // (the prop is a page-load snapshot and went stale/zero-looking).
+  const [liveAnalytics, setLiveAnalytics] = useState<{
+    views: number; enquiries: number; orders: number;
+    published: boolean; viewsAvailable: boolean; ordersAvailable: boolean;
+  } | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const refreshAnalytics = useCallback(async () => {
+    setAnalyticsLoading(true);
+    try {
+      const r = await loadPageAnalytics(page.id);
+      if (r.ok) setLiveAnalytics(r);
+    } catch { /* keep the snapshot numbers */ }
+    finally { setAnalyticsLoading(false); }
+  }, [page.id]);
+  useEffect(() => {
+    if (tab === "analytics") void refreshAnalytics();
+  }, [tab, refreshAnalytics]);
   const [msg, setMsgState] = useState("");
   const [msgError, setMsgError] = useState(false);
   const setMsg = useCallback((text: string, isError = false) => {
@@ -448,8 +492,11 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     ro.observe(el); setCanvasAvail(el.clientWidth);
     return () => ro.disconnect();
   }, [tab]);
-  const framePx = device === "tablet" ? 768 : device === "mobile" ? 390 : 0;
-  const fitScale = framePx && canvasAvail > 0 ? Math.min(1, Math.max(280, canvasAvail - 40) / framePx) : 1;
+  const framePx = DEVICE_LOGICAL[device];
+  // Inner column width (wrapper padding is p-3 = 12px each side).
+  const canvasInner = Math.max(0, canvasAvail - 24);
+  const visualPx = deviceVisualWidth(device, canvasInner);
+  const fitScale = framePx && visualPx > 0 ? Math.min(1, visualPx / framePx) : 1;
   type Snapshot = { blocks: PageBlock[]; theme: string; design: PageDesign };
   const undoStack = useRef<Snapshot[]>([]);
   const redoStack = useRef<Snapshot[]>([]);
@@ -714,6 +761,11 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
    *  show the diff in a toast + chat turn, keep Undo one tap away. */
   function applyTransform(result: TransformResult, label: string, userText?: string) {
     setBlocks(result.blocks);
+    // Rename intents ("change the name from srii to sri") carry the new
+    // page title — apply it so the autosave payload persists it with
+    // the blocks (title is part of payload()).
+    if (result.pageTitle && result.pageTitle !== title)
+      setTitle(result.pageTitle);
     if (result.theme) {
       // AI "change theme": strip old tokens first, then the AI's new
       // tokens win — merging over the old design left the old look.
@@ -739,13 +791,15 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   }
   /** Free-text prompt: propose in chat, apply only on confirm. */
   function runAiPrompt(text: string) {
-    const result = applyPagePrompt(blocks, text, selectedId ?? undefined);
+    const result = applyPagePrompt(blocks, text, selectedId ?? undefined,
+      { pageTitle: title });
     if (!result) {
       appendTurns([turn("user", text), turn("assistant",
         "I couldn't tell what to change — try “improve copy”, “add FAQ”, “centre this”, or “change heading to …”.")]);
       return;
     }
     const noChange = !result.theme && !result.design
+      && (!result.pageTitle || result.pageTitle === title)
       && JSON.stringify(result.blocks) === JSON.stringify(blocks);
     if (noChange) {
       appendTurns([turn("user", text), turn("assistant",
@@ -787,10 +841,46 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       : undefined;
   const input = "w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm";
   const chip = "rounded-full border border-[#e7dfd0] bg-white px-3 py-1.5 text-xs font-medium hover:border-emerald-700";
-  const views = analytics?.views ?? Number(page.views ?? 0);
-  const enquiries = analytics?.enquiries ?? 0;
+  const views = liveAnalytics?.views ?? analytics?.views ?? Number(page.views ?? 0);
+  const enquiries = liveAnalytics?.enquiries ?? analytics?.enquiries ?? 0;
+  const orders = liveAnalytics?.orders ?? analytics?.orders ?? 0;
   const conversion = views > 0 ? ((enquiries / views) * 100).toFixed(1) : "0.0";
   const missing = suggestSections(blocks);
+
+  /** Palette add: insert before the footer (append when none), select
+   *  the new section and bring it into view — never a silent add. */
+  const addPaletteBlock = (block: PageBlock, entry: { label: string }) => {
+    const footerIdx = blocks.findIndex((b) => b.type === "footer");
+    const next = footerIdx >= 0
+      ? [...blocks.slice(0, footerIdx), block, ...blocks.slice(footerIdx)]
+      : [...blocks, block];
+    setBlocks(next);
+    setSelectedId(block.id);
+    setMsg(`${entry.label} added — edit it in the panel; draft autosaves.`);
+    requestAnimationFrame(() =>
+      document.getElementById(`canvas-block-${block.id}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" }));
+  };
+  const palettePhone = str(blocks.find((b) =>
+    ["contact", "location", "whatsapp", "whatsapp-cta"].includes(b.type)
+    && str(b.phone))?.phone);
+  const paletteEmail = str(blocks.find((b) =>
+    ["contact", "location"].includes(b.type) && str(b.email))?.email);
+  const paletteModules = [...new Map(blocks
+    .filter((b) => b.type === "custom-list" && str(b.moduleSlug))
+    .map((b) => [str(b.moduleSlug),
+      { name: str(b.moduleName) || str(b.moduleSlug), slug: str(b.moduleSlug) }]))
+    .values()];
+  const blockPalette = (heading?: string) => (
+    <BlockPalette heading={heading} onAdd={addPaletteBlock}
+      businessName={title} phone={palettePhone || undefined}
+      email={paletteEmail || undefined}
+      forms={formList.map((f) => ({ name: f.name, slug: f.slug,
+        status: f.status ?? undefined }))}
+      modules={paletteModules}
+      existingTypes={blocks.map((b) => b.type)}
+      disabled={!canEdit} />
+  );
 
   // ---- device-driven canvas responsiveness (container, not viewport) ----
   const cols2 = device === "mobile" ? "grid-cols-1" : "grid-cols-2";
@@ -954,6 +1044,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       <div className="flex flex-wrap gap-1">
         <button className={chip} onClick={() => setTab("design")}>🎨 Fonts & colours</button>
         <button className={chip} onClick={() => setTab("settings")}>⚙ SEO & web address</button>
+        <button className={chip} onClick={() => setTab("settings")}>🗂 Website pages</button>
         <button className={chip} onClick={() => setTab("analytics")}>📈 Analytics</button>
       </div>
       <button onClick={() => void publish()} disabled={publishing || previewing}
@@ -964,9 +1055,8 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
 
   const canvasBlock = (b: PageBlock) => {
     const items = (Array.isArray(b.items) ? b.items : []) as Record<string, unknown>[];
-    const align = b.type === "hero" ? "" :
-      b.align === "center" ? "text-center" : b.align === "right" ? "text-right" : "";
-    const bg = b.bg === "surface" ? d.surface : b.bg === "accent" ? d.accent : undefined;
+    // Shared align/bg/cardStyle semantics (same as public + preview).
+    const sec = sectionStyleFor(b, d);
     const head = (fallback: string) => (
       <h2 className="text-2xl font-bold" style={{ fontFamily: d.headingFont }}>
         <InlineEdit key={`${b.id}-heading`} label={`${LABELS[b.type] ?? b.type} heading`}
@@ -1107,6 +1197,12 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
 
     const pricedItems = (kind: "services" | "pricing") => {
       const v = variant(kind === "pricing" ? "grid" : "cards");
+      if (v === "carousel") return (
+        <div className="mt-4">
+          <CarouselBlock block={b} theme={d} brand={title} heading="" sub=""
+            interactive={false}
+            emptyLabel="Add items in the panel — they slide here and on the live page." />
+        </div>);
       const desc = (it: Record<string, unknown>) => str(it.desc) || str(it.description);
       if (v === "list") return (
         <div className="mt-4 divide-y divide-black/10">
@@ -1120,7 +1216,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       if (v === "grid") return (
         <div className={`mt-5 grid gap-4 ${cols3}`}>
           {items.map((it, i) => (
-            <div key={i} className="rounded-3xl p-6 text-center shadow-sm" style={{ background: d.surface }}>
+            <div key={i} className={`${sec.cardClassName} text-center`} style={sec.cardStyle}>
               <p className="font-semibold">{str(it.name)}</p>
               {Number(it.price) > 0 && <p className="mt-2 text-3xl font-bold">{inr(Number(it.price))}</p>}
               {desc(it) && <p className="mt-1 text-sm" style={{ color: d.muted }}>{desc(it)}</p>}
@@ -1136,7 +1232,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       return ( // cards
         <div className={`mt-5 grid gap-4 ${cols2}`}>
           {items.map((it, i) => (
-            <div key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>
+            <div key={i} className={sec.cardClassName} style={sec.cardStyle}>
               <div className="flex items-baseline justify-between gap-3">
                 <span className="font-semibold">{str(it.name)}</span>
                 {Number(it.price) > 0 && <span className="shrink-0 font-bold" style={{ color: d.primary }}>{inr(Number(it.price))}</span>}
@@ -1178,6 +1274,13 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       case "gallery": {
         const images = strArr(b.images);
         const v = variant("grid");
+        if (v === "carousel") {
+          inner = (<>{head("Gallery")}
+            <CarouselBlock block={b} theme={d} brand={title} heading="" sub=""
+              interactive={false}
+              emptyLabel="Add image URLs in the panel — they slide here and on the live page." /></>);
+          break;
+        }
         inner = (<div className="mx-auto" style={{ width: `${imageWidth}%` }}>{head("Gallery")}
           {!images.length && (
             <div className={`mt-4 grid gap-3 ${galleryCols}`}>
@@ -1190,7 +1293,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
             <div className={`mt-4 gap-3 ${device === "mobile" ? "columns-2" : "columns-3"}`}>
               {images.map((src, i) => (
                 <SafeImg key={`${src}-${i}`} src={src} alt="" label={title} from={d.primary} to={d.accent}
-                  className="mb-3 w-full break-inside-avoid rounded-2xl object-cover" />))}
+                  className="mb-3 aspect-[4/3] w-full break-inside-avoid rounded-2xl object-cover" />))}
             </div>)}
           {images.length > 0 && v === "list" && (
             <div className="mt-4 space-y-3">
@@ -1223,10 +1326,13 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                   {q.name && <footer className="mt-1 text-sm font-semibold">— {q.name}</footer>}
                 </blockquote>))}
             </div>)}
-          {quotes.length > 0 && v !== "list" && (
+          {quotes.length > 0 && v === "carousel" && (
+            <CarouselBlock block={{ ...b, slides: quotes }} theme={d}
+              brand={title} heading="" sub="" interactive={false} />)}
+          {quotes.length > 0 && v !== "list" && v !== "carousel" && (
             <div className={`mt-5 grid gap-4 ${v === "grid" ? cols3 : cols2}`}>
               {quotes.map((q, i) => (
-                <blockquote key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>
+                <blockquote key={i} className={sec.cardClassName} style={sec.cardStyle}>
                   <p aria-hidden className="text-2xl leading-none" style={{ color: d.primary }}>★★★★★</p>
                   <p className="mt-2">“{q.quote}”</p>
                   {q.name && <footer className="mt-2 text-sm font-semibold">— {q.name}</footer>}
@@ -1235,12 +1341,36 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         </>);
         break;
       }
-      case "products": inner = (<>{head("Products")}
+      case "products": inner = variant("grid") === "carousel" ? (<>{head("Products")}
+        <CarouselBlock block={b} theme={d} brand={title} heading="" sub=""
+          interactive={false}
+          emptyLabel="Active Inventory products slide here automatically on the live page." /></>)
+        : (<>{head("Products")}
         <p className="mt-2 text-sm" style={{ color: d.muted }}>Active Inventory products appear here automatically.</p></>); break;
+      case "carousel": inner = (
+        <CarouselBlock block={b} theme={d} brand={title} interactive={false}
+          emptyLabel="Add slide photos in the panel — the slider auto-plays on the live page." />); break;
+      case "custom-list": inner = (
+        <CustomListBlock block={b} theme={d} brand={title} interactive={false}
+          emptyLabel="Add list items in the panel — they show here and on the live page." />); break;
+      case "reviews": {
+        const quotes = items
+          .map((it) => ({ quote: str(it.quote) || str(it.text), name: str(it.name) || str(it.author) || str(it.customer_name), sample: it.sample === true }))
+          .filter((q) => q.quote);
+        inner = variant("quotes") === "carousel" && quotes.length ? (<>{head("Reviews")}
+          <CarouselBlock block={{ ...b, slides: quotes }} theme={d}
+            brand={title} heading="" sub="" interactive={false} /></>)
+          : (<div className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>
+            {head("Reviews")}
+            <p className="mt-2 text-sm" style={{ color: d.muted }}>
+              Approved customer reviews appear here automatically on the live page.</p>
+          </div>);
+        break;
+      }
       case "faq": {
         const v = variant("accordion");
         const qa = items.map((it, i) => (
-          <details key={i} open={v === "open"} className="rounded-2xl p-4" style={{ background: d.surface }}>
+          <details key={i} open={v === "open"} className={sec.cardClassName} style={sec.cardStyle}>
             <summary className="cursor-pointer font-medium">{str(it.q)}</summary>
             <p className="mt-2 text-sm" style={{ color: d.muted }}>{str(it.a)}</p>
           </details>));
@@ -1313,6 +1443,9 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         <p className="mt-1 text-xs" style={{ color: d.muted }}>Floats bottom-right on the live page.</p></div>); break;
       case "footer": inner = (<footer className="border-t border-black/10 pt-4 text-center text-sm" style={{ color: d.muted }}>
         {str(b.text) || `© ${title}`} · Powered by YourBizz</footer>); break;
+      // Quote/appointment (and the other flow types): disabled preview
+      // of the exact fields the live page submits into CRM.
+      case "quote": case "appointment":
       default: inner = (FLOW_PREVIEW_TYPES as readonly string[]).includes(b.type) ? (
         <div className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>
           {head(FLOW_PREVIEW_LABELS[b.type] ?? b.type)}
@@ -1340,8 +1473,8 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
           if (t.closest('[contenteditable="true"], summary')) { setSelectedId(b.id); return; }
           selectSection(b.id, { fromCanvas: true });
         }}
-        className={`group relative cursor-pointer rounded-2xl px-3 transition ${align} ${b.hidden ? "opacity-40" : ""} ${dragId === b.id ? "opacity-50" : ""} ${selectedId === b.id ? "outline-2 outline-emerald-800" : "hover:outline-1 hover:outline-dashed hover:outline-emerald-600"}`}
-        style={{ ...(bg ? { background: bg } : {}), paddingTop: paddingY, paddingBottom: paddingY, ...dropShadow(b.id) }}>
+        className={`group relative cursor-pointer rounded-2xl px-3 transition ${b.type === "hero" ? "" : sec.className} ${b.hidden ? "opacity-40" : ""} ${dragId === b.id ? "opacity-50" : ""} ${selectedId === b.id ? "outline-2 outline-emerald-800" : "hover:outline-1 hover:outline-dashed hover:outline-emerald-600"}`}
+        style={{ ...sec.style, paddingTop: paddingY, paddingBottom: paddingY, ...dropShadow(b.id) }}>
         <span className={`absolute -top-2 left-3 z-10 rounded-full px-2 py-0.5 text-[10px] font-bold ${selectedId === b.id ? "bg-emerald-900 text-yellow-200" : "bg-yellow-200 text-emerald-950 opacity-0 group-hover:opacity-100"}`}>
           {LABELS[b.type] ?? b.type}{b.hidden ? " · hidden" : ""}</span>
         <span draggable title="Drag to reorder this section" aria-label={`Drag ${LABELS[b.type] ?? b.type} section to reorder`}
@@ -1386,11 +1519,18 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         <select aria-label="Alignment" value={str(selected.align) || "left"}
           onChange={(e) => patchRecord(selected.id, { align: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2 py-1">
-          <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select>
+          {SECTION_ALIGNS.map((a) => (
+            <option key={a} value={a}>{a[0].toUpperCase() + a.slice(1)}</option>))}</select>
         <select aria-label="Background" value={str(selected.bg) || "none"}
           onChange={(e) => patchRecord(selected.id, { bg: e.target.value })}
           className="rounded-lg border border-slate-200 bg-white px-2 py-1">
-          <option value="none">No background</option><option value="surface">Card</option><option value="accent">Accent</option></select>
+          {SECTION_BGS.map((bg) => (
+            <option key={bg} value={bg}>{SECTION_BG_LABELS[bg]}</option>))}</select>
+        <select aria-label="Card style" value={str(selected.cardStyle) || "elevated"}
+          onChange={(e) => patchRecord(selected.id, { cardStyle: e.target.value })}
+          className="rounded-lg border border-slate-200 bg-white px-2 py-1">
+          {SECTION_CARD_STYLES.map((c) => (
+            <option key={c} value={c}>{SECTION_CARD_LABELS[c]}</option>))}</select>
         <button className="rounded-lg border px-2 py-1" onClick={() => move(selectedIdx, -1)}>↑</button>
         <button className="rounded-lg border px-2 py-1" onClick={() => move(selectedIdx, 1)}>↓</button>
         <button className="rounded-lg border px-2 py-1" title="Duplicate"
@@ -1434,12 +1574,14 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
             {HERO_LAYOUTS.map((l) => <option key={l} value={l}>{l[0].toUpperCase() + l.slice(1)}</option>)}
           </select></label>
       )}
-      {VARIANTS[selected.type] && (
+      {VARIANT_TYPES.has(selected.type) && VARIANTS[selected.type] && (
         <label className="block text-xs font-semibold text-slate-600">Style
           <select className={input}
             value={VARIANTS[selected.type].includes(str(selected.variant)) ? str(selected.variant) : VARIANTS[selected.type][0]}
             onChange={(e) => patchRecord(selected.id, { variant: e.target.value })}>
-            {VARIANTS[selected.type].map((v) => <option key={v} value={v}>{v[0].toUpperCase() + v.slice(1)}</option>)}
+            {VARIANTS[selected.type].map((v) => (
+              <option key={v} value={v}>
+                {(v[0].toUpperCase() + v.slice(1)).replace(/-/g, " ")}</option>))}
           </select></label>
       )}
       {(selected.type === "hero" || selected.type === "about" || "image" in selected) && (
@@ -1567,6 +1709,13 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
           </div>
         );
       })()}
+      {selected.type === "carousel" && !(Array.isArray(selected.slides) && selected.slides.length) && (
+        <label className="block text-xs font-semibold text-slate-600">Slide photo URLs (one per line)
+          <textarea key={selected.id} className={input} rows={4} defaultValue={strArr(selected.images).join("\n")}
+            onBlur={(e) => patchRecord(selected.id, { images: e.target.value.split("\n").map((x) => x.trim()).filter(Boolean) })} /></label>)}
+      {selected.type === "custom-list" && str(selected.moduleName) && (
+        <p className="text-xs text-slate-500">
+          Linked custom module: <b>{str(selected.moduleName)}</b> — items below are what visitors see.</p>)}
       {selected.type === "gallery" && <label className="block text-xs font-semibold text-slate-600">Image URLs (one per line)
         <textarea key={selected.id} className={input} rows={4} defaultValue={strArr(selected.images).join("\n")}
           onBlur={(e) => patchRecord(selected.id, { images: e.target.value.split("\n").map((s) => s.trim()).filter(Boolean) })} /></label>}
@@ -1587,7 +1736,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                       onChange={(e) => setItem({ q: e.target.value })} />
                     <input className={`${input} flex-1`} placeholder="Answer" value={str(item.a)}
                       onChange={(e) => setItem({ a: e.target.value })} />
-                  </>) : selected.type === "testimonials" ? (<>
+                  </>) : selected.type === "testimonials" || selected.type === "reviews" ? (<>
                     <input className={`${input} flex-1`} placeholder="Quote" value={str(item.quote) || str(item.text)}
                       onChange={(e) => setItem({ quote: e.target.value })} />
                     <input className={`${input} w-28`} placeholder="Name" value={str(item.name) || str(item.author)}
@@ -1602,7 +1751,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                   <button aria-label="Remove item" className="rounded-lg border border-red-200 px-2 text-red-700"
                     onClick={() => patchRecord(selected.id, { items: (selectedItems ?? []).filter((_, k) => k !== j) })}>✕</button>
                 </div>
-                {(selected.type === "services" || selected.type === "pricing") && (
+                {(selected.type === "services" || selected.type === "pricing" || selected.type === "custom-list") && (
                   <input className={input} placeholder="Short description (optional)"
                     value={str(item.desc) || str(item.description)}
                     onChange={(e) => setItem({ desc: e.target.value })} />
@@ -1619,7 +1768,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
             onClick={() => patchRecord(selected.id, {
               items: [...(selectedItems ?? []),
                 selected.type === "faq" ? { q: "", a: "" }
-                : selected.type === "testimonials" ? { quote: "", name: "" }
+                : selected.type === "testimonials" || selected.type === "reviews" ? { quote: "", name: "" }
                 : { name: "", price: 0, desc: "", features: [] }],
             })}>
             + Add item</button>
@@ -1717,6 +1866,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       )}
 
       {tab === "settings" && (
+        <div className="space-y-4">
         <div className="grid gap-4 rounded-3xl border border-[#e7dfd0] bg-[#fffdf7] p-5 sm:grid-cols-2">
           <label className="text-xs font-semibold text-slate-600">Page title
             <input className={input} value={title} onChange={(e) => setTitle(e.target.value)} /></label>
@@ -1771,28 +1921,67 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
             ) : null;
           })()}
         </div>
+        <SitePagesPanel pageId={page.id} orgSlug={orgSlug || undefined}
+          currentSlug={slug} currentTitle={title} canEdit={canEdit}
+          siblings={siblings.map((x) => ({ ...x, is_published: !!x.is_published }))}
+          onPageCreated={(created) =>
+            router.push(`/dashboard/pages/${created.id}`)} />
+        </div>
       )}
 
       {tab === "analytics" && (
-        <div className="grid gap-4 sm:grid-cols-3">
-          {[[`${views.toLocaleString("en-IN")}`, "Page views"],
-            [`${enquiries.toLocaleString("en-IN")}`, "Enquiries → CRM leads"],
-            [`${conversion}%`, "View → enquiry conversion"]].map(([v, label]) => (
-            <div key={label} className="rounded-3xl border border-[#e7dfd0] bg-[#fffdf7] p-6 text-center">
-              <p className="text-3xl font-bold text-emerald-950">{v}</p>
-              <p className="mt-1 text-sm text-slate-500">{label}</p>
-            </div>
-          ))}
-          <p className="text-xs text-slate-500 sm:col-span-3">
-            Views count every public visit. Enquiries are CRM leads attributed to this page
-            (needs the Pages canvas migration for attribution; older enquiries still sit in Leads).
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="text-sm text-slate-600">
+              {analyticsLoading ? "Refreshing counts…"
+                : liveAnalytics ? "Counts refreshed just now."
+                : "Showing counts from when this editor opened."}
+            </p>
+            <button onClick={() => void refreshAnalytics()} disabled={analyticsLoading}
+              className="rounded-full border border-[#e7dfd0] bg-white px-3 py-1.5 text-sm font-medium disabled:opacity-50">
+              ↻ Refresh</button>
+          </div>
+          {!published && (
+            <p className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              This page is <b>not published yet</b>, so Page views stay at 0 — views only
+              count visits to the public link after you Publish. Draft preview and this
+              editor never count as views.</p>
+          )}
+          {published && views === 0 && (
+            <p className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              Published, but no public visits counted yet. Share the public link
+              (<span className="font-semibold break-all">yourbizzapp.vercel.app{publicUrl}</span>)
+              — opening it counts one view; draft preview does not.</p>
+          )}
+          {liveAnalytics && !liveAnalytics.viewsAvailable && (
+            <p className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+              View counting is not set up in the database yet — apply migration
+              20261218190000_pages_pro.sql in Supabase, then refresh.</p>
+          )}
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {[[`${views.toLocaleString("en-IN")}`, "Page views (public visits)"],
+              [`${enquiries.toLocaleString("en-IN")}`, "Enquiries → CRM leads"],
+              [`${orders.toLocaleString("en-IN")}`, "Orders from this page"],
+              [`${conversion}%`, "View → enquiry conversion"]].map(([v, label]) => (
+              <div key={label} className="rounded-3xl border border-[#e7dfd0] bg-[#fffdf7] p-6 text-center">
+                <p className="text-3xl font-bold text-emerald-950">{v}</p>
+                <p className="mt-1 text-sm text-slate-500">{label}</p>
+              </div>
+            ))}
+          </div>
+          <p className="text-xs text-slate-500">
+            Views count public visits to the published page only — editor, draft preview,
+            owner QA checks, bots and link prefetches are excluded. Enquiries are CRM leads
+            attributed to this page; orders are completed order submissions from this page
+            {liveAnalytics && !liveAnalytics.ordersAvailable
+              ? " (order counting needs migration 20261219200000_page_flows.sql)" : ""}.
             {views > 0 && enquiries === 0 ? " Tip: add a WhatsApp button and move the enquiry form higher — ask Urbis to “improve layout”." : ""}
           </p>
         </div>
       )}
 
       {tab === "build" && (
-        <div className="grid items-start gap-4 lg:grid-cols-[320px_minmax(0,1fr)] xl:grid-cols-[320px_minmax(0,1fr)_320px]">
+        <div className="grid items-start gap-3 lg:grid-cols-[288px_minmax(0,1fr)] xl:grid-cols-[288px_minmax(0,1fr)_288px]">
           <aside className="space-y-4 rounded-3xl border border-[#e7dfd0] bg-[#fffdf7] p-4 xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)] xl:overflow-y-auto">
             <PageBuilderChat
               turns={chatTurns}
@@ -1850,28 +2039,18 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                 ))}
                 {!blocks.length && <p className="text-sm text-slate-500">No sections yet.</p>}
               </div>
-              <div className="mt-3 flex flex-wrap gap-1">
-                {BLOCK_TYPES.map((t) => (
-                  <button key={t} className={chip}
-                    onClick={() => {
-                      const nb = blankBlock(t);
-                      setBlocks([...blocks, nb]);
-                      setSelectedId(nb.id);
-                      requestAnimationFrame(() =>
-                        document.getElementById(`canvas-block-${nb.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }));
-                    }}>
-                    + {LABELS[t]}</button>
-                ))}
+              <div className="mt-4 border-t border-[#e7dfd0] pt-4">
+                {blockPalette()}
               </div>
             </div>
           </aside>
 
-          <div ref={canvasWrapRef} className="min-w-0 overflow-x-auto rounded-3xl bg-[#efe9da] p-3 sm:p-5">
+          <div ref={canvasWrapRef} className="min-w-0 overflow-x-auto rounded-3xl bg-[#efe9da] p-3">
             <p className="mb-2 text-center text-xs font-medium text-slate-500">
               {DEVICE_LABEL[device]}{fitScale < 1 ? ` · scaled ${Math.round(fitScale * 100)}% to fit` : ""}
               {" "}· click a section to select it, click text to edit inline, drag ⠿ to reorder
             </p>
-            <div className="mx-auto transition-[width] duration-300"
+            <div data-canvas-device={device} className="mx-auto transition-[width] duration-300"
               style={{ width: DEVICE_WIDTH[device], zoom: fitScale }}>
               <div
                 className={`overflow-hidden shadow-lg ring-1 ring-black/10 ${
@@ -1885,27 +2064,62 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                     <span className={`rounded-full bg-slate-800 ${device === "mobile" ? "h-5 w-24" : "h-1.5 w-16"}`} />
                   </div>
                 )}
-                {(d.brandName || title) && (
-                  <div className={`flex items-center justify-between gap-3 pt-5 ${canvasPad}`}>
-                    <span className="truncate font-bold" style={{ fontFamily: d.headingFont }}>{d.brandName || title}</span>
-                    {device === "desktop" && (navRows().length > 0 || autoSectionNav(blocks).length > 0) && (
-                      <nav aria-label="Site pages" className="flex shrink-0 items-center gap-4 text-sm font-medium" style={{ color: d.muted }}>
-                        {navRows().map((r) => (
-                          <span key={r.slug} className={r.slug === page.slug ? "font-bold underline underline-offset-4" : ""}>{r.label}</span>
-                        ))}
-                        {autoSectionNav(blocks).map((n) => (
-                          <span key={n.href}>{n.label}</span>
+                {(d.brandName || title) && (() => {
+                  // One deduped menu (site pages + section anchors):
+                  // duplicates wasted header width and pushed items
+                  // like "Location & hours" off the clipped edge.
+                  const seen = new Set<string>();
+                  const items = [
+                    ...navRows().map((r) => ({ label: r.label, current: r.slug === page.slug })),
+                    ...autoSectionNav(blocks).map((n) => ({ label: n.label, current: false })),
+                  ].filter((n) => {
+                    const key = n.label.trim().toLowerCase();
+                    if (!key || seen.has(key)) return false;
+                    seen.add(key); return true;
+                  });
+                  const itemCls = (current: boolean) =>
+                    `whitespace-nowrap ${current ? "font-bold underline underline-offset-4" : ""}`;
+                  return (
+                  <div className={`flex flex-wrap items-center gap-x-3 gap-y-2 pt-5 ${canvasPad}`}>
+                    <span className="min-w-0 max-w-[45%] shrink truncate font-bold" style={{ fontFamily: d.headingFont }}>{d.brandName || title}</span>
+                    {device === "desktop" && items.length > 0 && (
+                      // Wraps to a second row instead of clipping:
+                      // nav is shrinkable (min-w-0, flex-1) and every
+                      // item wraps whole (whitespace-nowrap per item).
+                      <nav aria-label="Site pages"
+                        className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-x-4 gap-y-1 text-sm font-medium"
+                        style={{ color: d.muted }}>
+                        {items.map((n) => (
+                          <span key={n.label} className={itemCls(n.current)}>{n.label}</span>
                         ))}
                       </nav>)}
+                    {device !== "desktop" && items.length > 0 && (
+                      <button type="button" aria-expanded={navOpen} aria-label="Site menu"
+                        onClick={(e) => { e.stopPropagation(); setNavOpen((v) => !v); }}
+                        className="ml-auto shrink-0 rounded-full border border-black/10 px-3 py-1.5 text-sm font-semibold">
+                        {navOpen ? "✕ Close" : "☰ Menu"}</button>)}
                     <span className="shrink-0 px-4 py-2 text-sm font-semibold"
                       style={{ background: d.button, color: d.buttonText, borderRadius: d.radius }}>
                       {str(blocks.find((b) => b.type === "hero")?.cta) || "Enquire"}</span>
+                    {device !== "desktop" && navOpen && items.length > 0 && (
+                      <nav aria-label="Site pages"
+                        className="flex w-full flex-wrap gap-x-4 gap-y-2 border-t border-black/10 pt-3 text-sm font-medium"
+                        style={{ color: d.muted }}>
+                        {items.map((n) => (
+                          <span key={n.label} className={itemCls(n.current)}>{n.label}</span>
+                        ))}
+                      </nav>)}
                   </div>
-                )}
+                  );
+                })()}
                 <div className={`space-y-8 py-8 ${canvasPad}`}>
                   {blocks.map(canvasBlock)}
-                  {!blocks.length && <p className="py-16 text-center text-sm" style={{ color: d.muted }}>
-                    Blank page — add a section on the left, or ask Urbis.</p>}
+                  {!blocks.length && (
+                    <div className="rounded-3xl bg-white/95 p-5 text-left shadow-sm ring-1 ring-black/5">
+                      <p className="text-sm font-semibold" style={{ color: d.muted }}>
+                        Blank page — add your first section below, or ask Urbis on the left.</p>
+                      <div className="mt-4">{blockPalette("Start your blank page")}</div>
+                    </div>)}
                 </div>
               </div>
             </div>
@@ -1950,10 +2164,10 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
               className="rounded-full bg-white px-3 py-1.5 text-sm font-semibold">✕ Close</button>
           </div>
           <div className="mx-auto w-full flex-1 overflow-auto">
-            <iframe key={previewKey} title="Draft page preview"
+            <iframe key={previewKey} title="Draft page preview" data-preview-device={previewDevice}
               src={`/dashboard/pages/${page.id}/preview`}
               className="mx-auto block h-full rounded-2xl bg-white shadow-2xl transition-[width] duration-300"
-              style={{ width: DEVICE_WIDTH[previewDevice], maxWidth: "100%", minHeight: "70dvh" }} />
+              style={{ width: PREVIEW_WIDTH[previewDevice], maxWidth: "100%", minHeight: "70dvh" }} />
           </div>
           <p className="pt-2 text-center text-xs text-white/70">
             {DEVICE_LABEL[previewDevice]} · private draft — publish to make it public. Esc closes.

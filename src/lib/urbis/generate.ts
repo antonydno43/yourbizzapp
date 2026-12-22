@@ -52,11 +52,561 @@ export const FUNCTIONAL_BLOCK_TYPES = [
   "live-menu", "order", "reservation", "enquiry", "catering",
   "support", "reviews-submit", "newsletter", "whatsapp-cta",
   "location", "gallery", "reviews",
+  // Embed-palette additions (Dec 22): a working carousel, quote and
+  // appointment requests (real CRM-lead submits via the enquiry flow,
+  // distinct types so they never dedupe against an enquiry block),
+  // and a custom-module list (page items, optionally referencing a
+  // custom module by slug/name).
+  "carousel", "quote", "appointment", "custom-list",
 ] as const;
 export const BLOCK_TYPE_ALIASES: Record<string, string> = {
   testimonials: "reviews", whatsapp: "whatsapp-cta",
   contact: "location", services: "live-menu",
 };
+
+/* ---------------- section style variety (align / bg / cards) ----------------
+ * One definition of what a section's style fields mean, shared by the
+ * public renderer, draft preview and editor canvas. Before this each
+ * renderer honoured a different subset (public: text-align + surface/
+ * accent only; preview: neither), so alignment "did not work" and
+ * every section looked standard. Fields on the block:
+ *   align:     "left" | "center" | "right"
+ *   bg:        "none" | "surface" | "accent" | "primary" | "gradient"
+ *   cardStyle: "elevated" | "flat" | "outline" | "tinted" | "bold"
+ *   variant:   per-type layout (see BLOCK_VARIANTS; "carousel" is a
+ *              real variant for gallery/testimonials/reviews/services/
+ *              pricing/products/custom-list, not just a block type)
+ */
+export const SECTION_ALIGNS = ["left", "center", "right"] as const;
+export type SectionAlign = (typeof SECTION_ALIGNS)[number];
+export const SECTION_BGS = ["none", "surface", "accent", "primary", "gradient"] as const;
+export type SectionBg = (typeof SECTION_BGS)[number];
+export const SECTION_CARD_STYLES =
+  ["elevated", "flat", "outline", "tinted", "bold"] as const;
+export type SectionCardStyle = (typeof SECTION_CARD_STYLES)[number];
+
+export const SECTION_BG_LABELS: Record<SectionBg, string> = {
+  none: "No background", surface: "Card panel", accent: "Accent panel",
+  primary: "Brand panel", gradient: "Gradient panel",
+};
+export const SECTION_CARD_LABELS: Record<SectionCardStyle, string> = {
+  elevated: "Elevated cards", flat: "Flat cards", outline: "Outline cards",
+  tinted: "Tinted cards", bold: "Brand cards",
+};
+
+/** Layout variants each block type can actually render. The builder's
+ *  Style picker and both renderers should read this, not local copies. */
+export const BLOCK_VARIANTS: Record<string, string[]> = {
+  hero: ["center", "left", "split", "banner", "minimal", "grid"],
+  about: ["image-right", "image-left", "text"],
+  services: ["cards", "list", "grid", "carousel"],
+  pricing: ["grid", "cards", "list", "carousel"],
+  products: ["grid", "cards", "list", "carousel"],
+  gallery: ["grid", "masonry", "list", "carousel"],
+  testimonials: ["quotes", "grid", "list", "carousel"],
+  reviews: ["quotes", "grid", "list", "carousel"],
+  faq: ["accordion", "open", "grid"],
+  carousel: ["photos", "quotes", "cards"],
+  "custom-list": ["cards", "list", "grid", "carousel"],
+  "live-menu": ["list", "cards", "grid"],
+  order: ["cart", "list", "cards"],
+  quote: ["card", "split"],
+  appointment: ["card", "split"],
+  enquiry: ["card", "split"],
+  form: ["card", "split"],
+};
+export const blockVariant = (block: PageBlock, fallback = ""): string => {
+  const v = typeof block.variant === "string" ? block.variant : "";
+  const allowed = BLOCK_VARIANTS[block.type];
+  return allowed?.includes(v) ? v : fallback || allowed?.[0] || "";
+};
+
+export interface SectionThemeTokens {
+  bg: string; surface: string; text: string; muted: string;
+  primary: string; accent: string; button?: string; buttonText?: string;
+  radius?: number; headingFont?: string;
+}
+export interface SectionStyle {
+  align: SectionAlign; bg: SectionBg; card: SectionCardStyle;
+  /** Wrapper classes: alignment that reaches headings, copy and
+   *  action rows — while form labels/inputs stay left-aligned. */
+  className: string;
+  /** Wrapper inline style (panel background + readable text colour). */
+  style: Record<string, string | number>;
+  headingClassName: string;
+  /** Constrain-and-align class for a max-width content column. */
+  columnClassName: string;
+  /** Apply to each card in the section (class + style together). */
+  cardClassName: string;
+  cardStyle: Record<string, string | number>;
+  /** True when the panel is dark/brand: muted copy needs lightening. */
+  onDark: boolean;
+}
+const ALIGN_CLASS: Record<SectionAlign, string> = {
+  left: "text-left [&_h2]:text-left [&_.yb-actions]:justify-start",
+  center: "text-center [&_h2]:text-center [&_.yb-actions]:justify-center [&_p]:mx-auto",
+  right: "text-right [&_h2]:text-right [&_.yb-actions]:justify-end [&_p]:ml-auto",
+};
+export function sectionStyleFor(
+  block: PageBlock, theme: SectionThemeTokens,
+): SectionStyle {
+  const align: SectionAlign = SECTION_ALIGNS.includes(block.align as SectionAlign)
+    ? (block.align as SectionAlign) : "left";
+  const bg: SectionBg = SECTION_BGS.includes(block.bg as SectionBg)
+    ? (block.bg as SectionBg) : "none";
+  const card: SectionCardStyle =
+    SECTION_CARD_STYLES.includes(block.cardStyle as SectionCardStyle)
+      ? (block.cardStyle as SectionCardStyle) : "elevated";
+  const onDark = bg === "primary" || bg === "gradient";
+  const style: Record<string, string | number> =
+    bg === "surface" ? { background: theme.surface }
+    : bg === "accent" ? { background: theme.accent }
+    : bg === "primary" ? { background: theme.primary, color: theme.accent }
+    : bg === "gradient" ? {
+        background: `linear-gradient(135deg, ${theme.primary}, ${theme.accent})`,
+        color: theme.accent,
+      }
+    : {};
+  const cardStyle: Record<string, string | number> =
+    card === "flat" ? { background: theme.surface }
+    : card === "outline" ? {
+        background: "transparent", border: `1.5px solid ${theme.primary}55`,
+      }
+    : card === "tinted" ? { background: theme.accent }
+    : card === "bold" ? { background: theme.primary, color: theme.accent }
+    : { background: theme.surface };
+  return {
+    align, bg, card, onDark, style, cardStyle,
+    className: `${ALIGN_CLASS[align]} [&_form]:text-left [&_label]:text-left` +
+      (bg !== "none" ? " rounded-3xl p-5 sm:p-8" : ""),
+    headingClassName: align === "center" ? "text-center"
+      : align === "right" ? "text-right" : "text-left",
+    columnClassName: align === "center" ? "mx-auto" : align === "right" ? "ml-auto" : "",
+    cardClassName: "rounded-3xl p-5" +
+      (card === "elevated" ? " shadow-sm" : card === "bold" ? " shadow" : ""),
+  };
+}
+
+/* ---------------- carousel data shape ----------------
+ * A carousel block (or a "carousel" variant of gallery/testimonials/
+ * services/…) carries ONE of:
+ *   slides: [{ image?, title?, text?, quote?, name?, role?, price?,
+ *              href?, cta?, sample? }]
+ *   images: string[] (+ alts: string[])          — gallery shape
+ *   items:  [{ quote, name } | { name, desc, price, image }] — reviews/
+ *           services shape
+ * carouselSlidesFor normalises all three so public, preview and canvas
+ * render identical slides. autoplay: boolean (default true when >1
+ * slide), autoplayMs: number (clamped 2.5s–12s), loop: boolean.
+ */
+export interface CarouselSlide {
+  image: string; title: string; text: string; quote: string;
+  name: string; role: string; price: number | null;
+  href: string; cta: string; sample: boolean;
+}
+const slideStr = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+export function carouselSlidesFor(block: PageBlock): CarouselSlide[] {
+  const recs = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v)
+      ? v.filter((x): x is Record<string, unknown> =>
+          !!x && typeof x === "object") : [];
+  const mk = (o: Partial<CarouselSlide>): CarouselSlide => ({
+    image: "", title: "", text: "", quote: "", name: "", role: "",
+    price: null, href: "", cta: "", sample: false, ...o,
+  });
+  const slides = recs(block.slides).map((s) => mk({
+    image: slideStr(s.image) || slideStr(s.src),
+    title: slideStr(s.title) || slideStr(s.heading),
+    text: slideStr(s.text) || slideStr(s.desc) || slideStr(s.description),
+    quote: slideStr(s.quote), name: slideStr(s.name) || slideStr(s.author),
+    role: slideStr(s.role),
+    price: Number.isFinite(Number(s.price)) && s.price !== undefined && s.price !== ""
+      ? Number(s.price) : null,
+    href: slideStr(s.href) || slideStr(s.url), cta: slideStr(s.cta),
+    sample: s.sample === true,
+  })).filter((s) => s.image || s.title || s.text || s.quote);
+  if (slides.length) return slides;
+  const images = Array.isArray(block.images)
+    ? block.images.filter((x): x is string => typeof x === "string" && !!x.trim())
+    : [];
+  if (images.length) {
+    const alts = Array.isArray(block.alts) ? block.alts : [];
+    return images.map((image, i) => mk({
+      image, title: slideStr(alts[i]),
+    }));
+  }
+  return recs(block.items).map((it) => mk({
+    image: slideStr(it.image),
+    title: slideStr(it.name) && !slideStr(it.quote) ? slideStr(it.name) : "",
+    text: slideStr(it.desc) || slideStr(it.description),
+    quote: slideStr(it.quote) || (slideStr(it.text) && slideStr(it.name) ? slideStr(it.text) : ""),
+    name: slideStr(it.quote) || slideStr(it.text) ? slideStr(it.name) || slideStr(it.author) : "",
+    role: slideStr(it.role),
+    price: Number.isFinite(Number(it.price)) && it.price !== undefined && it.price !== ""
+      ? Number(it.price) : null,
+    sample: it.sample === true,
+  })).filter((s) => s.image || s.title || s.text || s.quote);
+}
+export const nextCarouselIndex = (
+  index: number, delta: number, count: number, loop = true,
+): number => {
+  if (count <= 0) return 0;
+  const next = index + delta;
+  return loop ? ((next % count) + count) % count
+    : Math.min(count - 1, Math.max(0, next));
+};
+export const carouselAutoplayMs = (block: PageBlock): number => {
+  if (block.autoplay === false) return 0;
+  const ms = Number(block.autoplayMs);
+  return Number.isFinite(ms) && ms > 0
+    ? Math.min(12000, Math.max(2500, Math.round(ms))) : 5000;
+};
+
+/* ---------------- embed-apps block palette (catalogue) ----------------
+ * Every section a blank page can add, grouped the way Wix/Youform
+ * group theirs. Each entry creates a REAL wired block via
+ * createPaletteBlock: app embeds reference the owning app's records
+ * (formSlug, live inventory, approved reviews…) or submit into it
+ * (CRM lead, Desk ticket, Campaigns subscriber…); content blocks
+ * carry editable starter copy, sample-labelled where invented.
+ * Nothing here is a dead placeholder: if a block needs a setup step
+ * (WhatsApp number, products in Inventory) the entry says so in
+ * `needsSetup` and the block degrades honestly until then.
+ */
+export type PaletteGroup = "Embed an app" | "Sell & book" | "Content" | "Media & style";
+export interface PaletteEntry {
+  key: string; label: string; group: PaletteGroup;
+  /** Owning YourBizz app, or "Pages" for plain content. */
+  app: string;
+  description: string;
+  /** Block type createPaletteBlock emits. */
+  blockType: string;
+  wiring: "live-data" | "submit" | "link" | "content";
+  needsSetup?: string;
+}
+export const BLOCK_PALETTE: PaletteEntry[] = [
+  // Embed an app — the blank-page gap ram hit.
+  { key: "form", label: "Form (Forms app)", group: "Embed an app", app: "Forms",
+    description: "Embed one of your Forms; submissions land in Forms + CRM. Works as a built-in enquiry form until you connect a form.",
+    blockType: "form", wiring: "submit" },
+  { key: "enquiry", label: "Enquiry → CRM lead", group: "Embed an app", app: "CRM",
+    description: "Enquiry form whose submissions become CRM leads with email notification.",
+    blockType: "enquiry", wiring: "submit" },
+  { key: "quote", label: "Quote request", group: "Embed an app", app: "CRM",
+    description: "Request-a-quote form (service, budget, date) → CRM lead you can price and reply to.",
+    blockType: "quote", wiring: "submit" },
+  { key: "appointment", label: "Book an appointment", group: "Embed an app", app: "CRM",
+    description: "Calendar/appointment request (service, date, time) → CRM lead; you confirm the slot.",
+    blockType: "appointment", wiring: "submit" },
+  { key: "support", label: "Support tickets (Desk)", group: "Embed an app", app: "Desk",
+    description: "Raise a support ticket + track it; published Desk help articles show above the form.",
+    blockType: "support", wiring: "submit" },
+  { key: "newsletter", label: "Newsletter signup", group: "Embed an app", app: "Campaigns",
+    description: "Email signup into the same audience Campaigns sends to.",
+    blockType: "newsletter", wiring: "submit" },
+  { key: "reviews", label: "Customer reviews", group: "Embed an app", app: "Reviews",
+    description: "Approved reviews appear automatically; nothing to type or copy.",
+    blockType: "reviews", wiring: "live-data",
+    needsSetup: "Shows once you approve a review in Reviews." },
+  { key: "reviews-submit", label: "Leave a review", group: "Embed an app", app: "Reviews",
+    description: "Star-rating review form, held for your approval before publishing.",
+    blockType: "reviews-submit", wiring: "submit" },
+  { key: "whatsapp", label: "WhatsApp chat button", group: "Embed an app", app: "WhatsApp",
+    description: "Click-to-chat section + floating WhatsApp button.",
+    blockType: "whatsapp-cta", wiring: "link",
+    needsSetup: "Add your WhatsApp number in the section settings." },
+  { key: "custom-list", label: "Custom module list", group: "Embed an app", app: "Custom modules",
+    description: "A list for a custom module (classes, listings, team, offers…) as cards, list, grid or carousel.",
+    blockType: "custom-list", wiring: "content" },
+  // Sell & book — live inventory / orders / reservations.
+  { key: "live-menu", label: "Live menu (Inventory)", group: "Sell & book", app: "Inventory",
+    description: "Menu read live from Inventory — prices, photos and sold-out update themselves.",
+    blockType: "live-menu", wiring: "live-data",
+    needsSetup: "Add products in Inventory; they appear here." },
+  { key: "order", label: "Order online (cart)", group: "Sell & book", app: "Orders",
+    description: "Cart + checkout bound to Inventory and Orders.",
+    blockType: "order", wiring: "submit",
+    needsSetup: "Needs products in Inventory (pair with Live menu)." },
+  { key: "products", label: "Products (Inventory)", group: "Sell & book", app: "Inventory",
+    description: "Live product cards with prices from Inventory.",
+    blockType: "products", wiring: "live-data",
+    needsSetup: "Add products in Inventory; they appear here." },
+  { key: "reservation", label: "Table reservation", group: "Sell & book", app: "Reservations",
+    description: "Reserve a table with date, time and party size; confirmation by phone/WhatsApp.",
+    blockType: "reservation", wiring: "submit" },
+  { key: "catering", label: "Catering / custom orders", group: "Sell & book", app: "CRM",
+    description: "Event/catering quote request with date, guests and photo upload → CRM lead.",
+    blockType: "catering", wiring: "submit" },
+  { key: "pricing", label: "Pricing plans", group: "Sell & book", app: "Pages",
+    description: "Price plans as cards, list, grid or carousel — edit names, prices and features.",
+    blockType: "pricing", wiring: "content" },
+  { key: "services", label: "Services & prices", group: "Sell & book", app: "Pages",
+    description: "What you offer, with prices — cards, list, grid or carousel.",
+    blockType: "services", wiring: "content" },
+  // Content.
+  { key: "hero", label: "Hero banner", group: "Content", app: "Pages",
+    description: "Headline, sub-heading, photo and buttons — six layouts.",
+    blockType: "hero", wiring: "content" },
+  { key: "about", label: "About / our story", group: "Content", app: "Pages",
+    description: "Your story with a photo, left or right.",
+    blockType: "about", wiring: "content" },
+  { key: "faq", label: "FAQ", group: "Content", app: "Pages",
+    description: "Questions and answers — accordion, open or grid.",
+    blockType: "faq", wiring: "content" },
+  { key: "testimonials", label: "Testimonials (typed)", group: "Content", app: "Pages",
+    description: "Quotes you type in, sample-labelled until replaced — or use Customer reviews for approved ones.",
+    blockType: "testimonials", wiring: "content" },
+  { key: "location", label: "Location, hours & map", group: "Content", app: "Pages",
+    description: "Address, opening hours, phone and a live map with directions.",
+    blockType: "location", wiring: "content" },
+  { key: "contact", label: "Contact + form", group: "Content", app: "Pages",
+    description: "Contact details beside an enquiry form (and optional newsletter).",
+    blockType: "contact", wiring: "submit" },
+  { key: "cta", label: "Call to action", group: "Content", app: "Pages",
+    description: "A bold banner with one clear button.",
+    blockType: "cta", wiring: "link" },
+  { key: "footer", label: "Footer", group: "Content", app: "Pages",
+    description: "Site links, socials and copyright.",
+    blockType: "footer", wiring: "content" },
+  // Media & style.
+  { key: "carousel", label: "Carousel / slider", group: "Media & style", app: "Pages",
+    description: "Auto-playing slider with arrows, dots, swipe and keyboard — photos, quotes or cards.",
+    blockType: "carousel", wiring: "content" },
+  { key: "gallery", label: "Photo gallery", group: "Media & style", app: "Pages",
+    description: "Your photos as grid, masonry, list or carousel.",
+    blockType: "gallery", wiring: "content",
+    needsSetup: "Add photo URLs in the section settings." },
+];
+export const paletteEntry = (key: string): PaletteEntry | null =>
+  BLOCK_PALETTE.find((e) => e.key === key) ?? null;
+
+export interface PaletteBlockOptions {
+  businessName?: string; phone?: string; email?: string;
+  /** Connect the form block to this Forms record immediately. */
+  formSlug?: string;
+  /** Custom-module name/slug the custom-list references. */
+  moduleName?: string; moduleSlug?: string;
+  align?: SectionAlign; bg?: SectionBg; cardStyle?: SectionCardStyle;
+  variant?: string;
+}
+const paletteField = (key: string, label: string, type: string,
+  required: boolean, extra: Record<string, unknown> = {}) =>
+  ({ id: key, key, label, type, required, ...extra });
+
+/** Create the real, wired block for a palette entry (null = unknown key). */
+export function createPaletteBlock(
+  key: string, opts: PaletteBlockOptions = {},
+): PageBlock | null {
+  const entry = paletteEntry(key);
+  if (!entry) return null;
+  const name = opts.businessName?.trim() || "us";
+  const phone = opts.phone?.trim() ?? "";
+  const base: PageBlock = { id: blockId(), type: entry.blockType,
+    align: opts.align ?? "left",
+    ...(opts.bg && opts.bg !== "none" ? { bg: opts.bg } : {}),
+    ...(opts.cardStyle ? { cardStyle: opts.cardStyle } : {}),
+    ...(opts.variant && BLOCK_VARIANTS[entry.blockType]?.includes(opts.variant)
+      ? { variant: opts.variant } : {}) };
+  const F = paletteField;
+  switch (key) {
+    case "form": return { ...base, heading: "Send an enquiry",
+      sub: `Tell ${name} what you need — we reply within working hours.`,
+      formSlug: opts.formSlug ?? "", purpose: "enquiry",
+      bound: true, binding: opts.formSlug ? "forms" : "inline-enquiry",
+      fields: opts.formSlug ? [] : [
+        F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email (optional)", "email", false),
+        F("message", "What do you need?", "textarea", false)],
+      cta: "Send enquiry" };
+    case "enquiry": return { ...base, heading: "Send an enquiry",
+      sub: `Questions for ${name}? Enquiries land straight in our CRM.`,
+      binding: "crm-lead", purpose: "enquiry", bound: true, destination: "crm",
+      fields: [F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email (optional)", "email", false),
+        F("subject", "Subject", "text", false),
+        F("message", "Your message", "textarea", true)],
+      showForm: true, cta: "Send enquiry" };
+    case "quote": return { ...base, heading: "Request a quote",
+      sub: `Tell ${name} what you need and your budget — we send an honest quote, no obligation.`,
+      binding: "crm-lead", purpose: "quote", bound: true, destination: "crm",
+      variant: base.variant ?? "card",
+      fields: [F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email (optional)", "email", false),
+        F("service", "What do you need a quote for?", "text", true),
+        F("budget", "Your budget (₹, optional)", "number", false),
+        F("needed_by", "Needed by (optional)", "date", false),
+        F("message", "Details", "textarea", true)],
+      showForm: true, cta: "Request quote" };
+    case "appointment": return { ...base, heading: "Book an appointment",
+      sub: `Pick a service, date and time — ${name} confirms your slot by phone or WhatsApp.`,
+      binding: "crm-lead", purpose: "appointment", bound: true, destination: "crm",
+      variant: base.variant ?? "card",
+      fields: [F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email (optional)", "email", false),
+        F("service", "Service / reason", "text", true),
+        F("date", "Preferred date", "date", true),
+        F("time", "Preferred time", "time", true),
+        F("message", "Anything we should know? (optional)", "textarea", false)],
+      showForm: true, cta: "Request appointment" };
+    case "support": return { ...base, heading: "Support",
+      sub: `Something not right? Raise a ticket with ${name} and track it to resolution.`,
+      binding: "support-ticket", purpose: "support", bound: true, tracking: true,
+      trackField: F("ticket_id", "Ticket ID / your phone", "text", false),
+      fields: [F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email (optional)", "email", false),
+        F("issue", "Subject", "text", true),
+        F("priority", "Priority", "dropdown", false,
+          { options: ["low", "medium", "high", "urgent"] }),
+        F("category", "Category", "dropdown", false,
+          { options: ["Order issue", "Billing", "Quality", "Delivery", "Other"] }),
+        F("message", "Describe the issue", "textarea", true)],
+      cta: "Raise a ticket" };
+    case "newsletter": return { ...base, heading: "Join our newsletter",
+      sub: `Offers and updates from ${name} — once in a while, never spam.`,
+      formSlug: "", purpose: "newsletter", bound: true, binding: "newsletter",
+      fields: [F("name", "Your name", "name", false),
+        F("email", "Email for our newsletter", "email", true),
+        F("consent", "Email me updates and offers", "checkbox", true)],
+      cta: "Subscribe" };
+    case "reviews": return { ...base, heading: "What customers say",
+      variant: base.variant ?? "quotes", source: "approved-reviews",
+      binding: "reviews", live: true, items: [] };
+    case "reviews-submit": return { ...base, heading: "Leave a review",
+      sub: `Visited ${name}? Reviews appear after a quick approval.`,
+      binding: "reviews", purpose: "review", bound: true, moderation: true,
+      fields: [F("name", "Your name", "name", true),
+        F("email", "Email (not published)", "email", false),
+        F("stars", "Your rating", "rating", true,
+          { options: ["5", "4", "3", "2", "1"] }),
+        F("title", "Review title", "text", false),
+        F("text", "Your review", "textarea", true)],
+      cta: "Submit review" };
+    case "whatsapp": return { ...base, heading: "Chat on WhatsApp",
+      sub: `Fastest way to reach ${name} — tap to start a WhatsApp chat.`,
+      label: "Chat on WhatsApp", buttonLabel: "Chat on WhatsApp",
+      phone, message: `Hi ${name}, I have a question.`,
+      href: phone ? `https://wa.me/${phone.replace(/\D/g, "")}` : "",
+      floating: true, visible: true,
+      ...(phone ? {} : { phonePlaceholder: true }) };
+    case "custom-list": return { ...base,
+      heading: opts.moduleName?.trim() || "Explore",
+      sub: "Edit these items in the section settings, or point the section at your custom module.",
+      variant: base.variant ?? "cards",
+      source: "custom-module", binding: "custom-module",
+      moduleName: opts.moduleName?.trim() ?? "",
+      moduleSlug: opts.moduleSlug?.trim() ?? "",
+      items: [
+        { name: "First item", desc: "Describe this item — edit me in the section settings.", sample: true },
+        { name: "Second item", desc: "Add a price, photo or link for each item.", sample: true },
+        { name: "Third item", desc: "Switch this section to list, grid or carousel style anytime.", sample: true }] };
+    case "live-menu": return { ...base, heading: "Our menu",
+      sub: `Today's menu at ${name}, straight from inventory — sold-out items are badged.`,
+      variant: base.variant ?? "list", source: "inventory",
+      binding: "inventory", live: true, showPrices: true,
+      showAvailability: true, categories: [], items: [],
+      emptyState: "Our menu is being updated — please call or WhatsApp us for today's items." };
+    case "order": return { ...base, heading: "Order online",
+      sub: `Pick from the live menu, add to cart and check out — ${name} confirms right away.`,
+      variant: base.variant ?? "cart", source: "inventory",
+      binding: "orders", live: true, cart: true, checkout: true,
+      fulfillment: ["pickup"], payment: ["upi", "cash"],
+      fields: [F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("orderType", "Pickup or delivery?", "dropdown", true,
+          { options: ["Pickup", "Delivery"] }),
+        F("deliveryAddress", "Delivery address (if delivery)", "textarea", false),
+        F("paymentMethod", "Payment", "dropdown", false,
+          { options: ["UPI", "Card", "Cash"] }),
+        F("notes", "Notes", "textarea", false)],
+      items: [], emptyState: "Ordering opens once menu items are in inventory.",
+      cta: "Place order", purpose: "order", bound: true };
+    case "products": return { ...base, heading: "Popular picks",
+      variant: base.variant ?? "grid", source: "inventory",
+      binding: "inventory", live: true, items: [] };
+    case "reservation": return { ...base, heading: "Reserve a table",
+      sub: `Book your table at ${name} — tell us when and how many, we confirm shortly.`,
+      binding: "reservations", purpose: "reservation", bound: true,
+      fields: [F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("date", "Date", "date", true),
+        F("time", "Time", "time", true),
+        F("partySize", "Guests", "number", true),
+        F("notes", "Occasion / seating preference", "textarea", false)],
+      confirmation: "We confirm every reservation by phone or WhatsApp.",
+      cta: "Reserve a table" };
+    case "catering": return { ...base, heading: "Catering & custom orders",
+      sub: `Parties and office lunches — tell ${name} the date and headcount, we quote honestly.`,
+      binding: "crm-lead", purpose: "catering", bound: true, destination: "crm",
+      fields: [F("name", "Your name", "name", true),
+        F("phone", "Phone / WhatsApp", "phone", true),
+        F("email", "Email (optional)", "email", false),
+        F("eventType", "Event type", "dropdown", false,
+          { options: ["Birthday", "Wedding", "Office / corporate", "House party", "Other"] }),
+        F("eventDate", "Event date", "date", true),
+        F("guests", "Expected guests", "number", false),
+        F("message", "Tell us about the event and what you need", "textarea", true)],
+      cta: "Request catering quote" };
+    case "pricing": return { ...base, heading: "Simple, honest pricing",
+      variant: base.variant ?? "grid",
+      items: [
+        { name: "Standard", price: 0, desc: "Set your price in the editor.", features: ["Transparent pricing"] },
+        { name: "Premium", price: 0, desc: "Set your price in the editor.", features: ["Priority handling"] }] };
+    case "services": return { ...base, heading: "What we offer",
+      variant: base.variant ?? "cards",
+      items: [{ name: "Your service", price: 0,
+        desc: "Describe the service and set its price in the editor.", features: [] }] };
+    case "hero": return { ...base, heading: opts.businessName?.trim() || "Welcome",
+      sub: "", cta: "Book your slot", ctaHref: "#enquire",
+      buttons: [{ id: "btn-primary", label: "Book your slot",
+        href: "#enquire", kind: "primary" }],
+      layout: "center", image: "", align: opts.align ?? "center" };
+    case "about": return { ...base, heading: "Why customers choose us",
+      text: "", image: "", variant: base.variant ?? "image-right" };
+    case "faq": return { ...base, heading: "Questions, answered",
+      variant: base.variant ?? "accordion",
+      items: [
+        { q: "How do I book?", a: "Use the form on this page or WhatsApp us — we confirm within minutes." },
+        { q: "What payment methods do you accept?", a: "UPI, cards and cash." }] };
+    case "testimonials": return { ...base, heading: "Loved by our customers",
+      variant: base.variant ?? "quotes", sample: true,
+      items: [{ name: "Your customer", rating: 5, sample: true,
+        role: "Sample — replace with a real review",
+        quote: "Replace this sample with a real customer review before publishing." }] };
+    case "location": return { ...base, heading: "Location & hours",
+      phone, email: opts.email?.trim() ?? "", address: "", hours: "",
+      city: "", location: "", mapQuery: "", showMap: true,
+      addressPlaceholder: true };
+    case "contact": return { ...base, heading: "Visit or talk to us",
+      phone, email: opts.email?.trim() ?? "", address: "", hours: "",
+      showForm: true, newsletter: false };
+    case "cta": return { ...base, heading: "Ready to start?",
+      sub: "Book in one tap — no advance needed.", cta: "Book your slot",
+      ctaHref: "#enquire",
+      buttons: [{ id: "btn-primary", label: "Book your slot",
+        href: "#enquire", kind: "primary" }],
+      align: opts.align ?? "center", bg: opts.bg ?? "accent" };
+    case "footer": return { ...base, text: "", social: [], socialLinks: [] };
+    case "carousel": return { ...base, heading: "Highlights",
+      variant: base.variant ?? "cards", autoplay: true, autoplayMs: 5000,
+      loop: true, align: opts.align ?? "center",
+      slides: [
+        { title: "First highlight", sample: true,
+          text: "Edit this slide — add a photo, title and text in the section settings." },
+        { title: "Second highlight", sample: true,
+          text: "Slides auto-play and respond to arrows, dots, swipe and arrow keys." },
+        { title: "Third highlight", sample: true,
+          text: "Use photos, customer quotes or offer cards — your choice." }] };
+    case "gallery": return { ...base, heading: "See our work",
+      variant: base.variant ?? "grid", images: [], alts: [], credits: [] };
+    default: return null;
+  }
+}
+
 export const PAGE_THEMES = {
   cream: { label:"Cream & green", bg:"#FAF6EC", surface:"#FFFDF7", text:"#1B1C19", muted:"#6B675C", primary:"#14532D", accent:"#FFD964" },
   dark: { label:"Dark premium", bg:"#101613", surface:"#1A211D", text:"#F4F1E8", muted:"#A8B0A6", primary:"#FFD964", accent:"#14532D" },
@@ -695,6 +1245,9 @@ export function guidedStyle(value?: string | null):
 }
 
 const SECTION_ALIASES: [RegExp, string][] = [
+  [/carousel|slider|slideshow/, "carousel"],
+  [/quote|quotation|estimate/, "quote"],
+  [/appointment|calendar/, "appointment"],
   [/hero|banner|header|intro/, "hero"],
   [/about|story|who we are|our team/, "about"],
   [/service|treatment|program|offering|menu/, "services"],
@@ -1297,6 +1850,9 @@ const SECTION_HEADINGS: Record<string, string[]> = {
   faq: ["Common questions", "FAQs", "Good to know", "Questions, answered"],
   products: ["Popular picks", "Our products", "Best sellers", "Shop favourites"],
   contact: ["Visit us", "Contact & timings", "Find us here", "Get in touch"],
+  carousel: ["Highlights", "See it in motion", "Featured", "Take a look"],
+  quote: ["Request a quote", "Get an honest quote", "Price it for me"],
+  appointment: ["Book an appointment", "Pick a time", "Reserve your slot"],
 };
 
 /** Goal answer (key or phrase: "get bookings", "sell products",
@@ -1601,8 +2157,17 @@ function buildPage(prompt: string, businessName: string,
   const primaryButton = { id: "btn-primary", label: cta, href: "#enquire", kind: "primary" };
 
   const formDraft = generateFormDraft(prompt, answers);
-  const images = rotateFrom(ind.images, ind.images.length,
-    stratifiedIndex(variantIndex, promptOffset + 83, ind.images.length, 3)).map(unsplash);
+  // Curated pool, deduped. Hero takes [0], about [1]; the gallery
+  // starts after them (see galleryImages below) so the same photo
+  // does not lead three sections. Live search replaces these with
+  // verified relevant photos (images.ts); curated URLs are verified
+  // and pruned there too before anything is stored.
+  const images = [...new Set(rotateFrom(ind.images, ind.images.length,
+    stratifiedIndex(variantIndex, promptOffset + 83, ind.images.length, 3)))].map(unsplash);
+  const galleryCount = spec.galleryCount?.max ?? 4;
+  const galleryImages = (images.length > 2
+    ? [...images.slice(2), ...images.slice(0, 2)] : images)
+    .slice(0, galleryCount);
   const phone = ctx?.phone ?? spec.phone ??
     prompt.match(/(?<!\d)(?:\+91[\s-]?)?([6-9]\d{9})(?!\d)/)?.[1] ?? "";
   // spec.email is a real address only — "[owner@email]" never lands here.
@@ -1748,12 +2313,12 @@ function buildPage(prompt: string, businessName: string,
       // Brief's requested grid size ("6 to 8 photos") when it gave
       // one; live image search expands sub-topic queries to fill it
       // (images.ts), curated pool is only the fallback.
-      images: images.slice(0, spec.galleryCount?.max ?? 4),
-      credits: images.slice(0, spec.galleryCount?.max ?? 4).map(() => ""),
+      images: galleryImages,
+      credits: galleryImages.map(() => ""),
       ...(spec.galleryCount
         ? { requestedCount: spec.galleryCount.max,
             minCount: spec.galleryCount.min } : {}),
-      alts: images.slice(0, spec.galleryCount?.max ?? 4)
+      alts: galleryImages
         .map((_, i) => `${imageAlt} — photo ${i + 1}`) },
     testimonials: { id: blockId(),
       type: spec.integration ? "reviews" : "testimonials",
@@ -1980,6 +2545,35 @@ function buildPage(prompt: string, businessName: string,
       message: `Hi ${title}, I have a question.`,
       ...(phone ? {} : { phonePlaceholder: true }),
       legacyType: "whatsapp" },
+    /* Embed-palette blocks, composed from the same catalogue the
+     * builder palette uses (createPaletteBlock) so a generated quote/
+     * appointment/carousel is identical in shape to a hand-added one.
+     * Carousel slides come from THIS brief's content, never samples:
+     * photos -> gallery images, quotes -> sample-labelled reviews,
+     * cards -> the priced services. */
+    carousel: (() => {
+      const block = createPaletteBlock("carousel",
+        { businessName: title, phone })!;
+      block.heading = headingFor("carousel");
+      const kind = spec.carouselKind ?? "cards";
+      block.variant = kind;
+      block.slides = kind === "photos"
+        ? galleryImages.map((image, i) => ({ image,
+            title: `${imageAlt} — photo ${i + 1}` }))
+        : kind === "quotes"
+          ? rotateFrom(ind.testimonials, 4,
+              stratifiedIndex(variantIndex, promptOffset + 101,
+                ind.testimonials.length, 2)).map((t) => ({
+              quote: t.quote, name: t.name, sample: true,
+              role: "Sample review — replace with a real customer review" }))
+          : (priced.length ? priced : services).slice(0, 6).map((it) => ({
+              title: it.name, text: it.desc, price: it.price }));
+      if (kind === "quotes") block.sample = true;
+      return block;
+    })(),
+    quote: createPaletteBlock("quote", { businessName: title, phone })!,
+    appointment: createPaletteBlock("appointment",
+      { businessName: title, phone })!,
     footer: { id: blockId(), type: "footer",
       ...(spec.social.length
         ? { social: spec.social,
@@ -2075,7 +2669,8 @@ function buildPage(prompt: string, businessName: string,
     // not page order. Re-interleave them by rank around the display
     // sections (which keep brief order).
     const FLOW_ONLY = new Set(["order", "reservation", "catering",
-      "enquiry", "support", "reviews-submit", "newsletter", "whatsapp-cta"]);
+      "enquiry", "support", "reviews-submit", "newsletter", "whatsapp-cta",
+      "quote", "appointment"]);
     const display = order.filter((t) => !FLOW_ONLY.has(t));
     for (const t of order.filter((x) => FLOW_ONLY.has(x))
         .sort((x, y) => (FLOW_RANK[x] ?? 65) - (FLOW_RANK[y] ?? 65))) {
@@ -2198,17 +2793,70 @@ function buildPage(prompt: string, businessName: string,
       ? Object.fromEntries(Object.entries(v as Record<string, unknown>)
           .map(([k, val]) => [k, stripSlots(val)]))
       : v;
-  const blocks = rawBlocks.map((b) => stripSlots(b) as PageBlock);
-  // Archetype composition dressing: section spacing, tinted panels
-  // and heading alignment — all fields the renderer/builder honour
-  // (paddingY, bg, align), applied to content sections only.
+  let blocks = rawBlocks.map((b) => stripSlots(b) as PageBlock);
+  /* Carousel: a brief that asks for one gets one — as the gallery/
+   * reviews section in carousel variant when that section exists
+   * (never a duplicate slider beside it), else as its own block.
+   * Without a carousel ask, gallery/testimonials still rotate into
+   * carousel variant on some generations so repeats visibly vary
+   * instead of always rendering the standard grid. */
   {
+    const gallery = blocks.find((b) => b.type === "gallery");
+    const quotes = blocks.find((b) =>
+      b.type === "testimonials" || b.type === "reviews");
+    if (spec.carousel) {
+      const target = spec.carouselKind === "photos" ? gallery
+        : spec.carouselKind === "quotes" ? quotes : undefined;
+      if (target) {
+        target.variant = "carousel";
+        blocks = blocks.filter((b) => b.type !== "carousel");
+      } else if (!blocks.some((b) => b.type === "carousel")) {
+        // Insert at carousel rank (after gallery, before reviews),
+        // never dumped just before the footer.
+        const rank = FLOW_RANK.carousel ?? 62;
+        const at = blocks.findIndex((b) =>
+          b.type === "footer" || (FLOW_RANK[b.type] ?? 65) > rank);
+        const block = stripSlots(blocksByType.carousel) as PageBlock;
+        if (at >= 0) blocks.splice(at, 0, block); else blocks.push(block);
+      }
+    } else if (!spec.explicit) {
+      const turn = ((variantIndex + promptOffset) % 8 + 8) % 8;
+      if (turn === 1 && gallery) gallery.variant = "carousel";
+      else if (turn === 5 && quotes) quotes.variant = "carousel";
+    }
+    for (const b of blocks)
+      if (b.type === "carousel" || b.variant === "carousel") {
+        if (b.autoplay === undefined) b.autoplay = true;
+        if (b.autoplayMs === undefined) b.autoplayMs = 5000;
+        if (b.loop === undefined) b.loop = true;
+      }
+  }
+  // Archetype composition dressing: section spacing, panel
+  // backgrounds, heading alignment and card styles — all fields the
+  // renderers honour via sectionStyleFor. Alignment genuinely varies
+  // (left/center/right by archetype + rotation, forms never right),
+  // panels rotate surface/accent with an occasional brand/gradient
+  // panel, and card styles rotate so consecutive generations of the
+  // same prompt do not all look standard.
+  {
+    const ALIGN_ELIGIBLE = new Set(["about", "gallery", "testimonials",
+      "reviews", "faq", "cta", "pricing", "carousel", "services",
+      "products", "custom-list"]);
+    const CENTER_OK = new Set([...ALIGN_ELIGIBLE, "form", "enquiry",
+      "quote", "appointment", "newsletter", "contact", "location"]);
+    const CARD_TYPES = new Set(["services", "pricing", "products",
+      "testimonials", "reviews", "faq", "gallery", "carousel",
+      "custom-list", "live-menu"]);
+    const CARD_POOL: SectionCardStyle[] =
+      ["elevated", "flat", "outline", "tinted", "elevated", "bold"];
     let contentIdx = 0;
     for (const b of blocks) {
-      if (b.type === "hero" || b.type === "footer" || b.type === "whatsapp-cta")
+      if (b.type === "hero" || b.type === "footer" ||
+          b.type === "whatsapp-cta" || b.type === "whatsapp")
         continue;
       b.paddingY = archetype.spacing;
-      const panel =
+      const turn = ((variantIndex + promptOffset + contentIdx * 3) % 12 + 12) % 12;
+      let panel: SectionBg | undefined =
         archetype.panel === "alternate" && contentIdx % 2 === 1 ? "surface"
         : archetype.panel === "surface-mid" &&
             ["services", "live-menu", "testimonials", "reviews"].includes(b.type)
@@ -2218,13 +2866,36 @@ function buildPage(prompt: string, businessName: string,
         : archetype.panel === "accent-cta" &&
             ["cta", "newsletter", "form", "enquiry"].includes(b.type) ? "accent"
         : undefined;
+      // Brand/gradient panels land on the sections that can carry
+      // them, rotating by generation — never on a form (inputs must
+      // stay on a plain surface).
+      if (["cta", "carousel", "testimonials", "reviews"].includes(b.type) &&
+          turn % 4 === 2)
+        panel = turn % 8 === 2 ? "gradient" : "primary";
+      else if (!panel && turn === 7 && ALIGN_ELIGIBLE.has(b.type))
+        panel = "accent";
       if (panel) b.bg = panel;
-      if (archetype.align === "center" &&
-          ["gallery", "testimonials", "reviews", "faq", "cta", "pricing"].includes(b.type))
-        b.align = "center";
-      else if (archetype.align === "mixed" &&
-          ["testimonials", "reviews", "cta"].includes(b.type))
-        b.align = "center";
+      if (b.align === undefined || b.type === "carousel") {
+        if (archetype.align === "center" && CENTER_OK.has(b.type))
+          b.align = "center";
+        else if (archetype.align === "mixed" && ALIGN_ELIGIBLE.has(b.type))
+          b.align = (["left", "center", "left", "right"] as const)[turn % 4];
+        else if (archetype.align === "mixed" && CENTER_OK.has(b.type) &&
+            turn % 4 === 1)
+          b.align = "center";
+        else if (archetype.align === "left" && ALIGN_ELIGIBLE.has(b.type) &&
+            turn === 5)
+          b.align = "center";
+        else if (archetype.align === "left" &&
+            ["about", "testimonials", "reviews", "cta"].includes(b.type) &&
+            turn === 9)
+          b.align = "right";
+        else if (b.align === undefined) b.align = "left";
+      }
+      if (CARD_TYPES.has(b.type) && b.cardStyle === undefined)
+        b.cardStyle = CARD_POOL[
+          ((variantIndex + contentIdx) % CARD_POOL.length + CARD_POOL.length) %
+          CARD_POOL.length];
       contentIdx++;
     }
   }

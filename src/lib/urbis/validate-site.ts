@@ -156,8 +156,13 @@ export function copyGibberish(text: string): string | null {
 
 /* ---------------- images ---------------- */
 
+// stocksnap.io mirrors BLOCKED_IMAGE_HOSTS in images.ts
+// (isBlockedImageHost): hotlink-blocked in visitors' browsers, so a
+// stored URL is as unusable as a placeholder. Not imported from
+// images.ts — that module is server-only image search and this file
+// reaches the client bundle via generate.ts.
 const PLACEHOLDER_IMAGE =
-  /(placehold\.co|placeholder|via\.placeholder|dummyimage|loremflickr|lorempixel|picsum\.photos|fakeimg|placekitten|placebear|unsplash\.source)/i;
+  /(placehold\.co|placeholder|via\.placeholder|dummyimage|loremflickr|lorempixel|picsum\.photos|fakeimg|placekitten|placebear|unsplash\.source|(?:^|\.)stocksnap\.io(?:[/:?#]|$))/i;
 export const isPlaceholderImageUrl = (url: string): boolean =>
   !url || PLACEHOLDER_IMAGE.test(url) || !/^https:\/\//i.test(url);
 
@@ -208,12 +213,14 @@ const KNOWN_TYPES = new Set([
   "live-menu", "order", "reservation", "enquiry", "catering",
   "support", "reviews-submit", "newsletter", "whatsapp-cta",
   "location", "reviews",
+  // Embed-palette blocks (Dec 22).
+  "carousel", "quote", "appointment", "custom-list",
 ]);
-const ITEM_TYPES = new Set(["services", "pricing", "products", "testimonials", "faq", "reviews"]);
+const ITEM_TYPES = new Set(["services", "pricing", "products", "testimonials", "faq", "reviews", "custom-list"]);
 /** Blocks whose visible fields ARE the function. */
 const FIELD_TYPES = new Set([
   "order", "reservation", "enquiry", "catering", "support",
-  "reviews-submit", "newsletter",
+  "reviews-submit", "newsletter", "quote", "appointment",
 ]);
 const PLACEHOLDER_LITERAL =
   /\[\s*(?:(?:your|my|our|the)\s+)?(?:shop|business|company|brand|store|owner|contact)?\s*(?:name|tagline|slogan|city|town|location|address|phone|email|palette|colou?rs?|fonts?)\s*\]|\[\s*[\w.+-]+@(?:email|example|domain)[^\]]*\]/i;

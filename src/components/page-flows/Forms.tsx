@@ -98,10 +98,16 @@ export function ReservationBlock({
 /* ---------------- enquiry (visible block fields) ---------------- */
 
 export function EnquiryBlock({
-  ctx, heading, sub, fields,
+  ctx, heading, sub, fields, submitLabel = "Send enquiry",
+  subject, flow = "enquiry", validateExtra,
 }: {
   ctx: FlowBlockContext; heading: string; sub?: string;
   fields: Record<string, unknown>[];
+  submitLabel?: string;
+  /** Hidden subject line carried into the CRM lead message. */
+  subject?: string;
+  flow?: string;
+  validateExtra?: (fd: FormData) => string | null;
 }) {
   const visible = fields.filter((f) => {
     const key = String(f.key ?? f.id ?? "");
@@ -111,7 +117,7 @@ export function EnquiryBlock({
     visible.some((f) => String(f.key ?? f.id ?? "") === k);
   return (
     <FlowSection ctx={ctx} heading={heading} sub={sub}>
-      <FlowForm ctx={ctx} flow="enquiry" submitLabel="Send enquiry"
+      <FlowForm ctx={ctx} flow={flow} submitLabel={submitLabel}
         action={(fd) => submitEnquiryFlowAction(ctx.orgId, ctx.pageId, fd)}
         validate={(fd) => {
           if (has("name") && get(fd, "name").trim().length < 2)
@@ -126,8 +132,11 @@ export function EnquiryBlock({
           }
           if (!has("consent") && fd.get("consent") !== "on")
             return "Please tick the consent box so we can contact you about your enquiry.";
-          return null;
+          return validateExtra?.(fd) ?? null;
         }}>
+        {subject && !has("subject") && (
+          <input type="hidden" name="subject" value={subject} />
+        )}
         {visible.length ? visible.map((f, i) => (
           <div key={String(f.key ?? f.id ?? i)}
             className={["textarea", "message"].includes(String(f.type ?? ""))
@@ -152,6 +161,46 @@ export function EnquiryBlock({
         )}
       </FlowForm>
     </FlowSection>
+  );
+}
+
+/* ---------------- quote + appointment (CRM-lead submits) ----------------
+ * Distinct block types so they never dedupe against an enquiry block,
+ * but the same real wiring: submitEnquiryFlowAction captures every
+ * extra field (service, budget, date, time…) into the CRM lead
+ * message + answers. Appointment is an honest REQUEST — the owner
+ * confirms the slot; it does not pretend a calendar slot is held. */
+
+export function QuoteBlock({ ctx, heading, sub, fields }: {
+  ctx: FlowBlockContext; heading: string; sub?: string;
+  fields: Record<string, unknown>[];
+}) {
+  return (
+    <EnquiryBlock ctx={ctx} heading={heading} sub={sub} fields={fields}
+      flow="quote" submitLabel="Request quote" subject="Quote request"
+      validateExtra={(fd) =>
+        get(fd, "service").trim().length < 2
+          ? "Please tell us what you need a quote for." : null} />
+  );
+}
+
+export function AppointmentBlock({ ctx, heading, sub, fields }: {
+  ctx: FlowBlockContext; heading: string; sub?: string;
+  fields: Record<string, unknown>[];
+}) {
+  return (
+    <EnquiryBlock ctx={ctx} heading={heading} sub={sub} fields={fields}
+      flow="appointment" submitLabel="Request appointment"
+      subject="Appointment request"
+      validateExtra={(fd) => {
+        if (get(fd, "service").trim().length < 2)
+          return "Please tell us the service or reason for the appointment.";
+        if (!isFutureOrTodayDate(get(fd, "date")))
+          return "Please choose today or a future date for your appointment.";
+        if (!get(fd, "time"))
+          return "Please choose a preferred time.";
+        return null;
+      }} />
   );
 }
 

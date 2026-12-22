@@ -1,7 +1,13 @@
 import type { Metadata } from "next";
-import { notFound, redirect } from "next/navigation";
+import { headers } from "next/headers";
+import { notFound, permanentRedirect, redirect } from "next/navigation";
 import { createServiceClient, createClient } from "@/lib/supabase/server";
-import { resolveDesign, type PageBlock, type PageDesign } from "@/lib/urbis/generate";
+import {
+  resolveDesign, sectionStyleFor, type PageBlock, type PageDesign,
+} from "@/lib/urbis/generate";
+import { PageImg } from "@/components/public-page/PageImg";
+import { CarouselBlock } from "@/components/public-page/Carousel";
+import { CustomListBlock } from "@/components/public-page/CustomListBlock";
 import {
   enquiryErrorMessage,
   enquiryRedirectPath,
@@ -16,8 +22,9 @@ import { subscribeNewsletter, submitPageEnquiry } from "@/app/p/actions";
 import { DietaryBadges, FieldControl, inputCls } from "@/components/page-flows/fields";
 import { CartProvider, LiveMenuBlock, OrderBlock } from "@/components/page-flows/MenuOrder";
 import {
-  CateringBlock, EnquiryBlock, NewsletterBlock, ReservationBlock,
-  ReviewSubmitBlock, SupportBlock, type KbFaq,
+  AppointmentBlock, CateringBlock, EnquiryBlock, NewsletterBlock,
+  QuoteBlock, ReservationBlock, ReviewSubmitBlock, SupportBlock,
+  type KbFaq,
 } from "@/components/page-flows/Forms";
 import { LocationBlock, WhatsAppCtaBlock } from "@/components/page-flows/StaticBlocks";
 import { UtmCapture } from "@/components/page-flows/Analytics";
@@ -203,6 +210,34 @@ async function loadPage(orgSlug: string, pageSlug: string) {
     formSlugs: ((activeForms ?? []) as { slug: string }[]).map((f) => f.slug) };
 }
 
+/**
+ * Retired-address redirect (page_redirects, migration
+ * 20261222140000): only consulted when no published page owns the
+ * slug, so a live page always wins. The target must itself be a
+ * published, non-deleted page — a redirect never exposes a draft and
+ * can never loop. Returns the target slug or null (plain 404).
+ * Pre-migration the table read errors and this returns null.
+ */
+async function findRedirectTarget(orgSlug: string, pageSlug: string): Promise<string | null> {
+  if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(pageSlug)) return null;
+  let supabase;
+  try { supabase = await createServiceClient(); } catch { supabase = await createClient(); }
+  const { data: org } = await supabase.from("organizations").select("id").eq("slug", orgSlug).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!org) return null;
+  const { data: row, error } = await supabase.from("page_redirects")
+    .select("to_slug").eq("org_id", org.id).eq("from_slug", pageSlug).maybeSingle()
+    .then((r) => r, () => ({ data: null, error: { message: "query failed" } }));
+  const toSlug = (row as { to_slug?: string } | null)?.to_slug;
+  if (error || !toSlug || toSlug === pageSlug ||
+      !/^[a-z0-9][a-z0-9-]{0,79}$/.test(toSlug)) return null;
+  const target = await supabase.from("pages").select("id, deleted_at")
+    .eq("org_id", org.id).eq("slug", toSlug).eq("is_published", true).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!target.data || (target.data as Record<string, unknown>).deleted_at) return null;
+  return toSlug;
+}
+
 export async function generateMetadata({ params }: { params: Promise<{ orgSlug: string; pageSlug: string }> }): Promise<Metadata> {
   const { orgSlug, pageSlug } = await params;
   const data = await loadPage(orgSlug, pageSlug);
@@ -237,34 +272,15 @@ const strArr = (v: unknown) =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()) : [];
 const HERO_LAYOUTS = ["center", "left", "split", "banner", "minimal", "grid"];
 const VARIANTS: Record<string, string[]> = {
-  services: ["cards", "list", "grid"],
-  pricing: ["grid", "cards", "list"],
-  testimonials: ["quotes", "grid", "list"],
+  services: ["cards", "list", "grid", "carousel"],
+  pricing: ["grid", "cards", "list", "carousel"],
+  testimonials: ["quotes", "grid", "list", "carousel"],
+  reviews: ["quotes", "grid", "list", "carousel"],
+  products: ["grid", "cards", "list", "carousel"],
   faq: ["accordion", "open", "grid"],
-  gallery: ["grid", "masonry", "list"],
+  gallery: ["grid", "masonry", "list", "carousel"],
 };
 type Theme = ReturnType<typeof resolveDesign>;
-
-/** Image over a gradient: a broken URL hides (script below) and the
- *  gradient + initial shows instead of a broken-image icon. */
-function PageImg({ src, alt, className, theme, label, eager = false, style }: {
-  src: string; alt: string; className: string; theme: Theme; label: string;
-  eager?: boolean; style?: React.CSSProperties;
-}) {
-  return (
-    <div className={`relative overflow-hidden ${className}`}
-      style={{ background: `linear-gradient(135deg, ${theme.primary}, ${theme.accent})`, ...style }}>
-      <span aria-hidden className="absolute inset-0 flex items-center justify-center text-5xl font-bold text-white/70">
-        {(label.trim()[0] ?? "✦").toUpperCase()}
-      </span>
-      {src && (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={src} alt={alt} data-fb loading={eager ? "eager" : "lazy"}
-          className="absolute inset-0 h-full w-full object-cover" />
-      )}
-    </div>
-  );
-}
 
 /** Canvas spacing: block.imageWidth (40-100%) caps hero/about/gallery
  *  imagery, centred. Absent/invalid = full width as before. */
@@ -319,15 +335,73 @@ export default async function PublicPage({ params, searchParams }: {
   const { orgSlug, pageSlug } = await params;
   const sp = await searchParams;
   const data = await loadPage(orgSlug, pageSlug);
-  if (!data) notFound();
+  if (!data) {
+    // Old address of a renamed page (or a manual redirect): permanent
+    // redirect to the current address, query string preserved. Next's
+    // permanentRedirect emits 308 — the permanent, method-preserving
+    // successor of 301; search engines treat it the same.
+    const toSlug = await findRedirectTarget(orgSlug, pageSlug);
+    if (toSlug) {
+      const qs = new URLSearchParams(
+        Object.entries(sp).filter(([, v]) => typeof v === "string") as [string, string][],
+      ).toString();
+      permanentRedirect(`/p/${orgSlug}/${toSlug}${qs ? `?${qs}` : ""}`);
+    }
+    notFound();
+  }
   const { org, page, testimonials, products, embeddedForms, connectedFormSlug, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews, siblingPages, formSlugs } = data;
   const theme = resolveDesign(page.theme, (page as Record<string, unknown>).design as PageDesign | null);
   const blocks = ((page.blocks ?? []) as PageBlock[]).filter((b) => !b.hidden);
-  // Best-effort view count (Pages-pro migration); never blocks rendering.
-  try {
-    const svc = await createServiceClient();
-    await svc.rpc("increment_page_view", { p_org_id: org.id, p_slug: pageSlug });
-  } catch { /* pre-migration */ }
+  // View count — PUBLIC visits only, and never silently broken.
+  // Root cause of "Analytics always zero": this used ONLY the
+  // service-role client, which throws when SUPABASE_SECRET_KEY is
+  // unset (page still renders via the anon fallback in loadPage),
+  // and the catch swallowed it; supabase rpc() also returns
+  // { error } instead of throwing, so RPC failures were invisible.
+  // The increment_page_view RPC is granted to anon + authenticated
+  // precisely for public counting, so count with the ordinary
+  // client first and only fall back to the service client.
+  // Excluded: owner QA (?qa=1), post-submit redirects (?sent/?error/
+  // ?subscribed/?nerror — the visit was already counted), link
+  // prefetches, and bots/crawlers. Draft preview is a different
+  // authenticated route and never reaches this code.
+  const isRedirectBack = !!(sp.qa || sp.sent || sp.error || sp.subscribed || sp.nerror);
+  if (!isRedirectBack) {
+    try {
+      const h = await headers();
+      const purpose = `${h.get("purpose") ?? ""} ${h.get("sec-purpose") ?? ""}`;
+      const ua = h.get("user-agent") ?? "";
+      const isPrefetch = /prefetch|prerender/i.test(purpose) ||
+        h.get("next-router-prefetch") === "1";
+      // Note: WhatsApp/Telegram in-app browsers are real visitors
+      // and must count; only their link-preview crawlers (which
+      // identify as facebookexternalhit / TelegramBot) are excluded.
+      const isBot = /bot|crawler|spider|slurp|bingpreview|facebookexternalhit|headless|lighthouse|pingdom|uptime/i.test(ua);
+      if (!isPrefetch && !isBot) {
+        const args = { p_org_id: org.id, p_slug: pageSlug };
+        const anon = await createClient();
+        const first = await anon.rpc("increment_page_view", args);
+        if (first.error) {
+          try {
+            const svc = await createServiceClient();
+            const second = await svc.rpc("increment_page_view", args);
+            if (second.error)
+              console.warn("increment_page_view failed (anon + service):",
+                first.error.message, "/", second.error.message);
+          } catch (e) {
+            console.warn("increment_page_view failed (anon; no service client):",
+              first.error.message, "/",
+              e instanceof Error ? e.message : String(e));
+          }
+        }
+      }
+    } catch (e) {
+      // Counting must never block rendering, but it must be visible
+      // in Vercel logs instead of masquerading as "zero views".
+      console.warn("increment_page_view skipped:",
+        e instanceof Error ? e.message : String(e));
+    }
+  }
   const back = `/p/${orgSlug}/${pageSlug}`;
   // Owner QA panel (?qa=1): server-side auth + workspace-owner role
   // check. Anyone else gets a 404 — the panel's existence, the page
@@ -606,20 +680,20 @@ export default async function PublicPage({ params, searchParams }: {
       case "left": return (
         <section>
           <div className="max-w-2xl">{heading}{sub("mt-4 text-lg", { color: theme.muted })}{cta}</div>
-          {image && <PageImg src={image} alt="" label={brand} theme={theme} eager
+          {image && <PageImg src={image} alt="" primary={theme.primary} accent={theme.accent} eager
             style={imageWidthStyle(b)}
             className="mt-10 aspect-video w-full rounded-3xl shadow-lg" />}
         </section>);
       case "split": return (
         <section className="grid items-center gap-10 sm:grid-cols-2">
           <div>{heading}{sub("mt-4 text-lg", { color: theme.muted })}{cta}</div>
-          <PageImg src={image} alt="" label={brand} theme={theme} eager
+          <PageImg src={image} alt="" primary={theme.primary} accent={theme.accent} eager
             style={imageWidthStyle(b)}
             className="aspect-[4/3] w-full rounded-3xl shadow-lg" />
         </section>);
       case "banner": return (
         <section className="relative left-1/2 w-screen max-w-[100vw] -translate-x-1/2">
-          <PageImg src={image} alt="" label={brand} theme={theme} eager
+          <PageImg src={image} alt="" primary={theme.primary} accent={theme.accent} eager
             className="absolute inset-0 h-full w-full" />
           <div aria-hidden className="absolute inset-0"
             style={{ background: "linear-gradient(to top, rgba(0,0,0,.72), rgba(0,0,0,.25) 55%, transparent)" }} />
@@ -639,7 +713,7 @@ export default async function PublicPage({ params, searchParams }: {
             <a href={blockCta(b).href} className="mt-5 inline-block font-semibold underline underline-offset-4"
               style={{ color: theme.primary }}>{str(b.cta) || "Enquire now"} →</a>
           </div>
-          {image && <PageImg src={image} alt="" label={brand} theme={theme} eager
+          {image && <PageImg src={image} alt="" primary={theme.primary} accent={theme.accent} eager
             style={imageWidthStyle(b)} className="mt-10 h-52 w-full rounded-3xl" />}
         </section>);
       case "grid": {
@@ -649,11 +723,11 @@ export default async function PublicPage({ params, searchParams }: {
             {heading}{sub("mx-auto mt-4 max-w-2xl text-lg", { color: theme.muted })}{cta}
             <div className="mt-10 grid grid-cols-2 gap-3 sm:grid-cols-4" style={imageWidthStyle(b)}>
               {tiles.map((src, i) => (
-                <PageImg key={`${src}-${i}`} src={src} alt="" label={brand} theme={theme}
+                <PageImg key={`${src}-${i}`} src={src} alt="" primary={theme.primary} accent={theme.accent}
                   className="aspect-square w-full rounded-2xl" />
               ))}
               {Array.from({ length: Math.max(0, 4 - tiles.length) }).map((_, i) => (
-                <PageImg key={`tile-${i}`} src="" alt="" label={i % 2 ? "✦" : brand} theme={theme}
+                <PageImg key={`tile-${i}`} src="" alt="" primary={i % 2 ? theme.accent : theme.primary} accent={i % 2 ? theme.primary : theme.accent}
                   className="aspect-square w-full rounded-2xl" />
               ))}
             </div>
@@ -662,7 +736,7 @@ export default async function PublicPage({ params, searchParams }: {
       default: return ( // center
         <section className="text-center">
           {heading}{sub("mx-auto mt-4 max-w-2xl text-lg", { color: theme.muted })}{cta}
-          {image && <PageImg src={image} alt="" label={brand} theme={theme} eager
+          {image && <PageImg src={image} alt="" primary={theme.primary} accent={theme.accent} eager
             style={imageWidthStyle(b)}
             className="mt-10 aspect-video w-full rounded-3xl shadow-lg" />}
         </section>);
@@ -672,6 +746,21 @@ export default async function PublicPage({ params, searchParams }: {
   const pricedSection = (b: PageBlock, kind: "services" | "pricing") => {
     const items = (Array.isArray(b.items) ? b.items : []) as Record<string, unknown>[];
     const v = VARIANTS[kind].includes(str(b.variant)) ? str(b.variant) : kind === "pricing" ? "grid" : "cards";
+    const sec = sectionStyleFor(b, theme);
+    if (v === "carousel") {
+      const cats = (Array.isArray(b.categories) ? b.categories : [])
+        .filter((c): c is Record<string, unknown> => !!c && typeof c === "object");
+      const flat = cats.length
+        ? cats.flatMap((c) => (Array.isArray(c.items) ? c.items : []) as Record<string, unknown>[])
+        : items;
+      if (!flat.length) return null;
+      return <CarouselBlock theme={theme} brand={brand}
+        block={{ ...b, slides: flat.map((it) => ({
+          title: str(it.name), text: str(it.desc) || str(it.description),
+          image: str(it.image),
+          price: Number(it.price) > 0 ? Number(it.price) : undefined,
+          sample: it.sample === true })) }} />;
+    }
     const desc = (it: Record<string, unknown>) => str(it.desc) || str(it.description);
     let body: React.ReactNode;
     if (v === "list") {
@@ -689,7 +778,7 @@ export default async function PublicPage({ params, searchParams }: {
       body = (
         <div className="mt-6 grid gap-4 sm:grid-cols-3">
           {items.map((it, i) => (
-            <div key={i} className="rounded-3xl p-6 text-center shadow-sm" style={{ background: theme.surface }}>
+            <div key={i} className={`${sec.cardClassName} text-center`} style={sec.cardStyle}>
               <p className="font-semibold">{str(it.name)}</p>
               <span className="flex justify-center"><DietaryBadges dietary={strArr(it.dietary)} /></span>
               {Number(it.price) > 0 && <p className="mt-2 text-3xl font-bold">{inr(Number(it.price))}</p>}
@@ -708,7 +797,7 @@ export default async function PublicPage({ params, searchParams }: {
       body = (
         <div className="mt-6 grid gap-4 sm:grid-cols-2">
           {items.map((it, i) => (
-            <div key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
+            <div key={i} className={sec.cardClassName} style={sec.cardStyle}>
               <div className="flex items-baseline justify-between gap-3">
                 <span className="font-semibold">{str(it.name)}</span>
                 {Number(it.price) > 0 && <span className="shrink-0 font-bold" style={{ color: theme.primary }}>{inr(Number(it.price))}</span>}
@@ -772,26 +861,24 @@ export default async function PublicPage({ params, searchParams }: {
         )}
         {!hasEnquiryForm && enquiryBanner}
         {!hasNewsletter && newsletterBanner}
-        <script dangerouslySetInnerHTML={{ __html:
-          // Smooth anchor scrolling; hide broken images (gradient behind
-          // shows); strip ?sent/?error once shown so a refresh or shared
-          // link does not reshow a stale banner. Keeps #enquire.
-          "document.querySelectorAll('img[data-fb]').forEach(function(i){" +
-          "var hide=function(){i.style.display='none'};" +
-          "i.addEventListener('error',hide);" +
-          "if(i.complete&&i.naturalWidth===0)hide()});" +
-          ((sp.sent || sp.error || sp.subscribed || sp.nerror) ? "history.replaceState(null,'',location.pathname+location.hash)" : "")
-        }} />
+        {(sp.sent || sp.error || sp.subscribed || sp.nerror) && (
+          <script dangerouslySetInnerHTML={{ __html:
+            // Strip ?sent/?error once shown so a refresh or shared link
+            // does not reshow a stale banner. Keeps #enquire. (Broken
+            // images hide themselves via PageImg's onError.)
+            "history.replaceState(null,'',location.pathname+location.hash)"
+          }} />)}
         <CartProvider>
         <div className="space-y-16 sm:space-y-20">
           {blocks.map((b) => {
             const items = (Array.isArray(b.items) ? b.items : []) as Record<string, unknown>[];
             const isBanner = b.type === "hero" && str(b.layout) === "banner";
-            const wrapCls = `${b.type !== "hero" && b.align === "center" ? "text-center [&_h2]:text-center" : b.type !== "hero" && b.align === "right" ? "text-right" : ""} ${!isBanner && b.bg && b.bg !== "none" ? "rounded-3xl p-5 sm:p-8" : ""} scroll-mt-24`;
+            // Shared align/bg semantics; banner hero stays full-bleed.
+            const sec = sectionStyleFor(b, theme);
+            const wrapCls = `${isBanner ? "" : sec.className} scroll-mt-24`;
             const padY = Number(b.paddingY);
             const wrapStyle: React.CSSProperties = {
-              ...(b.bg === "surface" ? { background: theme.surface }
-                : b.bg === "accent" ? { background: theme.accent } : {}),
+              ...(isBanner ? {} : sec.style),
               ...(Number.isFinite(padY)
                 ? { paddingTop: Math.max(0, Math.min(96, padY)),
                     paddingBottom: Math.max(0, Math.min(96, padY)) }
@@ -807,7 +894,7 @@ export default async function PublicPage({ params, searchParams }: {
                     <p className="mt-3 leading-relaxed whitespace-pre-line" style={{ color: theme.muted }}>{str(b.text)}</p>
                   </div>);
                 if (!image) return <section>{text}</section>;
-                const img = <PageImg src={image} alt="" label={brand} theme={theme}
+                const img = <PageImg src={image} alt="" primary={theme.primary} accent={theme.accent}
                   style={imageWidthStyle(b)}
                   className="aspect-[4/3] w-full rounded-3xl shadow" />;
                 return (
@@ -825,9 +912,14 @@ export default async function PublicPage({ params, searchParams }: {
                   ? allImages.slice(0, Math.floor(countCap)) : allImages;
                 if (!images.length) return null;
                 const v = VARIANTS.gallery.includes(str(b.variant)) ? str(b.variant) : "grid";
+                if (v === "carousel") return (
+                  <CarouselBlock theme={theme} brand={brand}
+                    block={{ ...b,
+                      images: images.map((img) => img.src),
+                      alts: images.map((img) => img.alt) }} />);
                 const tile = (img: { src: string; alt: string }, i: number, cls: string) => (
                   <PageImg key={`${img.src}-${i}`} src={img.src} alt={img.alt}
-                    label={brand} theme={theme} className={cls} />
+                    primary={theme.primary} accent={theme.accent} className={cls} />
                 );
                 return (
                   <section>{head(b, "Gallery")}
@@ -869,6 +961,10 @@ export default async function PublicPage({ params, searchParams }: {
                 const quotes = real.length ? real : own;
                 if (!quotes.length) return null;
                 const v = VARIANTS.testimonials.includes(str(b.variant)) ? str(b.variant) : "quotes";
+                if (v === "carousel") return (
+                  <CarouselBlock theme={theme} brand={brand}
+                    heading={str(b.heading) || "What customers say"}
+                    block={{ ...b, slides: quotes }} />);
                 return (
                   <section>{head(b, "What customers say")}
                     {v === "list" ? (
@@ -885,7 +981,7 @@ export default async function PublicPage({ params, searchParams }: {
                     ) : (
                       <div className={`mt-6 grid gap-4 ${v === "grid" ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
                         {quotes.map((q, i) => (
-                          <blockquote key={i} className="rounded-3xl p-6 shadow-sm" style={{ background: theme.surface }}>
+                          <blockquote key={i} className={sec.cardClassName} style={sec.cardStyle}>
                             {!q.sample && q.rating > 0 && (
                               <p aria-label={`${q.rating} out of 5 stars`} className="text-2xl leading-none" style={{ color: theme.primary }}>
                                 {"★".repeat(q.rating)}{"☆".repeat(5 - q.rating)}</p>)}
@@ -902,7 +998,7 @@ export default async function PublicPage({ params, searchParams }: {
               case "faq": {
                 const v = VARIANTS.faq.includes(str(b.variant)) ? str(b.variant) : "accordion";
                 const qa = items.map((it, i) => (
-                  <details key={i} open={v === "open"} className="rounded-2xl p-4" style={{ background: theme.surface }}>
+                  <details key={i} open={v === "open"} className={sec.cardClassName} style={sec.cardStyle}>
                     <summary className="cursor-pointer font-medium">{str(it.q)}</summary>
                     <p className="mt-2" style={{ color: theme.muted }}>{str(it.a)}</p>
                   </details>));
@@ -920,11 +1016,17 @@ export default async function PublicPage({ params, searchParams }: {
                   menu_published?: boolean | null;
                 }[]).filter((p) =>
                   p.active !== false && p.menu_published !== false);
+                if (sellable.length && str(b.variant) === "carousel") return (
+                  <CarouselBlock theme={theme} brand={brand}
+                    heading={str(b.heading) || "Products"}
+                    block={{ ...b, slides: sellable.slice(0, 12).map((p) => ({
+                      title: p.name, text: p.description ?? "",
+                      price: Math.round(p.price_paise / 100) })) }} />);
                 return sellable.length ? (
                 <section>{head(b, "Products")}
                   <div className="mt-6 grid gap-4 sm:grid-cols-3">
                     {sellable.slice(0, 12).map((p, i) => (
-                      <div key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
+                      <div key={i} className={sec.cardClassName} style={sec.cardStyle}>
                         <p className="font-semibold">{p.name}</p>
                         {p.description && <p className="mt-1 text-sm" style={{ color: theme.muted }}>{p.description}</p>}
                         <p className="mt-2 font-bold">{inr(Math.round(p.price_paise / 100))}</p>
@@ -1214,6 +1316,24 @@ export default async function PublicPage({ params, searchParams }: {
                   {credits.length > 0 && (
                     <span className="mt-1 block text-xs opacity-80">{credits.join(" · ")}</span>)}
                 </footer>); }
+              case "carousel": return (
+                <CarouselBlock block={b} theme={theme} brand={brand} />);
+              case "custom-list": return (
+                <CustomListBlock block={b} theme={theme} brand={brand} />);
+              case "quote": return (
+                <QuoteBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Request a quote"}
+                  sub={str(b.sub) || undefined}
+                  fields={(Array.isArray(b.fields) ? b.fields : [])
+                    .filter((f): f is Record<string, unknown> =>
+                      !!f && typeof f === "object")} />);
+              case "appointment": return (
+                <AppointmentBlock ctx={flowCtx}
+                  heading={str(b.heading) || "Book an appointment"}
+                  sub={str(b.sub) || undefined}
+                  fields={(Array.isArray(b.fields) ? b.fields : [])
+                    .filter((f): f is Record<string, unknown> =>
+                      !!f && typeof f === "object")} />);
               default: return null;
             }
             })();

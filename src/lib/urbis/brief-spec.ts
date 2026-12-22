@@ -36,7 +36,8 @@ export interface BriefSection { type: string; heading: string; purpose: string }
 export type BriefFlowKey =
   | "live-menu" | "order" | "reservation" | "enquiry" | "catering"
   | "support" | "reviews-submit" | "newsletter" | "whatsapp-cta"
-  | "location" | "gallery" | "reviews" | "analytics";
+  | "location" | "gallery" | "reviews" | "analytics"
+  | "carousel" | "quote" | "appointment";
 export interface BriefFlow {
   key: BriefFlowKey;
   /** Exact emitted block type ("analytics" = meta marker, no block). */
@@ -103,6 +104,14 @@ export interface BriefSpec {
   email: string | null;
   analytics: boolean;
   whatsapp: boolean;
+  /** Brief asked for a carousel/slider/slideshow. */
+  carousel: boolean;
+  /** What the carousel shows: photos, customer quotes, or cards. */
+  carouselKind: "photos" | "quotes" | "cards" | null;
+  /** Brief asked for a quote-request form. */
+  quote: boolean;
+  /** Brief asked for appointment/calendar booking requests. */
+  appointment: boolean;
 }
 
 const titleCase = (s: string) =>
@@ -329,6 +338,9 @@ const SECTION_PATTERNS: [string, RegExp, string, string][] = [
   ["reviews-submit", /\b((?:submit|leave|write|post) (?:a |your )?review|review submission|collect reviews|rate us)\b/i, "Leave a review", "Review submission, held for approval"],
   ["enquiry", /\b(enquiry (?:form|lead|section)|enquiries (?:go|into|to)[^.;]{0,30}\bcrm\b|lead capture|contact form)\b/i, "Send an enquiry", "Enquiry lead into CRM with visible fields"],
   ["whatsapp-cta", /\b(whatsapp (?:click[- ]to[- ]chat|chat|button|us|number|ordering)|click[- ]to[- ]chat|chat on whatsapp|floating whatsapp)\b/i, "Chat on WhatsApp", "WhatsApp click-to-chat button"],
+  ["carousel", /\b(carousel|slider|slideshow|slide show)\b/i, "Highlights", "Auto-playing carousel with arrows, dots and swipe"],
+  ["quote", /\b(quote request|request (?:a |an )?quote|get (?:a |an )?(?:quote|estimate)|quotation (?:form|request)|request (?:a )?quotation)\b/i, "Request a quote", "Quote request into CRM with service and budget"],
+  ["appointment", /\b(appointments?|book (?:a|an) (?:appointment|slot|consultation|visit)|calendar booking|schedule (?:a|an) (?:appointment|visit|consultation|slot))\b/i, "Book an appointment", "Appointment request with service, date and time into CRM"],
   // Plural "photos" only: "Hero: a full-width photo" describes the
   // hero, it is not a gallery section jumping ahead of About.
   ["gallery", /\b(gallery|photos|portfolio)\b/i, "Gallery", "Verified photos only; omitted until available"],
@@ -356,7 +368,7 @@ const SECTION_BY_TYPE = new Map(
  * are incidental mentions, not sections.
  */
 const SECTION_LABEL =
-  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|live menu|menu|services|programs|treatments|online ordering|order online|order|reserve a table|table reservation|reservation|reserve|catering|custom cakes?|support|leave a review|write a review|review submission|enquiry|whatsapp|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
+  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|live menu|menu|services|programs|treatments|online ordering|order online|order|reserve a table|table reservation|reservation|reserve|catering|custom cakes?|support|leave a review|write a review|review submission|enquiry|whatsapp|carousel|slider|slideshow|quote request|request a quote|book an appointment|appointment|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
 
 function labelSectionType(label: string): string {
   const t = label.toLowerCase().replace(/\s+/g, " ");
@@ -368,6 +380,9 @@ function labelSectionType(label: string): string {
   if (/^support/.test(t)) return "support";
   if (/leave a review|write a review|review submission/.test(t)) return "reviews-submit";
   if (/^enquiry/.test(t)) return "enquiry";
+  if (/carousel|slider|slideshow/.test(t)) return "carousel";
+  if (/quote/.test(t)) return "quote";
+  if (/appointment/.test(t)) return "appointment";
   if (/^whatsapp/.test(t)) return "whatsapp-cta";
   if (/^contact/.test(t)) return /newsletter/.test(t) ? "contact-newsletter" : "contact";
   if (/^about|^our story/.test(t)) return "about";
@@ -643,7 +658,10 @@ export function navTargetForLabel(label: string): string {
   if (/gallery|photos?|portfolio/.test(t)) return "gallery";
   if (/newsletter|subscribe/.test(t)) return "newsletter";
   if (/whatsapp|chat/.test(t)) return "whatsapp-cta";
-  if (/enquir|quote/.test(t)) return "enquiry";
+  if (/quote/.test(t)) return "quote";
+  if (/appointment|calendar/.test(t)) return "appointment";
+  if (/carousel|slider/.test(t)) return "carousel";
+  if (/enquir/.test(t)) return "enquiry";
   if (/location|visit|find us|directions|hours/.test(t)) return "location";
   if (/contact/.test(t)) return "location";
   if (/pricing|prices/.test(t)) return "pricing";
@@ -748,6 +766,19 @@ const FLOW_DEFS: {
   { key: "reviews", heading: "Customer reviews",
     purpose: "Customer reviews (real, or clearly sample-labelled until real ones exist)",
     pattern: /\b(customer reviews|reviews section|testimonials?)\b/i },
+  { key: "carousel", heading: "Highlights",
+    purpose: "Auto-playing carousel/slider with arrows, dots, swipe and keyboard",
+    pattern: /\b(carousel|slider|slideshow|slide show)\b/i,
+    options: (t) => ({
+      quotes: /\b(testimonials?|reviews?|quotes?)\b[^.;]{0,40}\b(carousel|slider)\b|\b(carousel|slider)\b[^.;]{0,40}\b(testimonials?|reviews?|quotes?)\b/i.test(t),
+      photos: /\b(photos?|gallery|images?|pictures?)\b[^.;]{0,40}\b(carousel|slider|slideshow)\b|\b(carousel|slider|slideshow)\b[^.;]{0,40}\b(photos?|gallery|images?|pictures?)\b/i.test(t),
+    }) },
+  { key: "quote", heading: "Request a quote",
+    purpose: "Quote-request form (service, budget, date) into CRM leads",
+    pattern: /\b(quote request|request (?:a |an )?quote|get (?:a |an )?(?:quote|estimate)|quotation (?:form|request))\b/i },
+  { key: "appointment", heading: "Book an appointment",
+    purpose: "Appointment/calendar booking request (service, date, time) into CRM leads; owner confirms the slot",
+    pattern: /\b(appointment (?:booking|form|request|section)|book (?:a|an) (?:appointment|slot|consultation|visit)|calendar booking|schedule (?:a|an) (?:appointment|visit|consultation|slot)|appointments? section)\b/i },
   { key: "analytics", heading: "Analytics",
     purpose: "Page-view / conversion analytics on the published site",
     pattern: /\b(analytics|google analytics|track (?:visits|page ?views|conversions|traffic)|page[- ]view tracking|visitor tracking)\b/i,
@@ -802,7 +833,8 @@ export function extractFlows(
 export const FLOW_RANK: Record<string, number> = {
   hero: 0, about: 10, "live-menu": 20, menu: 20, services: 20,
   order: 30, reservation: 40, catering: 50, products: 55, pricing: 58,
-  gallery: 60, reviews: 70, testimonials: 70, "reviews-submit": 80,
+  gallery: 60, carousel: 62, reviews: 70, testimonials: 70, "reviews-submit": 80,
+  appointment: 45, quote: 92,
   enquiry: 90, form: 90, support: 100, faq: 105, location: 110,
   contact: 110, "contact-newsletter": 115, newsletter: 120,
   cta: 125, "whatsapp-cta": 130, whatsapp: 130, footer: 140,
@@ -811,7 +843,7 @@ export const FLOW_RANK: Record<string, number> = {
 /** Flows that make a brief an integration brief (exact block types). */
 const INTEGRATION_FLOWS = new Set<BriefFlowKey>([
   "live-menu", "order", "reservation", "catering", "support",
-  "reviews-submit", "whatsapp-cta", "analytics",
+  "reviews-submit", "whatsapp-cta", "analytics", "quote", "appointment",
 ]);
 
 /* ---------------- main extractor ---------------- */
@@ -1043,6 +1075,33 @@ export function extractBriefSpec(prompt: string): BriefSpec {
     nav, navItems, flows, integration, email,
     analytics: flows.some((f) => f.key === "analytics"),
     whatsapp: flows.some((f) => f.key === "whatsapp-cta"),
+    carousel: sections.some((s) => s.type === "carousel") ||
+      flows.some((f) => f.key === "carousel"),
+    carouselKind: (() => {
+      const flow = flows.find((f) => f.key === "carousel");
+      if (!flow && !sections.some((s) => s.type === "carousel")) return null;
+      // Nearest keyword to the carousel word wins: "photo carousel,
+      // testimonials" is a photo carousel, not a testimonial one.
+      const at = text.search(/\b(carousel|slider|slideshow|slide show)\b/i);
+      const nearest = (re: RegExp) => {
+        let best = Infinity;
+        for (const m of text.matchAll(re))
+          if (m.index !== undefined)
+            best = Math.min(best, Math.abs(m.index - at));
+        return best;
+      };
+      const quoteDist = nearest(/\b(testimonials?|customer reviews|quotes?)\b/gi);
+      const photoDist = nearest(/\b(photos?|gallery|images?|pictures?)\b/gi);
+      if (quoteDist <= 60 && quoteDist < photoDist) return "quotes" as const;
+      if (photoDist <= 60 && photoDist < quoteDist) return "photos" as const;
+      if (flow?.options.quotes && !flow?.options.photos) return "quotes" as const;
+      if (flow?.options.photos && !flow?.options.quotes) return "photos" as const;
+      return "cards" as const;
+    })(),
+    quote: sections.some((s) => s.type === "quote") ||
+      flows.some((f) => f.key === "quote"),
+    appointment: sections.some((s) => s.type === "appointment") ||
+      flows.some((f) => f.key === "appointment"),
   };
 }
 

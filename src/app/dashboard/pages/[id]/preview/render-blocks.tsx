@@ -12,7 +12,12 @@
  * closest simple form. If the public renderer is ever extracted into
  * a shared component, delete this file and use that instead.
  */
-import { resolveDesign, type PageBlock, type PageDesign } from "@/lib/urbis/generate";
+import {
+  resolveDesign, sectionStyleFor, type PageBlock, type PageDesign,
+} from "@/lib/urbis/generate";
+import { PageImg } from "@/components/public-page/PageImg";
+import { CarouselBlock } from "@/components/public-page/Carousel";
+import { CustomListBlock } from "@/components/public-page/CustomListBlock";
 import {
   autoSectionNav, mergeNavLinks, resolveNavLinks, resolvePageLink,
   resolveStoredLink, type LinkContext,
@@ -27,21 +32,14 @@ const strArr = (v: unknown) =>
 const inr = (n: number) => `₹${Number(n).toLocaleString("en-IN")}`;
 type Theme = ReturnType<typeof resolveDesign>;
 
-function Img({ src, theme, label, className }: {
-  src: string; theme: Theme; label: string; className: string;
+/** Preview image: shared PageImg — a broken/blocked URL hides itself
+ *  (onError) and the themed placeholder shows, never a letter tile.
+ *  `label` kept for call sites; no longer rendered. */
+function Img({ src, theme, className }: {
+  src: string; theme: Theme; label?: string; className: string;
 }) {
-  return (
-    <div className={`relative overflow-hidden ${className}`}
-      style={{ background: `linear-gradient(135deg, ${theme.primary}, ${theme.accent})` }}>
-      <span aria-hidden className="absolute inset-0 flex items-center justify-center text-5xl font-bold text-white/70">
-        {(label.trim()[0] ?? "✦").toUpperCase()}
-      </span>
-      {src && (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={src} alt="" loading="lazy" className="absolute inset-0 h-full w-full object-cover" />
-      )}
-    </div>
-  );
+  return <PageImg src={src} alt="" className={className}
+    primary={theme.primary} accent={theme.accent} />;
 }
 
 export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimonials, products,
@@ -135,9 +133,24 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
   const priced = (b: PageBlock, kind: "services" | "pricing") => {
     const cats = (Array.isArray(b.categories) ? b.categories : []) as Record<string, unknown>[];
     const items = (Array.isArray(b.items) ? b.items : []) as Record<string, unknown>[];
+    const sec = sectionStyleFor(b, theme);
+    if (str(b.variant) === "carousel") {
+      const flat = cats.length
+        ? cats.flatMap((c) => (Array.isArray(c.items) ? c.items : []) as Record<string, unknown>[])
+        : items;
+      return (
+        <CarouselBlock theme={theme} brand={brand}
+          heading={str(b.heading) || (kind === "pricing" ? "Pricing" : "Services")}
+          emptyLabel="Add items in the editor — they slide here and on the live page."
+          block={{ ...b, slides: flat.map((it) => ({
+            title: str(it.name), text: str(it.desc) || str(it.description),
+            image: str(it.image),
+            price: Number(it.price) > 0 ? Number(it.price) : undefined,
+            sample: it.sample === true })) }} />);
+    }
     if (!items.length && !cats.length) return null;
     const card = (it: Record<string, unknown>, i: number) => (
-            <div key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
+            <div key={i} className={sec.cardClassName} style={sec.cardStyle}>
               <div className="flex items-baseline justify-between gap-3">
                 <span className="font-semibold">{str(it.name)}</span>
                 {Number(it.price) > 0 && <span className="shrink-0 font-bold" style={{ color: theme.primary }}>{inr(Number(it.price))}</span>}
@@ -166,6 +179,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
 
   const render = (b: PageBlock): React.ReactNode => {
     const items = (Array.isArray(b.items) ? b.items : []) as Record<string, unknown>[];
+    const sec = sectionStyleFor(b, theme);
     switch (b.type) {
       case "hero": {
         const image = str(b.image) || strArr(b.images)[0] || "";
@@ -214,6 +228,10 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
       case "pricing": return priced(b, "pricing");
       case "gallery": {
         const images = strArr(b.images);
+        if (str(b.variant) === "carousel") return (
+          <CarouselBlock block={b} theme={theme} brand={brand}
+            heading={str(b.heading) || "Gallery"}
+            emptyLabel="Add image URLs in the editor — they slide here and on the live page." />);
         if (!images.length) return null;
         return (
           <section>{head(b, "Gallery")}
@@ -224,17 +242,27 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
             </div>
           </section>);
       }
-      case "testimonials": {
+      case "testimonials": case "reviews": {
         const own = items
           .map((it) => ({ quote: str(it.quote) || str(it.text), name: str(it.name) || str(it.author) || str(it.customer_name) }))
           .filter((q) => q.quote);
         const quotes = own.length ? own : testimonials.map((t) => ({ quote: t.quote, name: t.customer_name }));
-        if (!quotes.length) return null;
+        if (str(b.variant) === "carousel") return (
+          <CarouselBlock theme={theme} brand={brand}
+            heading={str(b.heading) || "What customers say"}
+            emptyLabel="Approved reviews slide here automatically on the live page."
+            block={{ ...b, slides: quotes }} />);
+        if (!quotes.length) return (
+          <section>{head(b, "What customers say")}
+            <p className="mt-4 rounded-3xl border border-dashed border-black/20 p-6 text-sm"
+              style={{ color: theme.muted }}>
+              Approved customer reviews appear here automatically on the live page.</p>
+          </section>);
         return (
           <section>{head(b, "What customers say")}
             <div className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-2">
               {quotes.map((q, i) => (
-                <blockquote key={i} className="rounded-3xl p-6 shadow-sm" style={{ background: theme.surface }}>
+                <blockquote key={i} className={sec.cardClassName} style={sec.cardStyle}>
                   <p aria-hidden className="text-2xl leading-none" style={{ color: theme.primary }}>★★★★★</p>
                   <p className="mt-2">“{q.quote}”</p>
                   {q.name && <footer className="mt-3 text-sm font-semibold">— {q.name}</footer>}
@@ -248,18 +276,25 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
           <section>{head(b, "FAQs")}
             <div className="mt-5 space-y-3">
               {items.map((it, i) => (
-                <details key={i} className="rounded-2xl p-4" style={{ background: theme.surface }}>
+                <details key={i} className={sec.cardClassName} style={sec.cardStyle}>
                   <summary className="cursor-pointer font-medium">{str(it.q)}</summary>
                   <p className="mt-2" style={{ color: theme.muted }}>{str(it.a)}</p>
                 </details>))}
             </div>
           </section>);
       }
-      case "products": return products.length ? (
+      case "products": return str(b.variant) === "carousel" ? (
+        <CarouselBlock theme={theme} brand={brand}
+          heading={str(b.heading) || "Products"}
+          emptyLabel="Active Inventory products slide here automatically on the live page."
+          block={{ ...b, slides: products.slice(0, 12).map((p) => ({
+            title: p.name, text: p.description ?? "",
+            price: Math.round(p.price_paise / 100) })) }} />)
+        : products.length ? (
         <section>{head(b, "Products")}
           <div className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-3">
             {products.map((p, i) => (
-              <div key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
+              <div key={i} className={sec.cardClassName} style={sec.cardStyle}>
                 <p className="font-semibold">{p.name}</p>
                 {p.description && <p className="mt-1 text-sm" style={{ color: theme.muted }}>{p.description}</p>}
                 <p className="mt-2 font-bold">{inr(Math.round(p.price_paise / 100))}</p>
@@ -288,7 +323,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
           <section>{head(b, "Contact")}
             <div className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-3">
               {channels.map(([icon, label, value]) => (
-                <div key={label} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
+                <div key={label} className={sec.cardClassName} style={sec.cardStyle}>
                   <p aria-hidden className="text-2xl">{icon}</p>
                   <p className="mt-2 text-sm font-semibold">{label}</p>
                   <p className="mt-0.5 break-words" style={{ color: theme.muted }}>{value}</p>
@@ -340,9 +375,16 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
             </nav>)}
           {str(b.text) || `© ${brand}`} · Powered by YourBizz
         </footer>);
+      case "carousel": return (
+        <CarouselBlock block={b} theme={theme} brand={brand}
+          emptyLabel="Add slide photos in the editor — the slider auto-plays on the live page." />);
+      case "custom-list": return (
+        <CustomListBlock block={b} theme={theme} brand={brand}
+          emptyLabel="Add list items in the editor — they show here and on the live page." />);
       case "live-menu": case "order": case "reservation": case "enquiry":
-      case "catering": case "support": case "newsletter": case "reviews":
-      case "reviews-submit": case "location": case "whatsapp-cta": {
+      case "catering": case "support": case "newsletter":
+      case "reviews-submit": case "location": case "whatsapp-cta":
+      case "quote": case "appointment": {
         // Functional blocks: show the same fields the live page
         // renders (disabled — preview never creates records), so the
         // form is visible and checkable at mobile/tablet/desktop.
@@ -372,12 +414,16 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
           <a href={brandHref} className="min-w-0 truncate text-lg font-bold" style={{ fontFamily: theme.headingFont }}>
             {theme.brandName || brand}</a>
           {headerNav.length > 0 && (
-            <nav aria-label="Site pages" className="hidden items-center gap-5 text-sm font-medium md:flex"
+            // Inline only at true desktop width, and wrapping: at
+            // the 768px tablet frame the old md:flex single row
+            // clipped items like "Location & hours". Below lg the
+            // wrap row under the header shows every item whole.
+            <nav aria-label="Site pages" className="hidden min-w-0 flex-1 flex-wrap items-center justify-end gap-x-5 gap-y-1 text-sm font-medium lg:flex"
               style={{ color: theme.muted }}>
               {headerNav.map((n) => (
                 <a key={n.href + n.label} href={n.href}
                   aria-current={n.current ? "page" : undefined}
-                  className={n.current ? "font-bold underline underline-offset-4" : "hover:underline underline-offset-4"}>
+                  className={`whitespace-nowrap ${n.current ? "font-bold underline underline-offset-4" : "hover:underline underline-offset-4"}`}>
                   {n.label}</a>
               ))}
             </nav>)}
@@ -389,12 +435,12 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
           </a>
         </div>
         {headerNav.length > 0 && (
-          <nav aria-label="Site pages" className="flex flex-wrap gap-x-4 gap-y-1 border-t border-black/5 px-5 py-2 text-sm font-medium md:hidden"
+          <nav aria-label="Site pages" className="flex flex-wrap gap-x-4 gap-y-1 border-t border-black/5 px-5 py-2 text-sm font-medium lg:hidden"
             style={{ color: theme.muted }}>
             {headerNav.map((n) => (
               <a key={n.href + n.label} href={n.href}
                 aria-current={n.current ? "page" : undefined}
-                className={n.current ? "font-bold underline underline-offset-4" : ""}>
+                className={`whitespace-nowrap ${n.current ? "font-bold underline underline-offset-4" : ""}`}>
                 {n.label}</a>
             ))}
           </nav>)}
@@ -408,9 +454,14 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
               const firstOfType = visible.findIndex((x) => x.type === b.type) === i;
               const anchorId = !firstOfType ? undefined
                 : b.type === "form" ? "enquire" : `section-${b.type}`;
+              const isBanner = b.type === "hero" && str(b.layout) === "banner";
+              const sec = sectionStyleFor(b, theme);
               return inner ? (
-                <div key={b.id} id={anchorId} className="scroll-mt-24"
-                  style={pad ? { paddingTop: pad, paddingBottom: pad } : undefined}>{inner}</div>
+                <div key={b.id} id={anchorId}
+                  className={`scroll-mt-24 ${isBanner ? "" : sec.className}`}
+                  style={{ ...(isBanner ? {} : sec.style),
+                    ...(pad ? { paddingTop: pad, paddingBottom: pad } : {}) }}>
+                  {inner}</div>
               ) : null;
             })}
           </div>

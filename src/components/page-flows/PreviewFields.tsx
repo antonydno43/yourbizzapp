@@ -25,7 +25,7 @@ const recs = (v: unknown): Record<string, unknown>[] =>
 export const FLOW_PREVIEW_TYPES = [
   "live-menu", "order", "reservation", "enquiry", "catering",
   "support", "newsletter", "reviews", "reviews-submit", "location",
-  "whatsapp-cta",
+  "whatsapp-cta", "quote", "appointment", "carousel", "custom-list",
 ] as const;
 
 export const FLOW_PREVIEW_LABELS: Record<string, string> = {
@@ -33,14 +33,17 @@ export const FLOW_PREVIEW_LABELS: Record<string, string> = {
   enquiry: "Send an enquiry", catering: "Catering & custom orders",
   support: "Support", newsletter: "Join our newsletter", reviews: "Reviews",
   "reviews-submit": "Leave a review", location: "Location & hours",
-  "whatsapp-cta": "Chat on WhatsApp",
+  "whatsapp-cta": "Chat on WhatsApp", quote: "Request a quote",
+  appointment: "Book an appointment", carousel: "Highlights",
+  "custom-list": "Explore",
 };
 
 const SUBMIT_LABELS: Record<string, string> = {
   order: "Place order", reservation: "Request reservation",
   enquiry: "Send enquiry", catering: "Request catering quote",
   support: "Send support request", newsletter: "Subscribe",
-  "reviews-submit": "Submit review",
+  "reviews-submit": "Submit review", quote: "Request quote",
+  appointment: "Request appointment",
 };
 
 export function FlowPreviewFields({
@@ -81,7 +84,7 @@ export function FlowPreviewFields({
         <TextAreaField name="notes" label="Notes (optional)" className={spanCls} />
         {consent("I agree to be contacted to confirm this reservation.")}</>);
       break;
-    case "enquiry": {
+    case "quote": case "appointment": case "enquiry": {
       const visible = recs(block.fields).filter((f) =>
         (str(f.key) || str(f.id)) && str(f.type || "text") !== "hidden");
       fields = visible.length ? (<>
@@ -231,6 +234,51 @@ export function FlowPreviewFields({
                 <p>“{q.quote}”</p>
                 {q.name && <footer className="mt-2 text-sm font-semibold">— {q.name}</footer>}
               </blockquote>))}
+        </div>
+      );
+    }
+    case "carousel": {
+      const slides = recs(block.slides);
+      const titles = slides.length
+        ? slides.map((s) => str(s.title) || str(s.quote) || str(s.text)).filter(Boolean)
+        : Array.isArray(block.images)
+          ? block.images.filter((x): x is string => typeof x === "string")
+              .map((_, i) => `Photo ${i + 1}`)
+          : recs(block.items).map((it) => str(it.name) || str(it.quote)).filter(Boolean);
+      return (
+        <div className="mt-4 rounded-2xl border border-black/10 p-4">
+          <p className="font-semibold">{titles[0] || "Carousel"}</p>
+          <p className="mt-1 text-sm" style={muted ? { color: muted } : undefined}>
+            {titles.length
+              ? `‹ ${titles.length} slides, auto-playing with arrows, dots and swipe ›`
+              : "Add slides or photos in the section settings — the carousel appears here."}
+          </p>
+          {titles.length > 1 && (
+            <p aria-hidden className="mt-2 flex gap-1.5">
+              {titles.slice(0, 8).map((_, i) => (
+                <span key={i} className="h-2.5 rounded-full"
+                  style={{ width: i === 0 ? 24 : 10,
+                    background: i === 0 ? (button || "#14532D") : "#00000033" }} />
+              ))}
+            </p>
+          )}
+        </div>
+      );
+    }
+    case "custom-list": {
+      const items = recs(block.items).filter((it) => str(it.name) || str(it.title));
+      return (
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          {(items.length ? items : [{ name: "Your items appear here" }])
+            .slice(0, 6).map((it, i) => (
+              <div key={i} className="min-w-0 rounded-2xl border border-black/10 p-4">
+                <p className="font-semibold">{str(it.name) || str(it.title)}</p>
+                {(str(it.desc) || str(it.description)) && (
+                  <p className="mt-1 text-sm" style={muted ? { color: muted } : undefined}>
+                    {str(it.desc) || str(it.description)}</p>
+                )}
+              </div>
+            ))}
         </div>
       );
     }

@@ -1,10 +1,18 @@
+"use client";
+
 /**
  * "Start from a template" gallery: hand-built SVG thumbnails (mini
  * browser mock in each template's colours with its own icon), name,
  * one-line description, and Use template — creates a draft named after
- * the workspace, ready to edit in the canvas.
+ * the workspace, ready to edit in the canvas. A second template page
+ * would reuse the workspace name, so that case prompts first
+ * (numbered / dated / exact) instead of silently duplicating it.
  */
-import { createFromTemplate } from "@/app/dashboard/pages/actions";
+import { useRef, useState } from "react";
+import {
+  checkDuplicateName, createFromTemplate,
+  type DuplicateNameMode, type DuplicateNameWarning,
+} from "@/app/dashboard/pages/actions";
 import { Icon, type IconName } from "@/components/icons";
 
 interface Template {
@@ -60,12 +68,41 @@ function Thumb({ t }: { t: Template }) {
 }
 
 export function TemplateGallery({ orgName }: { orgName: string }) {
+  const [pending, setPending] = useState<{
+    key: string; warning: DuplicateNameWarning;
+  } | null>(null);
+  const [busyKey, setBusyKey] = useState("");
+  const [error, setError] = useState("");
+  const forms = useRef(new Map<string, HTMLFormElement>());
+
+  async function useTemplate(key: string, mode?: DuplicateNameMode) {
+    const form = forms.current.get(key);
+    if (!form || busyKey) return;
+    if (mode) {
+      (form.elements.namedItem("duplicate_mode") as HTMLInputElement).value = mode;
+      setPending(null);
+      form.requestSubmit();
+      return;
+    }
+    setBusyKey(key); setError("");
+    try {
+      const check = await checkDuplicateName(orgName);
+      if (check.duplicate && check.warning) setPending({ key, warning: check.warning });
+      else form.requestSubmit();
+    } catch {
+      setError("Could not check for an existing page with this name — try again.");
+    } finally { setBusyKey(""); }
+  }
+
   return (
     <section id="page-templates" className="scroll-mt-24">
       <h3 className="text-lg font-semibold text-slate-900">Start from a template</h3>
       <p className="mt-1 text-sm text-slate-500">
         One click creates a draft for <b>{orgName}</b> with services, pricing, FAQ and an enquiry form — edit it in the canvas, then publish.
+        To add an About, Menu or Contact page to your existing website instead, use
+        <b> + New page → Add page to website</b> above.
       </p>
+      {error && <p role="alert" className="mt-2 text-sm text-red-800">{error}</p>}
       <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {TEMPLATES.map((t) => (
           <article key={t.key}
@@ -75,12 +112,37 @@ export function TemplateGallery({ orgName }: { orgName: string }) {
               <h4 className="font-semibold text-slate-900">{t.name}</h4>
               <p className="mt-1 text-sm text-slate-500">{t.desc}</p>
               <p className="mt-2 flex-1 text-xs font-medium uppercase tracking-wide text-slate-400">{t.sections}</p>
-              <form action={createFromTemplate} className="mt-3">
+              <form action={createFromTemplate} className="mt-3"
+                ref={(el) => { if (el) forms.current.set(t.key, el); }}>
                 <input type="hidden" name="industry" value={t.key} />
                 <input type="hidden" name="title" value={orgName} />
-                <button className="w-full rounded-xl border border-emerald-900 px-4 py-2.5 text-sm font-semibold text-emerald-900 transition hover:bg-emerald-900 hover:text-yellow-200">
-                  Use template</button>
+                <input type="hidden" name="duplicate_mode" value="" />
+                <button type="button" disabled={busyKey === t.key}
+                  onClick={() => void useTemplate(t.key)}
+                  className="w-full rounded-xl border border-emerald-900 px-4 py-2.5 text-sm font-semibold text-emerald-900 transition hover:bg-emerald-900 hover:text-yellow-200 disabled:opacity-50">
+                  {busyKey === t.key ? "Checking…" : "Use template"}</button>
               </form>
+              {pending?.key === t.key && (
+                <div role="alert" className="mt-3 rounded-2xl bg-amber-50 px-3.5 py-3 ring-1 ring-amber-300">
+                  <p className="text-sm font-semibold text-amber-900">
+                    “{orgName}” already exists</p>
+                  <p className="mt-1 text-sm text-amber-900">{pending.warning.message}</p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void useTemplate(t.key, "numbered")}
+                      className="rounded-xl bg-emerald-900 px-3 py-2 text-sm font-semibold text-yellow-200">
+                      Create as “{pending.warning.suggestions.numbered}”</button>
+                    <button type="button" onClick={() => void useTemplate(t.key, "dated")}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium">
+                      Create as “{pending.warning.suggestions.dated}”</button>
+                    <button type="button" onClick={() => void useTemplate(t.key, "exact")}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium">
+                      Keep exact same name</button>
+                    <button type="button" onClick={() => setPending(null)}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium">
+                      Cancel</button>
+                  </div>
+                </div>
+              )}
             </div>
           </article>
         ))}

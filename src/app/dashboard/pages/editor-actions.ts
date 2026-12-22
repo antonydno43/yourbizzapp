@@ -30,7 +30,9 @@ async function ctx(pageId: string) {
   const { data: page } = await supabase.from("pages")
     .select("*").eq("id", pageId).eq("org_id", org.orgId).maybeSingle();
   if (!page || (page as Record<string, unknown>).deleted_at) return null;
-  return { org, supabase, page: page as { id: string; title: string } };
+  return { org, supabase, page: page as {
+    id: string; title: string; views?: number | null; is_published?: boolean;
+  } };
 }
 
 type Ctx = NonNullable<Awaited<ReturnType<typeof ctx>>>;
@@ -128,4 +130,60 @@ export async function appendPageChat(pageId: string, turns: PageChatTurn[]):
     if (!/duplicate|unique/i.test(error.message)) return { ok: false };
   }
   return { ok: false };
+}
+
+/**
+ * Fresh Analytics-tab counts for one page, re-read on tab open so the
+ * editor never shows the stale page-load snapshot.
+ * - views: pages.views (incremented only by the PUBLIC page route;
+ *   draft preview/editor never touch it). viewsAvailable=false when
+ *   the Pages-pro migration column is absent, so the UI can say so
+ *   instead of showing a misleading 0.
+ * - enquiries: CRM leads attributed via leads.page_id, falling back
+ *   to completed enquiry flow submissions when that column/store is
+ *   the only one present; the larger of the two wins because repeat
+ *   enquiries from one person update a single lead row.
+ * - orders: completed/partial order flow submissions for this page
+ *   (page_flow_submissions, migration 20261219200000). QA-panel test
+ *   orders also land there and are included — labelled in the UI
+ *   copy as order submissions from this page.
+ * Org-scoped via ctx() (page must belong to the caller's workspace);
+ * RLS member-read policies apply on top.
+ */
+export async function loadPageAnalytics(pageId: string): Promise<{
+  ok: boolean; views: number; enquiries: number; orders: number;
+  published: boolean; viewsAvailable: boolean; ordersAvailable: boolean;
+}> {
+  const empty = { ok: false, views: 0, enquiries: 0, orders: 0,
+    published: false, viewsAvailable: true, ordersAvailable: true };
+  const c = await ctx(pageId);
+  if (!c) return empty;
+  const count = async (run: () => PromiseLike<{ count: number | null; error: unknown }>) => {
+    try {
+      const r = await run();
+      return r.error ? null : (r.count ?? 0);
+    } catch { return null; }
+  };
+  const [leadCount, enquirySubs, orderSubs] = await Promise.all([
+    count(() => c.supabase.from("leads")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", c.org.orgId).eq("page_id", c.page.id)),
+    count(() => c.supabase.from("page_flow_submissions")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", c.org.orgId).eq("page_id", c.page.id)
+      .eq("flow", "enquiry").in("status", ["completed", "partial"])),
+    count(() => c.supabase.from("page_flow_submissions")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", c.org.orgId).eq("page_id", c.page.id)
+      .eq("flow", "order").in("status", ["completed", "partial"])),
+  ]);
+  return {
+    ok: true,
+    views: Number(c.page.views ?? 0),
+    enquiries: Math.max(leadCount ?? 0, enquirySubs ?? 0),
+    orders: orderSubs ?? 0,
+    published: !!c.page.is_published,
+    viewsAvailable: "views" in (c.page as Record<string, unknown>),
+    ordersAvailable: orderSubs !== null,
+  };
 }

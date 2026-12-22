@@ -39,6 +39,9 @@ export interface EditIntentOptions {
   verifiedImages?: string[];
   /** Known page slugs for "button that goes to <page>" targets. */
   pageSlugs?: string[];
+  /** Current page title, so a name/title rename can rewrite it too.
+   *  Integrators should pass this and persist `result.pageTitle`. */
+  pageTitle?: string;
 }
 
 export interface EditIntentResult {
@@ -52,6 +55,9 @@ export interface EditIntentResult {
   /** Page-level theme/design change for the integrator to persist. */
   theme?: PageTheme;
   design?: PageDesign;
+  /** New page title when a name/title rename changed it — the
+   *  integrator persists this alongside the blocks. */
+  pageTitle?: string;
   /** Ids of sections created or modified. */
   changedSectionIds: string[];
 }
@@ -138,6 +144,296 @@ const result: Result = (blocks, intent, summary, extra = {}) => ({
 const clarify = (
   blocks: PageBlock[], intent: string, question: string,
 ): EditIntentResult => result(blocks, intent, [], { needsClarification: question });
+
+/* ---------------- rename / replace text ---------------- */
+
+/**
+ * Split a compound prompt into edit clauses: "change name to X and
+ * add FAQ and make hero centered" → three clauses. A split only
+ * happens where the next part starts with an edit verb, so a value
+ * like "Fish and Chips" is never torn apart; double-quoted spans
+ * are masked while splitting for the same reason.
+ */
+const CLAUSE_VERBS =
+  "add|make|change|chnage|cahnge|rename|renmae|replace|remove|hide|show|move|set|update|centre|center|improve|connect|put|insert|delete|switch|edit|fix|correct";
+export function splitEditClauses(prompt: string): string[] {
+  const quoted: string[] = [];
+  const masked = prompt.replace(/["“][^"”]*["”]/g, (m) => {
+    quoted.push(m);
+    return `\u0001${quoted.length - 1}\u0001`;
+  });
+  const parts = masked
+    .split(/[;\n•]+/)
+    .flatMap((part) => part.split(new RegExp(
+      `\\s*,?\\s+(?:and\\s+then|then|and\\s+also|also|and)\\s+(?=(?:please\\s+)?(?:${CLAUSE_VERBS})\\b)` +
+      `|,\\s*(?=(?:please\\s+)?(?:${CLAUSE_VERBS})\\b)`, "i")));
+  const clauses = parts
+    .map((p) => p.replace(/\u0001(\d+)\u0001/g, (_, i) => quoted[Number(i)])
+      .trim().replace(/[.]\s*$/, "").trim())
+    .filter(Boolean);
+  return clauses.length ? clauses : [prompt.trim()];
+}
+
+/** Connector between old and new text, typo-tolerant: ram typed
+ *  "change the name from srii ro sri" (ro = to) and got a shrug. */
+const CONNECTOR = "(?:to|ro|ot|tto|into|in\\s+to|as|with|->|=>|→)";
+const RENAME_VERB = "(?:change|chnage|cahnge|rename|renmae|replace|update|edit|correct|fix)";
+
+function cleanValue(raw: string): string {
+  return raw.trim()
+    .replace(/^["“']+|["”']+$/g, "")
+    .replace(/\s+please$/i, "")
+    .replace(/[.]\s*$/, "")
+    .trim();
+}
+
+interface RenameParse {
+  kind: "global" | "name" | "title" | "heading" | "subheading" | "button";
+  from?: string;
+  to: string;
+  sectionType?: string;
+}
+
+/** Words that name a thing to restyle, not literal text to replace:
+ *  "change theme to dark" / "change the hero to premium" must fall
+ *  through to their own intents, never find-replace the word. */
+const NOT_LITERAL = new Set([
+  "theme", "colour", "color", "colours", "colors", "palette", "look",
+  "hero", "banner", "faq", "gallery", "pricing", "form", "contact",
+  "footer", "services", "service", "products", "about", "it", "this",
+  "that", "page", "section", "layout", "design", "style", "font",
+  "phone", "email", "number", "background", "phone number",
+  "whatsapp number", "email address", "address", "text", "paragraph",
+  "description", "sub heading", "sub-heading", "subtitle",
+]);
+
+function parseRename(prompt: string): RenameParse | null {
+  const p = prompt.trim().replace(/[.]\s*$/, "");
+  // "<verb> the Book now button to Reserve" — label before "button".
+  let m = p.match(new RegExp(
+    `^(?:please\\s+)?${RENAME_VERB}\\s+(?:the\\s+)?(.+?)\\s+button\\s+${CONNECTOR}\\s+(.+)$`, "i"));
+  if (m && !NOT_LITERAL.has(cleanValue(m[1]).toLowerCase())) {
+    return { kind: "button", from: cleanValue(m[1]), to: cleanValue(m[2]) };
+  }
+  // Field form: change/rename/set/make [section] name|title|heading|
+  // button text … [from X] to Y. "rename this page to Y" is a name.
+  m = p.match(new RegExp(
+    `^(?:please\\s+)?(?:${RENAME_VERB}|set|make)\\s+(?:the\\s+|this\\s+|my\\s+)?` +
+    `(?:(hero|faq|gallery|pricing|services?|products?|about|contact|form|footer|testimonials?|cta)\\s+)?` +
+    `(business\\s+name|page\\s+name|page\\s+title|name|title|heading|headline|` +
+    `sub-?heading|subtitle|subtext|button\\s+text|button\\s+label|cta\\s+text|button|cta|page)` +
+    `(?:\\s+of\\s+(?:the\\s+)?(hero|faq|gallery|pricing|services?|products?|about|contact|form|footer|testimonials?|cta)(?:\\s+section)?)?` +
+    `\\s+(?:from\\s+(.+?)\\s+${CONNECTOR}\\s+(.+)|${CONNECTOR}\\s+(.+)|(.+?)\\s+${CONNECTOR}\\s+(.+))$`, "i"));
+  if (m) {
+    const field = m[2].toLowerCase().replace(/\s+/g, " ");
+    const rawSection = (m[1] ?? m[3])?.toLowerCase();
+    const sectionType = rawSection === "service" ? "services"
+      : rawSection === "product" ? "products"
+      : rawSection === "testimonial" ? "testimonials" : rawSection;
+    const from = m[4] !== undefined ? cleanValue(m[4])
+      : m[7] !== undefined ? cleanValue(m[7]) : undefined;
+    const to = cleanValue(m[5] ?? m[6] ?? m[8] ?? "");
+    if (!to || to.length > 200 || (from !== undefined && (!from || from.length > 80))) {
+      return null;
+    }
+    const kind: RenameParse["kind"] =
+      field === "heading" || field === "headline" ? "heading"
+      : field.startsWith("sub") ? "subheading"
+      : field.startsWith("button") || field.startsWith("cta") ? "button"
+      : field === "title" || field === "page title" ? "title"
+      : "name"; // name / business name / page name / page
+    return { kind, from, to, sectionType };
+  }
+  // Bare form: replace/rename/change X to|with Y (quotes optional).
+  m = p.match(new RegExp(
+    `^(?:please\\s+)?${RENAME_VERB}\\s+(?:the\\s+)?(?:word\\s+|text\\s+)?` +
+    `(?:from\\s+)?(.+?)\\s+${CONNECTOR}\\s+(.+)$`, "i"));
+  if (m) {
+    const from = cleanValue(m[1]);
+    const to = cleanValue(m[2]);
+    const quotedFrom = /^["“']/.test(m[1].trim());
+    if (!from || !to || from.length > 80 || to.length > 200) return null;
+    if (!quotedFrom && NOT_LITERAL.has(from.toLowerCase())) return null;
+    return { kind: "global", from, to };
+  }
+  return null;
+}
+
+const SKIP_KEYS = new Set([
+  "id", "type", "kind", "layout", "variant", "align", "bg", "binding",
+  "key", "theme", "image", "images", "src", "phone", "email", "slug",
+  "formslug", "href", "ctahref", "secondaryctahref", "url", "icon",
+]);
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Replace literal text in every visible string of every block
+ *  (headings, body, items, button labels, nav labels, footer…).
+ *  Structural values — ids, hrefs, slugs, image URLs, phone/email —
+ *  are never touched, so renaming "srii" cannot break a link. */
+function replaceTextEverywhere(
+  blocks: PageBlock[], from: string, to: string,
+): { count: number; changedIds: string[] } {
+  const re = new RegExp(
+    `(?<![A-Za-z0-9])${escapeRegExp(from)}(?![A-Za-z0-9])`, "gi");
+  let count = 0;
+  const changedIds: string[] = [];
+  const walk = (value: unknown, key: string): unknown => {
+    if (typeof value === "string") {
+      if (SKIP_KEYS.has(key.toLowerCase()) || /(href|url|slug)$/i.test(key)) return value;
+      if (/^(https?:|mailto:|tel:|#|\/)/i.test(value.trim())) return value;
+      return value.replace(re, () => { count++; return to; });
+    }
+    if (Array.isArray(value)) return value.map((v) => walk(v, key));
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = walk(v, k);
+      }
+      return out;
+    }
+    return value;
+  };
+  for (const block of blocks) {
+    const before = count;
+    const replaced = walk(block, "") as PageBlock;
+    if (count > before) {
+      changedIds.push(block.id);
+      for (const k of Object.keys(block)) delete block[k];
+      Object.assign(block, replaced);
+    }
+  }
+  return { count, changedIds };
+}
+
+function replaceInTitle(
+  title: string | undefined, from: string, to: string,
+): string | undefined {
+  if (!title) return undefined;
+  const re = new RegExp(
+    `(?<![A-Za-z0-9])${escapeRegExp(from)}(?![A-Za-z0-9])`, "gi");
+  return re.test(title) ? title.replace(re, to) : undefined;
+}
+
+const nameLike = (s: string): boolean =>
+  !!s && s.split(/\s+/).length <= 6 && !/[.!?]$/.test(s);
+
+/**
+ * Apply a rename/replace instruction, or return null when the prompt
+ * is not one (other intents then get their turn). A rename whose old
+ * text is nowhere on the page clarifies honestly instead of faking
+ * success — except an explicit name/title rename, which still sets
+ * the page title.
+ */
+function applyRename(
+  blocks: PageBlock[], prompt: string, selectedId: string | undefined,
+  opts: EditIntentOptions,
+): EditIntentResult | null {
+  const parsed = parseRename(prompt);
+  if (!parsed) return null;
+  const { kind, from, to } = parsed;
+  if (from && from === to) {
+    return result(blocks, "rename-text",
+      [`It is already “${to}” — no change needed.`]);
+  }
+  const hero = blocks.find((b) => b.type === "hero");
+
+  if (kind === "heading" || kind === "subheading") {
+    const target = (parsed.sectionType
+      ? blocks.find((b) => b.type === parsed.sectionType) : undefined) ??
+      findSection(blocks, selectedId) ?? hero;
+    if (!target) {
+      return clarify(blocks, "change-heading",
+        "This page has no section to rename yet — generate the page first.");
+    }
+    const key = kind === "heading" ? "heading" : "sub";
+    const old = str(target[key]);
+    target[key] = to;
+    return result(blocks, kind === "heading" ? "change-heading" : "change-text",
+      [`${kind === "heading" ? "Heading" : "Sub-heading"}${old ? ` “${old}”` : ""} → “${to}”`],
+      { changedSectionIds: [target.id] });
+  }
+
+  if (kind === "button") {
+    if (from) {
+      // Rename that specific button wherever it appears.
+      const changed: string[] = [];
+      for (const b of blocks) {
+        let hit = false;
+        if (Array.isArray(b.buttons)) {
+          b.buttons = (b.buttons as EditButton[]).map((btn) =>
+            str(btn.label).toLowerCase() === from.toLowerCase()
+              ? (hit = true, { ...btn, label: to }) : btn);
+        }
+        if (str(b.cta).toLowerCase() === from.toLowerCase()) { b.cta = to; hit = true; }
+        if (str(b.secondaryCta).toLowerCase() === from.toLowerCase()) {
+          b.secondaryCta = to; hit = true;
+        }
+        if (hit) changed.push(b.id);
+      }
+      if (!changed.length) {
+        return clarify(blocks, "change-button-text",
+          `I couldn't find a “${from}” button on this page — check the button text and try again.`);
+      }
+      return result(blocks, "change-button-text",
+        [`Button “${from}” → “${to}”`], { changedSectionIds: changed });
+    }
+    const target = findSection(blocks, selectedId) ?? hero ??
+      blocks.find((b) => str(b.cta));
+    if (!target) {
+      return clarify(blocks, "change-button-text",
+        "This page has no button to rename yet — add one first?");
+    }
+    const buttons = buttonsOf(target);
+    if (buttons.length) buttons[0] = { ...buttons[0], label: to };
+    target.buttons = buttons;
+    target.cta = to;
+    return result(blocks, "change-button-text",
+      [`Button text → “${to}”`], { changedSectionIds: [target.id] });
+  }
+
+  // global / name / title: find-replace across the whole page.
+  const summary: string[] = [];
+  let pageTitle: string | undefined;
+  let changedIds: string[] = [];
+  if (from) {
+    const replaced = replaceTextEverywhere(blocks, from, to);
+    changedIds = replaced.changedIds;
+    const titleHit = replaceInTitle(opts.pageTitle, from, to);
+    if (titleHit !== undefined) pageTitle = titleHit;
+    else if (kind !== "global" && !opts.pageTitle) pageTitle = to;
+    if (!replaced.count && pageTitle === undefined) {
+      return clarify(blocks, "rename-text",
+        `I couldn't find “${from}” anywhere on this page, so nothing was changed. Check the spelling, or say “change the name to ${to}”.`);
+    }
+    summary.push(replaced.count
+      ? `Renamed “${from}” → “${to}” everywhere on the page (${replaced.count} place${replaced.count > 1 ? "s" : ""}).`
+      : `Page name “${from}” → “${to}”.`);
+    if (pageTitle !== undefined && replaced.count) {
+      summary.push(`Page title → “${pageTitle}”.`);
+    }
+  } else {
+    // "change the name/title to Y": the old name is the hero heading
+    // (usually the business name) and/or the current page title.
+    const oldHero = str(hero?.heading);
+    const old = nameLike(oldHero) ? oldHero : str(opts.pageTitle);
+    if (old && old.toLowerCase() !== to.toLowerCase()) {
+      const replaced = replaceTextEverywhere(blocks, old, to);
+      changedIds = replaced.changedIds;
+      pageTitle = replaceInTitle(opts.pageTitle, old, to) ?? to;
+      summary.push(`Renamed “${old}” → “${to}” everywhere on the page` +
+        `${replaced.count ? ` (${replaced.count} place${replaced.count > 1 ? "s" : ""})` : ""}, page title included.`);
+    } else {
+      pageTitle = to;
+      if (hero && nameLike(oldHero)) {
+        hero.heading = to;
+        changedIds = [hero.id];
+      }
+      summary.push(`Page ${kind === "title" ? "title" : "name"} → “${to}”.`);
+    }
+  }
+  return result(blocks, kind === "global" ? "rename-text" : `rename-${kind}`,
+    summary, { changedSectionIds: changedIds, pageTitle });
+}
 
 /* ---------------- add button ---------------- */
 
@@ -442,14 +738,7 @@ function premiumHero(blocks: PageBlock[], selectedId?: string): EditIntentResult
 
 /* ---------------- main entry ---------------- */
 
-/**
- * Apply a follow-up prompt to a page's blocks. Handles: add button
- * (label/target parsed), change heading/text/button text, add/remove/
- * hide/show section, theme/colours, premium hero, reorder, align,
- * contact-detail updates, form-to-CRM binding. Anything else returns
- * needsClarification with the page untouched.
- */
-export function applyEditIntent(
+function applySingleEditIntent(
   blocks: PageBlock[], prompt: string, selectedSectionId?: string,
   opts: EditIntentOptions = {},
 ): EditIntentResult {
@@ -464,6 +753,14 @@ export function applyEditIntent(
       /\bbutton\b[^.]{0,30}\b(that|which|to)\b/.test(t) && /\badd\b/.test(t)) {
     return addButton(next, prompt, selectedSectionId, opts);
   }
+
+  // Rename / replace text anywhere: "change the name from srii ro
+  // sri", "replace X with Y", "change heading/button text to Y".
+  // Before theme/add-section so a rename value is never mistaken for
+  // a section or colour; theme/section words themselves are guarded
+  // inside parseRename and fall through to their own intents.
+  const renamed = applyRename(next, prompt, selectedSectionId, opts);
+  if (renamed) return renamed;
 
   // Premium hero.
   if (/\b(hero|banner|top section)\b/.test(t) &&
@@ -557,7 +854,8 @@ export function applyEditIntent(
 
   // Change heading / text / button text.
   const quoted = prompt.match(/["“']([^"”']{2,160})["”']/)?.[1];
-  const valueAfterTo = prompt.match(/\bto\s+["“']?(.+?)["”']?\s*$/i)?.[1]?.trim();
+  const valueAfterTo = prompt.match(
+    new RegExp(`\\b${CONNECTOR}\\s+["“']?(.+?)["”']?\\s*$`, "i"))?.[1]?.trim();
   const newValue = (quoted ?? valueAfterTo ?? "").replace(/[.]\s*$/, "").trim();
   if (/\b(change|set|rename|update|make)\b/.test(t) && newValue) {
     if (/\b(button|cta)\b/.test(t) && /\b(text|label|say|to)\b/.test(t)) {
@@ -644,14 +942,29 @@ export function applyEditIntent(
   }
 
   // Alignment / section background (existing editor behaviours).
-  if (/\bcent(er|re)(ed)?\b/.test(t) || /\bleft align/.test(t) ||
+  // "centred" as well as "centered"; a named section ("make the hero
+  // centered") scopes to that section, not the whole page.
+  if (/\bcent(er|re)(d|ed)?\b/.test(t) || /\b(left|right)[- ]align/.test(t) ||
+      /\balign(ed)?\s+(to\s+the\s+)?(left|right|cent(er|re))\b/.test(t) ||
       /\baccent background\b/.test(t) || /\b(remove|no) background\b/.test(t)) {
-    const scope = selectedSectionId
-      ? next.filter((b) => b.id === selectedSectionId) : next;
-    if (!scope.length) return clarify(original, "align", "Select a section first.");
+    const namedType = sectionTypeIn(t);
+    const selected = selectedSectionId
+      ? next.find((b) => b.id === selectedSectionId) : undefined;
+    const scope = namedType && selected?.type !== namedType
+      ? next.filter((b) => b.type === namedType)
+      : selected ? [selected] : next;
+    if (!scope.length) {
+      return clarify(original, "align", namedType
+        ? `This page has no ${EDIT_SECTION_LABELS[namedType] ?? namedType} section to align.`
+        : "Select a section first.");
+    }
+    const scopeLabel = scope.length === 1
+      ? `${EDIT_SECTION_LABELS[scope[0].type] ?? scope[0].type} section`
+      : "All sections";
     let summary = "";
-    if (/cent(er|re)/.test(t)) { scope.forEach((b) => { b.align = "center"; }); summary = selectedSectionId ? "Section centred" : "All sections centred"; }
-    else if (/left align/.test(t)) { scope.forEach((b) => { b.align = "left"; }); summary = "Left aligned"; }
+    if (/cent(er|re)/.test(t)) { scope.forEach((b) => { b.align = "center"; }); summary = `${scopeLabel} centred`; }
+    else if (/left/.test(t)) { scope.forEach((b) => { b.align = "left"; }); summary = `${scopeLabel} left aligned`; }
+    else if (/right/.test(t)) { scope.forEach((b) => { b.align = "right"; }); summary = `${scopeLabel} right aligned`; }
     else if (/accent background/.test(t)) { scope.forEach((b) => { b.bg = "accent"; }); summary = "Accent background applied"; }
     else { scope.forEach((b) => { b.bg = "none"; }); summary = "Background removed"; }
     return result(next, "align", [summary],
@@ -659,5 +972,63 @@ export function applyEditIntent(
   }
 
   return clarify(original, "unknown",
-    "I could not tell exactly what to change. Try “add a WhatsApp button”, “add a pricing section”, “make the hero premium”, “change the heading to …”, or select a section and tell me the change.");
+    "I could not tell exactly what to change. Try “add a WhatsApp button”, “add a pricing section”, “make the hero premium”, “change the heading to …”, “change the name from … to …”, or select a section and tell me the change.");
+}
+
+/**
+ * Apply a follow-up prompt to a page's blocks. Handles: rename/
+ * replace text anywhere (typo-tolerant connectors, page title
+ * included), add button (label/target parsed), change heading/text/
+ * button text, add/remove/hide/show section, theme/colours, premium
+ * hero, reorder, align, contact-detail updates, form-to-CRM binding.
+ * Compound prompts ("change name to X and add FAQ and make hero
+ * centered") apply every clause in order; a clause that cannot be
+ * understood is reported in the summary, never silently dropped.
+ * Anything wholly unrecognised returns needsClarification with the
+ * page untouched.
+ */
+export function applyEditIntent(
+  blocks: PageBlock[], prompt: string, selectedSectionId?: string,
+  opts: EditIntentOptions = {},
+): EditIntentResult {
+  const clauses = splitEditClauses(prompt);
+  if (clauses.length <= 1) {
+    return applySingleEditIntent(blocks, prompt, selectedSectionId, opts);
+  }
+  let current = blocks;
+  let pageTitle = opts.pageTitle;
+  const summary: string[] = [];
+  const intents: string[] = [];
+  const changed = new Set<string>();
+  let theme: PageTheme | undefined;
+  let design: PageDesign | undefined;
+  const failed: string[] = [];
+  let firstClarification = "";
+  for (const clause of clauses) {
+    const r = applySingleEditIntent(current, clause, selectedSectionId,
+      { ...opts, pageTitle });
+    if (r.needsClarification) {
+      failed.push(clause);
+      if (!firstClarification) firstClarification = r.needsClarification;
+      continue;
+    }
+    current = r.blocks;
+    summary.push(...r.summary);
+    intents.push(r.intent);
+    r.changedSectionIds.forEach((id) => changed.add(id));
+    if (r.theme) theme = r.theme;
+    if (r.design) design = { ...design, ...r.design };
+    if (r.pageTitle !== undefined) pageTitle = r.pageTitle;
+  }
+  if (!intents.length) {
+    return clarify(blocks, "unknown", firstClarification ||
+      "I could not tell exactly what to change.");
+  }
+  for (const clause of failed) {
+    summary.push(`I couldn't do “${clause}” — try that part on its own.`);
+  }
+  return result(current, [...new Set(intents)].join("+"), summary, {
+    changedSectionIds: [...changed], theme, design,
+    pageTitle: pageTitle !== opts.pageTitle ? pageTitle : undefined,
+  });
 }
