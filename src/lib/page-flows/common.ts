@@ -32,6 +32,8 @@ import {
 import {
   ENQUIRY_RATE_LIMIT, ENQUIRY_RATE_WINDOW_MS,
 } from "../page-enquiry.ts";
+import { resolveSenderIdentity, type SenderIdentity } from "../email.ts";
+import { loadSenderIdentity } from "../email-identity.ts";
 
 export type Svc = SupabaseClient;
 export type FlowName = "menu" | "order" | "reservation" | "enquiry";
@@ -476,7 +478,12 @@ export function duplicateResult<T>(
 
 export interface OrgFlowContext {
   id: string;
+  /** organizations.name — the workspace name (internal use). */
   name: string;
+  /** Customer-facing business name: custom_brand_name, else the
+   *  workspace name unless slug-like/test. Page-originated mail
+   *  refines this with the page title via loadSenderIdentity. */
+  businessName: string;
   slug: string | null;
   gstin: string | null;
   compositionScheme: boolean;
@@ -499,19 +506,27 @@ export async function loadOrgContext(
   svc: Svc, orgId: string
 ): Promise<OrgFlowContext | null> {
   const full = await svc.from("organizations")
-    .select("id, name, slug, gstin, composition_scheme, settings")
+    .select("id, name, slug, gstin, composition_scheme, custom_brand_name, settings")
     .eq("id", orgId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   const row = (full.data ?? (await svc.from("organizations")
-    .select("id, name, slug, gstin, settings")
+    .select("id, name, slug, gstin, composition_scheme, settings")
     .eq("id", orgId).maybeSingle()
-    .then((r) => r, () => ({ data: null }))).data) as
+    .then((r) => r, () => ({ data: null }))).data ??
+    (await svc.from("organizations")
+      .select("id, name, slug, gstin, settings")
+      .eq("id", orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }))).data) as
     Record<string, unknown> | null;
   if (!row) return null;
   const settings = (row.settings ?? {}) as Record<string, unknown>;
   return {
     id: String(row.id),
     name: String(row.name ?? "the business"),
+    businessName: resolveSenderIdentity({
+      brandName: (row.custom_brand_name as string) ?? null,
+      orgName: (row.name as string) ?? null,
+    }).name,
     slug: (row.slug as string) ?? null,
     gstin: (row.gstin as string) ?? null,
     compositionScheme: row.composition_scheme === true,
@@ -709,6 +724,11 @@ export async function sendFlowEmail(
                     path?: string; contentType?: string }[];
     relatedType?: string;
     relatedId?: string | null;
+    /** Sender identity (business From name + Reply-To). When omitted
+     *  it is resolved here from the org (+ pageId when given), so no
+     *  page-flow email can fall back to the workspace/platform name. */
+    sender?: SenderIdentity;
+    pageId?: string | null;
   }
 ): Promise<FlowEmail> {
   const to = cleanEmail(input.to);
@@ -725,13 +745,16 @@ export async function sendFlowEmail(
   }).select("id").single().then((r) => r, () => ({ data: null }));
   if (claim) logId = String((claim as { id: string }).id);
 
+  const sender = input.sender ??
+    await loadSenderIdentity(svc, orgId, { pageId: input.pageId });
   let result: { ok: boolean; providerId?: string; error?: string };
   try {
     const { sendEmail, emailShell } = await import("../email");
     result = await sendEmail({
       to, subject: input.subject,
-      html: emailShell(input.subject, input.bodyHtml),
+      html: emailShell(input.subject, input.bodyHtml, sender),
       text: input.text,
+      sender,
       ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     });
   } catch (err) {
@@ -768,6 +791,10 @@ export async function alertOwners(
                     path?: string; contentType?: string }[];
     notifyTitle: string; notifyBody: string; link: string;
     relatedType?: string; relatedId?: string | null;
+    /** Business sender identity; replyTo should be the customer so
+     *  the owner can reply straight to them from the alert. */
+    sender?: SenderIdentity;
+    pageId?: string | null;
   }
 ): Promise<OwnerRecipient[]> {
   const recipients = await ownerRecipients(svc, orgId);
@@ -784,6 +811,7 @@ export async function alertOwners(
       bodyHtml: input.bodyHtml, text: input.text,
       attachments: input.attachments,
       relatedType: input.relatedType, relatedId: input.relatedId,
+      sender: input.sender, pageId: input.pageId,
     });
     emails.push(sent);
     if (sent.status === "sent") log.ok("owner_alert_email", `Sent to ${sent.to}.`);

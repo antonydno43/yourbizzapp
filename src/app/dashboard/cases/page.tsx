@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { UrbisPanel } from "@/components/urbis";
-import { Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { Card, Badge, EmptyState, Field, inputCls, DoneErrorBanner } from "@/components/ui";
 import { ratingUrl } from "@/lib/rating";
 import { autoAssignTickets, mergeTickets } from "../batch2-actions";
 import { tagTicket } from "../batch3-actions";
@@ -14,11 +14,13 @@ import { createCannedReply, deleteCannedReply } from "../phase-actions";
 import { fmtDateTime } from "@/lib/utils";
 import { createCase, updateCaseStatus } from "../actions";
 import { TICKET_TYPES, CHANNELS, typeMeta, channelMeta, statusMeta, slaLabel } from "@/lib/desk";
+import { EmbeddedOnPages } from "@/components/embedded-on-pages";
+import { EMBED_SOURCES } from "@/lib/cross-app-embeds";
 
 export default async function CasesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ view?: string; dept?: string; q?: string }>;
+  searchParams: Promise<{ view?: string; dept?: string; q?: string; priority?: string; status?: string; done?: string; error?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -92,10 +94,13 @@ export default async function CasesPage({
       String(c.description ?? "").toLowerCase().includes(q) ||
       String(c.tags ?? "").toLowerCase().includes(q));
   }
+  if (query.priority) list = list.filter((c) => c.priority === query.priority);
+  if (query.status) list = list.filter((c) => c.status === query.status);
   const deptName = new Map((departments ?? []).map((d) => [d.id, d.name]));
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
+      <DoneErrorBanner done={query.done} error={query.error} />
       <UrbisPanel compact />
       <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-violet-700 via-indigo-600 to-cyan-500 p-6 text-white shadow-lg shadow-indigo-600/20 sm:p-8">
         <div aria-hidden className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-white/10 blur-2xl" />
@@ -134,6 +139,10 @@ export default async function CasesPage({
         </div>
       </div>
 
+      <EmbeddedOnPages supabase={supabase} orgId={org.orgId} orgSlug={org.orgSlug}
+        blockTypes={EMBED_SOURCES.desk.blockTypes}
+        note="Support sections on these pages show your published Desk help articles live, and tickets raised there land here. Edit articles in Desk; the page updates itself." />
+
       <div className="flex flex-wrap items-center gap-2">
         {builtinViews.map((v) => (
           <Link key={v.key} href={`/dashboard/cases?view=${v.key}`}
@@ -153,13 +162,35 @@ export default async function CasesPage({
             👁 {v.name}
           </Link>
         ))}
-        <form method="get" className="ml-auto flex gap-2">
+        <form method="get" className="ml-auto flex flex-wrap gap-2">
           <input type="hidden" name="view" value={activeView} />
-          <input name="q" defaultValue={query.q ?? ""} placeholder="Search tickets…"
+          {query.dept && <input type="hidden" name="dept" value={query.dept} />}
+          <input name="q" defaultValue={query.q ?? ""} placeholder="Search tickets…" aria-label="Search tickets"
             className="rounded-full border border-slate-300 bg-white px-4 py-2 text-sm" />
-          <button className="rounded-full bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Search</button>
+          <select name="priority" defaultValue={query.priority ?? ""} aria-label="Priority"
+            className="rounded-full border border-slate-300 bg-white px-3 py-2 text-sm">
+            <option value="">Priority: all</option>
+            {["urgent", "high", "medium", "low"].map((p) => (
+              <option key={p} value={p}>{p} ({all.filter((c) => c.priority === p).length})</option>
+            ))}
+          </select>
+          <select name="status" defaultValue={query.status ?? ""} aria-label="Status"
+            className="rounded-full border border-slate-300 bg-white px-3 py-2 text-sm">
+            <option value="">Status: all</option>
+            {[...new Set(all.map((c) => c.status))].sort().map((s) => (
+              <option key={s} value={s}>{s.replace("_", " ")} ({all.filter((c) => c.status === s).length})</option>
+            ))}
+          </select>
+          <button className="rounded-full bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Apply</button>
+          {(query.q || query.priority || query.status) && (
+            <Link href={`/dashboard/cases?view=${activeView}`} className="rounded-full border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">Clear</Link>
+          )}
         </form>
       </div>
+      <p role="status" className="text-xs text-slate-500">
+        Showing {list.length} of {all.length} tickets in this workspace
+        {(query.q || query.priority || query.status || query.dept) ? " matching your filters" : ""}.
+      </p>
 
       {(departments ?? []).length > 0 && (
         <div className="flex flex-wrap gap-2">

@@ -2,12 +2,15 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, EmptyState } from "@/components/ui";
+import { PageHeader, Card, Badge, EmptyState, DoneErrorBanner } from "@/components/ui";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery } from "@/lib/list-enhance";
 import { fmtDateTime } from "@/lib/utils";
 import { markNotificationsRead } from "../suite-actions";
 import { SubmitButton } from "@/components/submit-button";
 
-export default async function NotificationsPage() {
+export default async function NotificationsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; q?: string; state?: string }> }) {
+  const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -18,7 +21,10 @@ export default async function NotificationsPage() {
     .eq("profile_id", org.userId)
     .order("created_at", { ascending: false })
     .limit(50);
-  const unread = (items ?? []).filter((n) => !n.is_read).length;
+  const allItems = items ?? [];
+  const unread = allItems.filter((n) => !n.is_read).length;
+  const filteredItems = filterByQuery(allItems, params.q ?? "", (n) => [n.title, n.body])
+    .filter((n) => !params.state || (params.state === "unread" ? !n.is_read : n.is_read));
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
@@ -39,15 +45,26 @@ export default async function NotificationsPage() {
         )}
       </div>
 
-      {(items ?? []).length === 0 ? (
+      <DoneErrorBanner done={params.done} error={params.error} />
+      {allItems.length > 0 && (
+        <ListToolbar action="/dashboard/notifications" q={params.q} placeholder="Search notifications…"
+          filters={[{ name: "state", label: "State", value: params.state, options: [
+            { value: "unread", label: `unread (${unread})` },
+            { value: "read", label: `read (${allItems.length - unread})` },
+          ] }]}
+          resultCount={filteredItems.length} totalCount={allItems.length} noun="notifications" />
+      )}
+      {allItems.length === 0 ? (
         <EmptyState
           icon="bell"
           title="No notifications yet"
           sub="Form submissions, invites and workspace events will land here."
         />
+      ) : filteredItems.length === 0 ? (
+        <NoResults noun="notifications" clearHref="/dashboard/notifications" />
       ) : (
         <Card className="divide-y divide-slate-100 p-2">
-          {(items ?? []).map((n) => {
+          {filteredItems.map((n) => {
             const row = (
               <div className={`rounded-xl px-4 py-3 ${n.is_read ? "" : "bg-indigo-50/60"}`}>
                 <p className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">

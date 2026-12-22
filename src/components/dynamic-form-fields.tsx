@@ -3,7 +3,11 @@
 import { useMemo, useRef, useState } from "react";
 import type { FormField } from "@/lib/form-fields";
 import { isFieldVisible, recall } from "@/lib/forms/schema";
-import { inputCls } from "@/components/ui";
+import { inputCls as uiInputCls } from "@/components/ui";
+
+// Public-form inputs: 16px stops iOS focus auto-zoom; min-w-0 keeps
+// wide intrinsic controls (date/time/select) inside a phone column.
+const inputCls = `${uiInputCls} min-w-0 max-w-full text-base`;
 
 /**
  * Renders builder-defined fields on the public form: conditional
@@ -371,7 +375,7 @@ export function DynamicFormFields({
           <span className="text-xs font-medium text-slate-500">{page + 1}/{pages.length}</span>
         </div>
       )}
-      <div className="grid gap-5 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 [&>*]:min-w-0 sm:grid-cols-2">
         {(pages[page] ?? []).map((field) => (
           <div key={field.id} className={field.width === "half" && mode !== "card" ? "" : "sm:col-span-2"}>
             {renderField(field)}

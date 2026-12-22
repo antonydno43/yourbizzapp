@@ -11,6 +11,8 @@ import { groupApps, screenHref, type ScreenModule } from "@/lib/custom-apps/scre
 import { modulePermissions, moduleStatus, type ModuleRow } from "@/lib/custom-apps/service";
 import type { ModuleField } from "@/lib/crm";
 import { JustCreatedBadge } from "@/components/urbis";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy } from "@/lib/list-enhance";
 
 const TEMPLATES = [
   { icon: "🏠", name: "Properties", fields: "City|text\nPrice (₹)|number\nStatus|select|Available, Booked, Sold\nBHK|select|1, 2, 3, 4+\nVisit date|date" },
@@ -22,7 +24,7 @@ const TEMPLATES = [
 export default async function ModulesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string; updated?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string; updated?: string; q?: string; status?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -52,6 +54,9 @@ export default async function ModulesPage({
         counts.set(r.module_id, (counts.get(r.module_id) ?? 0) + 1);
   }
 
+  const statusCounts = countBy(list, (m) => moduleStatus(m));
+  const filteredList = filterByQuery(list, query.q ?? "", (m) => [m.name, m.slug])
+    .filter((m) => !query.status || moduleStatus(m) === query.status);
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader
@@ -79,16 +84,23 @@ export default async function ModulesPage({
         </p>
       )}
 
+      {list.length > 0 && (
+        <ListToolbar action="/dashboard/modules" q={query.q} placeholder="Search custom modules and apps…"
+          filters={[{ name: "status", label: "Status", value: query.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s} (${n})` })) }]}
+          resultCount={filteredList.length} totalCount={list.length} noun="modules" />
+      )}
       {list.length === 0 ? (
         <Card>
           <EmptyState icon="apps" title="No custom modules yet"
             sub="Create one below — it gets its own list, fields and records, linked to contacts and accounts. Or ask Urbis AI to build a whole custom app." />
         </Card>
+      ) : filteredList.length === 0 ? (
+        <NoResults noun="modules" clearHref="/dashboard/modules" />
       ) : (() => {
         // Power Apps-style home: generated apps group their entity
         // tiles under the app name; standalone modules stay separate.
         // groupApps already applied role visibility to `list`.
-        const { apps, standalone } = groupApps(list, {
+        const { apps, standalone } = groupApps(filteredList, {
           role: org.role, crmAccess: appAccess(org, "crm"),
         });
         const tile = (mod: ScreenModule) => {

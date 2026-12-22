@@ -27,13 +27,13 @@ export function WhatsAppCtaBlock({
   const href = `https://wa.me/${digits}${
     message ? `?text=${encodeURIComponent(message)}` : ""}`;
   return (
-    <section className="rounded-3xl p-8 text-center shadow-sm sm:p-10"
+    <section className="rounded-3xl p-6 text-center shadow-sm sm:p-10"
       style={{ background: ctx.theme.surface }}>
       <h2 className="text-2xl font-bold sm:text-3xl"
         style={{ fontFamily: ctx.theme.headingFont }}>{heading}</h2>
       {sub && <p className="mx-auto mt-2 max-w-xl" style={{ color: ctx.theme.muted }}>{sub}</p>}
       <a href={href} target="_blank" rel="noreferrer"
-        className="mt-6 inline-flex items-center gap-2 bg-[#25D366] px-7 py-3.5 font-semibold text-white shadow focus-visible:outline-2 focus-visible:outline-offset-2"
+        className="mt-6 inline-flex max-w-full flex-wrap items-center justify-center gap-2 bg-[#25D366] px-6 py-3.5 text-center font-semibold break-words text-white shadow focus-visible:outline-2 focus-visible:outline-offset-2 sm:px-7"
         style={{ borderRadius: ctx.theme.radius }}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
           <path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2Zm5.2 14.2c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.4-.7-2.9-1.2-4.7-4.1-4.9-4.3-.1-.2-1.1-1.5-1.1-2.9s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.9 2.1c.1.2.1.4 0 .6l-.4.6-.4.5c-.1.1-.3.3-.1.6.2.3.8 1.3 1.7 2.1 1.2 1.1 2.2 1.4 2.5 1.6.3.1.5.1.7-.1l1-1.2c.2-.3.4-.2.7-.1l2.1 1c.3.2.5.3.6.4 0 .1 0 .7-.2 1.3Z" />
@@ -72,7 +72,7 @@ export function LocationBlock({
     <section>
       <h2 className="text-2xl font-bold sm:text-3xl"
         style={{ fontFamily: ctx.theme.headingFont }}>{heading}</h2>
-      <div className={`mt-5 grid gap-8 ${embed ? "md:grid-cols-2" : "max-w-2xl"}`}>
+      <div className={`mt-5 grid grid-cols-1 gap-8 [&>*]:min-w-0 ${embed ? "md:grid-cols-2" : "max-w-2xl"}`}>
         <div className="space-y-3">
           {address && (
             <p className={isPlaceholder(address) ? "italic" : ""}
@@ -82,11 +82,11 @@ export function LocationBlock({
           )}
           {phone && (
             <p>📞 <a href={`tel:${telHref}`}
-              className="font-semibold underline-offset-4 hover:underline">{phone}</a></p>
+              className="font-semibold break-all underline-offset-4 hover:underline">{phone}</a></p>
           )}
           {email && (
             <p>✉️ <a href={`mailto:${email}`}
-              className="underline-offset-4 hover:underline">{email}</a></p>
+              className="break-all underline-offset-4 hover:underline">{email}</a></p>
           )}
           {hourLines.length > 0 && (
             <div style={{ color: ctx.theme.muted }}>

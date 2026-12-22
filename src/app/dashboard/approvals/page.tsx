@@ -5,12 +5,14 @@ import { PageHeader, Card, Badge, EmptyState, Field, inputCls, DoneErrorBanner }
 import { inr, fmtDateTime } from "@/lib/utils";
 import { requestApproval, decideApproval } from "../phase2-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy, countBy, ageLabel, ageDays } from "@/lib/list-enhance";
 
 /** One approval engine for discounts, expenses, leave and anything else. */
 export default async function ApprovalsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string; highlight?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; highlight?: string; q?: string; status?: string; kind?: string; sort?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -24,6 +26,14 @@ export default async function ApprovalsPage({
     .limit(100);
   const list = approvals ?? [];
   const pending = list.filter((a) => a.status === "pending");
+  const statusCounts = countBy(list, (a) => a.status);
+  const kindCounts = countBy(list, (a) => a.kind);
+  const filteredApprovals = sortBy(
+    filterByQuery(list, params.q ?? "", (a) => [a.title, a.detail, a.kind, a.status])
+      .filter((a) => (!params.status || a.status === params.status) && (!params.kind || a.kind === params.kind)),
+    (a) => (params.sort === "amount" ? (a.amount_paise ?? 0) : a.created_at),
+    params.sort === "oldest" ? "asc" : "desc",
+  );
   const manager = canManage(org.role);
 
   return (
@@ -57,12 +67,23 @@ export default async function ApprovalsPage({
         </form>
       </Card>
 
+      {list.length > 0 && (
+        <ListToolbar action="/dashboard/approvals" q={params.q} placeholder="Search approvals by title or detail…"
+          filters={[
+            { name: "status", label: "Status", value: params.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s} (${n})` })) },
+            { name: "kind", label: "Type", value: params.kind, options: [...kindCounts].map(([k, n]) => ({ value: k, label: `${k} (${n})` })) },
+          ]}
+          sort={{ value: params.sort, options: [{ value: "", label: "newest first" }, { value: "oldest", label: "waiting longest" }, { value: "amount", label: "amount, high first" }] }}
+          resultCount={filteredApprovals.length} totalCount={list.length} noun="approvals" />
+      )}
       {list.length === 0 ? (
         <Card><EmptyState icon="tasks" title="No approvals yet" sub="Requests you send will appear here with their decision." /></Card>
+      ) : filteredApprovals.length === 0 ? (
+        <NoResults noun="approvals" clearHref="/dashboard/approvals" />
       ) : (
         <Card className="overflow-hidden">
           <ul className="divide-y divide-slate-100">
-            {list.map((a) => (
+            {filteredApprovals.map((a) => (
               <li key={a.id} data-urbis-highlight={a.id} className={`flex flex-wrap items-center justify-between gap-3 px-5 py-4 ${params.highlight === a.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                 <div className="min-w-0">
                   <p className="font-medium text-slate-900">
@@ -75,6 +96,9 @@ export default async function ApprovalsPage({
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
+                  {a.status === "pending" && (
+                    <Badge tone={ageDays(a.created_at) >= 3 ? "red" : "amber"}>{ageLabel(a.created_at)}</Badge>
+                  )}
                   <Badge tone={a.status === "approved" ? "green" : a.status === "rejected" ? "red" : "amber"}>
                     {a.status}
                   </Badge>

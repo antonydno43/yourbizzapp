@@ -15,6 +15,8 @@ import { updateCustomDomain } from "../batch-actions";
 import { updateSecuritySettings } from "../batch2-actions";
 import { updatePlatformSettings, addTestimonial } from "../batch3-actions";
 import { saveSignature, addIncident } from "../batch4-actions";
+import { EmbeddedOnPages } from "@/components/embedded-on-pages";
+import { EMBED_SOURCES } from "@/lib/cross-app-embeds";
 
 export default async function SettingsPage({
   searchParams,
@@ -620,8 +622,10 @@ export default async function SettingsPage({
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Customer testimonials</h2>
           <p className="mt-1 text-xs text-slate-500">
-            Approved testimonials appear on the public YourBizz landing page.
-            Unapproved ones stay private to this workspace.
+            Approved testimonials appear on your public pages (and the
+            YourBizz landing page). Unapproved ones stay private to this
+            workspace. Approved customer reviews from the Reviews module
+            show on pages too.
           </p>
           {(testimonialRows ?? []).length > 0 && (
             <ul className="mt-3 space-y-2 text-sm">
@@ -647,6 +651,11 @@ export default async function SettingsPage({
               Save testimonial
             </SubmitButton>
           </form>
+          <div className="mt-4">
+            <EmbeddedOnPages supabase={supabase} orgId={org.orgId} orgSlug={org.orgSlug}
+              blockTypes={EMBED_SOURCES.reviews.blockTypes}
+              note="Review/testimonial sections on these pages show approved testimonials and approved customer reviews live — approve here or in Reviews and the page updates. Quotes typed into a page section override them." />
+          </div>
         </Card>
       </div>
 

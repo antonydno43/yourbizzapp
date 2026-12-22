@@ -32,6 +32,7 @@ import {
   type FlowEmail, type FlowOptions, type FlowResult,
   type PublicPayloadBase, type Svc,
 } from "./common.ts";
+import { loadSenderIdentity } from "../email-identity.ts";
 import { normalizeDietaryTags } from "./menu.ts";
 import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
 
@@ -693,7 +694,7 @@ export async function submitOrder(
     if (invoiceId && invoiceNumber) {
       const link = await createPaymentLink({
         amountPaise: totalPaise,
-        description: `Order ${finalOrderNumber} at ${org.name}`,
+        description: `Order ${finalOrderNumber} at ${org.businessName}`,
         customerName: name, customerEmail: email,
         customerPhone: phone.e164,
         orgId, invoiceId, invoiceNumber,
@@ -751,12 +752,15 @@ export async function submitOrder(
     ? `<p><a href="${escapeHtml(paymentLinkUrl)}" style="display:inline-block;background:#176b3a;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${formatINR(totalPaise)} securely</a></p>`
     : `<p>Payment: <b>${formatINR(totalPaise)}</b> due ${payload.orderType === "delivery" ? "on delivery" : "at the counter"} (${paymentMethod.toUpperCase()}).</p>`;
 
+  const sender = await loadSenderIdentity(svc, orgId,
+    { pageId: payload.pageId });
+  const business = sender.businessName;
   const customerEmail = await sendFlowEmail(svc, orgId, {
     kind: "order_confirmation",
     to: email,
-    subject: `Order ${finalOrderNumber} confirmed — ${org.name}`,
+    subject: `Order ${finalOrderNumber} confirmed — ${business}`,
     bodyHtml: `
-      <p>Hi ${escapeHtml(name)}, thanks for ordering from <b>${escapeHtml(org.name)}</b>.</p>
+      <p>Hi ${escapeHtml(name)}, thanks for ordering from <b>${escapeHtml(business)}</b>.</p>
       <p><b>Order ${escapeHtml(finalOrderNumber)}</b> · ${escapeHtml(fulfilment)}</p>
       <table style="width:100%;border-collapse:collapse">${itemLinesHtml}
         <tr><td style="padding:4px 0;color:#64748b">Subtotal</td>
@@ -769,7 +773,7 @@ export async function submitOrder(
       ${invoiceNumber ? `<p>Invoice <b>${escapeHtml(invoiceNumber)}</b>${gstin ? ` · GSTIN ${escapeHtml(gstin)}` : ""}${portalLink ? ` — <a href="${escapeHtml(portalLink)}">view your invoice</a>` : ""}.</p>` : ""}
       ${paymentLine}
       ${notes ? `<p>Your note: ${escapeHtml(notes)}</p>` : ""}`,
-    text: `Order ${finalOrderNumber} confirmed at ${org.name}. ${fulfilment}. ` +
+    text: `Order ${finalOrderNumber} confirmed at ${business}. ${fulfilment}. ` +
       priced.map((i) => `${i.name} x${i.qty} ${formatINR(i.lineTotalPaise)}`).join(", ") +
       `. Total ${formatINR(totalPaise)} (incl. GST ${formatINR(taxPaise)}).` +
       (invoiceNumber ? ` Invoice ${invoiceNumber}.` : "") +
@@ -777,6 +781,7 @@ export async function submitOrder(
       (paymentLinkUrl ? ` Pay: ${paymentLinkUrl}` : ` Payment due ${payload.orderType === "delivery" ? "on delivery" : "at the counter"}.`),
     relatedType: "pos_order",
     relatedId: posOrderId,
+    sender,
   });
   emails.push(customerEmail);
   if (customerEmail.status === "sent") log.ok("customer_email", `Confirmation sent to ${email}.`);
@@ -799,6 +804,7 @@ export async function submitOrder(
     link: dashboardLinks.posOrder(posOrderId),
     relatedType: "pos_order",
     relatedId: posOrderId,
+    sender: { ...sender, replyTo: email },
   });
 
   // Proper domain events via outbox (workflows/webhooks/timeline),

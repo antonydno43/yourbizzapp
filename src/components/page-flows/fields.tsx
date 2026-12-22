@@ -7,8 +7,11 @@
  * import it.
  */
 
+// text-base (16px) stops iOS Safari auto-zooming on focus, which
+// shoves the form sideways; min-w-0/max-w-full keep date/time/file
+// inputs (wide intrinsic size) inside a 390px column.
 export const inputCls =
-  "w-full rounded-xl border border-black/10 bg-white px-4 py-3 text-slate-900";
+  "w-full min-w-0 max-w-full rounded-xl border border-black/10 bg-white px-4 py-3 text-base text-slate-900";
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const strArr = (v: unknown) =>
@@ -23,7 +26,7 @@ export function FieldControl({ field }: { field: Record<string, unknown> }) {
   const required = field.required === true;
   const options = strArr(field.options);
   const wrap = (control: React.ReactNode) => (
-    <label className="block text-left text-sm font-medium">
+    <label className="block min-w-0 text-left text-sm font-medium">
       {label}{required && <span aria-hidden> *</span>}
       <span className="mt-1 block">{control}</span>
     </label>
@@ -39,7 +42,7 @@ export function FieldControl({ field }: { field: Record<string, unknown> }) {
       </select>);
   if ((type === "radio" || type === "yes_no") && (options.length || type === "yes_no"))
     return (
-      <fieldset className="text-left text-sm font-medium">
+      <fieldset className="min-w-0 text-left text-sm font-medium">
         <legend>{label}{required && <span aria-hidden> *</span>}</legend>
         <span className="mt-1 flex flex-wrap gap-4">
           {(options.length ? options : ["Yes", "No"]).map((o) => (
@@ -76,7 +79,7 @@ export function TextField({
   defaultValue?: string; min?: string; step?: string; className?: string;
 }) {
   return (
-    <label className={`block text-left text-sm font-medium ${className}`}>
+    <label className={`block min-w-0 text-left text-sm font-medium ${className}`}>
       {label}{required && <span aria-hidden> *</span>}
       <span className="mt-1 block">
         <input name={name} type={type} required={required}
@@ -95,7 +98,7 @@ export function TextAreaField({
   placeholder?: string; rows?: number; className?: string;
 }) {
   return (
-    <label className={`block text-left text-sm font-medium ${className}`}>
+    <label className={`block min-w-0 text-left text-sm font-medium ${className}`}>
       {label}{required && <span aria-hidden> *</span>}
       <span className="mt-1 block">
         <textarea name={name} required={required} rows={rows}
@@ -113,7 +116,7 @@ export function SelectField({
   value?: string; onChange?: (v: string) => void;
 }) {
   return (
-    <label className={`block text-left text-sm font-medium ${className}`}>
+    <label className={`block min-w-0 text-left text-sm font-medium ${className}`}>
       {label}{required && <span aria-hidden> *</span>}
       <span className="mt-1 block">
         <select name={name} required={required} className={inputCls}
@@ -130,11 +133,15 @@ export function SelectField({
 
 export function ConsentField({
   name = "consent", required = true, children, muted,
+  className = "sm:col-span-2",
 }: {
   name?: string; required?: boolean; children: React.ReactNode; muted?: string;
+  /** Full-row span; editor-canvas previews pass a device span instead
+   *  of the viewport breakpoint (sm: would add a phantom column). */
+  className?: string;
 }) {
   return (
-    <label className="flex items-start gap-2 text-left text-sm sm:col-span-2"
+    <label className={`flex min-w-0 items-start gap-2 text-left text-sm ${className}`}
       style={muted ? { color: muted } : undefined}>
       <input type="checkbox" name={name} required={required} className="mt-0.5 h-4 w-4" />
       <span>{children}{required && <span aria-hidden> *</span>}</span>

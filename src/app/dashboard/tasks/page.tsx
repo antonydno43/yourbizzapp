@@ -9,8 +9,10 @@ import { setTaskBlocker } from "../batch2-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { addVisitLog } from "../batch4-actions";
 import { JustCreatedBadge } from "@/components/urbis";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy, dueState } from "@/lib/list-enhance";
 
-export default async function TasksPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string; updated?: string }> }) {
+export default async function TasksPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string; updated?: string; q?: string; priority?: string; due?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -26,6 +28,11 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
     .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
     .then((r) => r, () => ({ data: null }));
   const open = (tasks ?? []).filter((t) => t.status !== "done" && t.status !== "cancelled");
+  const priorityCounts = countBy(open, (t) => t.priority);
+  const overdueCount = open.filter((t) => dueState(t.due_at) === "overdue").length;
+  const filteredOpen = filterByQuery(open, params.q ?? "", (t) => [t.title, t.description, t.priority])
+    .filter((t) => (!params.priority || t.priority === params.priority)
+      && (!params.due || dueState(t.due_at) === params.due));
   const done = (tasks ?? []).filter((t) => t.status === "done");
 
   return (
@@ -54,7 +61,21 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="font-semibold text-slate-900">Open ({open.length})</h2>
+        {overdueCount > 0 && <Badge tone="red">{overdueCount} overdue</Badge>}
       </div>
+      {open.length > 0 && (
+        <ListToolbar action="/dashboard/tasks" q={params.q} placeholder="Search open tasks…"
+          filters={[
+            { name: "priority", label: "Priority", value: params.priority, options: [...priorityCounts].map(([p, n]) => ({ value: p, label: `${p} (${n})` })) },
+            { name: "due", label: "Due", value: params.due, options: [
+              { value: "overdue", label: `overdue (${overdueCount})` },
+              { value: "today", label: "due today" },
+              { value: "soon", label: "due in next 3 days" },
+              { value: "none", label: "no due date" },
+            ] },
+          ]}
+          resultCount={filteredOpen.length} totalCount={open.length} noun="open tasks" />
+      )}
       <form action={bulkTaskAction} id="bulk-tasks" className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Bulk</span>
         <select name="bulk_action" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" defaultValue="complete">
@@ -68,9 +89,11 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
       </form>
       {open.length === 0 ? (
         <Card><EmptyState icon="tasks" title="All caught up" sub="No open tasks. Create one above." /></Card>
+      ) : filteredOpen.length === 0 ? (
+        <NoResults noun="open tasks" clearHref="/dashboard/tasks" />
       ) : (
         <Card className="divide-y divide-slate-100">
-          {open.map((t) => (
+          {filteredOpen.map((t) => (
             <div key={t.id} data-urbis-highlight={t.id} className={`flex items-center justify-between gap-4 px-5 py-4 ${params.highlight === t.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
               <input type="checkbox" name="task_ids" value={t.id} form="bulk-tasks" aria-label={`Select ${t.title}`} className="h-4 w-4 shrink-0 rounded" />
               <div className="min-w-0 flex-1">
@@ -81,6 +104,8 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {params.highlight === t.id && <JustCreatedBadge updated={params.updated === "1"} />}
+                {dueState(t.due_at) === "overdue" && <Badge tone="red">overdue</Badge>}
+                {dueState(t.due_at) === "today" && <Badge tone="amber">due today</Badge>}
                 <Badge tone={t.priority === "urgent" ? "red" : t.priority === "high" ? "amber" : "slate"}>{t.priority}</Badge>
                 <form action={toggleTask.bind(null, t.id, true)}>
                   <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">Done ✓</button>

@@ -14,6 +14,8 @@ import { addCashBookEntry, addCheque, setExpenseBudget, addRecurringExpense, rec
 import { addInstalment, updateInvoiceCollection } from "../batch4-actions";
 import { addJournalEntry, addFixedAsset, addLoan } from "../batch5-actions";
 import { JustCreatedBadge } from "@/components/urbis";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy, countBy } from "@/lib/list-enhance";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
   draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate", partially_paid: "amber",
@@ -22,7 +24,7 @@ const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"
 export default async function BooksPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string }>;
+  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string; q?: string; status?: string; sort?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -40,6 +42,16 @@ export default async function BooksPage({
   ]);
 
   const inv = invoices ?? [];
+  const invoiceState = (i: (typeof inv)[number]) =>
+    ["sent", "partially_paid"].includes(i.status) && i.due_date && i.due_date < istToday()
+      ? "overdue" : i.status;
+  const statusCounts = countBy(inv, invoiceState);
+  const filteredInvoices = sortBy(
+    filterByQuery(inv, params.q ?? "", (i) => [i.number, i.customer_name, i.customer_email, invoiceState(i)])
+      .filter((i) => !params.status || invoiceState(i) === params.status),
+    (i) => (params.sort === "amount" ? i.total_paise : params.sort === "due" ? i.due_date : i.created_at),
+    params.sort === "due" ? "asc" : "desc",
+  );
   const exp = expenses ?? [];
   const paidTotal = inv.reduce((s, i) => s + (i.amount_paid_paise ?? 0), 0);
   const outstanding = inv.filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
@@ -212,14 +224,22 @@ export default async function BooksPage({
         </Card>
       </div>
 
+      {inv.length > 0 && (
+        <ListToolbar action="/dashboard/books" q={params.q} placeholder="Search invoices by number or customer…"
+          filters={[{ name: "status", label: "Status", value: params.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s.replace("_", " ")} (${n})` })) }]}
+          sort={{ value: params.sort, options: [{ value: "", label: "newest first" }, { value: "amount", label: "amount, high first" }, { value: "due", label: "due soonest" }] }}
+          resultCount={filteredInvoices.length} totalCount={inv.length} noun="invoices" />
+      )}
       <Card className="overflow-hidden">
         <h2 className="border-b border-slate-100 px-5 py-4 font-semibold text-slate-900">Invoices</h2>
         {inv.length === 0 ? (
           <EmptyState icon="billing" title="No invoices yet" sub="Create your first GST invoice above. Totals include tax automatically." />
+        ) : filteredInvoices.length === 0 ? (
+          <NoResults noun="invoices" clearHref="/dashboard/books" />
         ) : (
           <div className="divide-y divide-slate-100">
-            {inv.map((i) => {
-              const overdue = i.status === "sent" && i.due_date && i.due_date < today;
+            {filteredInvoices.map((i) => {
+              const overdue = invoiceState(i) === "overdue";
               return (
                 <div key={i.id} data-urbis-highlight={i.id} className={`flex flex-wrap items-center gap-3 px-5 py-4 ${params.highlight === i.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                   <div className="min-w-0 flex-1">

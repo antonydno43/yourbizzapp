@@ -52,7 +52,8 @@
  */
 import crypto from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { emailShell, sendEmail } from "@/lib/email";
+import { emailShell, sendEmail, type SenderIdentity } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { rateLimit } from "@/lib/rate-limit";
 import { cleanText, escapeHtml, isValidEmail, looksLikeBot } from "@/lib/security";
 import { unsubscribeUrl } from "@/lib/unsubscribe";
@@ -84,17 +85,13 @@ const esc = (v: string) => v.replace(/[%_\\]/g, "\\$&");
 const fail = (error: string, warnings: string[] = []): NewsletterResult =>
   ({ ok: false, ids: {}, emails: {}, warnings, error });
 
-async function orgName(svc: Svc, orgId: string): Promise<string> {
-  const { data } = await svc.from("organizations").select("name")
-    .eq("id", orgId).maybeSingle().then((r) => r, () => ({ data: null }));
-  return cleanText((data as Row | null)?.name, 120) || "our team";
-}
-
 async function sendLogged(
   svc: Svc, orgId: string,
-  input: { to: string; subject: string; html: string; relatedId?: string }
+  input: { to: string; subject: string; html: string; relatedId?: string;
+           sender?: SenderIdentity }
 ): Promise<FlowEmailOutcome> {
-  const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html })
+  const sender = input.sender ?? await loadSenderIdentity(svc, orgId);
+  const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html, sender })
     .catch((e: Error) => ({ ok: false, providerId: undefined, error: e.message }));
   await svc.from("email_logs").insert({
     org_id: orgId, to_email: input.to, subject: input.subject,
@@ -280,15 +277,17 @@ export async function requestNewsletterSignup(
 
   const params = new URLSearchParams({ org: orgId, email, token });
   const confirmUrl = `${base}${base.includes("?") ? "&" : "?"}${params.toString()}`;
-  const business = await orgName(svc, orgId);
+  const sender = await loadSenderIdentity(svc, orgId,
+    { pageId: payload.pageId });
+  const business = sender.businessName;
   const optIn = await sendLogged(svc, orgId, {
     to: email,
     subject: `${tag}Confirm your subscription to ${business}`,
     html: emailShell("Confirm your subscription",
       `<p>Please confirm you want to receive emails from ${escapeHtml(business)}.</p>` +
       `<p><a href="${escapeHtml(confirmUrl)}">Confirm subscription</a></p>` +
-      `<p>This link expires in 7 days. If you did not request this, ignore this email — you will not be subscribed.</p>`),
-    relatedId: contact.contactId,
+      `<p>This link expires in 7 days. If you did not request this, ignore this email — you will not be subscribed.</p>`, sender),
+    relatedId: contact.contactId, sender,
   });
   if (!optIn.ok)
     return {
@@ -398,15 +397,19 @@ export async function confirmNewsletterSignup(
     };
   }
 
-  const business = await orgName(svc, orgId);
+  const sender = await loadSenderIdentity(svc, orgId, {
+    pageId: typeof contact.custom.newsletter_page_id === "string"
+      ? contact.custom.newsletter_page_id : null,
+  });
+  const business = sender.businessName;
   const welcome = await sendLogged(svc, orgId, {
     to: email,
     subject: `${tag}Welcome to ${business}`,
     html: emailShell(`Welcome to ${business}`,
       `<p>Thanks for confirming your subscription.</p>` +
       `<p>Tomorrow we will email you a 10% welcome coupon.</p>` +
-      `<p style="font-size:12px"><a href="${escapeHtml(unsubscribeUrl(orgId, email))}">Unsubscribe</a></p>`),
-    relatedId: contact.contactId,
+      `<p style="font-size:12px"><a href="${escapeHtml(unsubscribeUrl(orgId, email))}">Unsubscribe</a></p>`, sender),
+    relatedId: contact.contactId, sender,
   });
   if (!welcome.ok)
     warnings.push(`Welcome email not sent (${welcome.error}); subscription is still confirmed.`);

@@ -8,23 +8,26 @@ import { Pagination, pageParams } from "@/components/pagination";
 import { SavedViewsBar } from "@/components/saved-views-bar";
 import { bulkContactAction } from "../batch-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { NoResults } from "@/components/list-toolbar";
 
 export default async function ContactsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; page?: string; done?: string; error?: string }>;
+  searchParams: Promise<{ q?: string; page?: string; done?: string; error?: string; stage?: string; sort?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const params = await searchParams;
   const supabase = await createClient();
   const paging = pageParams(params.page);
+  const sortCol = params.sort === "name" ? "first_name" : "created_at";
   let query = supabase
     .from("contacts")
     .select("id, first_name, last_name, email, phone, title, lifecycle_stage, created_at, accounts(name)", { count: "exact" })
     .eq("org_id", org.orgId)
-    .order("created_at", { ascending: false })
+    .order(sortCol, { ascending: params.sort === "name" })
     .range(paging.from, paging.to);
+  if (params.stage) query = query.eq("lifecycle_stage", params.stage);
   if (params.q) {
     const q = params.q.replace(/[%_,()]/g, " ").trim();
     if (q) query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,email.ilike.%${q}%`);
@@ -35,12 +38,26 @@ export default async function ContactsPage({
     <div className="mx-auto max-w-7xl space-y-6">
       <PageHeader title="Contacts" sub="Everyone you do business with." action={<Btn href="/dashboard/contacts/new">+ New contact</Btn>} />
       <DoneErrorBanner done={params.done} error={params.error} />
-      <form className="flex gap-3">
-        <input name="q" defaultValue={params.q ?? ""} placeholder="Search name or email…" className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20" />
-        <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Search</button>
+      <form className="flex flex-wrap gap-3">
+        <input name="q" defaultValue={params.q ?? ""} placeholder="Search name or email…" aria-label="Search contacts" className="min-w-52 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20" />
+        <select name="stage" defaultValue={params.stage ?? ""} aria-label="Lifecycle stage" className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none">
+          <option value="">Stage: all</option>
+          {["lead", "mql", "sql", "customer", "churned"].map((s) => <option key={s} value={s}>{s}</option>)}
+        </select>
+        <select name="sort" defaultValue={params.sort ?? ""} aria-label="Sort by" className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none">
+          <option value="">Sort: newest first</option>
+          <option value="name">Sort: name A–Z</option>
+        </select>
+        <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Apply</button>
+        {(params.q || params.stage || params.sort) && (
+          <Link href="/dashboard/contacts" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Clear filters</Link>
+        )}
       </form>
-      <SavedViewsBar orgId={org.orgId} userId={org.userId} entity="contacts" currentQuery={params.q ? `q=${encodeURIComponent(params.q)}` : ""} />
-      {(contacts ?? []).length === 0 ? (
+      <p role="status" className="text-xs text-slate-500">{total ?? 0} contact{(total ?? 0) === 1 ? "" : "s"}{params.q || params.stage ? " matching your filters" : ""}</p>
+      <SavedViewsBar orgId={org.orgId} userId={org.userId} entity="contacts" currentQuery={[params.q && `q=${encodeURIComponent(params.q)}`, params.stage && `stage=${encodeURIComponent(params.stage)}`, params.sort && `sort=${encodeURIComponent(params.sort)}`].filter(Boolean).join("&")} />
+      {(contacts ?? []).length === 0 && (params.q || params.stage) ? (
+        <NoResults noun="contacts" clearHref="/dashboard/contacts" />
+      ) : (contacts ?? []).length === 0 ? (
         <Card><EmptyState icon="contacts" title="No contacts yet" sub="Contacts are created from converted leads or added manually." action={<Btn href="/dashboard/contacts/new">+ New contact</Btn>} /></Card>
       ) : (
         <form action={bulkContactAction}>
@@ -92,7 +109,7 @@ export default async function ContactsPage({
         </Card>
         </form>
       )}
-      <Pagination basePath="/dashboard/contacts" page={paging.page} pageSize={paging.pageSize} total={total ?? 0} params={{ q: params.q }} />
+      <Pagination basePath="/dashboard/contacts" page={paging.page} pageSize={paging.pageSize} total={total ?? 0} params={{ q: params.q, stage: params.stage, sort: params.sort }} />
     </div>
   );
 }

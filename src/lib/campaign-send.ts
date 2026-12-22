@@ -8,6 +8,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { blocksToHtml, type CampaignBlock } from "@/lib/campaign-blocks";
 import { emailShell, isEmailConfigured, sendEmail } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import {
   campaignAudience, type CampaignAudience,
 } from "@/lib/integration/insights";
@@ -102,10 +103,11 @@ export async function sendCampaignCore(
       ok: false, code: "empty",
       error: "No consented recipients in this campaign's segment — nothing sent.",
     };
+  const sender = await loadSenderIdentity(client, input.orgId);
   const blocks = (Array.isArray(campaign.blocks) ? campaign.blocks : []) as CampaignBlock[];
   const baseHtml = blocks.length > 0
-    ? blocksToHtml(blocks, input.orgName)
-    : emailShell(input.orgName, `<p>${escapeHtml(String(campaign.name))}</p>`);
+    ? blocksToHtml(blocks, sender.businessName, sender)
+    : emailShell(sender.businessName, `<p>${escapeHtml(String(campaign.name))}</p>`, sender);
   const { data: claimed } = await client.from("campaigns")
     .update({ sent_at: new Date().toISOString() })
     .eq("id", input.campaignId).eq("org_id", input.orgId).is("sent_at", null)
@@ -126,7 +128,7 @@ export async function sendCampaignCore(
     const html = baseHtml +
       `<p style="margin-top:24px;font-size:12px;color:#94a3b8">` +
       `<a href="${escapeHtml(unsubscribeUrl(input.orgId, email))}">Unsubscribe</a></p>`;
-    const res = await sendEmail({ to: email, subject, html });
+    const res = await sendEmail({ to: email, subject, html, sender });
     await client.from("email_logs").insert({
       org_id: input.orgId, to_email: email, subject,
       status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,

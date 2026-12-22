@@ -747,11 +747,19 @@ export async function deleteWorkspace(formData: FormData) {
 export async function markNotificationsRead() {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase
+  const { data, error } = await supabase
     .from("notifications")
     .update({ is_read: true })
     .eq("org_id", org.orgId)
     .eq("profile_id", org.userId)
-    .eq("is_read", false);
+    .eq("is_read", false)
+    .select("id");
+  if (error)
+    back("/dashboard/notifications", "error",
+      `Could not mark notifications as read: ${error.message} Nothing was changed.`);
   revalidatePath("/dashboard/notifications");
+  const n = data?.length ?? 0;
+  back("/dashboard/notifications", "done",
+    n === 0 ? "No unread notifications — you are all caught up."
+      : `Marked ${n} notification${n === 1 ? "" : "s"} as read.`);
 }

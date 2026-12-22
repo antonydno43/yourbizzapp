@@ -17,6 +17,9 @@ import {
   autoSectionNav, mergeNavLinks, resolveNavLinks, resolvePageLink,
   resolveStoredLink, type LinkContext,
 } from "@/lib/page-links";
+import {
+  FLOW_PREVIEW_LABELS, FlowPreviewFields,
+} from "@/components/page-flows/PreviewFields";
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const strArr = (v: unknown) =>
@@ -87,7 +90,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
     return (
     <a href={target.href}
       {...(target.external ? { target: "_blank", rel: "noreferrer" } : {})}
-      className="mt-7 inline-block px-7 py-3.5 font-semibold shadow"
+      className="mt-7 inline-block max-w-full px-6 py-3.5 text-center font-semibold break-words shadow sm:px-7"
       style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{label}</a>
     );
   };
@@ -103,7 +106,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
       .map((x) => (
         <a key={x.label + x.href} href={x.href}
           {...(x.external ? { target: "_blank", rel: "noreferrer" } : {})}
-          className="mt-7 ml-3 inline-block border-2 px-7 py-3.5 font-semibold"
+          className="mt-7 ml-3 inline-block max-w-full border-2 px-6 py-3.5 text-center font-semibold break-words sm:px-7"
           style={{ borderColor: theme.primary, color: theme.primary, borderRadius: theme.radius }}>{x.label}</a>
       ));
   const footerBlock = visible.find((b) => b.type === "footer");
@@ -152,11 +155,11 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
         {cats.length ? cats.map((cat, ci) => (
           <div key={ci} className="mt-8">
             <h3 className="text-lg font-bold" style={{ fontFamily: theme.headingFont }}>{str(cat.name) || str(cat.title)}</h3>
-            <div className="mt-3 grid gap-4 sm:grid-cols-2">
+            <div className="mt-3 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-2">
               {((Array.isArray(cat.items) ? cat.items : []) as Record<string, unknown>[]).map(card)}
             </div>
           </div>)) : (
-          <div className="mt-6 grid gap-4 sm:grid-cols-2">{items.map(card)}</div>)}
+          <div className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-2">{items.map(card)}</div>)}
       </section>
     );
   };
@@ -184,7 +187,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
             </div>
           </section>);
         if (str(b.layout) === "split" || image) return (
-          <section className="grid items-center gap-10 sm:grid-cols-2">
+          <section className="grid grid-cols-1 items-center gap-10 [&>*]:min-w-0 sm:grid-cols-2">
             <div>{heading}{sub}{cta(str(b.cta) || "Enquire now", b)}{extraButtons(b)}</div>
             <Img src={image} theme={theme} label={brand} className="aspect-[4/3] w-full rounded-3xl shadow-lg" />
           </section>);
@@ -203,7 +206,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
         if (!str(b.image)) return <section>{text}</section>;
         const img = <Img src={str(b.image)} theme={theme} label={brand} className="aspect-[4/3] w-full rounded-3xl shadow" />;
         return (
-          <section className="grid items-center gap-10 sm:grid-cols-2">
+          <section className="grid grid-cols-1 items-center gap-10 [&>*]:min-w-0 sm:grid-cols-2">
             {str(b.variant) === "image-left" ? <>{img}{text}</> : <>{text}{img}</>}
           </section>);
       }
@@ -229,7 +232,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
         if (!quotes.length) return null;
         return (
           <section>{head(b, "What customers say")}
-            <div className="mt-6 grid gap-4 sm:grid-cols-2">
+            <div className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-2">
               {quotes.map((q, i) => (
                 <blockquote key={i} className="rounded-3xl p-6 shadow-sm" style={{ background: theme.surface }}>
                   <p aria-hidden className="text-2xl leading-none" style={{ color: theme.primary }}>★★★★★</p>
@@ -254,7 +257,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
       }
       case "products": return products.length ? (
         <section>{head(b, "Products")}
-          <div className="mt-6 grid gap-4 sm:grid-cols-3">
+          <div className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-3">
             {products.map((p, i) => (
               <div key={i} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
                 <p className="font-semibold">{p.name}</p>
@@ -264,29 +267,26 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
           </div>
         </section>) : null;
       case "form": return (
-        <section className="rounded-3xl p-6 shadow-sm sm:p-8" style={{ background: theme.surface }}>
-          {head(b, "Send an enquiry")}
+        <section className="rounded-3xl p-5 shadow-sm sm:p-8" style={{ background: theme.surface }}>
+          {head(b, str(b.purpose) === "newsletter" ? "Join our newsletter" : "Send an enquiry")}
           <p className="mt-2 text-sm" style={{ color: theme.muted }}>
             Preview only — this form is disabled here. On the live page, submissions land in your CRM as leads.</p>
-          <div className="mt-5 grid gap-3 sm:grid-cols-2" aria-hidden>
-            {["Your name", "Phone / WhatsApp", "Email", "What do you need?"].map((ph) => (
-              <input key={ph} disabled placeholder={ph}
-                className="rounded-xl border border-black/10 bg-white px-4 py-3 text-slate-900 opacity-70" />
-            ))}
-            <span className="px-6 py-3 text-center font-semibold opacity-80 sm:col-span-2"
-              style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>
-              Send enquiry</span>
-          </div>
+          <FlowPreviewFields type="enquiry"
+            block={b as unknown as Record<string, unknown>}
+            muted={theme.muted} button={theme.button}
+            buttonText={theme.buttonText} radius={theme.radius} />
         </section>);
       case "contact": {
         const channels = ([
           ["📞", "Call us", str(b.phone)], ["✉️", "Email", str(b.email)], ["📍", "Visit us", str(b.address)],
           ["🕐", "Opening hours", str(b.hours)],
         ] as const).filter(([, , value]) => value);
-        if (!channels.length) return null;
+        const showForm = b.showForm === true;
+        const showNewsletter = b.newsletter === true;
+        if (!channels.length && !showForm && !showNewsletter) return null;
         return (
           <section>{head(b, "Contact")}
-            <div className="mt-6 grid gap-4 sm:grid-cols-3">
+            <div className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 sm:grid-cols-3">
               {channels.map(([icon, label, value]) => (
                 <div key={label} className="rounded-3xl p-5 shadow-sm" style={{ background: theme.surface }}>
                   <p aria-hidden className="text-2xl">{icon}</p>
@@ -294,6 +294,18 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
                   <p className="mt-0.5 break-words" style={{ color: theme.muted }}>{value}</p>
                 </div>))}
             </div>
+            {(showForm || showNewsletter) && (
+              <div className="mt-6 rounded-3xl p-5 shadow-sm sm:p-6" style={{ background: theme.surface }}>
+                <p className="text-sm" style={{ color: theme.muted }}>
+                  Preview only — disabled here; on the live page this form works.</p>
+                <FlowPreviewFields type={showForm ? "enquiry" : "newsletter"}
+                  block={{}} muted={theme.muted} button={theme.button}
+                  buttonText={theme.buttonText} radius={theme.radius} />
+                {showForm && showNewsletter && (
+                  <FlowPreviewFields type="newsletter" block={{}}
+                    muted={theme.muted} button={theme.button}
+                    buttonText={theme.buttonText} radius={theme.radius} />)}
+              </div>)}
           </section>);
       }
       case "cta": return (
@@ -331,21 +343,19 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
       case "live-menu": case "order": case "reservation": case "enquiry":
       case "catering": case "support": case "newsletter": case "reviews":
       case "reviews-submit": case "location": case "whatsapp-cta": {
-        // Functional blocks render live-only; preview shows where the
-        // section sits so nav/action anchors land here like live.
-        const labels: Record<string, string> = {
-          "live-menu": "Menu", order: "Order online", reservation: "Reserve",
-          enquiry: "Send an enquiry", catering: "Catering", support: "Support",
-          newsletter: "Newsletter", reviews: "Reviews",
-          "reviews-submit": "Leave a review", location: "Location",
-          "whatsapp-cta": "Chat on WhatsApp",
-        };
+        // Functional blocks: show the same fields the live page
+        // renders (disabled — preview never creates records), so the
+        // form is visible and checkable at mobile/tablet/desktop.
         return (
-          <section className="rounded-3xl p-6 shadow-sm sm:p-8" style={{ background: theme.surface }}>
-            {head(b, labels[b.type] ?? b.type)}
+          <section className="rounded-3xl p-5 shadow-sm sm:p-8" style={{ background: theme.surface }}>
+            {head(b, FLOW_PREVIEW_LABELS[b.type] ?? b.type)}
             {str(b.sub) && <p className="mt-2" style={{ color: theme.muted }}>{str(b.sub)}</p>}
-            <p className="mt-3 text-sm" style={{ color: theme.muted }}>
-              Preview placeholder — this working section (real records, real
+            <FlowPreviewFields type={b.type}
+              block={b as unknown as Record<string, unknown>}
+              muted={theme.muted} button={theme.button}
+              buttonText={theme.buttonText} radius={theme.radius} />
+            <p className="mt-3 text-xs" style={{ color: theme.muted }}>
+              Preview only — this working section (real records, real
               email) runs on the published page.</p>
           </section>);
       }
@@ -373,7 +383,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
             </nav>)}
           <a href={blockCta(hero).href}
             {...(blockCta(hero).external ? { target: "_blank", rel: "noreferrer" } : {})}
-            className="shrink-0 px-5 py-2.5 text-sm font-semibold shadow"
+            className="max-w-[46vw] shrink-0 truncate px-3.5 py-2.5 text-sm font-semibold shadow sm:max-w-none sm:px-5"
             style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>
             {str(hero?.cta) || "Enquire"}
           </a>

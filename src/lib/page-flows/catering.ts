@@ -28,7 +28,8 @@
  * runs automatically.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { emailShell, sendEmail } from "@/lib/email";
+import { emailShell, sendEmail, type SenderIdentity } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { uploadCheck } from "@/lib/hardening";
 import { rateLimit } from "@/lib/rate-limit";
 import { cleanText, escapeHtml, isValidEmail, looksLikeBot } from "@/lib/security";
@@ -88,12 +89,6 @@ const esc = (v: string) => v.replace(/[%_\\]/g, "\\$&");
 const fail = (error: string, warnings: string[] = []): CateringResult =>
   ({ ok: false, ids: {}, emails: {}, warnings, error });
 
-async function orgName(svc: Svc, orgId: string): Promise<string> {
-  const { data } = await svc.from("organizations").select("name")
-    .eq("id", orgId).maybeSingle().then((r) => r, () => ({ data: null }));
-  return cleanText((data as Row | null)?.name, 120) || "our team";
-}
-
 async function ownerRecipients(svc: Svc, orgId: string) {
   const { data } = await svc.from("organization_members")
     .select("profile_id, profiles(email)")
@@ -108,9 +103,11 @@ async function ownerRecipients(svc: Svc, orgId: string) {
 async function sendLogged(
   svc: Svc, orgId: string,
   input: { to: string; subject: string; html: string;
-           relatedType: string; relatedId?: string }
+           relatedType: string; relatedId?: string;
+           sender?: SenderIdentity }
 ): Promise<FlowEmailOutcome> {
-  const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html })
+  const sender = input.sender ?? await loadSenderIdentity(svc, orgId);
+  const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html, sender })
     .catch((e: Error) => ({ ok: false, providerId: undefined, error: e.message }));
   await svc.from("email_logs").insert({
     org_id: orgId, to_email: input.to, subject: input.subject,
@@ -121,7 +118,8 @@ async function sendLogged(
 }
 
 async function notifyOwners(
-  svc: Svc, orgId: string, title: string, body: string, link: string
+  svc: Svc, orgId: string, title: string, body: string, link: string,
+  sender?: SenderIdentity
 ): Promise<FlowEmailOutcome[]> {
   const owners = await ownerRecipients(svc, orgId);
   if (owners.length) {
@@ -133,8 +131,8 @@ async function notifyOwners(
   for (const o of owners.filter((x) => isValidEmail(x.email))) {
     outcomes.push(await sendLogged(svc, orgId, {
       to: o.email, subject: title,
-      html: emailShell(title, `<p>${escapeHtml(body)}</p>`),
-      relatedType: "page_flow_catering",
+      html: emailShell(title, `<p>${escapeHtml(body)}</p>`, sender),
+      relatedType: "page_flow_catering", sender,
     }));
   }
   return outcomes;
@@ -479,7 +477,9 @@ export async function submitCatering(
     contactId, accountId, pipelineId: pipelineId ?? undefined,
     dealId, quoteId, fileId,
   };
-  const business = await orgName(svc, orgId);
+  const sender = await loadSenderIdentity(svc, orgId,
+    { pageId: payload.pageId });
+  const business = sender.businessName;
   const emails: CateringResult["emails"] = {};
   if (isValidEmail(email)) {
     emails.ack = await sendLogged(svc, orgId, {
@@ -488,15 +488,15 @@ export async function submitCatering(
       html: emailShell("Catering enquiry received",
         `<p>Hi ${escapeHtml(name)}, thanks for your catering enquiry.</p>` +
         `<p>${escapeHtml(summary).replace(/\n/g, "<br/>")}</p>` +
-        `<p>We will review it and get back with a quote. This email is an acknowledgement, not a confirmed booking.</p>`),
-      relatedType: "deal", relatedId: dealId,
+        `<p>We will review it and get back with a quote. This email is an acknowledgement, not a confirmed booking.</p>`, sender),
+      relatedType: "deal", relatedId: dealId, sender,
     });
     if (!emails.ack.ok) warnings.push(`Acknowledgement email not sent (${emails.ack.error}).`);
   }
   emails.internalAlert = await notifyOwners(svc, orgId,
     `${tag}New catering enquiry — ${eventType}, ${guests} guests`,
     `${name} (${email || phone}) — ${summary.replace(/\n/g, "; ")}`,
-    "/dashboard/deals");
+    "/dashboard/deals", { ...sender, replyTo: email || null });
   if (emails.internalAlert.some((e) => !e.ok))
     warnings.push("Internal alert email failed for at least one owner/admin (in-app notification was still created).");
 

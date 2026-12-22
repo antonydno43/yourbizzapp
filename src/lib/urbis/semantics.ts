@@ -22,7 +22,8 @@ import type { UrbisEntity } from "./parser.ts";
 export function normalizeText(raw: string): string {
   return raw.toLowerCase()
     .replace(/[’‘]/g, "'")
-    .replace(/[^a-z0-9'+\s-]/g, " ")
+    .replace(/-/g, " ")
+    .replace(/[^a-z0-9'+\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -106,119 +107,182 @@ interface Concept { terms: string[]; phrases?: string[]; weight?: number }
 export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
   ticket: {
     phrases: ["support ticket", "support request", "help desk ticket", "service request",
-      "customer complaint", "complaint ticket", "issue ticket", "bug report"],
+      "customer complaint", "complaint ticket", "issue ticket", "bug report",
+      "support case", "help request", "service ticket", "customer issue",
+      "delivery complaint", "refund request", "escalation ticket"],
     terms: ["ticket", "case", "complaint", "grievance", "issue", "problem report",
-      "pugaar", "shikayat", "samasyai"],
+      "escalation", "pugaar", "shikayat", "samasyai", "prachanai"],
   },
   page: {
     phrases: ["landing page", "web page", "online store", "ecommerce store", "e-commerce store",
-      "business website", "company website", "home page", "web site", "micro site"],
+      "business website", "company website", "home page", "web site", "micro site",
+      "online shop", "web store", "ecommerce website", "e commerce website",
+      "business site", "company site", "sales page", "product page",
+      "booking page", "store front", "shop website", "digital storefront"],
     terms: ["page", "website", "webpage", "homepage", "microsite", "portal",
-      "inalayam", "websiteu", "webpageu"],
+      "storefront", "webstore", "inalayam", "websiteu", "webpageu", "siteu"],
   },
   form: {
     phrases: ["enquiry form", "booking form", "admission form", "registration form",
       "application form", "feedback form", "contact form", "lead form", "order form",
-      "sign up form", "signup form", "google form", "online form", "web form"],
+      "sign up form", "signup form", "google form", "online form", "web form",
+      "feedback survey", "rsvp form", "job application form", "intake form",
+      "membership form", "appointment form", "quote request form",
+      "service request form", "complaint form", "ticket form", "demo form",
+      "reservation form", "event registration form", "demo booking form"],
     terms: ["form", "questionnaire", "survey", "application", "registration",
-      "enrolment", "enrollment", "signup", "padivam", "formu", "avedan"],
+      "enrolment", "enrollment", "signup", "rsvp", "padivam", "formu", "avedan"],
   },
   lead: {
-    phrases: ["sales lead", "new enquiry", "customer enquiry", "prospect lead"],
-    terms: ["lead", "prospect", "enquiry", "inquiry", "visaranai", "poochtaach"],
+    phrases: ["sales lead", "new enquiry", "customer enquiry", "prospect lead",
+      "walk in enquiry", "walkin lead", "website enquiry", "phone enquiry",
+      "whatsapp enquiry", "prospective customer", "potential customer",
+      "hot lead", "cold lead", "warm lead", "qualified lead"],
+    terms: ["lead", "prospect", "enquiry", "inquiry", "walkin", "visaranai",
+      "poochtaach", "enquiryu"],
   },
   deal: {
-    phrases: ["sales deal", "sales opportunity", "business deal"],
-    terms: ["deal", "opportunity", "sale", "oppam", "sauda"],
+    phrases: ["sales deal", "sales opportunity", "business deal",
+      "new opportunity", "deal pipeline entry", "revenue opportunity"],
+    terms: ["deal", "opportunity", "sale", "oppam", "sauda", "dealu"],
   },
   contact: {
-    phrases: ["contact person", "phone contact"],
-    terms: ["contact", "thodarbu", "sampark"],
+    phrases: ["contact person", "phone contact", "contact details",
+      "person contact", "customer contact", "vendor contact"],
+    terms: ["contact", "thodarbu", "sampark", "contactu"],
   },
   account: {
-    phrases: ["client company", "customer account", "company account", "business account"],
-    terms: ["account", "company", "client", "customer", "niruvanam", "graahak"],
+    phrases: ["client company", "customer account", "company account", "business account",
+      "key account", "corporate client", "retail customer", "wholesale customer",
+      "b2b client", "enterprise account"],
+    terms: ["account", "company", "client", "customer", "organisation",
+      "organization", "niruvanam", "graahak", "companyu"],
   },
   task: {
-    phrases: ["to do", "follow up task", "reminder task"],
-    terms: ["task", "todo", "reminder", "velai", "kaam", "yaad"],
+    phrases: ["to do", "follow up task", "reminder task", "action item",
+      "to do item", "pending work", "call back task",
+      "callback task", "daily task", "work item"],
+    terms: ["task", "todo", "reminder", "followup", "callback",
+      "velai", "kaam", "yaad", "tasku", "nyabagam"],
   },
   invoice: {
-    phrases: ["tax invoice", "gst invoice", "sales invoice", "payment bill"],
-    terms: ["invoice", "bill", "receipt", "rasidhu", "raseed", "billu"],
+    phrases: ["tax invoice", "gst invoice", "sales invoice", "payment bill",
+      "proforma invoice", "gst bill", "sales bill", "credit note",
+      "debit note", "invoice bill", "customer bill", "final bill"],
+    terms: ["invoice", "bill", "receipt", "proforma", "rasidhu", "raseed",
+      "billu", "invoiceu", "pattiyal"],
   },
   product: {
-    phrases: ["product item", "stock item", "catalogue item", "catalog item"],
-    terms: ["product", "item", "sku", "porul", "samaan", "vastu"],
+    phrases: ["product item", "stock item", "catalogue item", "catalog item",
+      "inventory item", "sale item", "product listing", "new product"],
+    terms: ["product", "item", "sku", "goods", "merchandise", "variant",
+      "porul", "samaan", "vastu", "productu", "sarakku"],
   },
   employee: {
-    phrases: ["team member", "staff member", "new joinee", "new hire"],
-    terms: ["employee", "staff", "joinee", "paniyalar", "karmachari", "naukar"],
+    phrases: ["team member", "staff member", "new joinee", "new hire",
+      "sales rep", "sales executive", "field staff", "office staff",
+      "support agent", "team mate"],
+    terms: ["employee", "staff", "joinee", "worker", "teammate", "colleague",
+      "salesperson", "paniyalar", "karmachari", "naukar", "velaiyaal",
+      "staffu", "employeeu"],
   },
   appointment: {
     phrases: ["doctor appointment", "salon booking", "table booking", "slot booking",
-      "site visit", "demo session", "trial session"],
+      "site visit", "demo session", "trial session", "calendar event",
+      "demo call", "sales call", "discovery call", "consultation booking",
+      "table reservation", "room booking", "service booking", "class booking"],
     terms: ["appointment", "booking", "slot", "visit", "meeting", "calendar",
-      "sandhippu", "mulakaat"],
+      "demo", "event", "session", "consultation", "webinar",
+      "sandhippu", "mulakaat", "appointmentu", "bookingu"],
   },
-  note: { terms: ["note", "kurippu", "tippani"] },
+  note: {
+    phrases: ["internal note", "meeting note", "call note"],
+    terms: ["note", "memo", "remark", "kurippu", "tippani"],
+  },
   module: {
-    phrases: ["custom module", "custom app", "mini app", "internal tool", "tracker app"],
-    terms: ["module", "tracker", "app"],
+    phrases: ["custom module", "custom app", "mini app", "internal tool", "tracker app",
+      "custom database", "internal app", "business app", "record tracker",
+      "data tracker", "register app", "management app"],
+    terms: ["module", "tracker", "app", "database", "moduleu"],
   },
   workflow: {
-    phrases: ["automation rule", "auto rule", "workflow automation", "trigger rule"],
-    terms: ["workflow", "automation", "automate", "rule", "thaaniyangi"],
+    phrases: ["automation rule", "auto rule", "workflow automation", "trigger rule",
+      "follow up automation", "auto email rule", "auto whatsapp rule",
+      "reminder automation", "approval workflow", "notification rule"],
+    terms: ["workflow", "automation", "automate", "rule", "trigger",
+      "thaaniyangi", "automationu"],
   },
   campaign: {
     phrases: ["marketing campaign", "email campaign", "whatsapp campaign",
-      "ad campaign", "promo campaign", "festival campaign"],
-    terms: ["campaign", "pracharam", "abhiyaan"],
+      "ad campaign", "promo campaign", "festival campaign",
+      "marketing blast", "email blast", "whatsapp blast", "sms campaign",
+      "offer campaign", "discount campaign", "re engagement campaign",
+      "newsletter campaign", "promotional campaign", "lead generation campaign"],
+    terms: ["campaign", "blast", "newsletter", "promotion", "promo",
+      "pracharam", "abhiyaan", "campaignu"],
   },
   project: {
-    phrases: ["client project", "new project"],
-    terms: ["project", "thittam", "pariyojana"],
+    phrases: ["client project", "new project", "internal project",
+      "implementation project", "delivery project"],
+    terms: ["project", "milestone", "thittam", "pariyojana", "projectu"],
   },
   quote: {
-    phrases: ["price quote", "sales quote", "cost estimate", "price estimate"],
-    terms: ["quote", "quotation", "estimate", "mathippu", "andaaz"],
+    phrases: ["price quote", "sales quote", "cost estimate", "price estimate",
+      "rate quote", "price quotation", "cost quotation", "quotation estimate",
+      "service quote", "work estimate"],
+    terms: ["quote", "quotation", "estimate", "tender", "mathippu", "andaaz",
+      "quotationu", "estimateu"],
   },
   expense: {
-    phrases: ["business expense", "office expense"],
-    terms: ["expense", "spend", "selavu", "kharcha"],
+    phrases: ["business expense", "office expense", "expense claim",
+      "petty cash", "travel expense", "fuel expense", "vendor payment",
+      "office spend", "monthly expense"],
+    terms: ["expense", "spend", "expenditure", "reimbursement", "selavu",
+      "kharcha", "expenseu", "selavugal"],
   },
   order: {
-    phrases: ["sales order", "customer order", "new order"],
-    terms: ["order", "aadar", "farmaish"],
+    phrases: ["sales order", "customer order", "new order",
+      "booking order", "bulk order", "wholesale order", "repeat order",
+      "online order", "phone order", "whatsapp order"],
+    terms: ["order", "aadar", "farmaish", "orderu"],
   },
   supplier: {
-    phrases: ["raw material supplier"],
-    terms: ["supplier", "vendor", "vazhangunar", "aapoortikarta"],
+    phrases: ["raw material supplier", "material vendor", "goods supplier",
+      "service vendor", "product supplier"],
+    terms: ["supplier", "vendor", "distributor", "wholesaler", "manufacturer",
+      "vazhangunar", "aapoortikarta", "supplieru", "vendoru"],
   },
   sequence: {
     phrases: ["email sequence", "drip campaign", "follow up sequence",
-      "nurture sequence", "sales cadence", "follow up cadence"],
-    terms: ["sequence", "cadence"],
+      "nurture sequence", "sales cadence", "follow up cadence",
+      "whatsapp sequence", "reminder sequence", "onboarding sequence",
+      "welcome sequence", "re engagement sequence", "email cadence"],
+    terms: ["sequence", "cadence", "drip", "nurture", "sequenceu"],
   },
   wiki: {
     phrases: ["team wiki", "wiki page", "wiki article", "internal wiki",
-      "sop document", "playbook page"],
-    terms: ["wiki", "sop", "playbook"],
+      "sop document", "playbook page", "knowledge base", "knowledge base article",
+      "help article", "process document", "training manual", "staff handbook",
+      "internal guide", "how to guide"],
+    terms: ["wiki", "sop", "playbook", "handbook", "documentation", "wikiyu"],
   },
   attendance: {
     phrases: ["mark attendance", "attendance register", "check in",
-      "check out", "present today", "absent today"],
-    terms: ["attendance"],
+      "check out", "present today", "absent today", "attendance marking",
+      "daily attendance", "staff attendance"],
+    terms: ["attendance", "varugai", "haziri", "haazri", "attendanceu"],
   },
   pos: {
     phrases: ["pos sale", "pos order", "counter sale", "point of sale",
-      "pos bill"],
-    terms: ["pos"],
+      "pos bill", "counter bill", "table bill", "billing counter sale",
+      "walk in sale", "retail sale", "checkout bill", "khata sale"],
+    terms: ["pos", "khata"],
   },
   leave: {
     phrases: ["leave request", "time off request", "holiday request",
-      "sick leave", "casual leave", "earned leave"],
-    terms: ["leave", "time off", "vacation"],
+      "sick leave", "casual leave", "earned leave", "day off",
+      "half day leave", "maternity leave", "comp off", "leave application"],
+    terms: ["leave", "time off", "vacation", "vidupu", "chhutti", "leaveu"],
   },
 };
 
@@ -241,6 +305,21 @@ const AMBIGUOUS: Record<string, { entity: UrbisEntity; weight: number }[]> = {
   app: [{ entity: "module", weight: 0.65 }, { entity: "page", weight: 0.3 }],
   receipt: [{ entity: "invoice", weight: 0.65 }],
   meeting: [{ entity: "appointment", weight: 0.75 }, { entity: "task", weight: 0.3 }],
+  call: [{ entity: "appointment", weight: 0.7 }, { entity: "task", weight: 0.4 }],
+  feedback: [{ entity: "form", weight: 0.65 }, { entity: "ticket", weight: 0.35 }],
+  claim: [{ entity: "expense", weight: 0.6 }, { entity: "ticket", weight: 0.4 }],
+  visitor: [{ entity: "lead", weight: 0.6 }, { entity: "contact", weight: 0.45 }],
+  person: [{ entity: "contact", weight: 0.6 }, { entity: "employee", weight: 0.4 }],
+  shop: [{ entity: "page", weight: 0.5 }, { entity: "account", weight: 0.35 }],
+  firm: [{ entity: "account", weight: 0.6 }, { entity: "page", weight: 0.3 }],
+  register: [{ entity: "form", weight: 0.55 }, { entity: "attendance", weight: 0.4 }],
+  broadcast: [{ entity: "campaign", weight: 0.7 }],
+  payment: [{ entity: "invoice", weight: 0.55 }, { entity: "expense", weight: 0.35 }],
+  stock: [{ entity: "product", weight: 0.65 }],
+  inventory: [{ entity: "product", weight: 0.65 }],
+  price: [{ entity: "product", weight: 0.4 }, { entity: "quote", weight: 0.35 }],
+  discount: [{ entity: "campaign", weight: 0.45 }, { entity: "quote", weight: 0.3 }],
+  offer: [{ entity: "campaign", weight: 0.55 }, { entity: "quote", weight: 0.3 }],
 };
 
 /** Modifier words that disambiguate a neighbouring ambiguous term. */
@@ -250,33 +329,88 @@ const MODIFIER_BOOST: [RegExp, UrbisEntity, number][] = [
   [/\b(stock|inventory|catalogue|catalog|price list)\b/i, "product", 0.4],
   [/\b(doctor|clinic|salon|table|slot|chair)\b/i, "appointment", 0.35],
   [/\b(admission|job|loan)\b/i, "form", 0.35],
+  [/\b(whatsapp|email|sms|festival|diwali|pongal|offer)\b/i, "campaign", 0.3],
+  [/\b(gst|tax|payment|due|overdue)\b/i, "invoice", 0.3],
+  [/\b(stock|qty|quantity|units?)\b/i, "product", 0.3],
+  [/\b(counter|table|khata|cash|upi)\b/i, "pos", 0.3],
+  [/\b(sick|casual|earned|half day)\b/i, "leave", 0.35],
+  [/\b(present|absent|check in|check out)\b/i, "attendance", 0.35],
 ];
 
 export const VERB_CONCEPTS: Record<string, string[]> = {
   create: ["create", "make", "build", "generate", "add", "new", "set up", "setup",
     "launch", "start", "prepare", "draft", "design", "open", "raise", "book",
     "schedule", "register", "enrol", "enroll", "insert", "put together", "spin up",
-    "automate", "run", "want", "need",
+    "automate", "run", "want", "need", "log", "record", "enter", "file",
+    "submit", "apply", "hire", "onboard", "write", "compose",
+    "give me", "i want", "i need", "please create", "kindly create",
     // Tamil transliteration (incl. want-phrasing: "website venum" = I want a website)
     "uruvakku", "uruvakkunga", "seyyu", "sey", "podu", "podunga", "thira", "thiranga",
-    "ser", "seru", "serunga", "pannu", "pannunga", "ezhudhu", "venum",
+    "ser", "seru", "serunga", "pannu", "pannunga", "panna", "ezhudhu", "venum",
+    "create pannu", "create pannunga", "add pannu", "add pannunga",
+    "ready pannu", "ready pannunga", "start pannu", "book pannu",
+    "book pannunga", "open pannu", "enakku venum",
     // Hindi transliteration ("website chahiye" = I want a website,
     // "shikayat darj karo" = register a complaint)
     "banao", "bana", "bana do", "jodo", "kholo", "likho", "shuru karo", "naya",
-    "chahiye", "darj", "darj karo", "karo"],
-  delete: ["delete", "remove", "erase", "drop", "cancel out",
-    "azhi", "azhiyu", "neekku", "neekunga", "hatao", "hata do", "mitao", "mita do"],
+    "chahiye", "darj", "darj karo", "karo", "rakho", "lagao", "bana dijiye",
+    "create karo", "add karo", "mujhe chahiye"],
+  delete: ["delete", "remove", "erase", "drop", "cancel out", "discard",
+    "trash", "purge", "wipe", "clear out",
+    "azhi", "azhiyu", "neekku", "neekunga", "hatao", "hata do", "mitao", "mita do",
+    "delete pannu", "delete pannunga", "remove pannu"],
   update: ["update", "change", "edit", "move", "mark", "set", "assign", "complete",
-    "finish", "close", "resolve", "maathu", "maathunga", "badlo", "badal do"],
-  search: ["find", "search", "show", "list", "display", "get", "kaattu", "kaatunga",
-    "dikhao", "dikha do", "thedu", "dhoondho"],
+    "finish", "close", "resolve", "reschedule", "postpone", "approve",
+    "reject", "accept", "decline", "convert", "escalate", "reassign",
+    "extend", "renew", "pause", "activate", "deactivate",
+    "publish", "unpublish", "archive", "rename", "reopen",
+    "maathu", "maathunga", "badlo", "badal do", "update pannu", "change pannu"],
+  search: ["find", "search", "show", "list", "display", "get", "check", "view",
+    "lookup", "look up", "fetch", "pull up", "tell me", "kaattu", "kaatunga",
+    "dikhao", "dikha do", "thedu", "dhoondho", "batao", "bata do",
+    "kaattunga", "paaru", "check karo", "check pannu"],
+  // Action families beyond CRUD. The parser/honest-redirect layer
+  // decides routable-vs-capability-answer; these lists are the shared
+  // vocabulary so every surface recognises the same verbs.
+  send: ["send", "mail", "email", "share", "forward", "whatsapp", "message",
+    "blast", "broadcast", "notify", "anuppu", "anuppunga", "bhejo", "bhej do",
+    "send pannu", "mail pannu"],
+  report: ["report", "summary", "total", "count", "how many", "how much",
+    "stats", "statistics", "performance", "revenue", "outstanding",
+    "evlo", "evvalavu", "kitna", "kitne", "kitni", "enna status"],
+  export: ["export", "download", "extract", "dump",
+    "download pannu", "export karo"],
+  import: ["import", "upload", "bulk add", "bulk upload",
+    "upload pannu", "import karo"],
+  approve: ["approve", "reject", "decline", "accept", "sanction",
+    "approve pannu", "manzoor karo"],
+  schedule: ["schedule", "book", "fix", "arrange", "plan", "set up meeting",
+    "rakho", "book pannu", "schedule pannu"],
+  remind: ["remind", "reminder", "chase", "follow up", "nudge",
+    "nyabagam paduthu", "yaad dilao"],
 };
+
+/** Every exact single-word verb across kinds: a token that IS a verb
+ *  ("banao" = create) must never fuzzy-match a different kind's verb
+ *  ("batao" = tell/search, one edit away). */
+const ALL_VERB_WORDS = new Set(
+  Object.values(VERB_CONCEPTS).flat().filter((v) => !v.includes(" ")));
+function verbTokenSkip(token: string, prompt: string, pos: number): boolean {
+  // "resume upload" is a noun (job form); resume-as-verb only counts
+  // at the start or before workflow/campaign/sequence.
+  if (token === "resume" &&
+      !/^\s*$/.test(prompt.slice(0, pos)) &&
+      !/\b(workflow|automation|campaign|sequence)\b/i.test(prompt.slice(pos)))
+    return true;
+  return false;
+}
 
 export function verbHit(prompt: string, kind: keyof typeof VERB_CONCEPTS): number {
   const text = " " + normalizeText(prompt) + " ";
   const tokens = tokenize(prompt);
   let best = -1;
-  for (const v of VERB_CONCEPTS[kind]) {
+  for (const rawV of VERB_CONCEPTS[kind]) {
+    const v = normalizeText(rawV);
     const idx = text.indexOf(" " + v + " ");
     if (idx >= 0 && (best < 0 || idx < best)) best = idx;
     // stemmed single-word verbs: creating/created -> create;
@@ -293,6 +427,8 @@ export function verbHit(prompt: string, kind: keyof typeof VERB_CONCEPTS): numbe
         // ("campaign Diwali stats" used to parse as create campaign).
         if (["stats", "statistics", "status", "statement"].includes(t.token))
           continue;
+        if (verbTokenSkip(t.token, prompt, t.pos)) continue;
+        if (ALL_VERB_WORDS.has(t.token) && t.token !== v) continue;
         const hit = t.stemmed === vs ||
           (t.token.length >= 5 && vs.length >= 4 && t.stemmed[0] === vs[0] &&
             (editDistance(t.stemmed, vs, 1) <= 1 ||
@@ -318,6 +454,8 @@ export function fuzzyVerbPos(prompt: string, kind: keyof typeof VERB_CONCEPTS): 
     for (const t of tokenize(prompt)) {
       if (["stats", "statistics", "status", "statement"].includes(t.token))
         continue;
+      if (verbTokenSkip(t.token, prompt, t.pos)) continue;
+      if (ALL_VERB_WORDS.has(t.token) && t.token !== v) continue;
       if (t.token.length < 5 || t.stemmed[0] !== vs[0]) continue;
       // Compare against the verb AND its stem: "cretae" is one swap
       // from "create" but two edits from its stem "creat".
@@ -338,26 +476,29 @@ export function fuzzyVerbPos(prompt: string, kind: keyof typeof VERB_CONCEPTS): 
  */
 export const INDUSTRY_TERMS: Record<string, string[]> = {
   salon: ["hair", "beauty", "bridal", "makeup", "facial", "grooming", "parlour", "parlor", "stylist", "manicure", "pedicure", "waxing", "threading", "mehendi artist"],
-  clinic: ["teeth", "dentist", "dental", "orthodontic", "braces", "doctor", "patient", "health", "medical", "physio", "skin", "dermatology", "eye", "vision", "child specialist"],
+  clinic: ["teeth", "dentist", "dental", "orthodontic", "braces", "doctor", "patient", "health", "medical", "physio", "skin", "dermatology", "eye", "vision", "child specialist", "ayurveda", "homeopathy", "pharmacy", "medical shop", "lab test", "diagnostic"],
   cafe: ["coffee", "bakery", "cake", "cakes", "pastry", "bread", "croissant", "brew", "espresso"],
-  restaurant: ["food", "biryani", "thali", "dining", "cuisine", "chef", "menu", "tiffin", "catering", "meals"],
+  restaurant: ["food", "biryani", "thali", "dining", "cuisine", "chef", "menu", "tiffin", "catering", "meals", "dhaba", "mess", "hotel food", "fast food", "juice", "snacks", "sweets", "mithai"],
   gym: ["fitness", "workout", "yoga", "training", "muscle", "weight loss", "zumba", "pilates", "crossfit", "trainer"],
-  coaching: ["tuition", "classes", "course", "exam", "neet", "jee", "spoken english", "academy", "tutor"],
+  coaching: ["tuition", "classes", "course", "exam", "neet", "jee", "spoken english", "academy", "tutor", "upsc", "tnpsc", "bank exam", "computer course", "music class", "dance class", "driving school"],
   school: ["admission", "kindergarten", "playschool", "students", "campus", "cbse", "montessori"],
   agency: ["marketing", "branding", "advertising", "seo", "social media", "digital", "creative"],
   software: ["software", "saas", "app development", "website development", "it services", "startup"],
-  trader: ["wholesale", "retail", "distributor", "textile", "dealer", "trading", "supplies"],
-  grocery: ["kirana", "grocery", "supermarket", "vegetables", "provisions", "daily needs", "organic"],
+  trader: ["wholesale", "retail", "distributor", "textile", "dealer", "trading", "supplies", "hardware", "cement", "steel", "electrical", "plumbing supplies", "stationery", "furniture", "electronics", "mobile shop", "printing", "packaging"],
+  grocery: ["kirana", "grocery", "supermarket", "vegetables", "provisions", "daily needs", "organic", "maligai", "kadai", "departmental store", "fruits", "dairy", "milk"],
   realestate: ["property", "properties", "plot", "flat", "villa", "apartment", "real estate", "homes", "land"],
   wedding: ["wedding", "bridal", "banquet", "marriage", "sangeet", "mehendi", "event planner"],
   photography: ["photography", "photographer", "photoshoot", "videography", "portrait", "camera", "drone"],
-  repair: ["repair", "plumber", "electrician", "mechanic", "appliance", "carpenter", "pest control", "handyman", "fix"],
+  repair: ["repair", "plumber", "electrician", "mechanic", "appliance", "carpenter", "pest control", "handyman", "fix", "ac service", "ro service", "washing machine", "fridge repair", "mobile repair", "laptop repair"],
   automobile: ["car", "bike", "vehicle", "tyre", "garage", "auto", "two wheeler", "car wash"],
   hotel: ["hotel", "resort", "homestay", "travel", "tour", "holiday", "rooms", "stay"],
   jewellery: ["jewellery", "jewelry", "gold", "diamond", "silver", "ornaments", "necklace"],
   boutique: ["boutique", "fashion", "saree", "clothing", "tailor", "ethnic", "garments", "dress"],
   construction: ["construction", "interior", "architect", "renovation", "contractor", "modular kitchen", "builders"],
   finance: ["chartered accountant", "tax", "gst", "insurance", "mutual fund", "loan", "audit", "accounting"],
+  // Indian small-business vocabulary beyond the original 21 keys is
+  // folded into the nearest existing industry key (no new keys: the
+  // generator's knowledge base owns the key set).
 };
 
 /** Score industries by lexicon overlap (stemmed, phrase-aware). */
@@ -367,9 +508,9 @@ export function industryScores(prompt: string): { key: string; score: number; po
   const out: { key: string; score: number; pos: number }[] = [];
   for (const [key, terms] of Object.entries(INDUSTRY_TERMS)) {
     let score = 0; let pos = Infinity;
-    for (const term of terms) {
-      const idx = text.indexOf(" " + term + " ") >= 0 ? text.indexOf(" " + term + " ")
-        : text.indexOf(" " + term) ;
+    for (const rawTerm of terms) {
+      const term = normalizeText(rawTerm);
+      const idx = text.indexOf(" " + term + " ");
       if (idx >= 0) { score += term.includes(" ") ? 2 : 1; pos = Math.min(pos, idx); }
       else if (!term.includes(" ") && stems.has(stem(term))) { score += 1; }
     }
@@ -404,7 +545,9 @@ export interface EntityScore {
 export function semanticEntityScores(prompt: string): EntityScore[] {
   const text = " " + normalizeText(prompt) + " ";
   const tokens = tokenize(prompt);
-  const verbPos = verbHit(prompt, "create");
+  const verbPositions = ["create", "delete", "update", "search"]
+    .map((k) => verbHit(prompt, k)).filter((p) => p >= 0);
+  const verbPos = verbPositions.length ? Math.min(...verbPositions) : -1;
   const scores = new Map<UrbisEntity, EntityScore>();
   // Proximity is measured in WORDS from the verb, with a floor: in a
   // long brief ("Create a warm, welcoming website for our coffee shop
@@ -448,9 +591,12 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
   // chain and is suppressed, not counted as a rival intent.
   const phraseHits: { entity: UrbisEntity; phrase: string; at: number; end: number }[] = [];
   for (const [entity, concept] of Object.entries(ENTITY_CONCEPTS) as [UrbisEntity, Concept][]) {
-    for (const phrase of concept.phrases ?? []) {
-      const idx = text.indexOf(" " + phrase + " ");
-      const at = idx >= 0 ? idx : text.indexOf(" " + phrase);
+    for (const rawPhrase of concept.phrases ?? []) {
+      const phrase = normalizeText(rawPhrase);
+      // Trailing boundary required: "sales rep" must not match
+      // inside "sales report". Text is space-padded both ends, so
+      // a phrase at the very end still matches with its pad.
+      const at = text.indexOf(" " + phrase + " ");
       if (at >= 0) phraseHits.push({ entity, phrase, at, end: at + phrase.length + 1 });
     }
   }
@@ -542,7 +688,13 @@ export function semanticEntityScores(prompt: string): EntityScore[] {
     // the preposition it appears to be.
     const objectPosition = relToVerb === 1 ||
       (relToVerb === 2 && /^(a|an|the)$/.test(tokens[ti - 1]?.token ?? ""));
-    if (t.token.length >= 5 || (t.token.length === 4 && objectPosition)) {
+    // Function words are never mistyped entities: "search for Acme"
+    // must not fuzzy-match "for" -> form. ("from" -> form stays: it
+    // only counts in verb+article object position, checked above.)
+    if (/^(for|with|and|the|all|are|is|was|were|has|have|had|will|would|can|could|should|this|that|then|than|into|onto|over|under|about|after|before|when|what|which|who|how|why|not|but|our|your|their|its|per|via|any|each|one|two|get|got|let|now|out|off|top|own|same|too|very|just|also|more|most|other|some|such|only|own)$/.test(t.token))
+      continue;
+    if (t.token.length >= 5 ||
+        ((t.token.length === 4 || t.token.length === 3) && objectPosition)) {
       let bestDist = 2;
       let bestEntities: { entity: UrbisEntity; term: string }[] = [];
       for (const [key, ents] of termIndex) {

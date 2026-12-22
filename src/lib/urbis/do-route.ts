@@ -131,6 +131,8 @@ export function routeDoPrompt(
     /^\s*(draft|create|prepare|make|raise)\b[^.]{0,30}\b(purchase order|po draft|reorder)\b/i.test(raw) ||
     // whatsapp send: the prompt STARTS with the send instruction
     /^\s*(send\s+(a\s+)?whatsapp\b|whatsapp\s+\S)/i.test(raw) ||
+    /\bwhatsapp\s+(bhejo|bhej do|anuppu|anuppunga)\b/i.test(raw) ||
+    /\bstock\s+check\s+(karo|pannu|pannunga)\b/i.test(raw) ||
     // campaigns.send: send/blast, never launch (= create)
     /^\s*(send|blast)\s+(the\s+|a\s+)?campaign\b/i.test(raw) ||
     // linked follow-up / project tasks + milestones
@@ -244,7 +246,11 @@ export function routeDoPrompt(
     // fall through: the build parser owns this prompt
   } else {
   m = raw.match(/\b(?:send\s+)?whatsapp\s+(?:message\s+)?(?:to\s+)?(.+?)(?::|\bsaying\b|\bthat\b|\bmessage\b)\s*(.+)$/i)
-    || raw.match(/\bsend\s+(?:a\s+)?whatsapp\s+to\s+(.+?)\s*:\s*(.+)$/i);
+    || raw.match(/\bsend\s+(?:a\s+)?whatsapp\s+to\s+(.+?)\s*:\s*(.+)$/i)
+    // Hinglish/Tanglish: "Priya ko whatsapp bhejo order ready hai",
+    // "Priya ku whatsapp anuppunga order ready"
+    || raw.match(/^(.+?)\s+(?:ko|ku)\s+whatsapp\s+(?:bhejo|bhej do|anuppu|anuppunga|send pannu)\s+(.+)$/i)
+    || raw.match(/\bwhatsapp\s+(?:bhejo|bhej do|anuppu|anuppunga)\s+(.+?)\s+(?:ko|ku)\s*[:\-]?\s*(.+)$/i);
   if (m && clean(m[2])) {
     return {
       tool: "whatsapp.send_message",
@@ -358,7 +364,12 @@ export function routeDoPrompt(
     };
   m = raw.match(/\b(?:stock|inventory)\s+(?:of|for)\s+(.+)$/i)
     || raw.match(/\bhow many\s+(.+?)\s+(?:in stock|left|available)\b/i)
-    || raw.match(/\bcheck stock\s+(?:of\s+)?(.+)$/i);
+    || raw.match(/\bcheck stock\s+(?:of\s+)?(.+)$/i)
+    // "stock check karo coconut oil ka" / "coconut oil ka stock" /
+    // "coconut oil stock evlo iruku"
+    || raw.match(/\bstock\s+check\s+(?:karo|pannu|pannunga)\s+(.+?)(?:\s+(?:ka|ki|ku|oda))?$/i)
+    || raw.match(/^(.+?)\s+(?:ka|ki|oda)\s+stock\b/i)
+    || raw.match(/^(.+?)\s+stock\s+(?:evlo|evvalavu|kitna|kitne)\b/i);
   if (m && stripArticles(m[1]).length >= 2) return {
     tool: "inventory.stock_lookup",
     args: { query: stripArticles(m[1]) },

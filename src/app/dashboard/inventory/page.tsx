@@ -14,8 +14,12 @@ import { updateProductMeta, createBundle } from "../batch3-actions";
 import { addSerialUnit } from "../batch4-actions";
 import { transferStock } from "../depth2-actions";
 import { JustCreatedBadge } from "@/components/urbis";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { stockState, sortBy } from "@/lib/list-enhance";
+import { EmbeddedOnPages } from "@/components/embedded-on-pages";
+import { EMBED_SOURCES } from "@/lib/cross-app-embeds";
 
-export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string; error?: string; highlight?: string; created?: string; updated?: string }> }) {
+export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string; error?: string; highlight?: string; created?: string; updated?: string; stock?: string; sort?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -61,26 +65,40 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
     ]);
   const allProducts = products ?? [];
   const q = (params.q ?? "").trim().toLowerCase();
-  const list = q
+  const searched = q
     ? allProducts.filter((p) =>
         p.name.toLowerCase().includes(q) ||
         (p.sku ?? "").toLowerCase().includes(q) ||
         ((p as { barcode?: string | null }).barcode ?? "").toLowerCase().includes(q))
     : allProducts;
-  const lowStock = list.filter((p) => (p.stock_quantity ?? 0) <= (p.reorder_level ?? 5));
-  const stockValue = list.reduce((s, p) => s + p.price_paise * (p.stock_quantity ?? 0), 0);
+  const list = sortBy(
+    searched.filter((p) => !params.stock || stockState(p.stock_quantity, p.reorder_level) === params.stock),
+    (p) => (params.sort === "qty" ? (p.stock_quantity ?? 0)
+      : params.sort === "value" ? p.price_paise * (p.stock_quantity ?? 0) : p.name),
+    "asc",
+  );
+  // Headline stats describe the whole catalogue, not the filtered view.
+  const lowStock = allProducts.filter((p) => stockState(p.stock_quantity, p.reorder_level) !== "ok");
+  const outOfStock = allProducts.filter((p) => stockState(p.stock_quantity, p.reorder_level) === "out");
+  const stockValue = allProducts.reduce((s, p) => s + p.price_paise * (p.stock_quantity ?? 0), 0);
   const manager = canManage(org.role);
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Inventory" sub="Products and stock levels, shared with Quotes and Books." />
       <DoneErrorBanner done={params.done} error={params.error} />
+      <EmbeddedOnPages supabase={supabase} orgId={org.orgId} orgSlug={org.orgSlug}
+        blockTypes={EMBED_SOURCES.inventory.blockTypes}
+        note="Menu, order and product sections on these pages read these Inventory records live — edit a price or stock here and the page shows it. No copy lives on the page." />
       <InventoryDepth orgId={org.orgId} />
-      <form method="get" className="flex max-w-md gap-2">
-        <input name="q" defaultValue={params.q ?? ""} placeholder="Search name, SKU or barcode…"
-          aria-label="Search inventory" className={inputCls} />
-        <button className="shrink-0 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Search</button>
-      </form>
+      <ListToolbar action="/dashboard/inventory" q={params.q} placeholder="Search name, SKU or barcode…"
+        filters={[{ name: "stock", label: "Stock", value: params.stock, options: [
+          { value: "out", label: `out of stock (${outOfStock.length})` },
+          { value: "low", label: `low (${lowStock.length - outOfStock.length})` },
+          { value: "ok", label: `in stock (${allProducts.length - lowStock.length})` },
+        ] }]}
+        sort={{ value: params.sort, options: [{ value: "", label: "name A–Z" }, { value: "qty", label: "quantity, low first" }, { value: "value", label: "stock value, low first" }] }}
+        resultCount={list.length} totalCount={allProducts.length} noun="items" />
       <form action={createLowStockPO}>
         <SubmitButton pendingText="Creating…" className="rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700">
           Create purchase order for low-stock items
@@ -88,9 +106,9 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
       </form>
 
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <Stat label="Items" value={String(list.length)} icon="products" tone="indigo" sub="In your catalogue" />
+        <Stat label="Items" value={String(allProducts.length)} icon="products" tone="indigo" sub="In your catalogue" />
         <Stat label="Stock value" value={inr(stockValue)} icon="billing" tone="emerald" sub="At selling price" />
-        <Stat label="Low stock" value={String(lowStock.length)} icon="alert" tone="amber" sub="At or below reorder level" />
+        <Stat label="Low / out of stock" value={String(lowStock.length)} icon="alert" tone="amber" sub={`${outOfStock.length} out of stock · at or below reorder level`} />
       </section>
 
       {manager && (
@@ -114,8 +132,10 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
 
       <Card className="overflow-hidden">
         <h2 className="border-b border-slate-100 px-5 py-4 font-semibold text-slate-900">Stock</h2>
-        {list.length === 0 ? (
+        {allProducts.length === 0 ? (
           <EmptyState icon="products" title="No inventory yet" sub="Add items to track stock and get low-stock warnings before you run out." />
+        ) : list.length === 0 ? (
+          <NoResults noun="items" clearHref="/dashboard/inventory" />
         ) : (
           <div className="divide-y divide-slate-100">
             {list.map((p) => {
@@ -130,8 +150,9 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
                     </p>
                   </div>
                   {params.highlight === p.id && <JustCreatedBadge updated={params.updated === "1"} />}
-                  <Badge tone={low ? "red" : "green"}>
-                    {p.stock_quantity ?? 0} {p.unit ?? "pcs"}{low ? " · low" : ""}
+                  <Badge tone={stockState(p.stock_quantity, p.reorder_level) === "ok" ? "green" : "red"}>
+                    {p.stock_quantity ?? 0} {p.unit ?? "pcs"}
+                    {stockState(p.stock_quantity, p.reorder_level) === "out" ? " · out of stock" : low ? " · low" : ""}
                   </Badge>
                   {manager && (
                     <details className="w-full sm:w-auto">

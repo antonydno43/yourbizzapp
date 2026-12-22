@@ -266,7 +266,7 @@ function TrackTicket({ ctx }: { ctx: FlowBlockContext }) {
   const [outcome, setOutcome] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   return (
-    <form className="mt-6 rounded-2xl border border-black/10 p-5"
+    <form className="mt-6 rounded-2xl border border-black/10 p-4 sm:p-5"
       onSubmit={(e) => {
         e.preventDefault();
         const fd = new FormData(e.currentTarget);
@@ -293,7 +293,7 @@ function TrackTicket({ ctx }: { ctx: FlowBlockContext }) {
       <h3 className="font-bold" style={{ fontFamily: ctx.theme.headingFont }}>
         Track my ticket
       </h3>
-      <div className="mt-3 grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
+      <div className="mt-3 grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-[1fr_1fr_auto]">
         <label className="block text-left text-sm font-medium">Ticket number *
           <span className="mt-1 block">
             <input name="ticket" required className={inputCls} placeholder="e.g. SUP-XXXXXX" />

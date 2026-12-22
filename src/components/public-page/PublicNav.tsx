@@ -78,7 +78,7 @@ export function PublicNav({
         <div className="flex shrink-0 items-center gap-2">
           <a href={ctaHref} onClick={(e) => go(e, ctaHref)}
             {...(ctaExternal ? { target: "_blank", rel: "noreferrer" } : {})}
-            className="px-4 py-2.5 text-sm font-semibold shadow sm:px-5"
+            className="max-w-[46vw] truncate px-3.5 py-2.5 text-sm font-semibold shadow sm:max-w-none sm:px-5"
             style={{ background: button, color: buttonText, borderRadius: radius }}>
             {ctaLabel}
           </a>

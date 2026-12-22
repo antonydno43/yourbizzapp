@@ -32,6 +32,9 @@ import {
   autoSectionNav, mergeNavLinks, resolveNavLinks, resolvePageLink,
   resolveStoredLink, type LinkContext,
 } from "@/lib/page-links";
+import {
+  embeddedFormSlugs, resolveEmbeddedForm,
+} from "@/lib/cross-app-embeds";
 
 async function loadPage(orgSlug: string, pageSlug: string) {
   let supabase;
@@ -142,23 +145,34 @@ async function loadPage(orgSlug: string, pageSlug: string) {
       } catch { /* testimonials table fallback stays */ }
     }
   }
-  // Connected enquiry form (page-level slug wins, else first form block's):
-  // load its real fields so the form block renders inline instead of
-  // linking away. Org-checked so a slug can never embed another
-  // workspace's form; inactive/missing falls back to built-in fields.
+  // Embedded Forms records: EVERY distinct form the page references
+  // (page-level connected form + each form block's own formSlug) is
+  // loaded live from web_forms, so each block renders its own single
+  // Forms record — editing it in Forms changes this page, and two
+  // blocks embedding different forms no longer collapse into one.
+  // Org-checked so a slug can never embed another workspace's form;
+  // inactive/missing falls back to the block's inline/built-in fields.
   const blocks = Array.isArray(page.blocks) ? page.blocks : [];
-  const formSlug = String((page as Record<string, unknown>).connected_form_slug ?? "") ||
-    String(blocks.find((b: PageBlock) => b?.type === "form" && b.formSlug)?.formSlug ?? "");
-  let connectedForm: { slug: string; fields: FormField[]; mode: string; submitLabel: string | null } | null = null;
-  if (formSlug) {
-    const { data: wf } = await supabase.from("web_forms")
-      .select("org_id, is_active, status, fields, display_mode, submit_label")
-      .eq("slug", formSlug).maybeSingle().then((r) => r, () => ({ data: null }));
-    if (wf && wf.org_id === org.id && wf.is_active &&
-        (!wf.status || wf.status === "published") &&
-        Array.isArray(wf.fields) && wf.fields.length) {
-      connectedForm = { slug: formSlug, fields: wf.fields as FormField[],
-        mode: wf.display_mode ?? "classic", submitLabel: wf.submit_label ?? null };
+  const connectedFormSlug =
+    String((page as Record<string, unknown>).connected_form_slug ?? "");
+  type EmbeddedForm = { slug: string; fields: FormField[]; mode: string; submitLabel: string | null };
+  const embeddedForms = new Map<string, EmbeddedForm>();
+  const wantedSlugs = embeddedFormSlugs(blocks, connectedFormSlug);
+  if (wantedSlugs.length) {
+    const { data: wfs } = await supabase.from("web_forms")
+      .select("org_id, slug, is_active, status, fields, display_mode, submit_label")
+      .in("slug", wantedSlugs).limit(50)
+      .then((r) => r, () => ({ data: null }));
+    for (const wf of (wfs ?? []) as Record<string, unknown>[]) {
+      if (wf.org_id === org.id && wf.is_active &&
+          (!wf.status || wf.status === "published") &&
+          Array.isArray(wf.fields) && wf.fields.length) {
+        embeddedForms.set(String(wf.slug), {
+          slug: String(wf.slug), fields: wf.fields as FormField[],
+          mode: String(wf.display_mode ?? "classic"),
+          submitLabel: (wf.submit_label as string | null) ?? null,
+        });
+      }
     }
   }
   // Sibling pages + forms of THIS workspace: page/form links resolve
@@ -184,7 +198,7 @@ async function loadPage(orgSlug: string, pageSlug: string) {
       .then((r) => r, () => ({ data: [] })),
   ]);
   return { org, page, testimonials: testimonials ?? [], products: products ?? [],
-    connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews,
+    embeddedForms, connectedFormSlug, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews,
     siblingPages: (siblingPages ?? []) as { slug: string; title: string }[],
     formSlugs: ((activeForms ?? []) as { slug: string }[]).map((f) => f.slug) };
 }
@@ -306,7 +320,7 @@ export default async function PublicPage({ params, searchParams }: {
   const sp = await searchParams;
   const data = await loadPage(orgSlug, pageSlug);
   if (!data) notFound();
-  const { org, page, testimonials, products, connectedForm, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews, siblingPages, formSlugs } = data;
+  const { org, page, testimonials, products, embeddedForms, connectedFormSlug, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews, siblingPages, formSlugs } = data;
   const theme = resolveDesign(page.theme, (page as Record<string, unknown>).design as PageDesign | null);
   const blocks = ((page.blocks ?? []) as PageBlock[]).filter((b) => !b.hidden);
   // Best-effort view count (Pages-pro migration); never blocks rendering.
@@ -463,7 +477,7 @@ export default async function PublicPage({ params, searchParams }: {
     return btns.map((x) => (
       <a key={x.label + x.href} href={x.href}
         {...(x.external ? { target: "_blank", rel: "noreferrer" } : {})}
-        className="mt-7 ml-3 inline-block border-2 px-7 py-3.5 font-semibold"
+        className="mt-7 ml-3 inline-block max-w-full border-2 px-6 py-3.5 text-center font-semibold break-words sm:px-7"
         style={{ borderColor: theme.primary, color: theme.primary, borderRadius: theme.radius }}>{x.label}</a>
     ));
   };
@@ -495,7 +509,7 @@ export default async function PublicPage({ params, searchParams }: {
   // (contacts row + suppression cleared, see src/app/p/actions.ts).
   const newsletterForm = (anchor: string, withName = false) => (
     <form action={subscribeNewsletter.bind(null, org.id, String(page.id), back, anchor)}
-      className="relative mt-5 grid gap-3 sm:grid-cols-[1fr_auto]">
+      className="relative mt-5 grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-[1fr_auto]">
       <HoneypotFields />
       {withName && (
         <label className="block text-left text-sm font-medium sm:col-span-2">Your name
@@ -521,7 +535,7 @@ export default async function PublicPage({ params, searchParams }: {
   // action, which creates/updates the CRM lead.
   const enquiryForm = (withEmail: boolean) => (
     <form action={submitEnquiry.bind(null, org.id, String(page.id), back)}
-      className="relative mt-5 grid gap-3 sm:grid-cols-2">
+      className="relative mt-5 grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
       <HoneypotFields />
       <label className="block text-left text-sm font-medium">Your name *
         <span className="mt-1 block"><input name="name" required autoComplete="name" className={inputCls} /></span>
@@ -563,7 +577,7 @@ export default async function PublicPage({ params, searchParams }: {
     <>
       <a href={target.href}
         {...(target.external ? { target: "_blank", rel: "noreferrer" } : {})}
-        className="mt-7 inline-block px-7 py-3.5 font-semibold shadow"
+        className="mt-7 inline-block max-w-full px-6 py-3.5 text-center font-semibold break-words shadow sm:px-7"
         style={{ background: theme.button, color: theme.buttonText, borderRadius: theme.radius }}>{label}</a>
       {b ? extraButtons(b) : null}
     </>
@@ -773,7 +787,7 @@ export default async function PublicPage({ params, searchParams }: {
           {blocks.map((b) => {
             const items = (Array.isArray(b.items) ? b.items : []) as Record<string, unknown>[];
             const isBanner = b.type === "hero" && str(b.layout) === "banner";
-            const wrapCls = `${b.type !== "hero" && b.align === "center" ? "text-center [&_h2]:text-center" : b.type !== "hero" && b.align === "right" ? "text-right" : ""} ${!isBanner && b.bg && b.bg !== "none" ? "rounded-3xl p-6 sm:p-8" : ""} scroll-mt-24`;
+            const wrapCls = `${b.type !== "hero" && b.align === "center" ? "text-center [&_h2]:text-center" : b.type !== "hero" && b.align === "right" ? "text-right" : ""} ${!isBanner && b.bg && b.bg !== "none" ? "rounded-3xl p-5 sm:p-8" : ""} scroll-mt-24`;
             const padY = Number(b.paddingY);
             const wrapStyle: React.CSSProperties = {
               ...(b.bg === "surface" ? { background: theme.surface }
@@ -929,33 +943,37 @@ export default async function PublicPage({ params, searchParams }: {
                 const fields = (Array.isArray(b.fields) ? b.fields : [])
                   .filter((f): f is Record<string, unknown> =>
                     !!f && typeof f === "object" && !!(str(f.key) || str(f.id)));
+                // This block's own Forms record (or the page-level
+                // connected form when the block has no reference).
+                const embeddedForm = purpose === "newsletter" ? null
+                  : resolveEmbeddedForm(b, embeddedForms, connectedFormSlug);
                 const showNlBanner = purpose === "newsletter" && !newsletterBannerShown;
                 if (showNlBanner) newsletterBannerShown = true;
                 return (
                 <section id={formId}
-                  className="scroll-mt-24 rounded-3xl p-6 shadow-sm sm:p-8" style={{ background: theme.surface }}>
+                  className="scroll-mt-24 rounded-3xl p-5 shadow-sm sm:p-8" style={{ background: theme.surface }}>
                   {head(b, purpose === "newsletter" ? "Join our newsletter" : "Send an enquiry")}
                   {str(b.sub) && <p className="mt-2" style={{ color: theme.muted }}>{str(b.sub)}</p>}
                   {purpose === "newsletter" ? (
                     <>{showNlBanner && newsletterBanner}
                       {newsletterForm(formId, fields.some((f) => (str(f.key) || str(f.id)) === "name"))}</>
-                  ) : connectedForm && (str(b.formSlug) === connectedForm.slug || !str(b.formSlug)) ? (
+                  ) : embeddedForm ? (
                     <>{formBlockCount === 1 && enquiryBanner}
-                    <form action={submitWebForm.bind(null, connectedForm.slug)}
+                    <form action={submitWebForm.bind(null, embeddedForm.slug)}
                       className="relative mt-5 space-y-4">
                       <HoneypotFields />
                       {/* Stay on this page after submitting (validated
                           server-side as a /p/... path) instead of being
                           thrown to the standalone /f form page. */}
                       <input type="hidden" name="return_to" value={back} />
-                      <DynamicFormFields fields={connectedForm.fields}
-                        mode={connectedForm.mode} submitLabel={connectedForm.submitLabel}
-                        startSlug={connectedForm.slug} />
+                      <DynamicFormFields fields={embeddedForm.fields}
+                        mode={embeddedForm.mode} submitLabel={embeddedForm.submitLabel}
+                        startSlug={embeddedForm.slug} />
                     </form></>
                   ) : fields.length ? (
                     <>{formBlockCount === 1 && enquiryBanner}
                     <form action={submitEnquiry.bind(null, org.id, String(page.id), back)}
-                      className="relative mt-5 grid gap-3 sm:grid-cols-2">
+                      className="relative mt-5 grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2">
                       <HoneypotFields />
                       {fields.map((f, i) => (
                         <div key={str(f.key) || str(f.id) || i}
@@ -1025,7 +1043,7 @@ export default async function PublicPage({ params, searchParams }: {
                 if (showNewsletter) newsletterBannerShown = true;
                 const side = (showForm || showNewsletter) ? (
                   <div id={!blocks.some((x) => x.type === "form") && showForm ? "enquire" : undefined}
-                    className="scroll-mt-24 rounded-3xl p-6 shadow-sm" style={{ background: theme.surface }}>
+                    className="scroll-mt-24 rounded-3xl p-5 shadow-sm sm:p-6" style={{ background: theme.surface }}>
                     {showForm && <>{enquiryBanner}{enquiryForm(false)}</>}
                     {showNewsletter && (
                       <div className={showForm ? "mt-8 border-t border-black/10 pt-6" : ""}>
@@ -1038,7 +1056,7 @@ export default async function PublicPage({ params, searchParams }: {
                 ) : null;
                 return (
                   <section>{head(b, "Contact")}
-                    <div className={`mt-5 grid gap-8 ${side ? "md:grid-cols-2" : "max-w-2xl"}`}>
+                    <div className={`mt-5 grid grid-cols-1 gap-8 [&>*]:min-w-0 ${side ? "md:grid-cols-2" : "max-w-2xl"}`}>
                       {details}{side}
                     </div>
                   </section>);
@@ -1104,7 +1122,7 @@ export default async function PublicPage({ params, searchParams }: {
                       label={str(b.label) || str(b.buttonLabel) || str(b.cta) || undefined} />
                     <a href={`https://wa.me/${digits}${str(b.message) ? `?text=${encodeURIComponent(str(b.message))}` : ""}`}
                       target="_blank" rel="noreferrer" aria-label="Chat on WhatsApp"
-                      className="fixed bottom-5 right-5 z-40 rounded-full bg-[#25D366] px-5 py-3 font-semibold text-white shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2">
+                      className="fixed right-4 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-40 max-w-[calc(100vw-2rem)] rounded-full bg-[#25D366] px-5 py-3 font-semibold text-white shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2 sm:right-5">
                       💬 WhatsApp</a>
                   </>);
               }
@@ -1125,7 +1143,7 @@ export default async function PublicPage({ params, searchParams }: {
                     : str(b.mapEmbedUrl) || undefined}
                   directionsHref={str(b.directionsHref) || undefined} />);
               case "cta": return (
-                <section className="rounded-3xl p-8 text-center shadow sm:p-12" style={{ background: theme.primary, color: theme.accent }}>
+                <section className="rounded-3xl p-6 text-center shadow sm:p-12" style={{ background: theme.primary, color: theme.accent }}>
                   <h2 className="text-2xl font-bold sm:text-3xl" style={{ fontFamily: theme.headingFont }}>
                     {str(b.heading) || "Ready to start?"}
                   </h2>
@@ -1140,7 +1158,7 @@ export default async function PublicPage({ params, searchParams }: {
                 !blocks.some((x) => x.type === "whatsapp-cta" &&
                   (str(x.phone) || whatsappPhone)) ? (
                 <a key={b.id} href={`https://wa.me/${str(b.phone).replace(/\D/g, "")}`} target="_blank" rel="noreferrer"
-                  className="fixed bottom-5 right-5 z-40 rounded-full bg-[#25D366] px-5 py-3 font-semibold text-white shadow-xl">
+                  className="fixed right-4 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-40 max-w-[calc(100vw-2rem)] rounded-full bg-[#25D366] px-5 py-3 font-semibold text-white shadow-xl sm:right-5">
                   💬 WhatsApp</a>) : null;
               case "footer": {
                 const credits = [...new Set(blocks.flatMap((x) => [

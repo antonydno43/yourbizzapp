@@ -9,6 +9,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { isEmailConfigured, sendEmail, emailShell } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { inr } from "@/lib/utils";
 
 async function ctx() {
@@ -249,14 +250,16 @@ export async function emailInvoiceWithPaymentLink(invoiceId: string) {
       }
     } catch { /* email still goes without the link */ }
   }
-  const subject = `Invoice ${invoice.number} from ${org.orgName} — ${inr(invoice.total_paise)}`;
+  const sender = await loadSenderIdentity(supabase, org.orgId);
+  const business = sender.businessName;
+  const subject = `Invoice ${invoice.number} from ${business} — ${inr(invoice.total_paise)}`;
   const body = `
     <p>Hello ${escapeHtml(invoice.customer_name)},</p>
-    <p>Here is invoice <b>${escapeHtml(invoice.number)}</b> from <b>${escapeHtml(org.orgName)}</b>:
+    <p>Here is invoice <b>${escapeHtml(invoice.number)}</b> from <b>${escapeHtml(business)}</b>:
     total <b>${inr(invoice.total_paise)}</b> (incl. ${invoice.tax_percent}% GST)${invoice.due_date ? `, due by ${escapeHtml(invoice.due_date)}` : ""}.</p>
     ${paymentUrl ? `<p><a href="${escapeHtml(paymentUrl)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>` : ""}
     <p>Thank you for your business.</p>`;
-  const res = await sendEmail({ to: invoice.customer_email, subject, html: emailShell(subject, body) });
+  const res = await sendEmail({ to: invoice.customer_email, subject, sender, html: emailShell(subject, body, sender) });
   await supabase.from("email_logs").insert({
     org_id: org.orgId, to_email: invoice.customer_email, subject,
     status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,

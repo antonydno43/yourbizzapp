@@ -7,12 +7,14 @@ import { fmtDateTime } from "@/lib/utils";
 import { createAppointment } from "../batch5-actions";
 import { updateAppointment, cancelAppointment } from "../actions";
 import { JustCreatedBadge } from "@/components/urbis";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy } from "@/lib/list-enhance";
 
 /** Month calendar of tasks due + activities, from existing records. */
 export default async function CalendarPage({
   searchParams,
 }: {
-  searchParams: Promise<{ month?: string; done?: string; error?: string; highlight?: string; created?: string; updated?: string }>;
+  searchParams: Promise<{ month?: string; done?: string; error?: string; highlight?: string; created?: string; updated?: string; q?: string; status?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -158,11 +160,22 @@ export default async function CalendarPage({
         <h3 className="mt-5 font-semibold text-slate-900">
           Appointments in {monthName} ({(appointments ?? []).length})
         </h3>
-        {(appointments ?? []).length === 0 ? (
-          <p className="mt-2 text-sm text-slate-500">No appointments booked this month yet.</p>
-        ) : (
-          <ul className="mt-3 divide-y divide-slate-100 text-sm">
-            {(appointments ?? []).map((a) => (
+        {(appointments ?? []).length > 0 && (() => {
+          const appts = appointments ?? [];
+          const statusCounts = countBy(appts, (a) => a.status);
+          const shown = filterByQuery(appts, params.q ?? "", (a) => [a.customer_name, a.service, a.phone, a.email])
+            .filter((a) => !params.status || a.status === params.status);
+          return (
+            <div className="mt-3">
+              <ListToolbar action="/dashboard/calendar" q={params.q} placeholder="Search this month's appointments…"
+                preserve={{ month: params.month }}
+                filters={[{ name: "status", label: "Status", value: params.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s.replace("_", " ")} (${n})` })) }]}
+                resultCount={shown.length} totalCount={appts.length} noun="appointments this month" />
+              {shown.length === 0
+                ? <div className="mt-3"><NoResults noun="appointments" clearHref={`/dashboard/calendar${params.month ? `?month=${params.month}` : ""}`} /></div>
+                : null}
+              <ul className="mt-3 divide-y divide-slate-100 text-sm">
+                {shown.map((a) => (
               <li key={a.id} data-urbis-highlight={a.id} className={`flex flex-wrap items-center gap-2 rounded-xl px-2 py-2.5 ${params.highlight === a.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
                 <span className="min-w-0 flex-1">
                   <b className="text-slate-800">{a.customer_name}</b>
@@ -199,8 +212,13 @@ export default async function CalendarPage({
                   )}
                 </details>
               </li>
-            ))}
-          </ul>
+                ))}
+              </ul>
+            </div>
+          );
+        })()}
+        {(appointments ?? []).length === 0 && (
+          <p className="mt-2 text-sm text-slate-500">No appointments booked this month yet — book the first one above.</p>
         )}
       </Card>
     </div>

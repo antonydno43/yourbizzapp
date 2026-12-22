@@ -5,6 +5,8 @@ import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, DoneErrorBanner } from "@/components/ui";
 import { applyTemplate } from "../phase3-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery } from "@/lib/list-enhance";
 
 const TEMPLATES = [
   {
@@ -32,7 +34,7 @@ const TEMPLATES = [
 export default async function TemplatesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; q?: string; state?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -45,6 +47,9 @@ export default async function TemplatesPage({
     salon: "Salon win-back", clinic: "Clinic follow-up",
     agency: "Agency nurture", trader: "Trader re-order",
   };
+  const isApplied = (t: (typeof TEMPLATES)[number]) => appliedNames.has(SEQ_NAME[t.key]);
+  const filteredTemplates = filterByQuery(TEMPLATES, params.q ?? "", (t) => [t.name, t.detail])
+    .filter((t) => !params.state || (params.state === "applied" ? isApplied(t) : !isApplied(t)));
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader
@@ -52,8 +57,17 @@ export default async function TemplatesPage({
         sub="Industry starter packs that seed your existing Desk canned replies and email sequences — edit them freely afterwards."
       />
       <DoneErrorBanner done={params.done} error={params.error} />
+      <ListToolbar action="/dashboard/templates" q={params.q} placeholder="Search starter packs…"
+        filters={[{ name: "state", label: "State", value: params.state, options: [
+          { value: "applied", label: `applied (${TEMPLATES.filter(isApplied).length})` },
+          { value: "available", label: `not applied yet (${TEMPLATES.filter((t) => !isApplied(t)).length})` },
+        ] }]}
+        resultCount={filteredTemplates.length} totalCount={TEMPLATES.length} noun="starter packs" />
+      {filteredTemplates.length === 0 ? (
+        <NoResults noun="starter packs" clearHref="/dashboard/templates" />
+      ) : (
       <div className="grid gap-5 sm:grid-cols-2">
-        {TEMPLATES.map((t) => (
+        {filteredTemplates.map((t) => (
           <Card key={t.key} className="p-5">
             <div className="flex items-center justify-between gap-3">
               <h2 className="font-bold text-slate-900">{t.name}</h2>
@@ -76,6 +90,7 @@ export default async function TemplatesPage({
           </Card>
         ))}
       </div>
+      )}
       <p className="text-xs text-slate-400">
         Each pack applies once per workspace — applying again does nothing and never duplicates.
       </p>

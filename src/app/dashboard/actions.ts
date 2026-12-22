@@ -8,6 +8,7 @@ import { scoreLead, winProbability } from "@/lib/ai-engine";
 import { afterMutation } from "@/lib/workflows";
 import { sendWhatsApp, normalizePhone, isWhatsAppConfigured } from "@/lib/whatsapp";
 import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { generateInviteToken, hashInviteToken } from "@/lib/invite-token";
 import { logAudit } from "@/lib/audit";
 import { planById } from "@/lib/plans";
@@ -817,18 +818,28 @@ export async function toggleTask(id: string, done: boolean) {
 export async function logActivity(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
+  const subject = String(formData.get("subject") ?? "").trim().slice(0, 200);
+  if (!subject)
+    back("/dashboard/activities", "error", "Give the activity a subject first — nothing was logged.");
+  const kindRaw = String(formData.get("kind") ?? "note");
+  const kind = ["call", "meeting", "email", "whatsapp", "note"].includes(kindRaw) ? kindRaw : "note";
+  const relatedId = String(formData.get("related_id") ?? "").trim();
+  if (relatedId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(relatedId))
+    back("/dashboard/activities", "error",
+      "That record ID is not a valid UUID — copy it from the record page URL, or leave it blank. Nothing was logged.");
   const { error } = await supabase.from("activities").insert({
     org_id: org.orgId, owner_id: org.userId,
-    kind: String(formData.get("kind") ?? "note"),
-    subject: String(formData.get("subject") ?? "").trim(),
-    body: String(formData.get("body") ?? "").trim() || null,
+    kind,
+    subject,
+    body: String(formData.get("body") ?? "").trim().slice(0, 2000) || null,
     related_type: String(formData.get("related_type") ?? "") || null,
-    related_id: String(formData.get("related_id") ?? "") || null,
+    related_id: relatedId || null,
     completed_at: new Date().toISOString(),
   });
-  if (error) throw new Error(error.message);
+  if (error)
+    back("/dashboard/activities", "error", `Could not log the activity: ${error.message} Nothing was saved.`);
   revalidatePath("/dashboard/activities");
-  redirect("/dashboard/activities");
+  back("/dashboard/activities", "done", `Activity logged: ${subject}`);
 }
 
 export async function addNote(formData: FormData) {
@@ -1240,12 +1251,16 @@ export async function sendRecordEmail(formData: FormData) {
   }
   // Append the sender's saved signature (Settings → Email signature).
   const { data: sigRow } = await preClient.from("profiles")
-    .select("signature").eq("id", org.userId).maybeSingle()
+    .select("signature, email").eq("id", org.userId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   const signature = (sigRow as { signature?: string | null } | null)?.signature?.trim();
   const fullBody = signature && !body.includes(signature)
     ? `${body}\n\n--\n${signature}` : body;
-  const res = await sendEmail({ to, subject, html: emailShell(subject, escapeHtml(fullBody).replace(/\n/g, "<br/>")) });
+  const sender = await loadSenderIdentity(preClient, org.orgId, {
+    replyTo: (sigRow as { email?: string | null } | null)?.email ?? null,
+  });
+  const res = await sendEmail({ to, subject, sender,
+    html: emailShell(subject, escapeHtml(fullBody).replace(/\n/g, "<br/>"), sender) });
   // Same rule as WhatsApp above: log via the member's own client, never the
   // service client, so a missing SUPABASE_SECRET_KEY cannot fake-fail an
   // email Resend already delivered (email_logs has a member-insert

@@ -11,8 +11,10 @@ import { RecordFiles } from "@/components/record-files";
 import { addAsset, addAnnouncement, addHoliday, submitExpenseClaim, decideExpenseClaim } from "../batch3-actions";
 import { JustCreatedBadge } from "@/components/urbis";
 import { toggleChecklistState } from "../checklist-actions";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy, countBy, distinctValues } from "@/lib/list-enhance";
 
-export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; docs_employee?: string; highlight?: string; created?: string; updated?: string }> }) {
+export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; docs_employee?: string; highlight?: string; created?: string; updated?: string; q?: string; dept?: string; status?: string; sort?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -34,6 +36,14 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
     .then((r) => r, () => ({ data: null }));
   const checklistDone = new Set((checklistRows ?? []).filter((r) => r.done).map((r) => `${r.scope}:${r.item_key}`));
   const staff = employees ?? [];
+  const deptOptions = distinctValues(staff, (e) => e.department);
+  const statusCounts = countBy(staff, (e) => e.status);
+  const filteredStaff = sortBy(
+    filterByQuery(staff, params.q ?? "", (e) => [e.full_name, e.email, e.phone, e.department, e.job_title])
+      .filter((e) => (!params.dept || e.department === params.dept) && (!params.status || e.status === params.status)),
+    (e) => (params.sort === "joined" ? e.joined_on : e.full_name),
+    params.sort === "joined" ? "desc" : "asc",
+  );
   const leaveList = (leaves ?? []) as unknown as Array<{
     id: string; leave_type: string; start_date: string; end_date: string;
     reason: string | null; status: string;
@@ -163,13 +173,24 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
         </Card>
       )}
 
+      {staff.length > 0 && (
+        <ListToolbar action="/dashboard/people" q={params.q} placeholder="Search directory by name, email, phone or role…"
+          filters={[
+            { name: "dept", label: "Department", value: params.dept, options: deptOptions.map((d) => ({ value: d, label: d })) },
+            { name: "status", label: "Status", value: params.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s.replace("_", " ")} (${n})` })) },
+          ]}
+          sort={{ value: params.sort, options: [{ value: "", label: "name A–Z" }, { value: "joined", label: "recently joined" }] }}
+          resultCount={filteredStaff.length} totalCount={staff.length} noun="employees" />
+      )}
       <Card className="overflow-hidden">
         <h2 className="border-b border-slate-100 px-5 py-4 font-semibold text-slate-900">Team directory</h2>
         {staff.length === 0 ? (
           <EmptyState icon="team" title="No employees yet" sub="Add your team to track departments, joining dates and leave in one place." />
+        ) : filteredStaff.length === 0 ? (
+          <NoResults noun="employees" clearHref="/dashboard/people" />
         ) : (
           <div className="divide-y divide-slate-100">
-            {staff.map((e) => {
+            {filteredStaff.map((e) => {
               const salary = (e as { salary_paise?: number }).salary_paise ?? 0;
               const basic = (e as { basic_paise?: number }).basic_paise ?? 0;
               return (

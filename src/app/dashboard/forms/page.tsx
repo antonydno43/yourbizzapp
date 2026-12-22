@@ -13,11 +13,13 @@ import { formAnalytics } from "@/lib/forms/schema";
 import { updateFormOptions } from "../batch-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { appBaseUrl } from "@/lib/app-url";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy, countBy } from "@/lib/list-enhance";
 
 export default async function FormsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; q?: string; status?: string; sort?: string }>;
 }) {
   const query = await searchParams;
   const org = await getOrgContext();
@@ -30,6 +32,18 @@ export default async function FormsPage({
       .order("created_at", { ascending: false }).limit(20),
   ]);
   const list = forms ?? [];
+  const formState = (f: (typeof list)[number]) => {
+    const st = formStatusOf(f as WebFormRow);
+    if (st === "published") return f.is_active ? "live" : "paused";
+    return st; // draft | archived
+  };
+  const stateCounts = countBy(list, formState);
+  const filteredForms = sortBy(
+    filterByQuery(list, query.q ?? "", (f) => [f.name, f.headline, f.slug])
+      .filter((f) => !query.status || formState(f) === query.status),
+    (f) => (query.sort === "name" ? f.name : f.created_at),
+    query.sort === "name" ? "asc" : "desc",
+  );
   const subs = submissions ?? [];
   const limit = planById(org.effectivePlan).forms;
   const manager = canManage(org.role);
@@ -65,11 +79,19 @@ export default async function FormsPage({
         )}
       </Card>
 
+      {list.length > 0 && (
+        <ListToolbar action="/dashboard/forms" q={query.q} placeholder="Search forms by name, headline or link…"
+          filters={[{ name: "status", label: "Status", value: query.status, options: ["live", "paused", "draft", "archived"].filter((s) => stateCounts.has(s)).map((s) => ({ value: s, label: `${s} (${stateCounts.get(s)})` })) }]}
+          sort={{ value: query.sort, options: [{ value: "", label: "newest first" }, { value: "name", label: "name A–Z" }] }}
+          resultCount={filteredForms.length} totalCount={list.length} noun="forms" />
+      )}
       {list.length === 0 ? (
         <Card><EmptyState icon="edit" title="No forms yet" sub="Create a form and share its link — submissions land in Leads automatically, scored and ready to follow up." /></Card>
+      ) : filteredForms.length === 0 ? (
+        <NoResults noun="forms" clearHref="/dashboard/forms" />
       ) : (
         <div className="grid gap-4 sm:grid-cols-2">
-          {list.map((f) => (
+          {filteredForms.map((f) => (
             <Card key={f.id} className="p-5">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">

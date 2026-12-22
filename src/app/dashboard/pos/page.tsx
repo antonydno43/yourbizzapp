@@ -2,15 +2,17 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { PosDepth } from "@/components/depth3/pos-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
+import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner, EmptyState } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { createPosSale } from "../batch5-actions";
 import { inr, istDayStartIso } from "@/lib/utils";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy } from "@/lib/list-enhance";
 
 export default async function PosPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string; order?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; order?: string; q?: string; mode?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -27,6 +29,12 @@ export default async function PosPage({
   for (const s of todays) byMode.set(s.payment_mode, (byMode.get(s.payment_mode) ?? 0) + s.total_paise);
   const khata = (sales ?? []).filter((s) => s.payment_mode === "khata")
     .reduce((sum, s) => sum + s.total_paise, 0);
+  const allSales = sales ?? [];
+  const modeCounts = countBy(allSales, (s) => s.payment_mode);
+  const filteredSales = filterByQuery(allSales, params.q ?? "", (s) => [
+    s.customer_name, s.payment_mode,
+    ...(s.items_json as { name: string }[]).map((i) => i.name),
+  ]).filter((s) => !params.mode || s.payment_mode === params.mode);
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -72,8 +80,17 @@ export default async function PosPage({
           </div>
         </form>
       </Card>
+      {allSales.length > 0 && (
+        <ListToolbar action="/dashboard/pos" q={params.q} placeholder="Search bills by customer or item…"
+          preserve={{ order: params.order }}
+          filters={[{ name: "mode", label: "Payment", value: params.mode, options: [...modeCounts].map(([m, n]) => ({ value: m, label: `${m} (${n})` })) }]}
+          resultCount={filteredSales.length} totalCount={allSales.length} noun="bills" />
+      )}
+      {allSales.length > 0 && filteredSales.length === 0 ? (
+        <NoResults noun="bills" clearHref="/dashboard/pos" />
+      ) : (
       <Card className="divide-y divide-slate-100">
-        {(sales ?? []).map((s) => (
+        {filteredSales.map((s) => (
           <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 text-sm">
             <span className="text-slate-700">
               {s.customer_name ?? "Walk-in"} ·{" "}
@@ -85,12 +102,12 @@ export default async function PosPage({
             </span>
           </div>
         ))}
-        {(sales ?? []).length === 0 && (
-          <p className="px-5 py-8 text-center text-sm text-slate-500">
-            No POS sales yet — apply the latest migration, then bill your first item.
-          </p>
+        {allSales.length === 0 && (
+          <EmptyState icon="billing" title="No POS sales yet"
+            sub="Bill your first item above — cash, UPI, card or khata. If billing errors, apply the latest migration first." />
         )}
       </Card>
+      )}
     </div>
   );
 }

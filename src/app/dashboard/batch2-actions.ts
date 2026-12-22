@@ -9,6 +9,7 @@ import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { isEmailConfigured, sendEmail, emailShell } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { inr } from "@/lib/utils";
 
 async function ctx() {
@@ -124,13 +125,15 @@ export async function emailSupplierPO(formData: FormData) {
       "Purchase order not found. Nothing was emailed."));
   }
   const items = Array.isArray(po.items) ? po.items as { name: string; qty: number }[] : [];
-  const subject = `Purchase order from ${org.orgName} — ${inr(po.total_paise)}`;
+  const sender = await loadSenderIdentity(supabase, org.orgId);
+  const business = sender.businessName;
+  const subject = `Purchase order from ${business} — ${inr(po.total_paise)}`;
   const body = `
     <p>Hello,</p>
-    <p>Please supply the following to <b>${escapeHtml(org.orgName)}</b>:</p>
+    <p>Please supply the following to <b>${escapeHtml(business)}</b>:</p>
     <ul>${items.map((i) => `<li>${escapeHtml(i.name)} × ${i.qty}</li>`).join("")}</ul>
     <p>Order value: <b>${inr(po.total_paise)}</b>. Please confirm availability and delivery date.</p>`;
-  const res = await sendEmail({ to: supplierEmail, subject, html: emailShell(subject, body) });
+  const res = await sendEmail({ to: supplierEmail, subject, sender, html: emailShell(subject, body, sender) });
   if (!res.ok) {
     redirect("/dashboard/inventory?error=" + encodeURIComponent(
       `Purchase order was NOT emailed to ${supplierEmail}: ${res.error ?? "unknown error"}`));

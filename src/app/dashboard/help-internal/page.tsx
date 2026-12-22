@@ -1,7 +1,9 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Field, inputCls, DoneErrorBanner } from "@/components/ui";
+import { PageHeader, Card, Field, inputCls, DoneErrorBanner, EmptyState } from "@/components/ui";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy } from "@/lib/list-enhance";
 import { SubmitButton } from "@/components/submit-button";
 import { addWikiPage } from "../batch5-actions";
 import { updateWikiPage, deleteWikiPage } from "../actions";
@@ -9,7 +11,7 @@ import { updateWikiPage, deleteWikiPage } from "../actions";
 export default async function WikiPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; q?: string; sort?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -20,6 +22,12 @@ export default async function WikiPage({
     .order("created_at", { ascending: false }).limit(50)
     .then((r) => r, () => ({ data: null }));
 
+  const allPages = pages ?? [];
+  const filteredPages = sortBy(
+    filterByQuery(allPages, params.q ?? "", (p) => [p.title, p.body]),
+    (p) => (params.sort === "title" ? p.title : p.created_at),
+    params.sort === "title" ? "asc" : "desc",
+  );
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Team wiki"
@@ -38,8 +46,19 @@ export default async function WikiPage({
           </div>
         </form>
       </Card>
+      {allPages.length > 0 && (
+        <ListToolbar action="/dashboard/help-internal" q={params.q} placeholder="Search wiki titles and content…"
+          sort={{ value: params.sort, options: [{ value: "", label: "newest first" }, { value: "title", label: "title A–Z" }] }}
+          resultCount={filteredPages.length} totalCount={allPages.length} noun="wiki pages" />
+      )}
+      {allPages.length === 0 ? (
+        <Card><EmptyState icon="edit" title="No wiki pages yet"
+          sub="Write your first SOP or playbook above — refund policy, onboarding checklist, how you handle a complaint." /></Card>
+      ) : filteredPages.length === 0 ? (
+        <NoResults noun="wiki pages" clearHref="/dashboard/help-internal" />
+      ) : (
       <div className="space-y-4">
-        {(pages ?? []).map((p) => (
+        {filteredPages.map((p) => (
           <Card key={p.id} className="p-5">
             <h3 className="font-bold text-slate-900">{p.title}</h3>
             {p.body && <p className="mt-2 whitespace-pre-wrap text-sm text-slate-600">{p.body}</p>}
@@ -61,6 +80,7 @@ export default async function WikiPage({
           </Card>
         ))}
       </div>
+      )}
     </div>
   );
 }

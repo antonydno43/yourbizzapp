@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { escapeHtml } from "@/lib/security";
 import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
 import { logAudit } from "@/lib/audit";
@@ -780,7 +781,9 @@ async function runAction(
       const blocked = await emailConsentBlock(svc, orgId, to, record);
       if (blocked) return blocked;
       if (!isEmailConfigured()) return "skipped: email not configured";
-      const subject = render(action.subject, "Update from YourBizz");
+      const sender = await loadSenderIdentity(svc, orgId);
+      const subject = render(action.subject,
+        `Update from ${sender.businessName}`);
       const body = render(action.body ?? action.message,
         "Hello! Here's an update on your enquiry.");
       const res = await sendEmail({
@@ -790,8 +793,10 @@ async function runAction(
           subject.text,
           escapeHtml(body.text).replace(/\n/g, "<br/>") +
             `<p style="margin-top:24px;font-size:12px;color:#94a3b8">` +
-            `<a href="${escapeHtml(unsubscribeUrl(orgId, to))}">Unsubscribe</a></p>`
+            `<a href="${escapeHtml(unsubscribeUrl(orgId, to))}">Unsubscribe</a></p>`,
+          sender
         ),
+        sender,
       });
       await svc.from("email_logs").insert({
         org_id: orgId,

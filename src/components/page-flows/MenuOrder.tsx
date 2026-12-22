@@ -142,7 +142,7 @@ export function LiveMenuBlock({
             </h3>
           )}
           <div className={variant === "grid" || variant === "cards"
-            ? "mt-4 grid gap-4 sm:grid-cols-2" : "mt-2 divide-y divide-black/10"}>
+            ? "mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2" : "mt-2 divide-y divide-black/10"}>
             {cat.items.map((item) => (
               <div key={item.id}
                 className={variant === "grid" || variant === "cards"
@@ -150,7 +150,7 @@ export function LiveMenuBlock({
                   : "flex items-start justify-between gap-4 py-3.5"}
                 style={variant === "grid" || variant === "cards"
                   ? { background: ctx.theme.surface } : undefined}>
-                <span className={item.soldOut ? "opacity-55" : ""}>
+                <span className={`min-w-0 break-words ${item.soldOut ? "opacity-55" : ""}`}>
                   <span className="font-medium">{item.name}</span>
                   {item.desc && (
                     <span className="block text-sm" style={{ color: ctx.theme.muted }}>
@@ -182,7 +182,7 @@ export function LiveMenuBlock({
       ))}
       {cart.count > 0 && orderHref && (
         <a href={orderHref}
-          className="sticky bottom-5 z-30 mt-6 flex items-center justify-between px-6 py-4 font-semibold shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2"
+          className="sticky bottom-5 z-30 mt-6 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 py-4 font-semibold shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2 sm:px-6"
           style={{ background: ctx.theme.button, color: ctx.theme.buttonText,
             borderRadius: ctx.theme.radius }}>
           <span>{cart.count} item{cart.count === 1 ? "" : "s"} · {inr(cart.total)}</span>
@@ -268,8 +268,8 @@ export function OrderBlock({
       ) : (
         <div className="mt-5 divide-y divide-black/10">
           {cart.lines.map(({ item, qty }) => (
-            <div key={item.id} className="flex items-center justify-between gap-4 py-3">
-              <span>
+            <div key={item.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3">
+              <span className="min-w-0 break-words">
                 <span className="font-medium">{item.name}</span>
                 <span className="block text-sm" style={{ color: ctx.theme.muted }}>
                   {inr(item.price)} each
@@ -277,7 +277,7 @@ export function OrderBlock({
               </span>
               <span className="flex items-center gap-3">
                 <QtyStepper item={item} theme={ctx.theme} />
-                <span className="min-w-16 text-right font-bold">{inr(item.price * qty)}</span>
+                <span className="min-w-16 shrink-0 text-right font-bold">{inr(item.price * qty)}</span>
               </span>
             </div>
           ))}

@@ -27,6 +27,7 @@ import {
   type FlowEmail, type FlowOptions, type FlowResult,
   type PublicPayloadBase, type Svc,
 } from "./common.ts";
+import { loadSenderIdentity } from "../email-identity.ts";
 import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
 
 export interface ReservationPayload extends PublicPayloadBase {
@@ -304,7 +305,7 @@ export async function submitReservation(
           status: "partial", ids, links, steps: log.steps, emails,
         });
         const ics = buildReservationIcs({
-          uid: ids.appointment_id, orgName: org.name, guestName: name,
+          uid: ids.appointment_id, orgName: org.businessName, guestName: name,
           partySize, startsAt, endsAt, occasion, requests,
         });
         return {
@@ -318,7 +319,7 @@ export async function submitReservation(
             approvalId: null, taskId: null, ics,
             icsFilename: `reservation-${payload.date}.ics`,
             googleCalendarUrl: googleCalendarUrl({
-              orgName: org.name, partySize, startsAt, endsAt }),
+              orgName: org.businessName, partySize, startsAt, endsAt }),
             idempotencyKey: claim.idempotencyKey,
           },
         };
@@ -401,12 +402,15 @@ export async function submitReservation(
 
   const confirmationState = largeParty && approvalId
     ? "pending_approval" as const : "confirmed" as const;
+  const sender = await loadSenderIdentity(svc, orgId,
+    { pageId: payload.pageId });
+  const business = sender.businessName;
   const ics = buildReservationIcs({
-    uid: appointmentId, orgName: org.name, guestName: name,
+    uid: appointmentId, orgName: business, guestName: name,
     partySize, startsAt, endsAt, occasion, requests,
   });
   const gcalUrl = googleCalendarUrl({
-    orgName: org.name, partySize, startsAt, endsAt });
+    orgName: business, partySize, startsAt, endsAt });
 
   // Customer confirmation email.
   if (email) {
@@ -416,18 +420,18 @@ export async function submitReservation(
     const sent = await sendFlowEmail(svc, orgId, {
       kind: "reservation_confirmation",
       to: email,
-      subject: `${heading} — ${org.name}, ${istLabel(startsAt)}`,
+      subject: `${heading} — ${business}, ${istLabel(startsAt)}`,
       bodyHtml: `
         <p>Hi ${escapeHtml(name)},</p>
         <p>${confirmationState === "pending_approval"
-          ? `Thanks for your reservation request at <b>${escapeHtml(org.name)}</b>. For a party of ${partySize} we confirm personally — expect a call or email shortly.`
-          : `Your table at <b>${escapeHtml(org.name)}</b> is booked.`}</p>
+          ? `Thanks for your reservation request at <b>${escapeHtml(business)}</b>. For a party of ${partySize} we confirm personally — expect a call or email shortly.`
+          : `Your table at <b>${escapeHtml(business)}</b> is booked.`}</p>
         <p><b>${escapeHtml(istLabel(startsAt))}</b> · Party of ${partySize}` +
         `${occasion ? ` · ${escapeHtml(occasion)}` : ""}</p>
         ${requests ? `<p>Your requests: ${escapeHtml(requests)}</p>` : ""}
         <p><a href="${escapeHtml(gcalUrl)}" style="display:inline-block;background:#176b3a;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Add to Google Calendar</a></p>
         <p style="color:#64748b;font-size:13px">A calendar (.ics) file is attached to this email.</p>`,
-      text: `${heading} at ${org.name}. ${istLabel(startsAt)}, party of ${partySize}.` +
+      text: `${heading} at ${business}. ${istLabel(startsAt)}, party of ${partySize}.` +
         (occasion ? ` Occasion: ${occasion}.` : "") +
         (requests ? ` Requests: ${requests}` : "") +
         `\nAdd to Google Calendar: ${gcalUrl}`,
@@ -437,6 +441,7 @@ export async function submitReservation(
       }],
       relatedType: "appointment",
       relatedId: appointmentId,
+      sender,
     });
     emails.push(sent);
     if (sent.status === "sent") {
@@ -466,6 +471,7 @@ export async function submitReservation(
     link: dashboardLinks.calendar(),
     relatedType: "appointment",
     relatedId: appointmentId,
+    sender: { ...sender, replyTo: email },
   });
 
   const emitOutcome = await emitFlowEvents(svc, orgId, payload.isTest === true, [

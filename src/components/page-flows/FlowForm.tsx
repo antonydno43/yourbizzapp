@@ -23,7 +23,7 @@ const newId = () =>
 
 export function FlowForm({
   ctx, flow, action, submitLabel, validate, onSuccess, successExtra,
-  children, className = "relative mt-5 grid gap-3 sm:grid-cols-2",
+  children, className = "relative mt-5 grid grid-cols-1 gap-3 [&>*]:min-w-0 sm:grid-cols-2",
 }: {
   ctx: FlowBlockContext;
   /** Flow name for analytics, e.g. "order" | "reservation". */
@@ -102,7 +102,7 @@ export function FlowForm({
         )}
       </div>
       <button type="submit" disabled={pending}
-        className="px-6 py-3 font-semibold disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 sm:col-span-2"
+        className="max-w-full px-6 py-3 font-semibold break-words disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 sm:col-span-2"
         style={{ background: ctx.theme.button, color: ctx.theme.buttonText,
           borderRadius: ctx.theme.radius }}>
         {pending ? "Sending…" : submitLabel}
@@ -119,7 +119,7 @@ export function FlowSection({
   children: React.ReactNode; id?: string;
 }) {
   return (
-    <section id={id} className="scroll-mt-24 rounded-3xl p-6 shadow-sm sm:p-8"
+    <section id={id} className="scroll-mt-24 rounded-3xl p-5 shadow-sm sm:p-8"
       style={{ background: ctx.theme.surface }}>
       <h2 className="text-2xl font-bold sm:text-3xl"
         style={{ fontFamily: ctx.theme.headingFont }}>{heading}</h2>

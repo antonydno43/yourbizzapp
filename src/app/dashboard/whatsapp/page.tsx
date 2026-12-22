@@ -9,11 +9,13 @@ import { createWhatsAppTemplate, broadcastWhatsAppTemplate, deleteWhatsAppTempla
 import { SubmitButton } from "@/components/submit-button";
 import { isWhatsAppConfigured } from "@/lib/whatsapp";
 import { sendWhatsAppCatalogue } from "../batch2-actions";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy } from "@/lib/list-enhance";
 
 export default async function WhatsAppPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; done?: string; phone?: string }>;
+  searchParams: Promise<{ error?: string; done?: string; phone?: string; q?: string; direction?: string; status?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -31,6 +33,12 @@ export default async function WhatsAppPage({
     .select("*")
     .eq("org_id", org.orgId)
     .order("created_at", { ascending: false });
+
+  const allMessages = messages ?? [];
+  const statusCounts = countBy(allMessages, (m) => m.status);
+  const filteredMessages = filterByQuery(allMessages, params.q ?? "", (m) => [m.to_phone, m.body, m.template_name, m.status])
+    .filter((m) => (!params.direction || m.direction === params.direction)
+      && (!params.status || m.status === params.status));
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -75,11 +83,25 @@ export default async function WhatsAppPage({
         </Card>
         <div className="lg:col-span-3">
           <h2 className="mb-3 font-semibold text-slate-900">Message history</h2>
-          {(messages ?? []).length === 0 ? (
+          {allMessages.length > 0 && (
+            <div className="mb-3">
+              <ListToolbar action="/dashboard/whatsapp" q={params.q} placeholder="Search messages by phone or text…"
+                preserve={{ phone: params.phone }}
+                filters={[
+                  { name: "direction", label: "Direction", value: params.direction, options: [
+                    { value: "outbound", label: "sent by us" }, { value: "inbound", label: "received" }] },
+                  { name: "status", label: "Status", value: params.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s} (${n})` })) },
+                ]}
+                resultCount={filteredMessages.length} totalCount={allMessages.length} noun="messages" />
+            </div>
+          )}
+          {allMessages.length === 0 ? (
             <Card><EmptyState icon="whatsapp" title="No messages yet" sub="Send your first WhatsApp from here or from any lead, contact or deal page." /></Card>
+          ) : filteredMessages.length === 0 ? (
+            <NoResults noun="messages" clearHref="/dashboard/whatsapp" />
           ) : (
             <Card className="divide-y divide-slate-100">
-              {(messages ?? []).map((m) => (
+              {filteredMessages.map((m) => (
                 <div key={m.id} className="flex items-start justify-between gap-4 px-5 py-4">
                   <div className="min-w-0">
                     <Badge tone={m.direction === "outbound" ? "green" : "blue"}>{m.direction}</Badge>

@@ -9,6 +9,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { emitSafe } from "@/lib/integration/emit";
 
 async function ctx() {
@@ -143,7 +144,7 @@ export async function applyMacro(caseId: string, formData: FormData) {
     .update(update).eq("id", caseId).eq("org_id", org.orgId);
   if (updateError) redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
     `Macro changes not saved: ${updateError.message}`));
-  await emailCustomer(org.orgName, ticket.customer_email, ticket.subject, macro.body);
+  await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, macro.body);
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");
   redirect(`/dashboard/cases/${caseId}?done=` +
@@ -185,16 +186,19 @@ export async function deleteCaseView(formData: FormData) {
 /* ---------------- Ticket thread ---------------- */
 
 async function emailCustomer(
-  orgName: string, to: string | null | undefined,
+  orgId: string, to: string | null | undefined,
   subject: string, body: string,
 ) {
   if (!body || !to || !isValidEmail(to) || !isEmailConfigured()) return;
   try {
+    const supabase = await createClient();
+    const sender = await loadSenderIdentity(supabase, orgId);
     await sendEmail({
       to,
       subject: `Re: ${subject}`,
-      html: emailShell(`Update from ${orgName}`,
-        `<p>${escapeHtml(body).replace(/\n/g, "<br/>")}</p>`),
+      html: emailShell(`Update from ${sender.businessName}`,
+        `<p>${escapeHtml(body).replace(/\n/g, "<br/>")}</p>`, sender),
+      sender,
     });
   } catch { /* reply is saved on the ticket regardless */ }
 }
@@ -232,7 +236,7 @@ export async function replyToCase(caseId: string, formData: FormData) {
       .then(() => undefined, () => undefined);
   }
   if (kind === "public") {
-    await emailCustomer(org.orgName, ticket.customer_email, ticket.subject, body);
+    await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, body);
   }
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");

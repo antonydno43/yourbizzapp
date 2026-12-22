@@ -14,6 +14,8 @@ import {
   listFormVersions, type WebFormRow,
 } from "@/lib/forms/publish";
 import { mappingSummary } from "@/lib/forms/schema";
+import { pagesEmbeddingForm } from "@/lib/cross-app-embeds";
+import { loadEmbedPages } from "@/lib/cross-app-embeds-server";
 import { validateFormSchema } from "@/lib/forms/validate";
 
 export default async function FormBuilderPage({
@@ -41,6 +43,10 @@ export default async function FormBuilderPage({
   const errors = issues.filter((i) => i.severity === "error");
   const warnings = issues.filter((i) => i.severity === "warning");
   const versionsResult = await listFormVersions(supabase, org.orgId, id);
+  // Pages embedding THIS form record (live or draft) — publishing
+  // here updates those pages; there is no page-side copy to drift.
+  const embeddedOn = pagesEmbeddingForm(
+    await loadEmbedPages(supabase, org.orgId), form.slug);
   const versions = versionsResult.ok ? versionsResult.data : [];
   const manager = canManage(org.role);
   const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "");
@@ -109,6 +115,43 @@ export default async function FormBuilderPage({
               </li>
             ))}
           </ul>
+        )}
+      </Card>
+
+      <Card className="p-4">
+        <h3 className="font-semibold text-slate-900">Embedded on pages</h3>
+        {embeddedOn.length ? (
+          <>
+            <p className="mt-1 text-sm text-slate-500">
+              These Pages sections show this exact form. Publish changes
+              here and they update there — or quick-edit from the page
+              editor; both edit the same record.
+            </p>
+            <ul className="mt-3 space-y-2 text-sm">
+              {embeddedOn.map((pg) => (
+                <li key={pg.id} className="flex flex-wrap items-center gap-2">
+                  <Link href={pg.editorHref}
+                    className="font-semibold text-emerald-800 underline">
+                    {pg.title} — edit page →
+                  </Link>
+                  <Badge tone={pg.live ? "green" : "amber"}>
+                    {pg.live ? "live on page" : "in page draft"}
+                  </Badge>
+                  {pg.isPublished && pg.slug && (
+                    <a href={`/p/${org.orgSlug}/${pg.slug}`} target="_blank" rel="noreferrer"
+                      className="text-slate-500 underline">View live page ↗</a>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <p className="mt-1 text-sm text-slate-500">
+            Not embedded yet. In{" "}
+            <Link href="/dashboard/pages" className="font-semibold text-emerald-800 underline">
+              Pages</Link>, select a form section and connect “{form.name}” —
+            the section will reference this record, not a copy.
+          </p>
         )}
       </Card>
 

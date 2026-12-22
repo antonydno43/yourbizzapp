@@ -2,10 +2,12 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { VerticalsDepth } from "@/components/depth3/verticals-depth";
 import { getOrgContext } from "@/lib/org";
-import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner } from "@/components/ui";
+import { PageHeader, Card, Badge, Field, inputCls, DoneErrorBanner, EmptyState } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { addVerticalRecord } from "../batch5-actions";
 import { inr } from "@/lib/utils";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy, distinctValues, dueState } from "@/lib/list-enhance";
 
 const VERTICALS: Record<string, string[]> = {
   education: ["admission", "fee", "batch", "exam", "alumni"],
@@ -20,7 +22,7 @@ const VERTICALS: Record<string, string[]> = {
 export default async function VerticalsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; q?: string; vertical?: string; kind?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -30,6 +32,12 @@ export default async function VerticalsPage({
     .select("*").eq("org_id", org.orgId)
     .order("created_at", { ascending: false }).limit(100)
     .then((r) => r, () => ({ data: null }));
+
+  const allRecords = records ?? [];
+  const verticalCounts = countBy(allRecords, (r) => r.vertical);
+  const kindOptions = distinctValues(allRecords, (r) => r.kind);
+  const filteredRecords = filterByQuery(allRecords, params.q ?? "", (r) => [r.title, r.detail, r.vertical, r.kind])
+    .filter((r) => (!params.vertical || r.vertical === params.vertical) && (!params.kind || r.kind === params.kind));
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -66,8 +74,19 @@ export default async function VerticalsPage({
           </div>
         </form>
       </Card>
+      {allRecords.length > 0 && (
+        <ListToolbar action="/dashboard/verticals" q={params.q} placeholder="Search records by title or detail…"
+          filters={[
+            { name: "vertical", label: "Industry", value: params.vertical, options: [...verticalCounts].map(([v, n]) => ({ value: v, label: `${v.replace("_", " ")} (${n})` })) },
+            { name: "kind", label: "Kind", value: params.kind, options: kindOptions.map((k) => ({ value: k, label: k.replace("_", " ") })) },
+          ]}
+          resultCount={filteredRecords.length} totalCount={allRecords.length} noun="records" />
+      )}
+      {allRecords.length > 0 && filteredRecords.length === 0 ? (
+        <NoResults noun="records" clearHref="/dashboard/verticals" />
+      ) : (
       <Card className="divide-y divide-slate-100">
-        {(records ?? []).map((r) => (
+        {filteredRecords.map((r) => (
           <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 text-sm">
             <span className="text-slate-700">
               <b className="text-slate-900">{r.title}</b>
@@ -75,18 +94,20 @@ export default async function VerticalsPage({
               {r.due_date ? ` · due ${r.due_date}` : ""}
             </span>
             <span className="flex items-center gap-2">
+              {dueState(r.due_date) === "overdue" && <Badge tone="red">overdue</Badge>}
+              {dueState(r.due_date) === "today" && <Badge tone="amber">due today</Badge>}
               <Badge tone="indigo">{r.vertical.replace("_", " ")}</Badge>
               <Badge tone="slate">{r.kind}</Badge>
               {r.amount_paise > 0 && <b>{inr(r.amount_paise)}</b>}
             </span>
           </div>
         ))}
-        {(records ?? []).length === 0 && (
-          <p className="px-5 py-8 text-center text-sm text-slate-500">
-            No vertical records yet — admissions, properties, work orders, trips all live here.
-          </p>
+        {allRecords.length === 0 && (
+          <EmptyState icon="grid" title="No vertical records yet"
+            sub="Admissions, properties, work orders and trips all live here — add your first record above." />
         )}
       </Card>
+      )}
     </div>
   );
 }

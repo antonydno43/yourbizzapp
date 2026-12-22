@@ -12,6 +12,7 @@ import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
 import { escapeHtml, isValidEmail } from "@/lib/security";
 import { emailShell, isEmailConfigured, sendEmail } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { titleValidationError } from "@/lib/title-validation";
 import { describeUpdatePatch, honestRedirect, isAggregateFinanceAsk, isJunkName, parseReportFilter, AMOUNT_REQUIRED, extractDate, type ParsedAction } from "@/lib/urbis/parser";
 import { routePrompt, destinationFor, destinationLabel } from "@/lib/urbis/route";
@@ -2198,13 +2199,15 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         const total = Number(beforeRow.total_paise ?? 0);
         const due = Math.max(0, total -
           Number(beforeRow.amount_paid_paise ?? 0));
-        const subject = `Invoice ${String(beforeRow.number ?? "")} from ${org.orgName} — ${inrText(total)}`;
+        const sender = await loadSenderIdentity(supabase, org.orgId);
+        const business = sender.businessName;
+        const subject = `Invoice ${String(beforeRow.number ?? "")} from ${business} — ${inrText(total)}`;
         const res = await sendEmail({
-          to: email, subject,
+          to: email, subject, sender,
           html: emailShell(subject,
             `<p>Hello ${escapeHtml(String(beforeRow.customer_name ?? "customer"))},</p>
-             <p>Here is invoice <b>${escapeHtml(String(beforeRow.number ?? ""))}</b> from <b>${escapeHtml(org.orgName)}</b>: total <b>${inrText(total)}</b> (incl. ${Number(beforeRow.tax_percent ?? 0)}% GST)${beforeRow.due_date ? `, due by ${escapeHtml(String(beforeRow.due_date))}` : ""}. Amount due: <b>${inrText(due)}</b>.</p>
-             <p>Thank you for your business.</p>`),
+             <p>Here is invoice <b>${escapeHtml(String(beforeRow.number ?? ""))}</b> from <b>${escapeHtml(business)}</b>: total <b>${inrText(total)}</b> (incl. ${Number(beforeRow.tax_percent ?? 0)}% GST)${beforeRow.due_date ? `, due by ${escapeHtml(String(beforeRow.due_date))}` : ""}. Amount due: <b>${inrText(due)}</b>.</p>
+             <p>Thank you for your business.</p>`, sender),
         });
         await supabase.from("email_logs").insert({
           org_id: org.orgId, to_email: email, subject,
@@ -2463,9 +2466,10 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         patch.is_active = false;
       if (parsed.entity === "workflow" && /\b(resume|activate|enable|start)\b/i.test(prompt))
         patch.is_active = true;
-      if (parsed.entity === "form" && /\b(deactivate|disable|pause|close)\b/i.test(prompt))
+      if (parsed.entity === "form" && /\b(deactivate|disable|pause|close|unpublish)\b/i.test(prompt))
         patch.is_active = false;
-      if (parsed.entity === "form" && /\b(activate|enable|reopen)\b/i.test(prompt))
+      if (parsed.entity === "form" && /\b(activate|enable|reopen|publish)\b/i.test(prompt) &&
+          !/\bunpublish\b/i.test(prompt))
         patch.is_active = true;
       if (parsed.entity === "page" && /\bunpublish\b/i.test(prompt))
         patch.is_published = false;

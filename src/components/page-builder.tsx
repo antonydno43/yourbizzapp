@@ -29,6 +29,21 @@ import {
   otherPages, storedNavPageRows, withSelfNavRow, type NavPageRow,
 } from "@/lib/page-links";
 import { loadPageChat, appendPageChat } from "@/app/dashboard/pages/editor-actions";
+import {
+  quickEditEmbeddedForm, convertInlineFormToForms,
+  type EmbeddedFormSummary,
+} from "@/app/dashboard/pages/embed-actions";
+import {
+  embedSourceForBlock, formBuilderHref, formResponsesHref,
+} from "@/lib/cross-app-embeds";
+
+/** A Forms record this page can embed — summary of the ONE record. */
+export interface EmbeddedFormOption extends EmbeddedFormSummary {
+  status?: string | null;
+}
+import {
+  FLOW_PREVIEW_LABELS, FLOW_PREVIEW_TYPES, FlowPreviewFields,
+} from "@/components/page-flows/PreviewFields";
 
 export interface PageEditorData {
   id: string; title: string; slug: string; theme: string;
@@ -246,12 +261,132 @@ function LinkPicker({ label, stored, onChange, pages, forms, blockTypes }: {
   );
 }
 
+/**
+ * Inline quick-edit of the Forms record embedded in this section.
+ * Writes the SAME web_forms record the Forms builder edits (and
+ * re-publishes a published form), so Pages and Forms never drift.
+ * Keyed by form id + field signature at the call site so switching
+ * sections/forms remounts with fresh values.
+ */
+function FormQuickEditPanel({ form, canEdit, onSaved }: {
+  form: EmbeddedFormOption;
+  canEdit: boolean;
+  onSaved: (f: EmbeddedFormSummary, message: string) => void;
+}) {
+  const input = "w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm";
+  const [name, setName] = useState(form.name);
+  const [submitLabel, setSubmitLabel] = useState(form.submitLabel ?? "");
+  const [fields, setFields] = useState(form.fields);
+  const [newLabel, setNewLabel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const [noteError, setNoteError] = useState(false);
+
+  async function save() {
+    setBusy(true); setNote("");
+    const original = new Map(form.fields.map((f) => [f.id, f]));
+    const kept = new Set(fields.map((f) => f.id));
+    const result = await quickEditEmbeddedForm({
+      formId: form.id, name, submitLabel,
+      edit: {
+        fieldEdits: fields.filter((f) => original.has(f.id)).map((f) => ({
+          id: f.id, label: f.label, required: f.required,
+        })),
+        addFields: fields.filter((f) => !original.has(f.id)).map((f) => ({
+          label: f.label, type: f.type, required: f.required,
+        })),
+        removeFieldIds: form.fields.filter((f) => !kept.has(f.id)).map((f) => f.id),
+      },
+    }).catch((e: unknown) => ({ ok: false as const,
+      error: e instanceof Error ? e.message : "Save failed — try again." }));
+    setBusy(false);
+    if (!result.ok) { setNote(result.error); setNoteError(true); return; }
+    setFields(result.data.fields);
+    setNote(result.message); setNoteError(false);
+    onSaved(result.data, result.message);
+  }
+
+  return (
+    <div className="space-y-2 rounded-2xl bg-[#eef6ee] p-3 ring-1 ring-[#b9dfc2]">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-xs font-bold text-[#0b3820]">
+          Same form as in Forms — edit either place
+        </p>
+        <span className="flex-1" />
+        <a href={formBuilderHref(form.id)}
+          className="text-xs font-semibold text-emerald-800 underline">
+          Edit in Forms →
+        </a>
+        <a href={formResponsesHref(form.id)}
+          className="text-xs font-semibold text-emerald-800 underline">
+          Responses
+        </a>
+      </div>
+      <label className="block text-xs font-semibold text-slate-600">Form name
+        <input className={input} value={name} disabled={!canEdit}
+          onChange={(e) => setName(e.target.value)} /></label>
+      <label className="block text-xs font-semibold text-slate-600">Submit button text
+        <input className={input} value={submitLabel} disabled={!canEdit}
+          placeholder="Send enquiry"
+          onChange={(e) => setSubmitLabel(e.target.value)} /></label>
+      <div className="space-y-1.5">
+        <p className="text-xs font-semibold text-slate-600">Fields</p>
+        {fields.map((f, i) => (
+          <div key={f.id} className="flex items-center gap-1.5">
+            <input aria-label={`Field ${i + 1} label`} className={`${input} flex-1`}
+              value={f.label} disabled={!canEdit}
+              onChange={(e) => setFields(fields.map((x, k) =>
+                k === i ? { ...x, label: e.target.value } : x))} />
+            <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-600"
+              title="Required">
+              <input type="checkbox" checked={f.required} disabled={!canEdit}
+                onChange={(e) => setFields(fields.map((x, k) =>
+                  k === i ? { ...x, required: e.target.checked } : x))} />
+              req.
+            </label>
+            <button aria-label={`Remove field ${f.label}`} disabled={!canEdit}
+              className="shrink-0 rounded-lg border border-red-200 px-2 py-1 text-red-700 disabled:opacity-40"
+              onClick={() => setFields(fields.filter((_, k) => k !== i))}>✕</button>
+          </div>
+        ))}
+        <div className="flex gap-1.5">
+          <input aria-label="New field label" className={`${input} flex-1`}
+            placeholder="New field label…" value={newLabel} disabled={!canEdit}
+            onChange={(e) => setNewLabel(e.target.value)} />
+          <button disabled={!canEdit || !newLabel.trim()}
+            className="shrink-0 rounded-lg border border-emerald-800 px-2.5 text-xs font-semibold text-emerald-900 disabled:opacity-40"
+            onClick={() => {
+              setFields([...fields, {
+                id: `new-${Date.now()}`, label: newLabel.trim(),
+                type: "text", required: false,
+              }]);
+              setNewLabel("");
+            }}>+ Add</button>
+        </div>
+      </div>
+      <button disabled={!canEdit || busy} onClick={() => void save()}
+        className="w-full rounded-xl bg-emerald-900 px-4 py-2 text-sm font-semibold text-yellow-200 disabled:opacity-50">
+        {busy ? "Saving to Forms…" : "Save form (updates Forms + live page)"}
+      </button>
+      <p className="text-[11px] text-slate-500">
+        Field types, options, logic and endings live in the Forms builder —
+        use “Edit in Forms” for those. Nothing is copied into this page.
+      </p>
+      {note && (
+        <p role={noteError ? "alert" : "status"}
+          className={`text-xs font-medium ${noteError ? "text-red-700" : "text-emerald-800"}`}>
+          {note}</p>
+      )}
+    </div>
+  );
+}
+
 export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analytics, canEdit = true }: {
   page: PageEditorData;
   publicUrl: string;
   /** Non-managers (rep/viewer): view-only, no autosave/publish. */
   canEdit?: boolean;
-  forms?: { name: string; slug: string }[];
+  forms?: EmbeddedFormOption[];
   /** Other pages of this workspace — link targets + site navigation. */
   siblings?: { id: string; slug: string; title: string; is_published?: boolean }[];
   analytics?: { views: number; enquiries: number };
@@ -266,6 +401,13 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   const [socialImage, setSocialImage] = useState(page.social_image_url ?? "");
   const [noindex, setNoindex] = useState(!!page.noindex);
   const [connectedForm, setConnectedForm] = useState(page.connected_form_slug ?? "");
+  // Live summaries of the workspace's Forms records; quick-edit and
+  // convert update this list so canvas/panel reflect the same record.
+  const [formList, setFormList] = useState<EmbeddedFormOption[]>(forms);
+  const upsertForm = useCallback((f: EmbeddedFormSummary) =>
+    setFormList((prev) => prev.some((x) => x.slug === f.slug)
+      ? prev.map((x) => x.slug === f.slug ? { ...x, ...f } : x)
+      : [f, ...prev]), []);
   const [design, setDesign] = useState<PageDesign>(page.draft_design ?? page.design ?? {});
   const [blocks, setBlocksState] = useState<PageBlock[]>(initialBlocks);
   // First section selected on load so the right panel is useful immediately.
@@ -687,7 +829,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   const linkPicker = (label: string, stored: string,
     onChange: (next: string) => void) => (
     <LinkPicker key={`${label}-${selected?.id ?? "page"}`} label={label} stored={stored} onChange={onChange}
-      pages={linkablePages} forms={forms} blockTypes={blocks.map((b) => b.type)} />
+      pages={linkablePages} forms={formList} blockTypes={blocks.map((b) => b.type)} />
   );
 
   /** Raw stored navLinks (hero wins, else footer), anchors included. */
@@ -1110,7 +1252,14 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         break;
       }
       case "form": {
-        const fields = (Array.isArray(b.fields) && b.fields.length
+        // Connected sections preview the REAL Forms record's fields;
+        // only unconnected sections show their inline/built-in fields.
+        const embedded = formList.find((f) => f.slug === str(b.formSlug)) ??
+          (!str(b.formSlug)
+            ? formList.find((f) => f.slug === connectedForm) : undefined);
+        const fields = (embedded?.fields.length
+          ? embedded.fields as unknown as Record<string, unknown>[]
+          : Array.isArray(b.fields) && b.fields.length
           ? b.fields as Record<string, unknown>[]
           : [{ label: "Your name", type: "name", required: true },
              { label: "Phone / WhatsApp", type: "phone", required: true },
@@ -1128,14 +1277,26 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                       className="mt-1 w-full rounded-xl border border-black/15 bg-white px-3 py-2.5 text-sm" />}
               </label>))}
           </div>
-          <p className="mt-2 text-xs" style={{ color: d.muted }}>Submissions become CRM leads with page attribution.</p>
-          {btn("Send enquiry")}</div>);
+          <p className="mt-2 text-xs" style={{ color: d.muted }}>
+            {embedded
+              ? `Live form “${embedded.name}” from Forms — edit it in the panel or in Forms; both edit the same record.`
+              : "Submissions become CRM leads with page attribution."}
+          </p>
+          {btn(embedded?.submitLabel || "Send enquiry")}</div>);
         break;
       }
-      case "contact": inner = (<>{head("Contact")}<div className="mt-2 space-y-1" style={{ color: d.muted }}>
-        {b.phone ? <p>📞 {str(b.phone)}</p> : null}{b.email ? <p>✉️ {str(b.email)}</p> : null}
+      case "contact": inner = (<>{head("Contact")}<div className="mt-2 space-y-1 break-words" style={{ color: d.muted }}>
+        {b.phone ? <p>📞 {str(b.phone)}</p> : null}{b.email ? <p className="break-all">✉️ {str(b.email)}</p> : null}
         {b.address ? <p>📍 {str(b.address)}</p> : null}
-        {!b.phone && !b.email && !b.address && <p>Add phone/email/address in the panel →</p>}</div></>); break;
+        {!b.phone && !b.email && !b.address && <p>Add phone/email/address in the panel →</p>}</div>
+        {(b.showForm === true || b.newsletter === true) && (
+          <div className="mt-4 rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>
+            <FlowPreviewFields type={b.showForm === true ? "enquiry" : "newsletter"}
+              block={{}} gridCls={cols2}
+              spanCls={device === "mobile" ? "col-span-1" : "col-span-2"}
+              muted={d.muted} button={d.button} buttonText={d.buttonText}
+              radius={d.radius} />
+          </div>)}</>); break;
       case "cta": inner = (<div className="rounded-3xl p-7 text-center shadow" style={{ background: d.primary, color: d.accent }}>
         <h2 className="text-2xl font-bold" style={{ fontFamily: d.headingFont }}>
           <InlineEdit key={`${b.id}-heading`} label="Call-to-action heading"
@@ -1152,7 +1313,20 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         <p className="mt-1 text-xs" style={{ color: d.muted }}>Floats bottom-right on the live page.</p></div>); break;
       case "footer": inner = (<footer className="border-t border-black/10 pt-4 text-center text-sm" style={{ color: d.muted }}>
         {str(b.text) || `© ${title}`} · Powered by YourBizz</footer>); break;
-      default: inner = head(b.type);
+      default: inner = (FLOW_PREVIEW_TYPES as readonly string[]).includes(b.type) ? (
+        <div className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>
+          {head(FLOW_PREVIEW_LABELS[b.type] ?? b.type)}
+          {str(b.sub) && <p className="mt-2" style={{ color: d.muted }}>{str(b.sub)}</p>}
+          <FlowPreviewFields type={b.type}
+            block={b as unknown as Record<string, unknown>}
+            gridCls={cols2}
+            spanCls={device === "mobile" ? "col-span-1" : "col-span-2"}
+            muted={d.muted} button={d.button} buttonText={d.buttonText}
+            radius={d.radius} />
+          <p className="mt-3 text-xs" style={{ color: d.muted }}>
+            Working section on the live page — fields shown disabled in the editor.</p>
+        </div>
+      ) : head(b.type);
     }
     const paddingY = Math.min(96, Math.max(0,
       typeof b.paddingY === "number" ? b.paddingY : 12));
@@ -1179,6 +1353,25 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       </div>
     );
   };
+
+  /** Move a legacy inline/built-in section form into Forms: creates
+   *  the single Forms record, points the section at it and drops the
+   *  inline field snapshot so the two can never drift. */
+  const [converting, setConverting] = useState(false);
+  async function convertSelectedForm() {
+    if (!selected || selected.type !== "form" || converting) return;
+    setConverting(true);
+    const result = await convertInlineFormToForms({
+      name: str(selected.heading) || `${title} enquiry`,
+      inlineFields: Array.isArray(selected.fields) ? selected.fields : [],
+    }).catch((e: unknown) => ({ ok: false as const,
+      error: e instanceof Error ? e.message : "Could not move this form." }));
+    setConverting(false);
+    if (!result.ok) { setMsg(result.error, true); return; }
+    upsertForm(result.data);
+    patchRecord(selected.id, { formSlug: result.data.slug, fields: [] });
+    setMsg(result.message);
+  }
 
   const selectedItems = selected && Array.isArray(selected.items)
     ? (selected.items as Record<string, unknown>[]) : null;
@@ -1302,12 +1495,78 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         <input className={input} value={str(selected.email)} onChange={(e) => patch(selected.id, { email: e.target.value })} /></label>}
       {"address" in selected && <label className="block text-xs font-semibold text-slate-600">Address
         <input className={input} value={str(selected.address)} onChange={(e) => patch(selected.id, { address: e.target.value })} /></label>}
-      {selected.type === "form" && <label className="block text-xs font-semibold text-slate-600">Connected form
-        <select className={input} value={str(selected.formSlug)}
-          onChange={(e) => patchRecord(selected.id, { formSlug: e.target.value })}>
-          <option value="">Built-in enquiry form → CRM lead</option>
-          {forms.map((f) => <option key={f.slug} value={f.slug}>{f.name}</option>)}
-        </select></label>}
+      {selected.type === "form" && (() => {
+        const embedded = formList.find((f) => f.slug === str(selected.formSlug));
+        const inlineCount = Array.isArray(selected.fields) ? selected.fields.length : 0;
+        return (
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-slate-600">Connected form
+              <select className={input} value={str(selected.formSlug)}
+                onChange={(e) => patchRecord(selected.id, {
+                  formSlug: e.target.value,
+                  // Connecting drops any inline field snapshot: the
+                  // section now references the one Forms record.
+                  ...(e.target.value ? { fields: [] } : {}),
+                })}>
+                <option value="">Built-in enquiry form → CRM lead</option>
+                {formList.map((f) => <option key={f.slug} value={f.slug}>{f.name}{f.status === "draft" ? " (draft — publish in Forms)" : ""}</option>)}
+              </select></label>
+            {embedded ? (
+              <FormQuickEditPanel
+                key={`${selected.id}-${embedded.id}-${embedded.fields.map((f) => f.id).join(",")}`}
+                form={embedded} canEdit={canEdit}
+                onSaved={(f, message) => { upsertForm(f); setMsg(message); }} />
+            ) : str(selected.formSlug) ? (
+              <p className="rounded-2xl bg-amber-50 p-3 text-xs text-amber-900 ring-1 ring-amber-200">
+                This section points at a form that is archived or missing —
+                the live page falls back to the built-in enquiry form.
+                Pick a form above or check <a className="font-semibold underline" href="/dashboard/forms">Forms</a>.
+              </p>
+            ) : (
+              <div className="space-y-2 rounded-2xl bg-[#faf6ec] p-3 ring-1 ring-[#e7dfd0]">
+                <p className="text-xs text-slate-600">
+                  {inlineCount
+                    ? `This section carries its own ${inlineCount} fields, copied into the page — they are not in Forms and cannot be edited there.`
+                    : "Built-in enquiry form: submissions become CRM leads, but its fields cannot be edited in Forms."}
+                </p>
+                <button disabled={!canEdit || converting}
+                  onClick={() => void convertSelectedForm()}
+                  className="w-full rounded-xl bg-emerald-900 px-4 py-2 text-sm font-semibold text-yellow-200 disabled:opacity-50">
+                  {converting ? "Moving to Forms…" : "Move to Forms (one record, edit either place)"}
+                </button>
+                <p className="text-[11px] text-slate-500">
+                  Or connect an existing form above.{" "}
+                  <a className="font-semibold text-emerald-800 underline" href="/dashboard/forms">
+                    Open Forms →</a>
+                </p>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+      {(() => {
+        const source = embedSourceForBlock(selected.type);
+        if (!source || selected.type === "form") return null;
+        return (
+          <div className="space-y-1.5 rounded-2xl bg-[#eef6ee] p-3 ring-1 ring-[#b9dfc2]">
+            <p className="text-xs font-bold text-[#0b3820]">
+              Live from {source.app} — same records, no copy
+            </p>
+            <p className="text-xs text-slate-600">{source.note}</p>
+            <a href={source.href}
+              className="inline-block text-xs font-semibold text-emerald-800 underline">
+              {source.linkLabel} →
+            </a>
+            {selected.type === "testimonials" && (
+              <p className="text-xs text-slate-600">
+                Approved testimonials are managed in{" "}
+                <a href="/dashboard/settings" className="font-semibold text-emerald-800 underline">
+                  Settings</a>.
+              </p>
+            )}
+          </div>
+        );
+      })()}
       {selected.type === "gallery" && <label className="block text-xs font-semibold text-slate-600">Image URLs (one per line)
         <textarea key={selected.id} className={input} rows={4} defaultValue={strArr(selected.images).join("\n")}
           onBlur={(e) => patchRecord(selected.id, { images: e.target.value.split("\n").map((s) => s.trim()).filter(Boolean) })} /></label>}
@@ -1471,11 +1730,24 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
               onChange={(e) => setSocialImage(e.target.value)} /></label>
           <label className="text-xs font-semibold text-slate-600 sm:col-span-2">SEO description
             <input className={input} value={seoDesc} onChange={(e) => setSeoDesc(e.target.value)} /></label>
-          <label className="text-xs font-semibold text-slate-600">Connected form (page buttons)
-            <select className={input} value={connectedForm} onChange={(e) => setConnectedForm(e.target.value)}>
-              <option value="">Built-in enquiry form → CRM lead</option>
-              {forms.map((f) => <option key={f.slug} value={f.slug}>{f.name}</option>)}
-            </select></label>
+          <div>
+            <label className="text-xs font-semibold text-slate-600">Connected form (page buttons)
+              <select className={input} value={connectedForm} onChange={(e) => setConnectedForm(e.target.value)}>
+                <option value="">Built-in enquiry form → CRM lead</option>
+                {formList.map((f) => <option key={f.slug} value={f.slug}>{f.name}{f.status === "draft" ? " (draft — publish in Forms)" : ""}</option>)}
+              </select></label>
+            {(() => {
+              const f = formList.find((x) => x.slug === connectedForm);
+              return f ? (
+                <p className="mt-1 text-xs text-slate-500">
+                  Same record as in Forms —{" "}
+                  <a href={formBuilderHref(f.id)} className="font-semibold text-emerald-800 underline">
+                    Edit “{f.name}” in Forms →</a>{" "}
+                  and every page embedding it updates.
+                </p>
+              ) : null;
+            })()}
+          </div>
           <label className="flex items-center gap-2 self-end pb-2 text-sm font-medium text-slate-700">
             <input type="checkbox" checked={noindex} onChange={(e) => setNoindex(e.target.checked)} className="h-4 w-4" />
             Hide from Google (noindex)</label>

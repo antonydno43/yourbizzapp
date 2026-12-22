@@ -22,8 +22,35 @@ export default async function PageBuilderPage({ params, searchParams }: {
   if ((page as Record<string, unknown>).deleted_at)
     redirect("/dashboard/pages?error=That page is deleted — restore it from Recently deleted before editing.");
   const [{ data: forms }, { count: enquiries }, { data: siblings }, buildProject] = await Promise.all([
-    supabase.from("web_forms").select("name, slug").eq("org_id", org.orgId).eq("is_active", true)
-      .order("created_at", { ascending: false }).limit(50).then((r) => r, () => ({ data: [] })),
+    // Full form summaries (id + fields) so the editor can link to
+    // Forms and quick-edit the SAME record a section embeds.
+    (async () => {
+      const full = await supabase.from("web_forms")
+        .select("id, name, slug, submit_label, fields, draft_fields, status, is_active")
+        .eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }).limit(50)
+        .then((r) => r, () => ({ data: null, error: { message: "query failed" } }));
+      const rows = (full.data ?? (await supabase.from("web_forms")
+        .select("id, name, slug, submit_label, fields, is_active")
+        .eq("org_id", org.orgId)
+        .order("created_at", { ascending: false }).limit(50)
+        .then((r) => r.data ?? [], () => []))) as Record<string, unknown>[];
+      return { data: rows
+        .filter((f) => f.status !== "archived")
+        .map((f) => {
+          const fields = (Array.isArray(f.draft_fields) ? f.draft_fields
+            : Array.isArray(f.fields) ? f.fields : []) as Record<string, unknown>[];
+          return {
+            id: String(f.id), name: String(f.name), slug: String(f.slug),
+            submitLabel: (f.submit_label as string | null) ?? null,
+            status: typeof f.status === "string" ? f.status : null,
+            fields: fields.filter((x) => x && typeof x === "object").map((x) => ({
+              id: String(x.id ?? ""), label: String(x.label ?? ""),
+              type: String(x.type ?? "text"), required: x.required === true,
+            })).filter((x) => x.id && x.label),
+          };
+        }) };
+    })(),
     supabase.from("leads").select("id", { count: "exact", head: true })
       .eq("org_id", org.orgId).eq("page_id", id).then((r) => r, () => ({ count: 0 })),
     // All workspace pages (incl. this one + drafts, never deleted):
@@ -70,7 +97,7 @@ export default async function PageBuilderPage({ params, searchParams }: {
         <CreatedBanner kind="page" undoActionId={sp.undo} listHref="/dashboard/pages" />
       )}
       <PageBuilder canEdit={canManage(org.role)} page={{ ...page, theme: effectivePageTheme(page.theme, ((page as Record<string, unknown>).draft_design ?? (page as Record<string, unknown>).design) as Record<string, unknown> | null) }} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
-        forms={(forms ?? []) as { name: string; slug: string }[]}
+        forms={forms ?? []}
         siblings={(siblings ?? []) as { id: string; slug: string; title: string; is_published: boolean }[]}
         analytics={{ views: Number(page.views ?? 0), enquiries: enquiries ?? 0 }} />
     </div>

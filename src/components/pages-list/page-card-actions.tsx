@@ -73,7 +73,7 @@ export function PageCardActions({ id, title, isPublished, publicPath, canEdit = 
           className={`${btn} px-2.5 font-bold leading-none`}>⋯</button>
         {menu && (
           <div role="menu" aria-label={`Actions for ${title}`}
-            className="absolute bottom-full right-0 z-40 mb-2 w-64 rounded-2xl border border-[#e7dfd0] bg-[#fffdf7] p-1.5 shadow-2xl">
+            className="absolute bottom-full right-0 z-40 mb-2 w-64 max-w-[calc(100vw-3rem)] rounded-2xl border border-[#e7dfd0] bg-[#fffdf7] p-1.5 shadow-2xl">
             {!confirmDelete ? (
               <>
                 <button type="button" role="menuitem" disabled={pending} className={menuItem}
@@ -88,7 +88,7 @@ export function PageCardActions({ id, title, isPublished, publicPath, canEdit = 
               </>
             ) : (
               <div className="p-2.5">
-                <p className="text-sm text-slate-800">
+                <p className="text-sm break-words text-slate-800">
                   Delete <b>“{title}”</b>? {isPublished && "It will come off the live site. "}
                   You can restore it from Recently deleted.
                 </p>

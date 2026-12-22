@@ -7,11 +7,13 @@ import { createInvite, removeMember, revokeInvite, resendInvite, changeMemberRol
 import { isEmailConfigured } from "@/lib/email";
 import { createCustomRole, assignCustomRole } from "../phase2-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy } from "@/lib/list-enhance";
 
 export default async function TeamPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; q?: string; role?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -55,6 +57,12 @@ export default async function TeamPage({
   const { data: customRoles } = await supabase
     .from("custom_roles").select("id, name, permissions")
     .eq("org_id", org.orgId).order("name");
+  const allMembers = members ?? [];
+  const roleCounts = countBy(allMembers, (m) => m.role);
+  const filteredMembers = filterByQuery(allMembers, params.q ?? "", (m) => {
+    const p = m.profiles as unknown as { full_name: string | null; email: string } | null;
+    return [p?.full_name, p?.email, m.role];
+  }).filter((m) => !params.role || m.role === params.role);
   const canInvite = ["owner", "admin"].includes(org.role);
   const mailOk = isEmailConfigured();
 
@@ -126,11 +134,18 @@ export default async function TeamPage({
         </Card>
       )}
 
-      {(members ?? []).length === 0 ? (
+      {allMembers.length > 0 && (
+        <ListToolbar action="/dashboard/team" q={params.q} placeholder="Search members by name or email…"
+          filters={[{ name: "role", label: "Role", value: params.role, options: [...roleCounts].map(([r, n]) => ({ value: r, label: `${r} (${n})` })) }]}
+          resultCount={filteredMembers.length} totalCount={allMembers.length} noun="members" />
+      )}
+      {allMembers.length === 0 ? (
         <Card><EmptyState icon="team" title="No team members" sub="Invite your first teammate above." /></Card>
+      ) : filteredMembers.length === 0 ? (
+        <NoResults noun="members" clearHref="/dashboard/team" />
       ) : (
         <Card className="divide-y divide-slate-100">
-          {(members ?? []).map((m) => {
+          {filteredMembers.map((m) => {
             const p = m.profiles as unknown as { full_name: string | null; email: string };
             return (
               <div key={m.id} className="flex items-center justify-between gap-4 px-5 py-4">

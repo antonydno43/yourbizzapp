@@ -26,7 +26,13 @@ export function Reveal({
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     if (typeof IntersectionObserver === "undefined") return;
     // Already on screen: leave it alone, no flash of hidden content.
-    if (el.getBoundingClientRect().top < window.innerHeight * 0.92) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.top < window.innerHeight * 0.92) return;
+    // Tall sections (single-column forms/menu/order on mobile can be
+    // several viewports high) must never be hidden behind a reveal:
+    // an intersection-ratio threshold they cannot reach would leave
+    // the form permanently invisible. They render visible, always.
+    if (rect.height > window.innerHeight * 0.9) return;
     setState("hidden");
     const io = new IntersectionObserver(
       (entries) => {
@@ -35,7 +41,9 @@ export function Reveal({
           io.disconnect();
         }
       },
-      { threshold: 0.08, rootMargin: "0px 0px -8% 0px" }
+      // Any pixel entering reveals it — a ratio threshold can be
+      // unreachable for tall sections (see above).
+      { threshold: 0, rootMargin: "0px 0px -4% 0px" }
     );
     io.observe(el);
     return () => io.disconnect();
@@ -45,13 +53,13 @@ export function Reveal({
     <div ref={ref} id={id} className={className}
       style={{
         ...style,
+        // Opacity only, no transform: a transformed ancestor becomes
+        // the containing block for fixed descendants (floating
+        // WhatsApp button) and disturbs sticky ones (cart bar).
         ...(state === "hidden"
-          ? { opacity: 0, transform: "translateY(24px)" }
+          ? { opacity: 0 }
           : state === "shown"
-            ? {
-                opacity: 1, transform: "none",
-                transition: "opacity .7s ease, transform .7s ease",
-              }
+            ? { opacity: 1, transition: "opacity .7s ease" }
             : {}),
       }}>
       {children}

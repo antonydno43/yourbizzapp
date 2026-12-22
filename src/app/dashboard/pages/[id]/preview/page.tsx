@@ -65,7 +65,7 @@ export default async function PagePreviewPage({ params }: { params: Promise<{ id
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <div className="flex flex-wrap items-center gap-3 rounded-3xl border border-amber-200 bg-amber-50 px-5 py-3.5">
-        <p className="min-w-56 flex-1 text-sm text-amber-900">
+        <p className="min-w-0 flex-1 basis-64 text-sm text-amber-900">
           <b>Private preview</b> — only your workspace can see this link.{" "}
           {live
             ? "You're viewing the latest draft; the live page updates when you publish."

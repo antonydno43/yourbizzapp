@@ -6,7 +6,7 @@
  */
 export type UrbisEntity = "lead"|"deal"|"contact"|"account"|"task"|"invoice"|"ticket"|"product"|"employee"|"appointment"|"note"|"page"|"form"|"module"|"workflow"|"campaign"|"project"|"quote"|"expense"|"order"|"supplier"|"sequence"|"leave"|"wiki"|"attendance"|"pos";
 export type UrbisKind = "create"|"update"|"delete"|"search"|"report"|"generate"|"clarify"|"unknown";
-import { semanticEntityScores, isAmbiguous, fuzzyVerbPos, type EntityScore } from "./semantics.ts";
+import { semanticEntityScores, isAmbiguous, fuzzyVerbPos, editDistance, stem, type EntityScore } from "./semantics.ts";
 import { isPlaceholderSlot, resolveBracketSlots } from "./brief-spec.ts";
 export interface ParsedAction {
   kind: UrbisKind; entity: UrbisEntity | null; prompt: string;
@@ -42,12 +42,12 @@ const ENTITY_WORDS: [UrbisEntity, RegExp][] = [
   ["sequence", /\b(sequences?|drip)\b/i],
   ["leave", /\b(leave requests?|time off)\b/i],
 ];
-const CREATE = /\b(add|create|new|make|build|generate|set up|setup|insert|register|raise|book|schedule|bill|launch|start|prepare|draft|design|open|enrol|enroll|spin up|put together|automate|want|need|record|log|enter|ser|seru|serunga|jodo|banao|bana do|bana|naya|kholo|likho|uruvakku|uruvakkunga|seyyu|sey|podu|podunga|thira|thiranga|ezhudhu|pannu|pannunga|create pannu|add pannu|venum|chahiye|darj karo|darj|karo|remind me)\b/i;
-const DELETE = /\b(delete|remove|erase|drop|hatao|hata do|mitao|mita do|azhi|azhiyu|neekku|neekunga|delete pannu|remove pannu)\b/i;
-const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|resolve|reopen|rename|reschedule|pause|resume|activate|deactivate|publish|unpublish|archive|paid|maathu|maathunga|badlo|badal do)\b/i;
+const CREATE = /\b(add|create|new|make|build|generate|set up|setup|insert|register|raise|book|schedule|bill|launch|start|prepare|draft|design|open|enrol|enroll|spin up|put together|automate|want|need|record|log|enter|submit|apply|hire|onboard|write|compose|fix|arrange|ser|seru|serunga|jodo|banao|bana do|bana dijiye|bana|naya|kholo|likho|rakho|lagao|uruvakku|uruvakkunga|seyyu|sey|podu|podunga|thira|thiranga|ezhudhu|pannu|pannunga|panna|create pannu|create pannunga|add pannu|add pannunga|ready pannu|ready pannunga|book pannu|book pannunga|venum|chahiye|darj karo|darj|karo|remind me)\b/i;
+const DELETE = /\b(delete|remove|erase|drop|discard|trash|purge|hatao|hata do|mitao|mita do|azhi|azhiyu|neekku|neekunga|delete pannu|delete pannunga|remove pannu)\b/i;
+const UPDATE = /\b(update|change|edit|move|mark|set|assign|complete|finish|close|resolve|reopen|rename|reschedule|postpone|pause|resume|activate|deactivate|publish|unpublish|archive|paid|approve|reject|decline|accept|convert|escalate|reassign|extend|renew|maathu|maathunga|badlo|badal do|update pannu|change pannu)\b/i;
 const NEGATION = /\b(don't|do not|never|dont|no need to|stop)\b[^.]*\b(delete|remove|erase|create|add|update|change)\b/i;
-const SEARCH = /\b(find|search|show|list|who|where|get|display|kaattu|kaatunga|dikhao|dikha do|thedu|dhoondho)\b/i;
-const REPORT = /\b(how many|how much|total|report|summary|stats|statistics|performance|audience|overdue|pending|revenue|sales|collection|outstanding)\b/i;
+const SEARCH = /\b(find|search|show|list|who|where|get|display|check|view|lookup|look up|fetch|tell me|kaattu|kaatunga|kaattunga|dikhao|dikha do|thedu|dhoondho|batao|bata do|paaru)\b/i;
+const REPORT = /\b(how many|how much|total|count|report|summary|stats|statistics|performance|audience|overdue|pending|revenue|sales|collection|outstanding|evlo|evvalavu|kitna|kitne|kitni)\b/i;
 const STAGES = ["Qualification","Discovery","Needs Analysis","Proposal","Negotiation","Closed Won","Closed Lost"];
 
 /**
@@ -69,6 +69,10 @@ export function isBuildBrief(promptRaw: string): boolean {
   // website vocabulary its title carries ("create task update the
   // website hero section").
   if (/^\s*(please\s+)?(create|add|new|raise|book|schedule)\s+(a\s+|an\s+|the\s+)?(task|reminder|ticket|case|complaint|lead|deal|invoice|contact|appointment|booking)\b/i
+      .test(prompt)) return false;
+  // "add milestone Design Done to project Website Redesign": the
+  // design/website words are the milestone/project names, not a brief.
+  if (/^\s*(please\s+)?(add|create|new)\s+(a\s+|an\s+|the\s+)?milestone\b/i
       .test(prompt)) return false;
   const artefact =
     /\b(website|web\s?site|landing page|web\s?page|homepage|home page|storefront|microsite|portal|site|page|form|questionnaire|survey|app|module|tracker)\b/i
@@ -201,9 +205,10 @@ export function describeUpdatePatch(parsed: ParsedAction): {
     changes.push("pause workflow");
   if (entity === "workflow" && /\b(resume|activate|enable|start)\b/.test(t))
     changes.push("activate workflow");
-  if (entity === "form" && /\b(deactivate|disable|pause|close)\b/.test(t))
+  if (entity === "form" && /\b(deactivate|disable|pause|close|unpublish)\b/.test(t))
     changes.push("deactivate form");
-  if (entity === "form" && /\b(activate|enable|reopen)\b/.test(t))
+  if (entity === "form" && /\b(activate|enable|reopen|publish)\b/.test(t) &&
+      !/\bunpublish\b/.test(t))
     changes.push("activate form");
   if (entity === "page" && /\bunpublish\b/.test(t)) changes.push("unpublish page");
   if (changes.length) return { patchable: true, changes };
@@ -274,13 +279,15 @@ export function extractDate(text: string, now = new Date()): string | null {
   return null;
 }
 function cleanName(raw: string): string {
-  return raw.replace(/\b(phone|mobile|email|from|in|at|for|with|amount|value|price|budget|stage|priority|tomorrow|today|next|due|on|by|gst|plus|and)\b.*$/i,"")
-    .replace(/\b(lead|prospect|contact|deal|opportunity|ticket|case|complaint|grievance|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|landing page|page|website|webpage|homepage|microsite|portal|site|form|questionnaire|survey|application|registration|enrolment|module|tracker|workflow|automation|rule|pannu|banao|hatao|uruvakku|venum|chahiye|darj|karo|podu|ku|ke|liye)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
+  return raw.replace(/\b(phone|mobile|email|from|in|at|for|with|amount|value|price|budget|stage|priority|tomorrow|today|next|due|on|by|gst|plus|and|worth|when|whenever|about|regarding)\b.*$/i,"")
+    .replace(/^(about|regarding)\s+/i,"")
+    .replace(/\bto\s+(the\s+)?team\b.*$/i,"")
+    .replace(/\b(lead|prospect|enquiry|inquiry|contact|deal|opportunity|ticket|case|complaint|grievance|task|todo|reminder|invoice|bill|receipt|proforma|appointment|booking|slot|landing page|page|website|webpage|homepage|microsite|portal|site|form|questionnaire|survey|application|registration|enrolment|module|tracker|workflow|automation|rule|add|create|make|new|pannu|pannunga|panna|banao|bana|hatao|uruvakku|uruvakkunga|venum|chahiye|darj|karo|podu|podunga|ser|seru|serunga|jodo|kholo|likho|rakho|ku|ke|ka|ki|ko|liye|saath|do|hai)\b/gi," ").replace(/[₹\d.,]+/g," ").replace(/\s+/g," ").trim().replace(/^(my|the|a|an|new)\s+/i,"").replace(/\b\w/g,c=>c.toUpperCase());
 }
 /** Record names keep their words ("Website Redesign" project); only
  * trailing field phrases are cut. Page/form names use cleanName. */
 function cleanRecordName(raw: string): string {
-  return raw.replace(/\b(phone|mobile|email|budget|amount|value|price|due|tomorrow|today|next|on|by|for|with|from|in|at|gst|plus|and)\b.*$/i, "")
+  return raw.replace(/\b(phone|mobile|email|budget|amount|value|price|worth|due|tomorrow|today|next|on|by|for|with|from|in|at|gst|plus|and|when|whenever)\b.*$/i, "")
     .replace(/[₹\d.,]+/g, " ").replace(/\s+/g, " ").trim()
     .replace(/^(my|the|a|an|new)\s+/i, "").replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -331,26 +338,26 @@ const ENTITY_NOUN: Partial<Record<UrbisEntity, string>> = {
   deal: "deals?|opportunit(?:y|ies)",
   contact: "contacts?",
   account: "accounts?|compan(?:y|ies)|clients?|customers?",
-  task: "tasks?|to-?dos?|reminders?",
+  task: "tasks?|to-?dos?|reminders?|follow-?ups?",
   invoice: "invoices?|bills?",
   ticket: "tickets?|cases?|complaints?|grievances?",
   product: "products?|items?",
-  employee: "employees?|staff|team members?",
+  employee: "employees?|staff|team members?|workers?|teammates?",
   appointment: "appointments?|bookings?|meetings?|calendar",
   page: "pages?|websites?|landing pages?|sites?",
   form: "forms?|questionnaires?|surveys?",
   module: "modules?|apps?|trackers?",
   workflow: "workflows?|automations?|rules?",
-  campaign: "campaigns?",
+  campaign: "campaigns?|blasts?|newsletters?|promotions?|promos?",
   project: "projects?",
   quote: "quotes?|quotations?|estimates?",
   expense: "expenses?|spends?",
   order: "orders?",
-  supplier: "suppliers?|vendors?",
+  supplier: "suppliers?|vendors?|distributors?|wholesalers?|manufacturers?",
   sequence: "sequences?|cadences?",
   leave: "leave requests?|leave",
-  wiki: "wiki pages?|wiki articles?|wiki|articles?|sops?",
-  pos: "pos sales?|pos orders?|counter sales?",
+  wiki: "wiki pages?|wiki articles?|wiki|articles?|sops?|knowledge base|handbooks?|playbooks?",
+  pos: "pos sales?|pos orders?|counter sales?|counter bills?|table bills?",
 };
 /**
  * The record an update/delete/search/report names, with the change
@@ -367,6 +374,22 @@ export function extractTarget(prompt: string, entity: UrbisEntity): string {
   const after = prompt.match(new RegExp(`\\b(?:${noun})\\b\\s+(.+)$`, "i"));
   if (after) rest = after[1];
   else {
+    // Mistyped entity noun ("delete the taks Call Bank", "show
+    // invoces"): the record name follows the fuzzy noun token.
+    const nounWords = noun.split("|").map((w) =>
+      w.replace(/[^a-z]/gi, "").replace(/s$/, "")).filter((w) => w.length >= 3);
+    const toks = [...prompt.matchAll(/[A-Za-z][A-Za-z'-]*/g)];
+    for (const tok of toks) {
+      const low = tok[0].toLowerCase();
+      if (low.length < 3) continue;
+      if (nounWords.some((w) => w[0] === low[0] &&
+          editDistance(stem(low), stem(w), 1) <= 1)) {
+        rest = prompt.slice((tok.index ?? 0) + tok[0].length).trim();
+        break;
+      }
+    }
+  }
+  if (!rest) {
     // "delete Salon page" / "find Sneha" (verb + name, noun trailing
     // or absent).
     const before = prompt.match(
@@ -384,11 +407,13 @@ export function extractTarget(prompt: string, entity: UrbisEntity): string {
     .replace(/\b(?:to|as)\s+(?:qualification|discovery|needs analysis|proposal|negotiation|closed won|closed lost)\b.*$/i, " ")
     .replace(/\b(?:status|budget|amount|value|price|phone|mobile|email|priority|stage|due|add|rename|called|named)\b.*$/i, " ")
     .replace(/\b(?:to|on|by|at|for)\s+(?:tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\b.*|\d{1,2}(?:st|nd|rd|th)?\b.*)$/i, " ")
-    .replace(/\b(?:tomorrow|today|complete|completed|done|close|closed|resolve|resolved|reopen|paid|urgent|high|medium|low)\s*$/i, " ")
+    .replace(/\b(?:as\s+)?(?:tomorrow|today|todays|complete|completed|done|close|closed|resolve|resolved|reopen|paid|urgent|high|medium|low|as|in|from|are|is|kaattu|kaatunga|dikhao|batao|iruku|irukku|hai|hain)\s*$/i, " ")
+    .replace(/\b(?:are|is)\s+(?:low\s+in\s+stock|due|pending|overdue|open)\b.*$/i, " ")
     .replace(/\b(?:stats|statistics|performance|audience|summary|report|list|details?)\s*$/i, " ")
     // Report filters are not record names: "deals won this month",
     // "total expenses this month", "tasks due tomorrow".
     .replace(/\b(?:this|last|next)\s+(?:month|week|year)\b/gi, " ")
+    .replace(/\b(?:aaye|aaya|is mahine|mahine|intha|indha|month|week)\b/gi, " ")
     .replace(/\b(?:won|lost|due|sum|total|open|pending|overdue|outstanding|today|tomorrow|yesterday)\b/gi, " ")
     .replace(/[₹\d][\d,.]*\s*(?:lakh|lakhs|lac|crore|cr|k|rupees?)?\b/gi, " ")
     .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, " ")
@@ -397,7 +422,7 @@ export function extractTarget(prompt: string, entity: UrbisEntity): string {
     .replace(/\s+/g, " ").trim();
   // Generic list words name no record.
   if (!rest || rest.split(/\s+/).every((w) =>
-    /^(all|open|pending|overdue|hot|new|my|the|total|summary|stats|list|details?)$/i.test(w)))
+    /^(all|open|pending|overdue|hot|new|my|the|total|summary|stats|list|details?|are|is|low|stock|in|today|todays|tomorrow|yesterday|due|kaattu|iruku|hai)$/i.test(w)))
     return "";
   return rest.replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -544,6 +569,161 @@ export function honestRedirect(promptRaw: string): HonestRedirect | null {
       app: "Verticals", href: "/dashboard/verticals",
       message: "Vertical records (education, real estate, manufacturing, logistics…) are added in the Verticals app, where the vertical and record kind are picked explicitly — Urbis does not guess which vertical a record belongs to. Nothing was created.",
     };
+  /* ---- vocabulary expansion: every other app action a user can
+   * name either routes (parser/Do-tools) or answers here with the
+   * owning app — never a generic "what would you like to do?" ---- */
+  // Import / export (CSV/Excel) — the Import & export app owns files.
+  if (/\b(import|upload|bulk add|bulk upload)\b/.test(t) &&
+      /\b(csv|excel|xlsx?|file|leads?|contacts?|accounts?|customers?|products?|invoices?|data)\b/.test(t))
+    return {
+      app: "Import & export", href: "/dashboard/import",
+      message: "Importing a CSV/Excel file is done in Import & export, where columns are matched by header and duplicates are checked before anything is added — Urbis does not import files by prompt. Nothing was imported. Open Import & export, choose the record type and upload the file.",
+    };
+  if (/\b(export|download|extract)\b/.test(t) &&
+      /\b(csv|excel|xlsx?|leads?|contacts?|accounts?|customers?|products?|invoices?|data|everything|all)\b/.test(t) &&
+      !/\b(invoice|bill)\s+(inv[- ]?\d|for\s)/.test(t))
+    return {
+      app: "Import & export", href: "/dashboard/import",
+      message: "Exports (leads, contacts, accounts, products, invoices) are downloaded from Import & export so the file is generated from your live workspace data — Urbis does not attach export files in chat. Nothing was exported yet; open Import & export and pick what to download.",
+    };
+  // Invoice PDF / print: Books invoice detail owns the document.
+  if (/\b(download|print|pdf)\b/.test(t) && /\b(invoice|bill)\b/.test(t) &&
+      !/\b(counter|table|pos)\b/.test(t))
+    return {
+      app: "Books", href: "/dashboard/books",
+      message: "Invoice PDFs are downloaded/printed from the invoice in Books, so the GST breakup and payment status on the document are the live ones — Urbis does not generate invoice PDFs in chat. Open the invoice in Books and use Download/Print there.",
+    };
+  if (/^\s*(please\s+)?print\b/.test(t) && /\b(bill|receipt)\b/.test(t))
+    return {
+      app: "POS", href: "/dashboard/pos",
+      message: "Counter/table bills are printed from POS, where the open bill and payment mode are in front of you — Urbis can record a POS sale by prompt (\"counter bill for table 3 amount 850\") but does not print. Nothing was printed.",
+    };
+  // Proforma / purchase (vendor) bills are not sales invoices.
+  if (/\bproforma\b/.test(t))
+    return {
+      app: "Books", href: "/dashboard/books",
+      message: "A proforma is not a tax invoice, so Urbis will not silently create a regular invoice for it — proformas are created in Books. Nothing was created. If you meant a normal GST invoice, say \"create invoice for <name> <amount>\".",
+    };
+  if (/\b(purchase bill|vendor bill|supplier bill|payable)\b/.test(t) &&
+      /\b(create|add|new|record|enter|log)\b/.test(t))
+    return {
+      app: "Books", href: "/dashboard/books",
+      message: "Purchase/vendor bills (money you owe suppliers) are recorded in Books payables, separate from customer invoices — Urbis records customer invoices and payments by prompt, not vendor bills. Nothing was recorded.",
+    };
+  // Send/mail/share a quote: review in Quotes; Urbis marks/converts.
+  if (/\b(send|mail|email|share|forward)\b/.test(t) &&
+      /\b(quotes?|quotations?|estimates?)\b/.test(t))
+    return {
+      app: "Quotes", href: "/dashboard/quotes",
+      message: "Quotes are reviewed and sent from the Quotes app so pricing/GST are checked before the customer sees them — Urbis does not email or WhatsApp a quote by prompt. I can mark a quote accepted or convert it to an invoice draft: \"accept quote <name>\", \"convert quote <name> to invoice\". Nothing was sent.",
+    };
+  // One-to-one email by prompt: no tested tool; campaign/sequence own sends.
+  if (/^\s*(please\s+)?(send|mail|email|write)\b/.test(t) &&
+      /\b(email|mail)\b/.test(t) &&
+      !/\b(campaign|sequence|template|invoice|reminder)\b/.test(t))
+    return {
+      app: "Campaigns", href: "/dashboard/campaigns",
+      message: "Urbis does not send one-off emails by prompt, so no email was sent. For a group, create a campaign or sequence and I can propose sending it to its consented segment; for an invoice, say \"send invoice <name>\" and I will email that from Books.",
+    };
+  // Settings-owned: password/security/API/webhooks/domain/integrations.
+  if (/\b(password|two factor|2fa|mfa|api keys?|webhooks?|custom domain|session|ip allowlist|audit trail|custom fields?)\b/.test(t) ||
+      /\b(connect|setup|set up|enable|configure)\b[^.]*\b(google calendar|razorpay|whatsapp api|payment gateway|integration)\b/.test(t))
+    return {
+      app: "Settings", href: "/dashboard/settings",
+      message: "That is a workspace/security setting, changed in Settings (profile, API access, webhooks, session security, custom fields) or Team & Billing for payments — Urbis does not change credentials, keys or integrations by prompt. Nothing was changed.",
+    };
+  // Inventory-owned setup: warehouse/branch/tax/coupon.
+  if (/\b(create|add|new|set up|setup)\b[^.]*\b(warehouses?|godowns?|branch(?:es)?|outlets?)\b/.test(t))
+    return {
+      app: "Inventory", href: "/dashboard/inventory",
+      message: "Warehouses/locations are added in Inventory (Warehouses & stock by location), where stock-by-location stays consistent — Urbis updates stock quantities by prompt but does not create warehouses. Nothing was created.",
+    };
+  if (/\b(create|add|new)\b[^.]*\b(discount coupons?|coupons?|promo codes?|discount codes?|tax rates?|gst rates?)\b/.test(t))
+    return {
+      app: "Books", href: "/dashboard/books",
+      message: "Coupons/discount codes and tax rates are configured in Books/Inventory settings where their GST and expiry rules are set — Urbis does not create them by prompt. Nothing was created. A discount offer to customers can be a campaign: \"create campaign Diwali offer\".",
+    };
+  // Navigation: "open whatsapp", "go to inventory", "show approvals".
+  // Only navigation-shaped prompts (verb + app name, short) — a record
+  // command naming an app as context still parses as that record.
+  const NAV: [RegExp, string, string][] = [
+    [/whatsapp/, "WhatsApp", "/dashboard/whatsapp"],
+    [/settings/, "Settings", "/dashboard/settings"],
+    [/inventory|stock/, "Inventory", "/dashboard/inventory"],
+    [/books|invoices?|billing(?! plan)/, "Books", "/dashboard/books"],
+    [/leads?|crm/, "Leads", "/dashboard/leads"],
+    [/deals?|pipeline/, "Deals", "/dashboard/deals"],
+    [/contacts?/, "Contacts", "/dashboard/contacts"],
+    [/accounts?|customers?|clients?/, "Accounts", "/dashboard/accounts"],
+    [/desk|tickets?|cases?|support/, "Desk", "/dashboard/cases"],
+    [/forms?/, "Forms", "/dashboard/forms"],
+    [/pages?|websites?/, "Pages", "/dashboard/pages"],
+    [/campaigns?/, "Campaigns", "/dashboard/campaigns"],
+    [/projects?/, "Projects", "/dashboard/projects"],
+    [/people|hr|employees?|staff|attendance|leave/, "People", "/dashboard/people"],
+    [/automation|workflows?/, "Automation", "/dashboard/automation"],
+    [/analytics|reports?|insights?|dashboard/, "Reports", "/dashboard/reports"],
+    [/pos|counter/, "POS", "/dashboard/pos"],
+    [/calendar|appointments?|meetings?/, "Calendar", "/dashboard/calendar"],
+    [/quotes?|quotations?/, "Quotes", "/dashboard/quotes"],
+    [/sequences?|cadences?/, "Sequences", "/dashboard/sequences"],
+    [/approvals?/, "Approvals", "/dashboard/approvals"],
+    [/templates?/, "Templates", "/dashboard/templates"],
+    [/verticals?/, "Verticals", "/dashboard/verticals"],
+    [/wiki|knowledge base|help/, "Team Wiki", "/dashboard/help-internal"],
+    [/team|members?|users?/, "Team & Billing", "/dashboard/team"],
+    [/notifications?|alerts?/, "Notifications", "/dashboard/notifications"],
+    [/activities|activity/, "Activities", "/dashboard/activities"],
+    [/tasks?|to dos?/, "Tasks", "/dashboard/tasks"],
+    [/products?/, "Inventory", "/dashboard/inventory"],
+    [/import|export/, "Import & export", "/dashboard/import"],
+    [/apps?|modules?/, "Custom modules", "/dashboard/modules"],
+    [/search/, "Search", "/dashboard/search"],
+  ];
+  if (/^\s*(?:please\s+)?(?:show|list|view|check)\b[^.]*\bpending approvals?\b/i.test(prompt) ||
+      /^\s*(?:please\s+)?approvals?\s+(?:queue|pending|list)\s*[?.!]*$/i.test(prompt))
+    return {
+      app: "Approvals", href: "/dashboard/approvals",
+      message: "Pending approvals are decided in the Approvals app, where each request, amount and requester is in front of the approver — Urbis does not approve or reject by prompt, so nothing was decided.",
+    };
+  const navMatch = prompt.match(
+    /^\s*(?:please\s+)?(open|go to|goto|take me to|navigate to|show(?: me)?(?: the)?|view|check)\s+(?:the\s+|my\s+)?([a-z][a-z ]{1,30}?)\s*[?.!]*$/i);
+  if (navMatch) {
+    const navVerb = navMatch[1].toLowerCase();
+    const target = navMatch[2].trim().toLowerCase().replace(/^(recent|latest)\s+/, "");
+    // "show leads" is a data search the parser answers; only
+    // open/go-to navigates to entity apps. Show/view/check navigates
+    // only to apps with no record-list answer of their own.
+    const showNavApps = /^(whatsapp|settings|approvals?|templates?|verticals?|notifications?|alerts?|activities|activity|reports?|analytics|insights?|dashboard|wiki|knowledge base|team|import|export|search|help)$/;
+    // Record-shaped targets ("show overdue invoices", "show hot
+    // leads") are searches/reports the parser answers with data —
+    // only a bare app name (<=3 words, no filter words) navigates.
+    if (target.split(/\s+/).length <= 3 &&
+        !/\b(overdue|pending|hot|open|new|today|tomorrow|won|lost|low|summary|stats|total|all)\b/.test(target) &&
+        (!/^(show|view|check)/.test(navVerb) || showNavApps.test(target))) {
+      for (const [re, app, href] of NAV)
+        if (new RegExp(`^(${re.source})$`).test(target) ||
+            new RegExp(`^(${re.source})\s+(app|page|list|queue)?$`).test(target))
+          return {
+            app, href,
+            message: `Opening ${app} — that is where this lives. You can also just tell me what to do there, e.g. create, search or report by prompt.`,
+          };
+    }
+  }
+  if (/^\s*(what'?s new( today| now)?|what is new|recent updates?|latest updates?|analytics dashboard|business dashboard|dashboard)\s*[?.!]*$/i.test(prompt))
+    return {
+      app: "Reports", href: "/dashboard/reports",
+      message: "Your business overview lives in Reports/Analytics — revenue, pipeline, funnel and recent activity from live data. You can also ask me directly: \"how is the business\", \"total sales this month\", \"show me the funnel\".",
+    };
+  // Greetings / capability asks: answer what Urbis can do, with
+  // examples, instead of a generic clarify. Exact-ish short prompts
+  // only, so a real command starting with "help" still parses.
+  if (/^\s*(hi|hello|hey|namaste|vanakkam|thanks|thank you|nandri|dhanyavaad|ok|okay)\s*[!.]*$/i.test(prompt) ||
+      /^\s*(help|what can you do|who are you|what do you do|capabilities|menu)\s*[?.!]*$/i.test(prompt))
+    return {
+      app: "Urbis AI", href: "/dashboard/ai",
+      message: "I am Urbis, YourBizz's own AI. Tell me in plain words (English, Tanglish or Hinglish) and I will do it in the right app after showing a confirm card: \"create lead Ramesh 9876543210\", \"invoice podunga Acme ku 5000\", \"create website for my salon\", \"raise a ticket for wifi issue\", \"show overdue invoices\", \"how many deals won this month\", \"set stock of Coconut Oil to 50\", \"mark Priya present today\". I create, update, delete, search and report across CRM, Forms, Books, Inventory, Desk, Campaigns, WhatsApp, Projects, People, Automation, Analytics, POS, Pages, Quotes, Calendar, Wiki, Sequences and more — and when something must be done in its app (invites, approvals, imports, billing), I will say so and link you there instead of faking it.",
+    };
   return null;
 }
 
@@ -617,7 +797,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     !/^\s*(please\s+)?(create|build|make|design|generate|add|new|raise|open)\s+(a\s+|an\s+|the\s+)?((?!website|webpage|page|site|landing)\w+\s+){0,2}(form|ticket|lead|deal|invoice|task|contact|appointment|booking|campaign|project|quote|expense|order|supplier|sequence)\b/i.test(prompt);
   if (briefPage) entity = "page";
   const directPage =
-    /^\s*(please\s+)?(create|build|make|design|generate|launch|new)\s+(a\s+|an\s+|the\s+)?(website|web\s?site|landing page|web\s?page|homepage|home page|site|page|storefront|online store|web store|e-?commerce (?:store|website|site))\b/i
+    /^\s*(please\s+)?(create|build|make|design|generate|launch|new)\s+(a\s+|an\s+|the\s+)?(website|web\s?site|landing page|web\s?page|homepage|home page|site(?!\s+visit)|page|storefront|online store|web store|e-?commerce (?:store|website|site))\b/i
       .test(prompt) ||
     // Verb-less artefact lead: "website for clinic with appointment
     // booking, reminder workflow…" is a page request — the booking /
@@ -648,6 +828,14 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // deal — the trigger condition names the deal, the verb names the app.
   if (/^\s*(please\s+)?automate\b/i.test(prompt)) entity = "workflow";
   if (/\bremind me\b/i.test(prompt)) entity = "task";
+  if (/^\s*(please\s+)?(set|create|add|new)\s+(a\s+|an\s+)?reminder\b/i.test(prompt))
+    entity = "task";
+  if (/\bfollow[ -]?up\b/i.test(prompt) &&
+      !/\b(sequence|cadence|workflow|automation|campaign)\b/i.test(prompt) &&
+      (!entity || entity === "task" ||
+       /^\s*(please\s+)?(add|create|new|set)\b[^.]*\bfollow[ -]?up\b/i.test(prompt) ||
+       /^\s*follow[ -]?up\b/i.test(prompt)))
+    entity = "task";
   // "customer" context: a phone number means a person (contact);
   // a company-ish suffix means an account.
   if ((entity === "account" || entity === "contact") && /\bcustomers?\b/i.test(prompt)) {
@@ -743,7 +931,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     // Credit note against a named invoice (Books). Real table +
     // balance reduction in execute; amount + invoice both required.
     if (/\bcredit notes?\b/i.test(prompt) &&
-        /\b(create|issue|raise|add|new|give|make)\b/i.test(prompt)) {
+        /\b(create|issue|raise|add|new|give|make|record|log|enter)\b/i.test(prompt)) {
       const amt = moneyIn(prompt.replace(/\bINV[- ]?\d{3,}\b/i, " "));
       const target = invoiceTarget(prompt);
       fields.action = "credit_note";
@@ -836,15 +1024,15 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
           question: "Tell me the product and quantity, like: \"set stock of Rice to 50\" or \"add 20 units to stock of Rice\". Nothing was changed." } };
     }
     // Team Wiki — a wiki page/article/SOP is NOT a public Pages page.
-    if (/\bwiki\b/i.test(prompt) ||
-        (/\b(sops?|playbooks?)\b/i.test(prompt) &&
+    if (/\bwiki\b/i.test(prompt) || /\bknowledge base\b/i.test(prompt) ||
+        (/\b(sops?|playbooks?|handbooks?)\b/i.test(prompt) &&
          /\b(create|add|new|write|make)\b/i.test(prompt) &&
          !/\b(website|landing|tracker|module|app|form)\b/i.test(prompt))) {
       const isCreate = /\b(create|add|new|write|make|draft)\b/i.test(prompt);
       const isDelete = /\b(delete|remove)\b/i.test(prompt);
       const isUpdate = /\b(update|edit|rename|change)\b/i.test(prompt);
       const nameMatch = prompt.match(
-        /\b(?:wiki(?:\s+(?:page|article|doc))?|sop|playbook)\s*(?:called|named|titled|:|-|about|for|on)?\s+(.+)$/i);
+        /\b(?:wiki(?:\s+(?:page|article|doc))?|knowledge base(?:\s+article)?|sop|playbook|handbook)\s*(?:called|named|titled|:|-|about|for|on)?\s+(.+)$/i);
       const rawName = nameMatch
         ? tc(nameMatch[1].replace(/\b(page|article)\b/gi, " ")) : "";
       let name = /^(page|article|doc|the|a|an)$/i.test(rawName) ? "" : rawName;
@@ -938,8 +1126,8 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     // POS counter sale vs sales order: explicit POS/counter wording
     // records a pos_sales row; "sales order"/plain "order" stays a
     // sales order in Inventory. Never silently one for the other.
-    if (/\b(pos|point of sale|counter sale)\b/i.test(prompt) &&
-        /\b(create|new|add|record|order|sale|bill)\b/i.test(prompt) &&
+    if (/\b(pos|point of sale|counter sale|counter bill|table bill|khata sale)\b/i.test(prompt) &&
+        /\b(create|new|add|record|order|sale|bill|start|open|make)\b/i.test(prompt) &&
         !/\b(show|list|summary|report|z[ -]?report|day summary|how much|total|delete|remove|update|edit)\b/i.test(prompt)) {
       const table = prompt.match(/\btable\s*(\d{1,3})\b/i);
       const forName = prompt.match(/\bfor\s+([A-Za-z][\w .&'-]*?)(?:\s+\d|\s+(?:cash|upi|card|khata)|$)/i);
@@ -989,7 +1177,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     posOf(UPDATE, updateScan),
     fuzzyVerbPos(prompt, "update"));
   const searchPos = minPos(posOf(SEARCH), fuzzyVerbPos(prompt, "search"));
-  const reportStrongPos = posOf(/\b(how many|how much|total|sum|report|summary)\b/i);
+  const reportStrongPos = posOf(/\b(how many|how much|total|sum|report|summary|count|evlo|evvalavu|kitna|kitne|kitni)\b/i);
   const reportWeakPos = posOf(/\b(overdue|pending|outstanding|revenue|sales|collection|stats|statistics|performance|audience)\b/i);
   // Only status words turn a search into a report ("show overdue
   // invoices"); "list employees in sales department" is a search —
@@ -1103,6 +1291,11 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
           "many", "much", "me", "it", "please"].includes(w)))
     kind = "unknown";
   if (kind === "create" && /\bremind me\b/i.test(prompt)) { entity = "task"; }
+  if (entity === "task" &&
+      (/^\s*(please\s+)?(set|create|add|new)\s+(a\s+|an\s+)?reminder\b/i.test(prompt) ||
+       /^\s*(please\s+)?(add|create|new|set)\s+(a\s+|an\s+)?follow[ -]?up\b/i.test(prompt) ||
+       /^\s*follow[ -]?up\s+with\b/i.test(prompt)))
+    kind = "create";
   // Low-confidence interpretation: ask which of the top two was meant.
   // Never silently act on a coin flip (confirm cards still protect the
   // clear cases). Phone/company context already resolved customer above.
@@ -1154,7 +1347,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   }
   // Name / title extraction
   const namePatterns = [
-    new RegExp(`\\b(?:lead|enquiry|inquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|employe|staff(?: member)?|team member|joinee|product|item|sku|ticket|case|complaint|grievance|issue|support request|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|visit|meeting|landing page|page|website|webpage|homepage|microsite|portal|site|online store|form|questionnaire|survey|application|registration|enrolment|module|tracker|app|workflow|automation|campaign|project|quote|quotation|estimate|expense|order|supplier|vendor|sequence|cadence|leave request|leave|wiki page|wiki)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
+    new RegExp(`\\b(?:lead|enquiry|inquiry|prospect|contact|deal|opportunity|account|company|client|customer|employee|employe|staff(?: member)?|team member|joinee|worker|teammate|colleague|salesperson|product|item|sku|ticket|case|complaint|grievance|issue|support request|task|todo|reminder|invoice|bill|receipt|appointment|booking|slot|visit|meeting|event|demo|session|consultation|webinar|landing page|page|website|webpage|homepage|microsite|portal|site|online store|form|questionnaire|survey|application|registration|enrolment|module|tracker|app|workflow|automation|campaign|blast|newsletter|promotion|project|quote|quotation|estimate|expense|order|supplier|vendor|distributor|wholesaler|manufacturer|sequence|cadence|leave request|leave|wiki page|wiki)\\s+(?:named?\\s+|called\\s+|for\\s+|from\\s+|with\\s+)?["']?([A-Za-z][A-Za-z .&'-]{1,60})`, "i"),
     /\bfor\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
     /\bfrom\s+["']?([A-Z][A-Za-z .&'-]{1,60})/,
     /\b(?:add|create|new|make|raise|book|schedule|build|launch|design|prepare|draft|open|uruvakku|banao)\s+(?:a\s+|an\s+|the\s+)?["']?([A-Z][A-Za-z .&'-]{1,60})/,
@@ -1221,13 +1414,16 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
         .replace(/\b(phone|mobile|email)\s*[:+]?[\d@][\w@.+-]*/gi, " ")
         .replace(/[₹\d.,]+/g, " ");
       const LEAD_SKIP = new Set(["a", "an", "the", "my", "new", "for", "from",
+        "about", "regarding", "on",
         "with", "named", "called", "to", "of", "uruvakku", "uruvakkunga",
         "banao", "bana", "podu", "podunga", "darj", "karo", "jodo", "kholo",
         "likho", "ser", "seru", "serunga", "pannu", "pannunga", "create",
         "add", "make", "build", "launch", "start", "design", "prepare",
+        "sequence", "cadence", "drip", "campaign", "blast", "newsletter",
         "draft", "open", "raise", "book", "schedule", "register", "venum",
         "chahiye", "ku", "ke", "liye"]);
-      const STOP = new Set(["phone", "email", "from", "in", "at", "for",
+      const STOP = new Set(["phone", "email", "from", "in", "at", "for", "to", "team",
+        "worth", "lakh", "lakhs", "crore", "rupees",
         "with", "budget", "amount", "value", "price", "stage", "priority",
         "tomorrow", "today", "due", "on", "by", "gst", "plus", "and",
         "ku", "ke", "liye", "source"]);
@@ -1242,7 +1438,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
       // A lone entity/context word is not a name ("create a lead from
       // my website" still asks who the lead is).
       if (picked.length === 1 &&
-          /^(website|page|site|form|portal|app|salon|gym|clinic|shop|store|business|company)$/i
+          /^(website|page|site|form|portal|app|salon|gym|clinic|shop|store|business|company|leads?|customers?|sequence|cadence|offer|sale|event|demo|meeting|call)$/i
             .test(picked[0])) picked.length = 0;
       if (picked.length)
         name = picked.join(" ").replace(/\b\w/g, (c) => c.toUpperCase());
@@ -1259,6 +1455,22 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     if (leftover) name = leftover.replace(/\b\w/g, (c) => c.toUpperCase());
   }
   if (entity === "workflow" && /^(when|whenever|if)\b/i.test(name)) name = "";
+  if (entity === "task" && kind === "create" &&
+      (!name || /^(add\s+)?follow[ -]?up(\s+for)?$/i.test(name))) {
+    const taskRest = prompt
+      .replace(/^\s*(please\s+)?(create|add|new|set|make)\s+(a\s+|an\s+|the\s+)?(task|to-?do|reminder|follow[ -]?up)\s*(to\s+|for\s+|:|-)?/i, "")
+      .replace(/\s+(for|to)$/i, "")
+      .replace(/^\s*remind me\s+(to\s+)?/i, "")
+      .replace(/\b(tomorrow|today|next week|naalaikku|kal)\b.*$/i, "")
+      .replace(/[?.!,]+$/g, "").replace(/\s+/g, " ").trim();
+    if (taskRest && !isJunkName(taskRest))
+      name = taskRest.replace(/\b\w/g, (c) => c.toUpperCase());
+    else if (/\bfollow[ -]?up\b/i.test(prompt)) {
+      const withWho = prompt.match(/\bfollow[ -]?up\s+with\s+([A-Za-z][\w .&'-]*?)(?:\s+(?:tomorrow|today|on|by)|$)/i);
+      name = withWho ? `Follow Up With ${withWho[1].trim().replace(/\b\w/g, (c) => c.toUpperCase())}`
+        : "Follow Up";
+    }
+  }
   if (directPage && /\b(enquiry|contact|booking|ticket|support|form|hero|menu|gallery|newsletter|checkout)\b/i.test(name) &&
       !/\b(called|named)\b/i.test(prompt)) name = "";
   if (name && !/^(a|an|the|my|new)$/i.test(name)) fields.name = name;

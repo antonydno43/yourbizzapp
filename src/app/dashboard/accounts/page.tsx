@@ -6,11 +6,12 @@ import { PageHeader, Card, Badge, Btn, EmptyState, DoneErrorBanner } from "@/com
 import { fmtDate } from "@/lib/utils";
 import { Pagination, pageParams } from "@/components/pagination";
 import { SavedViewsBar } from "@/components/saved-views-bar";
+import { NoResults } from "@/components/list-toolbar";
 
 export default async function AccountsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; type?: string; page?: string; done?: string; error?: string }>;
+  searchParams: Promise<{ q?: string; type?: string; page?: string; done?: string; error?: string; sort?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -21,10 +22,13 @@ export default async function AccountsPage({
     .from("accounts")
     .select("id, name, type, industry, website, phone, created_at", { count: "exact" })
     .eq("org_id", org.orgId)
-    .order("created_at", { ascending: false })
+    .order(params.sort === "name" ? "name" : "created_at", { ascending: params.sort === "name" })
     .range(paging.from, paging.to);
   if (params.type) query = query.eq("type", params.type);
-  if (params.q) query = query.ilike("name", `%${params.q.trim()}%`);
+  if (params.q) {
+    const q = params.q.replace(/[%_,()]/g, " ").trim();
+    if (q) query = query.ilike("name", `%${q}%`);
+  }
   const { data: accounts, count: total } = await query;
 
   return (
@@ -40,9 +44,19 @@ export default async function AccountsPage({
           <option value="partner">Partner</option>
           <option value="vendor">Vendor</option>
         </select>
-        <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Filter</button>
+        <select name="sort" defaultValue={params.sort ?? ""} aria-label="Sort by" className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none">
+          <option value="">Sort: newest first</option>
+          <option value="name">Sort: name A–Z</option>
+        </select>
+        <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Apply</button>
+        {(params.q || params.type || params.sort) && (
+          <Link href="/dashboard/accounts" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Clear filters</Link>
+        )}
       </form>
-      {(accounts ?? []).length === 0 ? (
+      <p role="status" className="text-xs text-slate-500">{total ?? 0} account{(total ?? 0) === 1 ? "" : "s"}{params.q || params.type ? " matching your filters" : ""}</p>
+      {(accounts ?? []).length === 0 && (params.q || params.type) ? (
+        <NoResults noun="accounts" clearHref="/dashboard/accounts" />
+      ) : (accounts ?? []).length === 0 ? (
         <Card><EmptyState icon="accounts" title="No accounts yet" sub="Accounts group contacts and deals by company." action={<Btn href="/dashboard/accounts/new">+ New account</Btn>} /></Card>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -61,7 +75,7 @@ export default async function AccountsPage({
         </div>
       )}
       <SavedViewsBar orgId={org.orgId} userId={org.userId} entity="accounts" currentQuery={[params.q && `q=${encodeURIComponent(params.q)}`, params.type && `type=${encodeURIComponent(params.type)}`].filter(Boolean).join("&")} />
-      <Pagination basePath="/dashboard/accounts" page={paging.page} pageSize={paging.pageSize} total={total ?? 0} params={{ q: params.q, type: params.type }} />
+      <Pagination basePath="/dashboard/accounts" page={paging.page} pageSize={paging.pageSize} total={total ?? 0} params={{ q: params.q, type: params.type, sort: params.sort }} />
     </div>
   );
 }

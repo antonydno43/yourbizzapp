@@ -21,7 +21,8 @@
 import crypto from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createTicketCore } from "@/lib/desk-ticket";
-import { emailShell, sendEmail } from "@/lib/email";
+import { emailShell, sendEmail, type SenderIdentity } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { uploadCheck } from "@/lib/hardening";
 import { rateLimit } from "@/lib/rate-limit";
 import { cleanText, escapeHtml, isValidEmail, looksLikeBot } from "@/lib/security";
@@ -65,12 +66,6 @@ const esc = (v: string) => v.replace(/[%_\\]/g, "\\$&");
 const fail = (error: string, warnings: string[] = []): SupportResult =>
   ({ ok: false, ids: {}, emails: {}, warnings, error });
 
-async function orgName(svc: Svc, orgId: string): Promise<string> {
-  const { data } = await svc.from("organizations").select("name")
-    .eq("id", orgId).maybeSingle().then((r) => r, () => ({ data: null }));
-  return cleanText((data as Row | null)?.name, 120) || "our team";
-}
-
 async function ownerRecipients(svc: Svc, orgId: string) {
   const { data } = await svc.from("organization_members")
     .select("profile_id, role, profiles(email)")
@@ -85,9 +80,11 @@ async function ownerRecipients(svc: Svc, orgId: string) {
 async function sendLogged(
   svc: Svc, orgId: string,
   input: { to: string; subject: string; html: string;
-           relatedType: string; relatedId?: string }
+           relatedType: string; relatedId?: string;
+           sender?: SenderIdentity }
 ): Promise<FlowEmailOutcome> {
-  const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html })
+  const sender = input.sender ?? await loadSenderIdentity(svc, orgId);
+  const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html, sender })
     .catch((e: Error) => ({ ok: false, providerId: undefined, error: e.message }));
   await svc.from("email_logs").insert({
     org_id: orgId, to_email: input.to, subject: input.subject,
@@ -289,7 +286,9 @@ export async function submitSupport(
   }
 
   const ids: SupportResult["ids"] = { ticketId, ticketCode, contactId, fileId };
-  const business = await orgName(svc, orgId);
+  const sender = await loadSenderIdentity(svc, orgId,
+    { pageId: payload.pageId });
+  const business = sender.businessName;
   const emails: SupportResult["emails"] = {};
   emails.ack = await sendLogged(svc, orgId, {
     to: email,
@@ -300,7 +299,7 @@ export async function submitSupport(
       `<br/>Priority: ${escapeHtml(priority)}` +
       (slaDueAt ? `<br/>Target resolution by: ${escapeHtml(new Date(slaDueAt).toLocaleString("en-IN"))}` : "") +
       `</p><p>Keep the ticket code and this email address to track status.</p>`),
-    relatedType: "case", relatedId: ticketId,
+    relatedType: "case", relatedId: ticketId, sender,
   });
   if (!emails.ack.ok) warnings.push(`Ticket acknowledgement email not sent (${emails.ack.error}); ticket ${ticketCode} still exists.`);
 
@@ -318,8 +317,9 @@ export async function submitSupport(
       to: o.email,
       subject: `${tag}New support ticket ${ticketCode} (${priority}) — ${issue}`,
       html: emailShell("New support ticket",
-        `<p>${escapeHtml(description).replace(/\n/g, "<br/>")}</p>`),
+        `<p>${escapeHtml(description).replace(/\n/g, "<br/>")}</p>`, sender),
       relatedType: "case", relatedId: ticketId,
+      sender: { ...sender, replyTo: email },
     }));
   }
   if (emails.internalAlert.some((e) => !e.ok))

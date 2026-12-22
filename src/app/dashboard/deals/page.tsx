@@ -8,11 +8,13 @@ import { DealsBoard } from "./board";
 import { forecastPipeline } from "@/lib/ai-engine";
 import { inrShort } from "@/lib/utils";
 import { FORECAST_CATEGORIES, forecastMeta, pipelineColor, type PipelineRow, type StageRow } from "@/lib/crm";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, dueState } from "@/lib/list-enhance";
 
 export default async function DealsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ pipeline?: string; done?: string; error?: string }>;
+  searchParams: Promise<{ pipeline?: string; done?: string; error?: string; q?: string; closing?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -68,6 +70,14 @@ export default async function DealsPage({
   const otherPipelineDeals = Math.max(0, (totalDealCount ?? deals.length) - deals.length);
   const wonTotal = deals.filter((d) => d.stage === wonStage)
     .reduce((sum, d) => sum + d.amount_paise, 0);
+  const filteredDeals = filterByQuery(deals, query.q ?? "", (d) => [
+    d.title, d.stage,
+    (d.accounts as unknown as { name: string } | null)?.name,
+    (d.contacts as unknown as { first_name: string; last_name: string } | null)
+      ? `${(d.contacts as unknown as { first_name: string }).first_name} ${(d.contacts as unknown as { last_name: string }).last_name}`
+      : null,
+  ]).filter((d) => !query.closing || (d.stage !== wonStage && d.stage !== lostStage
+    && dueState(d.expected_close_date) === query.closing));
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-5">
@@ -159,6 +169,16 @@ export default async function DealsPage({
         </div>
       </Card>
 
+      {deals.length > 0 && (
+        <ListToolbar action="/dashboard/deals" q={query.q} placeholder="Search deals by title, account or contact…"
+          preserve={{ pipeline: activePipeline?.id }}
+          filters={[{ name: "closing", label: "Closing", value: query.closing, options: [
+            { value: "overdue", label: "past expected close, still open" },
+            { value: "today", label: "closing today" },
+            { value: "soon", label: "closing in next 3 days" },
+          ] }]}
+          resultCount={filteredDeals.length} totalCount={deals.length} noun="deals on the board (stats above cover the whole pipeline)" />
+      )}
       {stages.length === 0 ? (
         <Card>
           <EmptyState
@@ -168,8 +188,10 @@ export default async function DealsPage({
             action={<Btn href="/dashboard/deals/pipelines">Set up pipelines</Btn>}
           />
         </Card>
+      ) : deals.length > 0 && filteredDeals.length === 0 ? (
+        <NoResults noun="deals" clearHref={activePipeline ? `/dashboard/deals?pipeline=${activePipeline.id}` : "/dashboard/deals"} />
       ) : (
-        <DealsBoard stages={stages} deals={deals} />
+        <DealsBoard stages={stages} deals={filteredDeals} />
       )}
       <p className="text-xs text-slate-400">
         🔒 = stage has required fields (Blueprint rule). Forecast category follows the stage:{" "}

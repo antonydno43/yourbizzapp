@@ -18,13 +18,15 @@ import { actionDef, type WorkflowStep } from "./flow";
 // task.overdue / invoice.overdue here created workflows that could
 // never fire.
 import { WORKFLOW_TRIGGERS } from "@/lib/integration/events-core";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, distinctValues } from "@/lib/list-enhance";
 
 const EVENTS = [...WORKFLOW_TRIGGERS];
 
 export default async function AutomationPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string; error?: string }>;
+  searchParams: Promise<{ done?: string; error?: string; q?: string; state?: string; trigger?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -36,6 +38,11 @@ export default async function AutomationPage({
     loadBuilderMembers(org.orgId),
   ]);
   const workflowList = workflows ?? [];
+  const triggerOptions = distinctValues(workflowList, (w) => w.trigger_event);
+  const activeCount = workflowList.filter((w) => w.is_active).length;
+  const filteredWorkflows = filterByQuery(workflowList, params.q ?? "", (w) => [w.name, w.trigger_event])
+    .filter((w) => (!params.state || (params.state === "active" ? w.is_active : !w.is_active))
+      && (!params.trigger || w.trigger_event === params.trigger));
   const nameById = new Map(workflowList.map((w) => [w.id, w.name]));
   // Run history scoped to this org's workflows at the query level —
   // never fetch-then-filter (which leaked the limit across orgs).
@@ -100,12 +107,27 @@ export default async function AutomationPage({
       {/* The one workflow list */}
       <section>
         <h2 className="font-semibold text-slate-900">Your workflows ({workflowList.length})</h2>
+        {workflowList.length > 0 && (
+          <div className="mt-3">
+            <ListToolbar action="/dashboard/automation" q={params.q} placeholder="Search workflows by name or trigger…"
+              filters={[
+                { name: "state", label: "State", value: params.state, options: [
+                  { value: "active", label: `active (${activeCount})` },
+                  { value: "paused", label: `paused (${workflowList.length - activeCount})` },
+                ] },
+                { name: "trigger", label: "Trigger", value: params.trigger, options: triggerOptions.map((t) => ({ value: t, label: t })) },
+              ]}
+              resultCount={filteredWorkflows.length} totalCount={workflowList.length} noun="workflows" />
+          </div>
+        )}
         {workflowList.length === 0 ? (
           <Card className="mt-3"><EmptyState icon="automation" title="No workflows yet"
             sub="Install a recipe above or build your first automation — e.g. welcome every new lead." /></Card>
+        ) : filteredWorkflows.length === 0 ? (
+          <div className="mt-3"><NoResults noun="workflows" clearHref="/dashboard/automation" /></div>
         ) : (
           <div className="mt-3 space-y-3">
-            {workflowList.map((w) => {
+            {filteredWorkflows.map((w) => {
               const steps = (Array.isArray(w.actions) ? w.actions : []) as WorkflowStep[];
               return (
                 <Card key={w.id} className="flex flex-wrap items-center justify-between gap-3 p-5">

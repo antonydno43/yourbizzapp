@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase/server";
-import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { sendEmail, emailShell, isEmailConfigured, type SenderIdentity } from "@/lib/email";
+import { loadSenderIdentity } from "@/lib/email-identity";
 import { escapeHtml } from "@/lib/security";
 import { unsubscribeUrl } from "@/lib/unsubscribe";
 import { isDoNotContact } from "@/lib/do-not-contact";
@@ -29,6 +30,19 @@ export async function GET(request: Request) {
   }
   const svc = await createServiceClient();
   const now = new Date();
+  /* Sender identity per org (business From name + owner Reply-To),
+     cached for the run so customer-facing cron mail never shows the
+     raw workspace name. Platform mail to owners (dunning, weekly
+     report, onboarding) deliberately stays YourBizz-branded. */
+  const identityCache = new Map<string, Awaited<ReturnType<typeof loadSenderIdentity>>>();
+  async function identityFor(orgId: string) {
+    let identity = identityCache.get(orgId);
+    if (!identity) {
+      identity = await loadSenderIdentity(svc, orgId);
+      identityCache.set(orgId, identity);
+    }
+    return identity;
+  }
   await svc.from("status_checks").insert({ ok: true })
     .then(() => undefined, () => undefined);
 
@@ -36,6 +50,7 @@ export async function GET(request: Request) {
      date-based emails must never repeat. email_logs is the sent-marker. */
   async function sendOnce(input: {
     orgId: string; to: string; subject: string; html: string;
+    sender?: SenderIdentity;
     relatedType: string; relatedId?: string; windowDays: number;
     /* Set false when the subject embeds changing numbers (weekly report):
        dedupe on related_type alone, or a changed count looks like a new mail. */
@@ -66,7 +81,7 @@ export async function GET(request: Request) {
       related_id: input.relatedId ?? null,
     }).select("id").maybeSingle().then((r) => r, () => ({ data: null, error: true }));
     if (claimError || !claim) return false;
-    const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html });
+    const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html, sender: input.sender });
     await svc.from("email_logs")
       .update({ status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null })
       .eq("id", claim.id).then(() => undefined, () => undefined);
@@ -207,12 +222,11 @@ export async function GET(request: Request) {
         continue;
       }
       if (!isEmailConfigured()) continue;
-      const { data: orgRow } = await svc
-        .from("organizations").select("name").eq("id", enrollment.org_id).maybeSingle();
+      const sender = await identityFor(enrollment.org_id);
       const fill = (text: string) =>
         text
           .replaceAll("{{name}}", enrollment.name ?? "there")
-          .replaceAll("{{company}}", orgRow?.name ?? "our team");
+          .replaceAll("{{company}}", sender.businessName);
       const subject = fill(step.subject);
       const bodyHtml =
         escapeHtml(fill(step.body)).replace(/\n/g, "<br/>") +
@@ -221,7 +235,8 @@ export async function GET(request: Request) {
       const res = await sendEmail({
         to: enrollment.email,
         subject,
-        html: emailShell(subject, bodyHtml),
+        html: emailShell(subject, bodyHtml, sender),
+        sender,
       });
       await svc.from("email_logs").insert({
         org_id: enrollment.org_id, to_email: enrollment.email, subject,
@@ -257,11 +272,10 @@ export async function GET(request: Request) {
     for (const invoice of invoices ?? []) {
       if (now.getUTCDay() === 0) break; // Sunday: let customers rest
       if (invoice.reminder_sent_at && invoice.reminder_sent_at > weekAgo) continue;
-      const { data: orgRow } = await svc
-        .from("organizations").select("name").eq("id", invoice.org_id).maybeSingle();
+      const sender = await identityFor(invoice.org_id);
       const due = invoice.total_paise - (invoice.amount_paid_paise ?? 0);
       if (due <= 0) continue;
-      const subject = `Reminder: invoice ${invoice.number} from ${orgRow?.name ?? "YourBizz"} — ${inr(due)} due`;
+      const subject = `Reminder: invoice ${invoice.number} from ${sender.businessName} — ${inr(due)} due`;
       const body =
         `<p>Hello ${escapeHtml(invoice.customer_name)},</p>` +
         `<p>A friendly reminder that invoice <b>${escapeHtml(invoice.number)}</b> ` +
@@ -271,8 +285,8 @@ export async function GET(request: Request) {
           : "") +
         `<p>Thank you for your business.</p>`;
       const sent = await sendOnce({
-        orgId: invoice.org_id, to: invoice.customer_email, subject,
-        html: emailShell(subject, body), relatedType: "invoice_reminder",
+        orgId: invoice.org_id, to: invoice.customer_email, subject, sender,
+        html: emailShell(subject, body, sender), relatedType: "invoice_reminder",
         relatedId: invoice.id, windowDays: 7,
       });
       if (sent) {
@@ -608,14 +622,13 @@ export async function GET(request: Request) {
         .eq("status", "sent").eq("valid_until", in2Days)
         .not("customer_email", "is", null).limit(50);
       for (const quote of expiring ?? []) {
-        const { data: orgRow } = await svc.from("organizations")
-          .select("name").eq("id", quote.org_id).maybeSingle();
-        const subject = `Your quote from ${orgRow?.name ?? "YourBizz"} expires in 2 days`;
+        const sender = await identityFor(quote.org_id);
+        const subject = `Your quote from ${sender.businessName} expires in 2 days`;
         const body = `
           <p>Hello ${escapeHtml(quote.customer_name ?? "there")},</p>
           <p>Your quote of <b>${inr(quote.total_paise ?? 0)}</b> is valid until
           <b>${escapeHtml(quote.valid_until)}</b>. Accept it before then to lock this price.</p>`;
-        if (await sendOnce({ orgId: quote.org_id, to: quote.customer_email, subject, html: emailShell(subject, body), relatedType: "quote_reminder", relatedId: quote.id, windowDays: 7 })) summary.quoteReminders++;
+        if (await sendOnce({ orgId: quote.org_id, to: quote.customer_email, subject, sender, html: emailShell(subject, body, sender), relatedType: "quote_reminder", relatedId: quote.id, windowDays: 7 })) summary.quoteReminders++;
       }
     } catch { /* quote columns need migration 8 */ }
   }
@@ -665,16 +678,15 @@ export async function GET(request: Request) {
         .eq("status", "paid").gte("paid_at", yesterday)
         .not("customer_email", "is", null).limit(50);
       for (const inv of paidInvoices ?? []) {
-        const { data: orgRow } = await svc.from("organizations")
-          .select("name").eq("id", inv.org_id).maybeSingle();
-        const subject = `Thanks for choosing ${orgRow?.name ?? "us"} — a quick review?`;
+        const sender = await identityFor(inv.org_id);
+        const subject = `Thanks for choosing ${sender.businessName} — a quick review?`;
         const body = `
           <p>Hello ${escapeHtml(inv.customer_name)},</p>
           <p>Thanks for your payment on invoice <b>${escapeHtml(inv.number)}</b>.
           If you were happy with our service, a short Google review helps other
-          customers find us. Search <b>${escapeHtml(orgRow?.name ?? "")}</b> on Google
+          customers find us. Search <b>${escapeHtml(sender.businessName)}</b> on Google
           and tap "Write a review".</p>`;
-        if (await sendOnce({ orgId: inv.org_id, to: inv.customer_email, subject, html: emailShell(subject, body), relatedType: "review_request", relatedId: inv.id, windowDays: 3650 })) summary.reviewRequests++;
+        if (await sendOnce({ orgId: inv.org_id, to: inv.customer_email, subject, sender, html: emailShell(subject, body, sender), relatedType: "review_request", relatedId: inv.id, windowDays: 3650 })) summary.reviewRequests++;
       }
     } catch { /* best-effort */ }
   }
@@ -684,7 +696,7 @@ export async function GET(request: Request) {
   {
     try {
       const { data: due } = await svc.from("scheduled_messages")
-        .select("id, recipient, body, channel")
+        .select("id, org_id, recipient, body, channel")
         .in("channel", ["email", "whatsapp"]).is("sent_at", null)
         .lte("send_at", now.toISOString()).limit(50);
       for (const msg of due ?? []) {
@@ -695,13 +707,17 @@ export async function GET(request: Request) {
           .eq("id", msg.id).is("sent_at", null)
           .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
         if (!claimed) continue;
+        const sender = msg.org_id ? await identityFor(msg.org_id) : null;
         const res = msg.channel === "whatsapp"
           ? await sendWhatsApp({ to: normalizePhone(msg.recipient), body: msg.body })
           : isEmailConfigured()
             ? await sendEmail({
                 to: msg.recipient,
-                subject: "Message from your team",
-                html: emailShell("Hello", `<p>${escapeHtml(msg.body)}</p>`),
+                subject: sender
+                  ? `Message from ${sender.businessName}`
+                  : "Message from your team",
+                html: emailShell("Hello", `<p>${escapeHtml(msg.body)}</p>`, sender),
+                sender,
               })
             : { ok: false };
         if (res.ok) {

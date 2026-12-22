@@ -11,12 +11,14 @@ import { cloneProject } from "../batch2-actions";
 import { addChecklistItem, toggleChecklistItem, updateProjectRisks } from "../batch3-actions";
 import { addChangeRequest, setProjectHealth } from "../batch4-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy, countBy, dueState } from "@/lib/list-enhance";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo" | "cyan"> = {
   planned: "slate", active: "indigo", on_hold: "amber", completed: "green", cancelled: "red",
 };
 
-export default async function ProjectsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+export default async function ProjectsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; q?: string; status?: string; sort?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -44,6 +46,15 @@ export default async function ProjectsPage({ searchParams }: { searchParams: Pro
     .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(30)
     .then((r) => r, () => ({ data: null }));
   const list = projects ?? [];
+  const statusCounts = countBy(list, (p) => p.status);
+  const filteredProjects = sortBy(
+    filterByQuery(list, params.q ?? "", (p) => [p.name, p.description, p.status])
+      .filter((p) => !params.status || (params.status === "overdue"
+        ? dueState(p.due_date) === "overdue" && !["completed", "cancelled"].includes(p.status)
+        : p.status === params.status)),
+    (p) => (params.sort === "due" ? p.due_date : params.sort === "budget" ? p.budget_paise : p.created_at),
+    params.sort === "due" ? "asc" : "desc",
+  );
   const taskList = tasks ?? [];
 
   return (
@@ -67,11 +78,19 @@ export default async function ProjectsPage({ searchParams }: { searchParams: Pro
         </form>
       </Card>
 
+      {list.length > 0 && (
+        <ListToolbar action="/dashboard/projects" q={params.q} placeholder="Search projects by name or scope…"
+          filters={[{ name: "status", label: "Status", value: params.status, options: [...[...statusCounts].map(([s, n]) => ({ value: s, label: `${s.replace("_", " ")} (${n})` })), { value: "overdue", label: "overdue, still open" }] }]}
+          sort={{ value: params.sort, options: [{ value: "", label: "newest first" }, { value: "due", label: "due soonest" }, { value: "budget", label: "budget, high first" }] }}
+          resultCount={filteredProjects.length} totalCount={list.length} noun="projects" />
+      )}
       {list.length === 0 ? (
         <Card><EmptyState icon="kanban" title="No projects yet" sub="Create a project and break it into tasks your team can tick off." /></Card>
+      ) : filteredProjects.length === 0 ? (
+        <NoResults noun="projects" clearHref="/dashboard/projects" />
       ) : (
         <div className="grid gap-5 lg:grid-cols-2">
-          {list.map((p) => {
+          {filteredProjects.map((p) => {
             const mine = taskList.filter((t) => t.project_id === p.id);
             const done = mine.filter((t) => t.status === "done").length;
             const pct = mine.length ? Math.round((done / mine.length) * 100) : 0;
@@ -82,7 +101,11 @@ export default async function ProjectsPage({ searchParams }: { searchParams: Pro
                     <h3 className="truncate font-bold text-slate-900">{p.name}</h3>
                     {p.description && <p className="mt-0.5 text-sm text-slate-500">{p.description}</p>}
                   </div>
-                  <Badge tone={STATUS_TONE[p.status] ?? "slate"}>{p.status.replace("_", " ")}</Badge>
+                  <span className="flex shrink-0 flex-col items-end gap-1">
+                    <Badge tone={STATUS_TONE[p.status] ?? "slate"}>{p.status.replace("_", " ")}</Badge>
+                    {!["completed", "cancelled"].includes(p.status) && dueState(p.due_date) === "overdue" && <Badge tone="red">overdue</Badge>}
+                    {!["completed", "cancelled"].includes(p.status) && dueState(p.due_date) === "today" && <Badge tone="amber">due today</Badge>}
+                  </span>
                 </div>
                 <p className="mt-3 text-xs text-slate-500">
                   {p.due_date ? `Due ${fmtDate(p.due_date)} · ` : ""}

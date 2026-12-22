@@ -395,29 +395,47 @@ export async function submitWebForm(slug: string, formData: FormData) {
     if (needsMail || form.notify_email) {
       const { sendEmail, emailShell, isEmailConfigured } = await import("@/lib/email");
       if (isEmailConfigured()) {
+        // Sender identity: website/business name (connected page
+        // title first, then brand/org business name — never the raw
+        // workspace slug/test name), reply-to the owner/business
+        // inbox. The owner notification replies to the submitter.
+        const { loadSenderIdentity } = await import("@/lib/email-identity");
+        const sender = await loadSenderIdentity(svc, form.org_id, {
+          formName: form.name ?? null,
+          formSlug: safeSlug,
+          notifyEmail: form.notify_email ?? null,
+        });
+        const business = sender.businessName;
         if (email && form.lead_magnet_url) {
           await sendEmail({
             to: email,
-            subject: `Your download from ${form.name ?? "us"}`,
+            subject: `Your download from ${business}`,
             html: emailShell("Your download",
               `<p>Thanks for your enquiry. Here is your download:</p>
-               <p><a href="${form.lead_magnet_url}">Download now</a></p>`),
+               <p><a href="${form.lead_magnet_url}">Download now</a></p>`,
+              sender),
+            sender,
           });
         } else if (email && form.respondent_email) {
           await sendEmail({
             to: email,
-            subject: `We received your enquiry — ${form.name ?? "YourBizz"}`,
+            subject: `We received your enquiry — ${business}`,
             html: emailShell("Thank you",
-              `<p>${processed.ending?.message || "Your enquiry has been received. The team will get back to you shortly."}</p>`),
+              `<p>${processed.ending?.message || "Your enquiry has been received. The team will get back to you shortly."}</p>`,
+              sender),
+            sender,
           });
         }
         if (form.notify_email && isValidEmail(form.notify_email)) {
+          const notifySender = { ...sender, replyTo: email || null };
           await sendEmail({
             to: form.notify_email,
-            subject: `New form submission: ${form.name ?? safeSlug}`,
+            subject: `New form submission: ${form.name ?? business}`,
             html: emailShell("New submission",
               `<p>${safeName}${company ? ` from ${company}` : ""} submitted your form.</p>
-               <p>${[email, phone].filter(Boolean).join(" · ")}</p>`),
+               <p>${[email, phone].filter(Boolean).join(" · ")}</p>`,
+              notifySender),
+            sender: notifySender,
           });
         }
       }

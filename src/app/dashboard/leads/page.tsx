@@ -9,13 +9,14 @@ import { Pagination, pageParams } from "@/components/pagination";
 import { bulkLeadAction, mergeDuplicateLeads } from "../phase-actions";
 import { inlineLeadStatus } from "../phase3-actions";
 import { SubmitButton } from "@/components/submit-button";
+import { NoResults } from "@/components/list-toolbar";
 
 const STATUSES = ["new", "contacted", "qualified", "unqualified", "converted"];
 
 export default async function LeadsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; status?: string; page?: string; done?: string; error?: string }>;
+  searchParams: Promise<{ q?: string; status?: string; page?: string; done?: string; error?: string; sort?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -28,7 +29,8 @@ export default async function LeadsPage({
       .from("leads")
       .select("id, first_name, last_name, company, email, phone, source, status, rating, score, created_at", { count: "exact" })
       .eq("org_id", org.orgId)
-      .order("created_at", { ascending: false })
+      .order(params.sort === "score" ? "score" : params.sort === "name" ? "first_name" : "created_at",
+        { ascending: params.sort === "name", nullsFirst: false })
       .range(paging.from, paging.to);
     if (params.status && STATUSES.includes(params.status)) q = q.eq("status", params.status);
     if (params.q) {
@@ -56,7 +58,7 @@ export default async function LeadsPage({
     <div className="mx-auto max-w-7xl space-y-6">
       <PageHeader
         title="Leads"
-        sub={`${(leads ?? []).length} leads · scores refresh automatically`}
+        sub={`${leadTotal ?? (leads ?? []).length} leads${params.q || params.status ? " matching your filters" : ""} · scores refresh automatically`}
         action={<Btn href="/dashboard/leads/new">+ New lead</Btn>}
       />
 
@@ -77,7 +79,16 @@ export default async function LeadsPage({
             <option key={s} value={s}>{s}</option>
           ))}
         </select>
-        <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Filter</button>
+        <select name="sort" defaultValue={params.sort ?? ""} aria-label="Sort by"
+          className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none">
+          <option value="">Sort: newest first</option>
+          <option value="score">Sort: highest score</option>
+          <option value="name">Sort: name A–Z</option>
+        </select>
+        <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Apply</button>
+        {(params.q || params.status || params.sort) && (
+          <Link href="/dashboard/leads" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Clear filters</Link>
+        )}
         <Link href="/dashboard/import" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
           Import / Export
         </Link>
@@ -105,7 +116,9 @@ export default async function LeadsPage({
         </form>
       </div>
 
-      {(leads ?? []).length === 0 ? (
+      {(leads ?? []).length === 0 && (params.q || params.status) ? (
+        <NoResults noun="leads" clearHref="/dashboard/leads" />
+      ) : (leads ?? []).length === 0 ? (
         <Card>
           <EmptyState
             icon="leads"
@@ -205,7 +218,7 @@ export default async function LeadsPage({
           </SubmitButton>
         </form>
       </div>
-      <Pagination basePath="/dashboard/leads" page={paging.page} pageSize={paging.pageSize} total={leadTotal ?? 0} params={{ q: params.q, status: params.status }} />
+      <Pagination basePath="/dashboard/leads" page={paging.page} pageSize={paging.pageSize} total={leadTotal ?? 0} params={{ q: params.q, status: params.status, sort: params.sort }} />
     </div>
   );
 }

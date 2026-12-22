@@ -9,8 +9,10 @@ import { reviseQuote, requestDiscountApproval } from "../batch3-actions";
 import { updateOrderDelivery } from "../batch4-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { fmtDate } from "@/lib/utils";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy, countBy, expiryState } from "@/lib/list-enhance";
 
-export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string; done?: string; error?: string }> }) {
+export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string; done?: string; error?: string; q?: string; status?: string; sort?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -35,6 +37,23 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
     .order("created_at", { ascending: false }).limit(50)
     .then((r) => r, () => ({ data: null }));
 
+  const allQuotes = quotes ?? [];
+  const quoteName = (q: (typeof allQuotes)[number]) =>
+    (q.accounts as unknown as { name: string } | null)?.name ??
+    (q.deals as unknown as { title: string } | null)?.title ?? "Quote";
+  const quoteTotal = (q: (typeof allQuotes)[number]) =>
+    (q.quote_items as unknown as { qty: number; unit_price_paise: number }[])
+      .reduce((s, i) => s + i.qty * i.unit_price_paise, 0);
+  const statusCounts = countBy(allQuotes, (q) => q.status);
+  const filteredQuotes = sortBy(
+    filterByQuery(allQuotes, params.q ?? "", (q) => [quoteName(q), q.status])
+      .filter((q) => !params.status || (params.status === "expired"
+        ? expiryState(q.valid_until) === "expired" && q.status !== "accepted"
+        : q.status === params.status)),
+    (q) => (params.sort === "value" ? quoteTotal(q) : params.sort === "expiry" ? q.valid_until : q.created_at),
+    params.sort === "expiry" ? "asc" : "desc",
+  );
+
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Quotes" sub="Proposals with line items and totals. Send an acceptance link — accepted quotes become invoices automatically." action={<Btn href="/dashboard/quotes/new">+ New quote</Btn>} />
@@ -47,11 +66,19 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
           </code>
         </div>
       )}
-      {(quotes ?? []).length === 0 ? (
+      {allQuotes.length > 0 && (
+        <ListToolbar action="/dashboard/quotes" q={params.q} placeholder="Search quotes by customer or deal…"
+          filters={[{ name: "status", label: "Status", value: params.status, options: [...[...statusCounts].map(([s, n]) => ({ value: s, label: `${s} (${n})` })), { value: "expired", label: "expired, not accepted" }] }]}
+          sort={{ value: params.sort, options: [{ value: "", label: "newest first" }, { value: "value", label: "value, high first" }, { value: "expiry", label: "expiring soonest" }] }}
+          resultCount={filteredQuotes.length} totalCount={allQuotes.length} noun="quotes" />
+      )}
+      {allQuotes.length === 0 ? (
         <Card><EmptyState icon="quotes" title="No quotes yet" sub="Build a quote from products and link it to a deal." action={<Btn href="/dashboard/quotes/new">+ New quote</Btn>} /></Card>
+      ) : filteredQuotes.length === 0 ? (
+        <NoResults noun="quotes" clearHref="/dashboard/quotes" />
       ) : (
         <Card className="divide-y divide-slate-100">
-          {(quotes ?? []).map((q) => {
+          {filteredQuotes.map((q) => {
             const gross = (q.quote_items as unknown as { qty: number; unit_price_paise: number }[]).reduce(
               (s, i) => s + i.qty * i.unit_price_paise, 0
             );
@@ -75,6 +102,8 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
                     ₹{(total / 100).toLocaleString("en-IN")}
                     {discount > 0 && <span className="ml-1 text-xs font-semibold text-emerald-600">−{discount}%</span>}
                   </span>
+                  {q.status !== "accepted" && expiryState(q.valid_until) === "expired" && <Badge tone="red">expired</Badge>}
+                  {q.status !== "accepted" && expiryState(q.valid_until) === "expiring" && <Badge tone="amber">expiring soon</Badge>}
                   <Badge tone={q.status === "accepted" ? "green" : q.status === "sent" ? "indigo" : q.status === "rejected" ? "red" : "slate"}>{q.status}</Badge>
                 </div>
               </Link>

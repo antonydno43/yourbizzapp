@@ -7,8 +7,12 @@ import { fmtDate, fmtDateTime, inrShort } from "@/lib/utils";
 import { createCampaign, deleteCampaign, duplicateCampaign } from "../actions";
 import { createEmailTemplate, scheduleMessage, addSegment, addSocialDraft } from "../batch4-actions";
 import { subjectScore, spamWordsIn } from "@/lib/quality";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, sortBy, countBy } from "@/lib/list-enhance";
+import { EmbeddedOnPages } from "@/components/embedded-on-pages";
+import { EMBED_SOURCES } from "@/lib/cross-app-embeds";
 
-export default async function CampaignsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string }> }) {
+export default async function CampaignsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; highlight?: string; created?: string; q?: string; status?: string; type?: string; sort?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -32,10 +36,23 @@ export default async function CampaignsPage({ searchParams }: { searchParams: Pr
         .then((r) => r, () => ({ data: null })),
     ]);
 
+  const allCampaigns = campaigns ?? [];
+  const statusCounts = countBy(allCampaigns, (c) => c.status);
+  const typeCounts = countBy(allCampaigns, (c) => c.type);
+  const filteredCampaigns = sortBy(
+    filterByQuery(allCampaigns, params.q ?? "", (c) => [c.name, c.type, c.status])
+      .filter((c) => (!params.status || c.status === params.status) && (!params.type || c.type === params.type)),
+    (c) => (params.sort === "budget" ? c.budget_paise : params.sort === "name" ? c.name : c.created_at),
+    params.sort === "name" ? "asc" : "desc",
+  );
+
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <PageHeader title="Campaigns" sub="Email, WhatsApp, social and event campaigns." />
       <DoneErrorBanner done={params.done} error={params.error} />
+      <EmbeddedOnPages supabase={supabase} orgId={org.orgId} orgSlug={org.orgSlug}
+        blockTypes={EMBED_SOURCES.campaigns.blockTypes}
+        note="Newsletter sections on these pages add subscribers to the same audience Campaigns sends to — one list, edited here." />
       <CampaignsDepth orgId={org.orgId} />
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">New campaign</h2>
@@ -68,11 +85,22 @@ export default async function CampaignsPage({ searchParams }: { searchParams: Pr
           </div>
         </form>
       </Card>
-      {(campaigns ?? []).length === 0 ? (
+      {allCampaigns.length > 0 && (
+        <ListToolbar action="/dashboard/campaigns" q={params.q} placeholder="Search campaigns by name…"
+          filters={[
+            { name: "status", label: "Status", value: params.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s} (${n})` })) },
+            { name: "type", label: "Type", value: params.type, options: [...typeCounts].map(([t, n]) => ({ value: t, label: `${t} (${n})` })) },
+          ]}
+          sort={{ value: params.sort, options: [{ value: "", label: "newest first" }, { value: "budget", label: "budget, high first" }, { value: "name", label: "name A–Z" }] }}
+          resultCount={filteredCampaigns.length} totalCount={allCampaigns.length} noun="campaigns" />
+      )}
+      {allCampaigns.length === 0 ? (
         <Card><EmptyState icon="campaigns" title="No campaigns yet" sub="Launch your first campaign above." /></Card>
+      ) : filteredCampaigns.length === 0 ? (
+        <NoResults noun="campaigns" clearHref="/dashboard/campaigns" />
       ) : (
         <div className="grid gap-4 sm:grid-cols-2">
-          {(campaigns ?? []).map((c) => (
+          {filteredCampaigns.map((c) => (
             <Card key={c.id} className="p-5">
               <div className="flex items-start justify-between gap-3">
                 <h3 className="font-bold text-slate-900">{c.name}</h3>

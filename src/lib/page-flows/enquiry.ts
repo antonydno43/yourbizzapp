@@ -29,6 +29,7 @@ import {
   type FlowEmail, type FlowOptions, type FlowResult,
   type PublicPayloadBase, type Svc,
 } from "./common.ts";
+import { loadSenderIdentity } from "../email-identity.ts";
 import { validateEnquiry } from "../page-enquiry.ts";
 import { scoreLead } from "../ai-engine.ts";
 import { emitFlowEvents, flowEvent, flowEmitWarning } from "./emit.ts";
@@ -406,20 +407,26 @@ export async function submitEnquiry(
     }
   }
 
-  // Auto-reply + owner alert.
+  // Auto-reply + owner alert. Sender identity = website/business
+  // name (page title first), reply-to the owner — never the raw
+  // workspace name.
+  const sender = await loadSenderIdentity(svc, orgId,
+    { pageId: payload.pageId });
+  const business = sender.businessName;
   if (email) {
     const sent = await sendFlowEmail(svc, orgId, {
       kind: "enquiry_auto_reply",
       to: email,
-      subject: `Thanks for your enquiry — ${org.name}`,
+      subject: `Thanks for your enquiry — ${business}`,
       bodyHtml: `
-        <p>Hi ${escapeHtml(name)}, thanks for reaching out to <b>${escapeHtml(org.name)}</b>.</p>
+        <p>Hi ${escapeHtml(name)}, thanks for reaching out to <b>${escapeHtml(business)}</b>.</p>
         <p>We've received your enquiry and will get back to you within one business day.</p>
         ${message ? `<p style="color:#64748b">Your message: ${escapeHtml(message)}</p>` : ""}`,
-      text: `Hi ${name}, thanks for reaching out to ${org.name}. ` +
+      text: `Hi ${name}, thanks for reaching out to ${business}. ` +
         "We've received your enquiry and will get back to you within one business day.",
       relatedType: "lead",
       relatedId: leadId,
+      sender,
     });
     emails.push(sent);
     if (sent.status === "sent") log.ok("auto_reply_email", `Auto-reply sent to ${email}.`);
@@ -444,6 +451,7 @@ export async function submitEnquiry(
     link: dashboardLinks.lead(leadId),
     relatedType: "lead",
     relatedId: leadId,
+    sender: { ...sender, replyTo: email },
   });
 
   const emitOutcome = await emitFlowEvents(svc, orgId, payload.isTest === true, [

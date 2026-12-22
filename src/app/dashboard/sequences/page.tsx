@@ -5,6 +5,8 @@ import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/componen
 import { createSequence, enrollInSequence, toggleSequence, updateSequence } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { JustCreatedBadge } from "@/components/urbis";
+import { ListToolbar, NoResults } from "@/components/list-toolbar";
+import { filterByQuery, countBy } from "@/lib/list-enhance";
 
 /**
  * Email sequences (drip campaigns): timed steps sent by the daily
@@ -13,7 +15,7 @@ import { JustCreatedBadge } from "@/components/urbis";
 export default async function SequencesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string }>;
+  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string; q?: string; status?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -46,6 +48,11 @@ export default async function SequencesPage({
   const kindByStepId = new Map(
     ((stepKinds ?? []) as { id: string; step_kind?: string }[])
       .map((r) => [r.id, r.step_kind ?? "email"]));
+
+  const allSequences = sequences ?? [];
+  const statusCounts = countBy(allSequences, (s) => s.status);
+  const filteredSequences = filterByQuery(allSequences, params.q ?? "", (s) => [s.name, s.status])
+    .filter((s) => !params.status || s.status === params.status);
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -150,13 +157,20 @@ export default async function SequencesPage({
         </div>
       </div>
 
-      {(sequences ?? []).length === 0 ? (
+      {allSequences.length > 0 && (
+        <ListToolbar action="/dashboard/sequences" q={params.q} placeholder="Search sequences by name…"
+          filters={[{ name: "status", label: "Status", value: params.status, options: [...statusCounts].map(([s, n]) => ({ value: s, label: `${s} (${n})` })) }]}
+          resultCount={filteredSequences.length} totalCount={allSequences.length} noun="sequences" />
+      )}
+      {allSequences.length === 0 ? (
         <Card>
           <EmptyState icon="email" title="No sequences yet" sub="Create your first welcome or follow-up series above." />
         </Card>
+      ) : filteredSequences.length === 0 ? (
+        <NoResults noun="sequences" clearHref="/dashboard/sequences" />
       ) : (
         <div className="grid gap-4 sm:grid-cols-2">
-          {(sequences ?? []).map((s) => {
+          {filteredSequences.map((s) => {
             const stepRows = [...((s.sequence_steps as unknown as { id: string; position: number; delay_days: number; subject: string; body: string; step_kind?: string }[] | null) ?? [])]
               .sort((a, b) => a.position - b.position);
             const steps = stepRows.length;
