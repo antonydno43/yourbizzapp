@@ -2212,11 +2212,12 @@ function buildPage(prompt: string, businessName: string,
       ? rotate(bank, bank.length) : rotateFrom(bank, bank.length, start);
     for (const raw of ordered) {
       const filled = fill(raw, fctx);
-      if (filled && filled !== exclude && !copyGibberish(filled)) return filled;
+      if (filled && filled !== exclude && !copyGibberish(filled) &&
+          !foreignIn(filled).length) return filled;
     }
     return fallback;
   };
-  if (copyGibberish(heroSub)) {
+  if (copyGibberish(heroSub) || foreignIn(heroSub).length) {
     heroSub = pickCopy(subBank,
       `${subjectLabel} for ${audience}${location ? ` in ${location}` : ""} — clear pricing, easy booking, work we stand behind.`);
     if (variantLabel) heroSub = `${variantLabel}${location ? ` in ${location}` : ""} — ${heroSub.charAt(0).toLowerCase()}${heroSub.slice(1)}`;

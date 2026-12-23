@@ -669,8 +669,11 @@ export default async function PublicPage({ params, searchParams }: {
   const heroSection = (b: PageBlock) => {
     const image = str(b.image);
     const images = strArr(b.images);
-    const layout = HERO_LAYOUTS.includes(str(b.layout))
+    const picked = HERO_LAYOUTS.includes(str(b.layout))
       ? str(b.layout) : image || images.length ? "split" : "center";
+    // No verified photo: text-led hero, never a placeholder panel.
+    const layout = !image && !images.length &&
+      ["split", "banner", "grid"].includes(picked) ? "center" : picked;
     const eyebrow = str(b.eyebrow) ? (
       <p className="mb-3 text-xs font-bold uppercase tracking-[0.2em]" style={{ color: theme.primary }}>
         {str(b.eyebrow)}</p>) : null;
@@ -735,10 +738,7 @@ export default async function PublicPage({ params, searchParams }: {
                 <PageImg key={`${src}-${i}`} src={src} alt="" primary={theme.primary} accent={theme.accent}
                   className="aspect-square w-full rounded-2xl" />
               ))}
-              {Array.from({ length: Math.max(0, 4 - tiles.length) }).map((_, i) => (
-                <PageImg key={`tile-${i}`} src="" alt="" primary={i % 2 ? theme.accent : theme.primary} accent={i % 2 ? theme.primary : theme.accent}
-                  className="aspect-square w-full rounded-2xl" />
-              ))}
+
             </div>
           </section>);
       }

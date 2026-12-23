@@ -441,7 +441,7 @@ export function GuidedQuestionFlow({
         <div
           role="radiogroup"
           aria-label={slot.question}
-          className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2"
+          className={`grid grid-cols-1 gap-2 ${slot.options.length > 1 && slot.options.every((o) => o.label.length <= 30) ? "min-[520px]:grid-cols-2" : ""}`}
         >
           {slot.options.map((o) => {
             const active = !text.trim() && selected === o.value;
@@ -456,13 +456,13 @@ export function GuidedQuestionFlow({
                   setSelected(o.value);
                   setText("");
                 }}
-                className={`flex min-h-11 items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-left text-sm font-medium transition active:scale-[0.99] disabled:opacity-50 ${
+                className={`flex min-h-11 w-full flex-wrap items-center gap-x-2 gap-y-1.5 rounded-2xl px-3.5 py-2.5 text-left text-sm font-medium transition active:scale-[0.99] disabled:opacity-50 ${
                   active
                     ? "bg-[#eef6ee] text-[#0b3820] ring-2 ring-[#176b3a]"
                     : "bg-white text-[#453f33] ring-1 ring-[#d8cdb6] hover:ring-[#176b3a]"
                 }`}
               >
-                <span className="flex min-w-0 items-center gap-2">
+                <span className="flex min-w-0 flex-1 basis-40 items-center gap-2">
                   <span
                     aria-hidden
                     className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 text-[11px] ${
@@ -473,10 +473,10 @@ export function GuidedQuestionFlow({
                   >
                     ✓
                   </span>
-                  <span className="min-w-0">{o.label}</span>
+                  <span className="min-w-0 break-words leading-snug">{o.label}</span>
                 </span>
                 {o.recommended && (
-                  <span className="shrink-0 rounded-full bg-[#ffd964]/70 px-2 py-0.5 text-[11px] font-bold text-[#0b3820]">
+                  <span className="ml-auto shrink-0 whitespace-nowrap rounded-full bg-[#ffd964]/70 px-2 py-0.5 text-[11px] font-bold text-[#0b3820]">
                     ★ Recommended
                   </span>
                 )}
@@ -525,7 +525,7 @@ export function GuidedQuestionFlow({
             type="button"
             disabled={disabled}
             onClick={() => setStep(step - 1)}
-            className="rounded-full border border-[#d8cdb6] bg-white px-4 py-2.5 text-sm font-semibold text-[#453f33] transition hover:bg-[#fffdf7] active:scale-[0.98] disabled:opacity-50"
+            className="shrink-0 whitespace-nowrap rounded-full border border-[#d8cdb6] bg-white px-4 py-2.5 text-sm font-semibold text-[#453f33] transition hover:bg-[#fffdf7] active:scale-[0.98] disabled:opacity-50"
           >
             ← Back
           </button>
@@ -534,7 +534,7 @@ export function GuidedQuestionFlow({
           type="button"
           disabled={disabled}
           onClick={() => advance(commit(draftValue))}
-          className="inline-flex items-center gap-1.5 rounded-full bg-[#0b3820] px-5 py-2.5 text-sm font-bold text-[#ffd964] shadow-sm transition hover:bg-[#12572f] active:scale-[0.98] disabled:opacity-50"
+          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[#0b3820] px-5 py-2.5 text-sm font-bold text-[#ffd964] shadow-sm transition hover:bg-[#12572f] active:scale-[0.98] disabled:opacity-50"
         >
           {isLast ? completeLabel : "Next →"}
         </button>
@@ -542,7 +542,7 @@ export function GuidedQuestionFlow({
           type="button"
           disabled={disabled}
           onClick={() => advance(commit(""))}
-          className="rounded-full px-3 py-2.5 text-sm font-semibold text-[#5d5546] underline decoration-[#d8cdb6] decoration-2 underline-offset-2 transition hover:text-[#0b3820] disabled:opacity-50"
+          className="shrink-0 whitespace-nowrap rounded-full px-3 py-2.5 text-sm font-semibold text-[#5d5546] underline decoration-[#d8cdb6] decoration-2 underline-offset-2 transition hover:text-[#0b3820] disabled:opacity-50"
         >
           Skip question
         </button>
@@ -555,7 +555,7 @@ export function GuidedQuestionFlow({
             if (onJustBuild) onJustBuild(next);
             else onComplete?.(next);
           }}
-          className="ml-auto rounded-full border border-[#d8cdb6] bg-white px-4 py-2.5 text-sm font-semibold text-[#12572f] transition hover:border-[#176b3a] hover:bg-[#eef6ee] active:scale-[0.98] disabled:opacity-50"
+          className="shrink-0 whitespace-nowrap rounded-full border border-[#d8cdb6] bg-white px-4 py-2.5 text-sm font-semibold text-[#12572f] transition hover:border-[#176b3a] hover:bg-[#eef6ee] active:scale-[0.98] disabled:opacity-50 sm:ml-auto"
         >
           {justBuildLabel}
         </button>

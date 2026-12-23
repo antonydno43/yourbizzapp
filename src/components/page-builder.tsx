@@ -640,25 +640,33 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   }, [page.id, canEdit]);
 
   /** Save the draft NOW (cancelling the debounce). */
-  const flushSave = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+  const flushSave = useCallback(async (): Promise<{ ok: boolean; message: string; transient?: boolean }> => {
     if (!canEdit) {
       const message = "View-only access — ask an owner, admin or manager to edit this page.";
       setMsg(message, true);
       return { ok: false, message };
     }
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
-    try {
-      for (let attempt = 0; attempt < 3; attempt++) {
+    // A thrown server action ("Failed to fetch") is usually transient:
+    // a network blip, or this tab predating the latest deploy (stale
+    // action id). Retry twice with backoff before giving up, and mark
+    // it transient so Preview can still open the last saved draft
+    // instead of dead-ending the user.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
         const gen = editGen.current;
         const r = await savePageDraft(page.id, payloadRef.current());
         if (!r.ok) { setMsg(r.message, true); return { ok: false, message: r.message }; }
         if (editGen.current === gen) { setDirty(false); return { ok: true, message: "" }; }
         // Edited while saving: loop and save the newer draft too.
+      } catch (e) {
+        if (attempt < 2) {
+          await new Promise((res) => setTimeout(res, 600 * (attempt + 1)));
+          continue;
+        }
+        const message = `Draft could not be saved: ${e instanceof Error ? e.message : "network error"}`;
+        return { ok: false, message, transient: true };
       }
-    } catch (e) {
-      const message = `Draft could not be saved: ${e instanceof Error ? e.message : "network error"}`;
-      setMsg(message, true);
-      return { ok: false, message };
     }
     setDirty(false);
     return { ok: true, message: "" };
@@ -694,11 +702,14 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       if (canEdit) {
         setMsg("Saving draft for preview…");
         const flushed = await flushSave();
-        if (!flushed.ok) {
+        if (!flushed.ok && !flushed.transient) {
           setMsg(`Preview not opened — draft save failed: ${flushed.message}`, true);
           return;
         }
-        setMsg("Draft saved ✓");
+        setMsg(flushed.ok
+          ? "Draft saved ✓"
+          : "Couldn't save the latest edits (connection hiccup) — preview shows the last saved draft. Refresh the page if saving keeps failing.",
+          !flushed.ok);
       }
       if (fullPage) {
         window.open(`/dashboard/pages/${page.id}/preview`, "_blank", "noreferrer");
@@ -1194,8 +1205,12 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       const image = str(b.image);
       const images = strArr(b.images);
       const raw = str(b.layout);
-      const layout = (HERO_LAYOUTS as readonly string[]).includes(raw)
+      const picked = (HERO_LAYOUTS as readonly string[]).includes(raw)
         ? raw : image || images.length ? "split" : "center";
+      // No verified photo: design-led text hero, never an empty
+      // gradient placeholder panel beside the heading.
+      const layout = !image && !images.length &&
+        ["split", "banner", "grid"].includes(picked) ? "center" : picked;
       const heading = (
         <h1 className={`${heroTitleCls} font-bold tracking-tight`} style={{ fontFamily: d.headingFont }}>
           <InlineEdit key={`${b.id}-heading`} label="Hero heading"
@@ -1257,11 +1272,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                   <SafeImg key={`${src}-${i}`} src={src} alt="" label={title} from={d.primary} to={d.accent}
                     className="aspect-square w-full rounded-2xl object-cover" />
                 ))}
-                {Array.from({ length: Math.max(0, 4 - tiles.length) }).map((_, i) => (
-                  <SafeImg key={`tile-${i}`} src="" alt="" label={i % 2 ? "✦" : title}
-                    from={i % 2 ? d.accent : d.primary} to={i % 2 ? d.primary : d.accent}
-                    className="aspect-square w-full rounded-2xl object-cover" />
-                ))}
+
               </div>
             </div>);
         }
@@ -1943,8 +1954,8 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         ))}
         <button onClick={undo} disabled={!undoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Undo"><Icon name="undo" className="h-4 w-4" /></button>
         <button onClick={redo} disabled={!redoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Redo"><Icon name="redo" className="h-4 w-4" /></button>
-        <span className="flex-1" />
-        <span className="text-xs text-slate-500">{dirty ? "Unsaved changes…" : msg || (published ? "Live" : "Draft")}</span>
+        <span className="ml-auto flex flex-wrap items-center gap-2">
+        <span className="text-xs whitespace-nowrap text-slate-500">{dirty ? "Unsaved changes…" : published ? "Live" : "Draft"}</span>
         <button onClick={() => void openPreview()} disabled={previewing || publishing}
           className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold disabled:opacity-50">
           {previewing ? "Saving…" : <span className="inline-flex items-center gap-1.5"><Icon name="eye" className="h-4 w-4" />Preview</span>}</button>
@@ -1957,6 +1968,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
           title={canEdit ? undefined : "View-only access — ask an owner, admin or manager to publish"}
           className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200 disabled:opacity-50">
           {publishing ? "Publishing…" : published ? "Publish changes" : <span className="inline-flex items-center gap-1.5"><Icon name="globe" className="h-4 w-4" />Publish</span>}</button>
+        </span>
       </div>
       {!canEdit && (
         <p className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">

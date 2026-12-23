@@ -183,7 +183,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
     switch (b.type) {
       case "hero": {
         const image = str(b.image) || strArr(b.images)[0] || "";
-        const banner = str(b.layout) === "banner";
+        const banner = str(b.layout) === "banner" && Boolean(image);
         const heading = (
           <h1 className="text-4xl font-bold tracking-tight sm:text-6xl" style={{ fontFamily: theme.headingFont }}>
             {str(b.heading) || title}
@@ -200,7 +200,7 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
               {heading}{sub}<div>{cta(str(b.cta) || "Enquire now", b)}{extraButtons(b)}</div>
             </div>
           </section>);
-        if (str(b.layout) === "split" || image) return (
+        if (image) return (
           <section className="grid grid-cols-1 items-center gap-10 [&>*]:min-w-0 sm:grid-cols-2">
             <div>{heading}{sub}{cta(str(b.cta) || "Enquire now", b)}{extraButtons(b)}</div>
             <Img src={image} theme={theme} label={brand} className="aspect-[4/3] w-full rounded-3xl shadow-lg" />
