@@ -11,6 +11,7 @@ import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { isEmailConfigured, sendEmail, emailShell } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { inr } from "@/lib/utils";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -31,14 +32,21 @@ export async function adjustStockWithReason(formData: FormData) {
     .select("stock_quantity").eq("id", productId).eq("org_id", org.orgId).maybeSingle();
   if (!product) throw new Error("Product not found.");
   const next = Math.max(0, product.stock_quantity + delta);
-  await supabase.from("products").update({ stock_quantity: next })
-    .eq("id", productId).eq("org_id", org.orgId);
-  await supabase.from("stock_adjustments").insert({
+  const result = await supabase.from("products").update({ stock_quantity: next })
+    .eq("id", productId).eq("org_id", org.orgId)
+    .eq("stock_quantity", product.stock_quantity).select("id");
+  const failure = writeFailure(result, "Could not adjust stock");
+  if (failure) redirect("/dashboard/inventory?error=" + encodeURIComponent(
+    `${failure} Stock was NOT changed — refresh and retry.`));
+  const history = await supabase.from("stock_adjustments").insert({
     org_id: org.orgId, product_id: productId, delta,
     reason: ["damage", "audit", "return", "correction"].includes(reason) ? reason : "audit",
-  }).then(() => undefined, () => undefined);
+  }).select("id");
   revalidatePath("/dashboard/inventory");
-  redirect("/dashboard/inventory?done=" + encodeURIComponent("Stock adjusted."));
+  redirect("/dashboard/inventory?done=" + encodeURIComponent(
+    writeFailure(history, "history")
+      ? "Stock adjusted, but the adjustment history entry could not be recorded."
+      : "Stock adjusted."));
 }
 
 /* G13: suppliers */
@@ -85,7 +93,16 @@ export async function invoiceSalesOrder(orderId: string) {
   const supabase = await createClient();
   const { data: order } = await supabase.from("sales_orders")
     .select("*").eq("id", orderId).eq("org_id", org.orgId).maybeSingle();
-  if (!order || order.status === "invoiced") redirect("/dashboard/inventory");
+  if (!order) redirect("/dashboard/inventory?error=" + encodeURIComponent("Sales order not found — nothing was invoiced."));
+  if (order.status === "invoiced")
+    redirect("/dashboard/inventory?error=" + encodeURIComponent("That sales order is already invoiced — no duplicate invoice was created."));
+  // Claim the order first (conditional flip) so a double-submit or a
+  // failed status update can never create a second invoice.
+  const claimed = await supabase.from("sales_orders").update({ status: "invoiced" })
+    .eq("id", orderId).eq("org_id", org.orgId).neq("status", "invoiced").select("id");
+  const claimFailure = writeFailure(claimed, "Could not invoice the sales order");
+  if (claimFailure)
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(`${claimFailure} No invoice was created.`));
   const { count } = await supabase.from("invoices")
     .select("id", { count: "exact", head: true }).eq("org_id", org.orgId);
   const tax = Math.round(order.total_paise * 18 / 118);
@@ -97,9 +114,14 @@ export async function invoiceSalesOrder(orderId: string) {
     tax_percent: 18, tax_paise: tax, total_paise: order.total_paise,
     due_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
   });
-  if (error) throw new Error(error.message);
-  await supabase.from("sales_orders").update({ status: "invoiced" })
-    .eq("id", orderId).eq("org_id", org.orgId);
+  if (error) {
+    const rolledBack = await supabase.from("sales_orders")
+      .update({ status: order.status })
+      .eq("id", orderId).eq("org_id", org.orgId).select("id");
+    throw new Error(writeFailure(rolledBack, "rollback")
+      ? `Invoice was NOT created (${error.message}), and the sales order still shows "invoiced" — fix its status before retrying or the retry will be blocked.`
+      : `Invoice was NOT created: ${error.message} The sales order was restored; you can safely retry.`);
+  }
   revalidatePath("/dashboard/inventory");
   redirect("/dashboard/books?done=" + encodeURIComponent("Sales order invoiced."));
 }
@@ -158,13 +180,18 @@ export async function autoAssignTickets() {
     redirect("/dashboard/cases");
   }
   let i = 0;
+  let assigned = 0;
   for (const c of open ?? []) {
-    await supabase.from("cases").update({ owner_id: pool[i % pool.length] })
-      .eq("id", c.id).eq("org_id", org.orgId);
+    const result = await supabase.from("cases").update({ owner_id: pool[i % pool.length] })
+      .eq("id", c.id).eq("org_id", org.orgId).is("owner_id", null).select("id");
+    if (!writeFailure(result, "assign")) assigned++;
     i++;
   }
   revalidatePath("/dashboard/cases");
-  redirect("/dashboard/cases");
+  redirect(assigned === (open ?? []).length
+    ? "/dashboard/cases?done=" + encodeURIComponent(`${assigned} ticket(s) auto-assigned.`)
+    : "/dashboard/cases?error=" + encodeURIComponent(
+        `Only ${assigned} of ${(open ?? []).length} ticket(s) could be auto-assigned — the rest were not changed.`));
 }
 
 export async function mergeTickets(formData: FormData) {
@@ -174,17 +201,29 @@ export async function mergeTickets(formData: FormData) {
   const mergeId = cleanText(formData.get("merge_id"), 60);
   if (!keepId || !mergeId || keepId === mergeId) throw new Error("Pick two different tickets.");
   const supabase = await createClient();
-  await supabase.from("notes").update({ related_id: keepId })
+  const { data: tickets } = await supabase.from("cases").select("id")
+    .eq("org_id", org.orgId).in("id", [keepId, mergeId]);
+  if ((tickets ?? []).length !== 2)
+    redirect("/dashboard/cases?error=" + encodeURIComponent(
+      "Both tickets must exist in this workspace — nothing was merged."));
+  const notes = await supabase.from("notes").update({ related_id: keepId })
     .eq("org_id", org.orgId).eq("related_type", "case").eq("related_id", mergeId)
-    .then(() => undefined, () => undefined);
-  await supabase.from("cases")
+    .select("id");
+  if (notes.error)
+    redirect("/dashboard/cases?error=" + encodeURIComponent(
+      `Merge stopped: notes could not be moved (${notes.error.message}). Neither ticket was closed.`));
+  let closed = await supabase.from("cases")
     .update({ status: "closed", merged_into: keepId })
-    .eq("id", mergeId).eq("org_id", org.orgId)
-    .then(() => undefined, () =>
-      supabase.from("cases").update({ status: "closed" })
-        .eq("id", mergeId).eq("org_id", org.orgId).then(() => undefined, () => undefined));
+    .eq("id", mergeId).eq("org_id", org.orgId).select("id");
+  if (closed.error && /merged_into|column|schema cache|PGRST204/i.test(closed.error.message))
+    closed = await supabase.from("cases").update({ status: "closed" })
+      .eq("id", mergeId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(closed, "Could not merge the tickets");
+  if (failure)
+    redirect("/dashboard/cases?error=" + encodeURIComponent(
+      `${failure} The duplicate ticket was NOT closed (its notes were already moved).`));
   revalidatePath("/dashboard/cases");
-  redirect("/dashboard/cases");
+  redirect("/dashboard/cases?done=" + encodeURIComponent("Tickets merged — duplicate closed, notes moved."));
 }
 
 /* J28/J29: project clone + task dependency */
@@ -231,10 +270,16 @@ export async function setTaskBlocker(formData: FormData) {
   const blockedBy = cleanText(formData.get("blocked_by"), 60) || null;
   if (blockedBy === taskId) throw new Error("A task cannot block itself.");
   const supabase = await createClient();
-  const { error } = await supabase.from("tasks")
+  if (blockedBy) {
+    const { data: blocker } = await supabase.from("tasks").select("id")
+      .eq("id", blockedBy).eq("org_id", org.orgId).maybeSingle();
+    if (!blocker) throw new Error("The blocking task is not in this workspace. Nothing was changed.");
+  }
+  const result = await supabase.from("tasks")
     .update({ blocked_by: blockedBy })
-    .eq("id", taskId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("id", taskId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not set the task blocker");
+  if (failure) throw new Error(`${failure} Nothing was changed.`);
   revalidatePath("/dashboard/tasks");
   redirect("/dashboard/tasks");
 }
@@ -252,7 +297,7 @@ export async function updateSecuritySettings(formData: FormData) {
   const { data: current } = await supabase.from("organizations")
     .select("session_timeout_hours, ip_allowlist").eq("id", org.orgId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
-  const { error } = await supabase.from("organizations").update({
+  const result = await supabase.from("organizations").update({
     session_timeout_hours: hoursRaw === ""
       ? (current?.session_timeout_hours ?? null)
       : Number.isFinite(hours) && hours > 0
@@ -260,9 +305,10 @@ export async function updateSecuritySettings(formData: FormData) {
     ip_allowlist: allowlist === ""
       ? (current?.ip_allowlist ?? null)
       : allowlist.toLowerCase() === "none" ? null : allowlist,
-  }).eq("id", org.orgId);
-  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
-    `Could not save security settings: ${error.message}`));
+  }).eq("id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save security settings");
+  if (failure) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `${failure} Nothing was saved.`));
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent(
     "Security settings recorded. Note: session timeout and IP allowlist are recorded for owner review only — they are not enforced yet."));
@@ -276,21 +322,47 @@ export async function redeemTrialCoupon(formData: FormData) {
   if (!code) throw new Error("Enter a coupon code.");
   const svc = await createServiceClient().catch(() => null);
   if (!svc) throw new Error("Coupons are not available right now.");
+  // Paid workspaces cannot bank trial days: a future trial_ends_at
+  // would resurrect Growth limits after the paid plan expires.
+  if (org.plan !== "free") {
+    redirect("/dashboard/billing?error=" + encodeURIComponent(
+      "Trial coupons only apply to Free workspaces — your paid plan already includes everything."));
+  }
   const { data: coupon } = await svc.from("trial_coupons")
     .select("id, extra_days, used_by_org").eq("code", code).maybeSingle();
   if (!coupon || coupon.used_by_org) {
     redirect("/dashboard/billing?error=" + encodeURIComponent("That coupon is invalid or already used."));
   }
-  const { data: orgRow } = await svc.from("organizations")
+  // Claim first, atomically: the conditional update is the lock, so
+  // two workspaces (or a double-submit) can never both redeem one
+  // coupon. The old order extended the trial, then marked used with
+  // errors ignored — concurrent redeems all succeeded.
+  const { data: claimed, error: claimError } = await svc.from("trial_coupons")
+    .update({ used_by_org: org.orgId, used_at: new Date().toISOString() })
+    .eq("id", coupon.id)
+    .is("used_by_org", null)
+    .select("id");
+  if (claimError) throw new Error(`Coupon could not be redeemed: ${claimError.message}`);
+  if (!claimed?.length) {
+    redirect("/dashboard/billing?error=" + encodeURIComponent("That coupon is invalid or already used."));
+  }
+  const { data: orgRow, error: orgReadError } = await svc.from("organizations")
     .select("trial_ends_at").eq("id", org.orgId).maybeSingle();
   const base = orgRow?.trial_ends_at && new Date(orgRow.trial_ends_at).getTime() > Date.now()
     ? new Date(orgRow.trial_ends_at).getTime() : Date.now();
-  await svc.from("organizations").update({
-    trial_ends_at: new Date(base + coupon.extra_days * 86400000).toISOString(),
-  }).eq("id", org.orgId);
-  await svc.from("trial_coupons").update({
-    used_by_org: org.orgId, used_at: new Date().toISOString(),
-  }).eq("id", coupon.id);
+  const { error: extendError } = orgReadError
+    ? { error: orgReadError }
+    : await svc.from("organizations").update({
+        trial_ends_at: new Date(base + coupon.extra_days * 86400000).toISOString(),
+      }).eq("id", org.orgId);
+  if (extendError) {
+    // Release the claim so the coupon is not burned by our failure.
+    await svc.from("trial_coupons")
+      .update({ used_by_org: null, used_at: null })
+      .eq("id", coupon.id).eq("used_by_org", org.orgId)
+      .then(() => undefined, () => undefined);
+    throw new Error(`Coupon could not be applied: ${extendError.message} It was not used up — please retry.`);
+  }
   revalidatePath("/dashboard/billing");
   redirect("/dashboard/billing?done=" + encodeURIComponent(
     `Coupon applied — trial extended by ${coupon.extra_days} days.`));
@@ -319,10 +391,12 @@ export async function voteRoadmap(itemId: string) {
   if (!svc) redirect("/roadmap");
   const { data: item } = await svc.from("roadmap_items")
     .select("votes").eq("id", itemId).maybeSingle();
-  if (item) {
-    await svc.from("roadmap_items")
-      .update({ votes: (item.votes ?? 0) + 1 }).eq("id", itemId);
-  }
+  if (!item) redirect("/roadmap?error=" + encodeURIComponent("That roadmap item no longer exists — no vote was recorded."));
+  const result = await svc.from("roadmap_items")
+    .update({ votes: (item.votes ?? 0) + 1 }).eq("id", itemId)
+    .eq("votes", item.votes ?? 0).select("id");
+  if (writeFailure(result, "vote"))
+    redirect("/roadmap?error=" + encodeURIComponent("Your vote could not be recorded — please try again."));
   revalidatePath("/roadmap");
   redirect("/roadmap?voted=1");
 }

@@ -593,7 +593,10 @@ export function approvalDecision(input: {
   if (run.status === "executed") return { ok: true, alreadyExecuted: true };
   if (run.status !== "proposed")
     return { ok: false, error: `This proposal is ${run.status} and cannot run.` };
-  if (new Date(run.expires_at).getTime() < input.now.getTime())
+  // Fail closed: an unparseable/missing expiry is not "never expires"
+  // (NaN comparisons are false, which used to wave it through).
+  const expiresAt = new Date(run.expires_at).getTime();
+  if (!Number.isFinite(expiresAt) || expiresAt <= input.now.getTime())
     return { ok: false, error: "This preview expired — preview again to confirm fresh details." };
   return { ok: true };
 }

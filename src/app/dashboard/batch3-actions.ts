@@ -8,6 +8,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { istToday } from "@/lib/utils";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -26,14 +27,19 @@ export async function reviseQuote(quoteId: string) {
   const supabase = await createClient();
   const { data: quote } = await supabase.from("quotes")
     .select("version").eq("id", quoteId).eq("org_id", org.orgId).maybeSingle();
-  await supabase.from("quotes").update({
-    version: (quote?.version ?? 1) + 1, status: "draft",
-  }).eq("id", quoteId).eq("org_id", org.orgId)
-    .then(() => undefined, () =>
-      supabase.from("quotes").update({ status: "draft" })
-        .eq("id", quoteId).eq("org_id", org.orgId).then(() => undefined, () => undefined));
+  if (!quote)
+    redirect("/dashboard/quotes?error=" + encodeURIComponent("Quote not found — nothing was revised."));
+  let result = await supabase.from("quotes").update({
+    version: (quote.version ?? 1) + 1, status: "draft",
+  }).eq("id", quoteId).eq("org_id", org.orgId).select("id");
+  if (result.error && /version|column|schema cache|PGRST204/i.test(result.error.message))
+    result = await supabase.from("quotes").update({ status: "draft" })
+      .eq("id", quoteId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not revise the quote");
+  if (failure)
+    redirect("/dashboard/quotes?error=" + encodeURIComponent(`${failure} The quote was NOT revised.`));
   revalidatePath("/dashboard/quotes");
-  redirect("/dashboard/quotes");
+  redirect("/dashboard/quotes?done=" + encodeURIComponent("Quote revised — back to draft as a new version."));
 }
 
 export async function requestDiscountApproval(formData: FormData) {
@@ -42,6 +48,9 @@ export async function requestDiscountApproval(formData: FormData) {
   const quoteId = cleanText(formData.get("quote_id"), 60);
   if (!Number.isFinite(discount) || discount <= 0 || discount > 90) throw new Error("Enter a discount % between 1 and 90.");
   const supabase = await createClient();
+  const { data: quote } = await supabase.from("quotes").select("id")
+    .eq("id", quoteId).eq("org_id", org.orgId).maybeSingle();
+  if (!quote) throw new Error("Quote not found in this workspace. Nothing was changed.");
   if (discount > 10) {
     // Not applied to the quote until a manager approves — decideApproval
     // applies it on approval and clears it on rejection.
@@ -55,9 +64,10 @@ export async function requestDiscountApproval(formData: FormData) {
     redirect("/dashboard/quotes?done=" + encodeURIComponent(
       `Discount ${discount}% sent for manager approval — it applies only after approval (Approvals page).`));
   }
-  const { error } = await supabase.from("quotes").update({ discount_percent: discount })
-    .eq("id", quoteId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+  const result = await supabase.from("quotes").update({ discount_percent: discount })
+    .eq("id", quoteId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not apply the discount");
+  if (failure) throw new Error(`${failure} The discount was NOT applied.`);
   revalidatePath("/dashboard/quotes");
   redirect("/dashboard/quotes?done=" + encodeURIComponent(`Discount ${discount}% applied.`));
 }
@@ -83,12 +93,19 @@ export async function setSalesTarget(formData: FormData) {
   const supabase = await createClient();
   const month = cleanText(formData.get("month"), 7) ||
     new Date().toISOString().slice(0, 7);
-  const { error } = await supabase.from("sales_targets").upsert({
-    org_id: org.orgId,
-    profile_id: cleanText(formData.get("profile_id"), 60) || org.userId,
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+    throw new Error("Target month must be YYYY-MM. Nothing was saved.");
+  const profileId = cleanText(formData.get("profile_id"), 60) || org.userId;
+  const { data: member } = await supabase.from("organization_members")
+    .select("profile_id").eq("org_id", org.orgId).eq("profile_id", profileId)
+    .maybeSingle();
+  if (!member) throw new Error("That person is not a member of this workspace. Nothing was saved.");
+  const result = await supabase.from("sales_targets").upsert({
+    org_id: org.orgId, profile_id: profileId,
     month, target_paise: rupees(formData, "target_rupees"),
-  }, { onConflict: "org_id,profile_id,month" });
-  if (error) throw new Error(error.message);
+  }, { onConflict: "org_id,profile_id,month" }).select("id");
+  const failure = writeFailure(result, "Could not set the sales target");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/reports");
   redirect("/dashboard/reports");
 }
@@ -173,13 +190,16 @@ export async function setExpenseBudget(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can set budgets.");
   const supabase = await createClient();
-  const { error } = await supabase.from("expense_budgets").upsert({
+  const month = cleanText(formData.get("month"), 7) || istToday().slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+    throw new Error("Budget month must be YYYY-MM. Nothing was saved.");
+  const result = await supabase.from("expense_budgets").upsert({
     org_id: org.orgId,
     category: cleanText(formData.get("category"), 30) || "other",
-    month: cleanText(formData.get("month"), 7) || istToday().slice(0, 7),
-    budget_paise: rupees(formData, "budget_rupees"),
-  }, { onConflict: "org_id,category,month" });
-  if (error) throw new Error(error.message);
+    month, budget_paise: rupees(formData, "budget_rupees"),
+  }, { onConflict: "org_id,category,month" }).select("id");
+  const failure = writeFailure(result, "Could not set the expense budget");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/books");
   redirect("/dashboard/books");
 }
@@ -210,10 +230,13 @@ export async function updateProductMeta(formData: FormData) {
     const v = cleanText(formData.get(f), f === "expiry_date" ? 10 : 60);
     if (v) patch[f] = v; // blank = keep existing
   }
+  if (patch.expiry_date && !/^\d{4}-\d{2}-\d{2}$/.test(patch.expiry_date))
+    throw new Error("Expiry date must be a valid date. Nothing was saved.");
   if (Object.keys(patch).length === 0) redirect("/dashboard/inventory?done=" + encodeURIComponent("Nothing changed — blank fields keep existing values."));
-  const { error } = await supabase.from("products").update(patch)
-    .eq("id", productId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+  const result = await supabase.from("products").update(patch)
+    .eq("id", productId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save product details");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/inventory");
   redirect("/dashboard/inventory?done=" + encodeURIComponent("Product details saved."));
 }
@@ -243,11 +266,13 @@ export async function tagTicket(formData: FormData) {
   const caseId = cleanText(formData.get("case_id"), 60);
   const tags = cleanText(formData.get("tags"), 200);
   const supabase = await createClient();
-  await supabase.from("cases").update({ tags: tags || null })
-    .eq("id", caseId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  const result = await supabase.from("cases").update({ tags: tags || null })
+    .eq("id", caseId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save ticket tags");
+  if (failure)
+    redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(`${failure} Tags were NOT saved.`));
   revalidatePath("/dashboard/cases");
-  redirect("/dashboard/cases");
+  redirect("/dashboard/cases?done=" + encodeURIComponent("Ticket tags saved."));
 }
 
 /* G7: people */
@@ -284,12 +309,15 @@ export async function addHoliday(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can add holidays.");
   const supabase = await createClient();
-  const { error } = await supabase.from("holidays").upsert({
-    org_id: org.orgId,
-    holiday_date: cleanText(formData.get("holiday_date"), 10),
-    name: cleanText(formData.get("name"), 80),
-  }, { onConflict: "org_id,holiday_date" });
-  if (error) throw new Error(error.message);
+  const holidayDate = cleanText(formData.get("holiday_date"), 10);
+  const holidayName = cleanText(formData.get("name"), 80);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(holidayDate) || !holidayName)
+    throw new Error("Holiday needs a valid date and a name. Nothing was saved.");
+  const result = await supabase.from("holidays").upsert({
+    org_id: org.orgId, holiday_date: holidayDate, name: holidayName,
+  }, { onConflict: "org_id,holiday_date" }).select("id");
+  const failure = writeFailure(result, "Could not add the holiday");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/people");
   redirect("/dashboard/people");
 }
@@ -311,12 +339,17 @@ export async function submitExpenseClaim(formData: FormData) {
 export async function decideExpenseClaim(claimId: string, status: string) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can decide claims.");
+  if (!["approved", "rejected", "paid"].includes(status))
+    throw new Error(`Unknown claim decision "${status}". Nothing was changed.`);
   const supabase = await createClient();
-  await supabase.from("expense_claims")
-    .update({ status: ["approved", "rejected", "paid"].includes(status) ? status : "pending" })
-    .eq("id", claimId).eq("org_id", org.orgId);
+  const result = await supabase.from("expense_claims")
+    .update({ status })
+    .eq("id", claimId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not decide the expense claim");
+  if (failure)
+    redirect("/dashboard/people?error=" + encodeURIComponent(`${failure} The claim was NOT changed.`));
   revalidatePath("/dashboard/people");
-  redirect("/dashboard/people");
+  redirect("/dashboard/people?done=" + encodeURIComponent(`Expense claim ${status}.`));
 }
 
 /* G8: projects */
@@ -336,10 +369,11 @@ export async function addChecklistItem(formData: FormData) {
 export async function toggleChecklistItem(itemId: string, done: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("project_checklist").update({ done })
-    .eq("id", itemId).eq("org_id", org.orgId);
-  if (error) redirect("/dashboard/projects?error=" + encodeURIComponent(
-    `Could not update checklist item: ${error.message}`));
+  const result = await supabase.from("project_checklist").update({ done })
+    .eq("id", itemId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not update checklist item");
+  if (failure) redirect("/dashboard/projects?error=" + encodeURIComponent(
+    `${failure} Nothing was changed.`));
   revalidatePath("/dashboard/projects");
   redirect("/dashboard/projects");
 }
@@ -352,13 +386,15 @@ export async function updateProjectRisks(formData: FormData) {
   if (risks) patch.risks = risks; // blank = keep existing
   const retainerRaw = cleanText(formData.get("retainer_hours"), 10);
   if (retainerRaw) patch.retainer_hours = Math.max(0, Number(retainerRaw) || 0);
-  const { error } = Object.keys(patch).length
-    ? await supabase.from("projects").update(patch)
-        .eq("id", cleanText(formData.get("project_id"), 60)).eq("org_id", org.orgId)
-    : { error: null };
-  if (error) throw new Error(error.message);
+  if (!Object.keys(patch).length)
+    redirect("/dashboard/projects?done=" + encodeURIComponent("Nothing changed — blank fields keep existing values."));
+  const result = await supabase.from("projects").update(patch)
+    .eq("id", cleanText(formData.get("project_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeFailure(result, "Could not save project risks");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/projects");
-  redirect("/dashboard/projects");
+  redirect("/dashboard/projects?done=" + encodeURIComponent("Project risks saved."));
 }
 
 /* G9: platform */
@@ -386,7 +422,7 @@ export async function updatePlatformSettings(formData: FormData) {
         'Feature flags must be a JSON object like {"new_dashboard": true} — nothing was saved.'));
     }
   }
-  const { error } = await supabase.from("organizations").update({
+  const result = await supabase.from("organizations").update({
     retention_months: retentionRaw === ""
       ? (current?.retention_months ?? null)
       : Number.isFinite(retention) && retention > 0
@@ -395,9 +431,10 @@ export async function updatePlatformSettings(formData: FormData) {
     support_hours: supportHours === ""
       ? (current?.support_hours ?? null)
       : supportHours.toLowerCase() === "none" ? null : supportHours,
-  }).eq("id", org.orgId);
-  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
-    `Could not save platform settings: ${error.message}`));
+  }).eq("id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save platform settings");
+  if (failure) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `${failure} Nothing was saved.`));
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent(
     "Platform settings recorded (support hours, retention and feature flags are recorded only — not applied automatically yet)."));
@@ -457,6 +494,9 @@ void isValidEmail;
 /* G3b: bank CSV reconciliation (paste statement, match amounts) */
 export async function reconcileBankCsv(formData: FormData) {
   const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      "Only owners, admins and managers can reconcile bank payments. Nothing was changed."));
   const csv = cleanText(formData.get("csv"), 20000);
   const amounts = new Set<number>();
   for (const line of csv.split("\n")) {
@@ -470,19 +510,25 @@ export async function reconcileBankCsv(formData: FormData) {
     .select("id, number, total_paise, amount_paid_paise, status")
     .eq("org_id", org.orgId).in("status", ["sent", "overdue", "partially_paid"]).limit(200);
   let matched = 0;
+  let failed = 0;
   for (const inv of invoices ?? []) {
     const due = inv.total_paise - (inv.amount_paid_paise ?? 0);
     if (amounts.has(due) || amounts.has(inv.total_paise)) {
-      await supabase.from("invoices").update({
+      const result = await supabase.from("invoices").update({
         status: "paid", amount_paid_paise: inv.total_paise,
         paid_at: new Date().toISOString(),
-      }).eq("id", inv.id).eq("org_id", org.orgId);
-      matched++;
+      }).eq("id", inv.id).eq("org_id", org.orgId)
+        .in("status", ["sent", "overdue", "partially_paid"]).select("id");
+      if (writeFailure(result, "reconcile")) failed++;
+      else matched++;
     }
   }
   revalidatePath("/dashboard/books");
-  redirect("/dashboard/books?done=" + encodeURIComponent(
-    matched > 0
-      ? `Bank reconciliation: ${matched} invoice(s) matched and marked paid.`
-      : "Bank reconciliation: no amounts matched open invoices."));
+  redirect(failed > 0
+    ? "/dashboard/books?error=" + encodeURIComponent(
+        `Bank reconciliation: ${matched} invoice(s) marked paid, but ${failed} matched invoice(s) could NOT be updated — check them manually.`)
+    : "/dashboard/books?done=" + encodeURIComponent(
+        matched > 0
+          ? `Bank reconciliation: ${matched} invoice(s) matched and marked paid.`
+          : "Bank reconciliation: no amounts matched open invoices."));
 }

@@ -13,6 +13,7 @@ import type { CampaignBlock } from "@/lib/campaign-blocks";
 import { isDoNotContact } from "@/lib/do-not-contact";
 import { sendCampaignCore } from "@/lib/campaign-send";
 import { emitSafe } from "@/lib/integration/emit";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -60,11 +61,16 @@ export async function payVendorBill(formData: FormData) {
   const payable = bill.amount_paise -
     Math.round(bill.amount_paise * Number(bill.tds_percent) / 100);
   const pay = rupees(formData, "pay_rupees") || Math.max(0, payable - bill.amount_paid_paise);
-  const { error } = await supabase.from("vendor_bills")
+  if (!(pay > 0))
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      "This bill is already fully paid (after TDS) — no payment was recorded."));
+  const result = await supabase.from("vendor_bills")
     .update({ amount_paid_paise: Math.min(payable, bill.amount_paid_paise + pay) })
-    .eq("id", id).eq("org_id", org.orgId);
-  if (error) redirect("/dashboard/books?error=" + encodeURIComponent(
-    `Payment not recorded: ${error.message}`));
+    .eq("id", id).eq("org_id", org.orgId)
+    .eq("amount_paid_paise", bill.amount_paid_paise).select("id");
+  const failure = writeFailure(result, "Payment not recorded");
+  if (failure) redirect("/dashboard/books?error=" + encodeURIComponent(
+    `${failure} Refresh and retry.`));
   revalidatePath("/dashboard/books");
   redirect("/dashboard/books?done=" + encodeURIComponent(`Payment recorded for ${bill.vendor_name}.`));
 }
@@ -108,20 +114,33 @@ export async function setWarehouseStock(formData: FormData) {
   const warehouseId = cleanText(formData.get("warehouse_id"), 60);
   const productId = cleanText(formData.get("product_id"), 60);
   const quantity = Math.trunc(Number(formData.get("quantity")) || 0);
+  if (quantity < 0)
+    redirect("/dashboard/inventory?error=" + encodeURIComponent("Warehouse quantity cannot be negative. Nothing was changed."));
   const supabase = await createClient();
-  const { error } = await supabase.from("warehouse_stock").upsert({
+  const [{ data: warehouse }, { data: product }] = await Promise.all([
+    supabase.from("warehouses").select("id").eq("id", warehouseId).eq("org_id", org.orgId).maybeSingle(),
+    supabase.from("products").select("id").eq("id", productId).eq("org_id", org.orgId).maybeSingle(),
+  ]);
+  if (!warehouse || !product)
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(
+      "Warehouse or item is not in this workspace. Nothing was changed."));
+  const result = await supabase.from("warehouse_stock").upsert({
     org_id: org.orgId, warehouse_id: warehouseId, product_id: productId, quantity,
-  }, { onConflict: "warehouse_id,product_id" });
-  if (error) redirect("/dashboard/inventory?error=" + encodeURIComponent(HINT));
+  }, { onConflict: "warehouse_id,product_id" }).select("id");
+  const failure = writeFailure(result, "Could not set warehouse stock");
+  if (failure) redirect("/dashboard/inventory?error=" + encodeURIComponent(
+    result.error ? HINT : `${failure} Nothing was changed.`));
   // Keep product total = sum across warehouses.
   const { data: rows } = await supabase.from("warehouse_stock")
     .select("quantity").eq("org_id", org.orgId).eq("product_id", productId);
   const total = (rows ?? []).reduce((s, r) => s + r.quantity, 0);
-  await supabase.from("products").update({ stock_quantity: total })
-    .eq("id", productId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  const totalResult = await supabase.from("products").update({ stock_quantity: total })
+    .eq("id", productId).eq("org_id", org.orgId).select("id");
   revalidatePath("/dashboard/inventory");
-  redirect("/dashboard/inventory?done=" + encodeURIComponent("Warehouse stock updated."));
+  redirect(writeFailure(totalResult, "total")
+    ? "/dashboard/inventory?error=" + encodeURIComponent(
+        "Warehouse stock saved, but the product total could not be updated — check the item in Inventory.")
+    : "/dashboard/inventory?done=" + encodeURIComponent("Warehouse stock updated."));
 }
 
 export async function receivePurchase(formData: FormData) {
@@ -144,21 +163,24 @@ export async function receivePurchase(formData: FormData) {
         "That item is not in this workspace's catalogue."));
     }
     productName = productName || product.name;
-    const { error: stockError } = await supabase.from("products")
+    const stockResult = await supabase.from("products")
       .update({ stock_quantity: product.stock_quantity + quantity })
-      .eq("id", productId).eq("org_id", org.orgId);
-    stockUpdated = !stockError;
+      .eq("id", productId).eq("org_id", org.orgId)
+      .eq("stock_quantity", product.stock_quantity).select("id");
+    stockUpdated = !writeFailure(stockResult, "stock");
   }
   if (warehouseId && productId) {
     const { data: row } = await supabase.from("warehouse_stock")
       .select("quantity").eq("org_id", org.orgId)
       .eq("warehouse_id", warehouseId).eq("product_id", productId)
       .maybeSingle().then((r) => r, () => ({ data: null }));
-    await supabase.from("warehouse_stock").upsert({
+    const whResult = await supabase.from("warehouse_stock").upsert({
       org_id: org.orgId, warehouse_id: warehouseId, product_id: productId,
       quantity: (row?.quantity ?? 0) + quantity,
-    }, { onConflict: "warehouse_id,product_id" })
-      .then(() => undefined, () => undefined);
+    }, { onConflict: "warehouse_id,product_id" }).select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (writeFailure(whResult, "warehouse"))
+      stockUpdated = false;
   }
   const { error } = await supabase.from("purchase_receives").insert({
     org_id: org.orgId,
@@ -169,17 +191,19 @@ export async function receivePurchase(formData: FormData) {
   });
   if (error) redirect("/dashboard/inventory?error=" + encodeURIComponent(HINT));
   const poId = cleanText(formData.get("purchase_order_id"), 60);
+  let poNote = "";
   if (poId) {
-    await supabase.from("purchase_orders").update({ status: "received" })
-      .eq("id", poId).eq("org_id", org.orgId)
-      .then(() => undefined, () => undefined);
+    const poResult = await supabase.from("purchase_orders").update({ status: "received" })
+      .eq("id", poId).eq("org_id", org.orgId).select("id");
+    if (writeFailure(poResult, "po"))
+      poNote = " The purchase order status could not be marked received.";
   }
   revalidatePath("/dashboard/inventory");
   redirect("/dashboard/inventory?done=" + encodeURIComponent(
-    stockUpdated
+    (stockUpdated
       ? `Received ${quantity} × ${productName} — stock updated.`
       : `Received ${quantity} × ${productName} — recorded only; stock ` +
-        "levels did not change (pick a catalogue item to update stock)."));
+        "levels did not change (pick a catalogue item to update stock).") + poNote));
 }
 
 /**
@@ -243,23 +267,25 @@ export async function transferStock(formData: FormData) {
       "set stock by location first, then transfer.");
   }
   const dest = await stockAt(toId);
-  const { error: fromError } = await supabase.from("warehouse_stock").upsert({
+  const fromResult = await supabase.from("warehouse_stock").upsert({
     org_id: org.orgId, warehouse_id: fromId, product_id: productId,
     quantity: source.qty - qty,
-  }, { onConflict: "warehouse_id,product_id" });
-  if (fromError) fail(HINT);
-  const { error: toError } = await supabase.from("warehouse_stock").upsert({
+  }, { onConflict: "warehouse_id,product_id" }).select("id");
+  if (writeFailure(fromResult, "from")) fail(HINT);
+  const toResult = await supabase.from("warehouse_stock").upsert({
     org_id: org.orgId, warehouse_id: toId, product_id: productId,
     quantity: dest.qty + qty,
-  }, { onConflict: "warehouse_id,product_id" });
-  if (toError) {
+  }, { onConflict: "warehouse_id,product_id" }).select("id");
+  if (writeFailure(toResult, "to")) {
     // Roll the source back so stock is never lost mid-transfer.
-    await supabase.from("warehouse_stock").upsert({
+    const rolledBack = await supabase.from("warehouse_stock").upsert({
       org_id: org.orgId, warehouse_id: fromId, product_id: productId,
       quantity: source.qty,
-    }, { onConflict: "warehouse_id,product_id" })
-      .then(() => undefined, () => undefined);
-    fail(HINT);
+    }, { onConflict: "warehouse_id,product_id" }).select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    fail(writeFailure(rolledBack, "rollback")
+      ? `Transfer failed midway and ${fromName} stock could NOT be restored — check both warehouses before retrying.`
+      : HINT);
   }
   const { error } = await supabase.from("stock_transfers").insert({
     org_id: org.orgId, product_id: productId,
@@ -308,7 +334,7 @@ export async function saveCampaignBlocks(campaignId: string, formData: FormData)
   try { blocks = JSON.parse(String(formData.get("blocks_json") ?? "[]")); } catch { /* keep empty */ }
   if (!Array.isArray(blocks) || blocks.length > 50) throw new Error("Invalid blocks.");
   const supabase = await createClient();
-  const { error } = await supabase.from("campaigns").update({
+  const result = await supabase.from("campaigns").update({
     blocks,
     subject: cleanText(formData.get("subject"), 200) || null,
     subject_b: cleanText(formData.get("subject_b"), 200) || null,
@@ -318,8 +344,10 @@ export async function saveCampaignBlocks(campaignId: string, formData: FormData)
       status: cleanText(formData.get("segment_status"), 60),
       min_score: Number(formData.get("segment_min_score")) || 0,
     },
-  }).eq("id", campaignId).eq("org_id", org.orgId);
-  if (error) redirect(`/dashboard/campaigns/${campaignId}?error=` + encodeURIComponent(HINT));
+  }).eq("id", campaignId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save the campaign");
+  if (failure) redirect(`/dashboard/campaigns/${campaignId}?error=` + encodeURIComponent(
+    result.error ? HINT : `${failure} Nothing was saved.`));
   revalidatePath(`/dashboard/campaigns/${campaignId}`);
   redirect(`/dashboard/campaigns/${campaignId}?done=` + encodeURIComponent("Campaign saved."));
 }
@@ -368,13 +396,17 @@ export async function replyWhatsApp(formData: FormData) {
     org_id: org.orgId, direction: "outbound", to_phone: phone, body,
     status: res.ok ? "sent" : "queued",
   });
-  await supabase.from("whatsapp_conversations").upsert({
+  const convResult = await supabase.from("whatsapp_conversations").upsert({
     org_id: org.orgId, phone, status: "open",
     assignee_id: org.userId, last_message_at: new Date().toISOString(),
-  }, { onConflict: "org_id,phone" }).then(() => undefined, () => undefined);
+  }, { onConflict: "org_id,phone" }).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  const convNote = writeFailure(convResult, "conversation")
+    ? " The conversation thread could not be updated in the inbox."
+    : "";
   revalidatePath("/dashboard/whatsapp");
   redirect(`/dashboard/whatsapp?phone=${phone}&done=` +
-    encodeURIComponent(res.ok ? "Message sent." : "Saved as queued — connect WhatsApp keys to deliver."));
+    encodeURIComponent((res.ok ? "Message sent." : "Saved as queued — connect WhatsApp keys to deliver.") + convNote));
 }
 
 export async function setConversationState(formData: FormData) {
@@ -389,16 +421,27 @@ export async function setConversationState(formData: FormData) {
     .eq("org_id", org.orgId).eq("phone", phone).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   const statusRaw = cleanText(formData.get("status"), 20);
-  const { error } = await supabase.from("whatsapp_conversations").upsert({
+  const assigneeId = cleanText(formData.get("assignee_id"), 60) ||
+    current?.assignee_id || org.userId;
+  if (assigneeId !== org.userId) {
+    const { data: member } = await supabase.from("organization_members")
+      .select("profile_id").eq("org_id", org.orgId).eq("profile_id", assigneeId)
+      .maybeSingle();
+    if (!member)
+      redirect(`/dashboard/whatsapp?phone=${phone}&error=` + encodeURIComponent(
+        "That assignee is not a member of this workspace. Conversation not updated."));
+  }
+  const result = await supabase.from("whatsapp_conversations").upsert({
     org_id: org.orgId, phone,
     status: statusRaw === "resolved" || statusRaw === "open"
       ? statusRaw : (current?.status ?? "open"),
-    assignee_id: cleanText(formData.get("assignee_id"), 60) || current?.assignee_id || org.userId,
+    assignee_id: assigneeId,
     labels: cleanText(formData.get("labels"), 200) || current?.labels || null,
     last_message_at: new Date().toISOString(),
-  }, { onConflict: "org_id,phone" });
-  if (error) redirect(`/dashboard/whatsapp?phone=${phone}&error=` + encodeURIComponent(
-    `Conversation not updated: ${error.message}`));
+  }, { onConflict: "org_id,phone" }).select("id");
+  const failure = writeFailure(result, "Conversation not updated");
+  if (failure) redirect(`/dashboard/whatsapp?phone=${phone}&error=` + encodeURIComponent(
+    `${failure} Nothing was changed.`));
   revalidatePath("/dashboard/whatsapp");
   redirect(`/dashboard/whatsapp?phone=${phone}&done=` + encodeURIComponent("Conversation updated."));
 }
@@ -437,8 +480,12 @@ export async function deleteAutoReply(formData: FormData) {
   const org = await ctx();
   if (!canDelete(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  await supabase.from("whatsapp_auto_replies").delete()
-    .eq("id", cleanText(formData.get("rule_id"), 60)).eq("org_id", org.orgId);
+  const result = await supabase.from("whatsapp_auto_replies").delete()
+    .eq("id", cleanText(formData.get("rule_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeFailure(result, "Could not delete the auto-reply");
+  if (failure)
+    redirect("/dashboard/whatsapp?error=" + encodeURIComponent(`${failure} The auto-reply was NOT deleted.`));
   revalidatePath("/dashboard/whatsapp");
   redirect("/dashboard/whatsapp?done=" + encodeURIComponent("Auto-reply deleted."));
 }
@@ -532,6 +579,8 @@ async function insertTemplateTasks(
 
 export async function moveProjectTask(taskId: string, status: string) {
   const org = await ctx();
+  if (!["open", "in_progress", "done"].includes(status))
+    return { ok: false, error: `Unknown task status "${status}". Nothing was changed.` };
   const supabase = await createClient();
   // Dependency gate: cannot start/finish while blocked_by is unfinished.
   if (status === "in_progress" || status === "done") {
@@ -550,13 +599,15 @@ export async function moveProjectTask(taskId: string, status: string) {
   const update: Record<string, unknown> = { status };
   if (status === "done") update.percent_complete = 100;
   if (status === "in_progress") update.percent_complete = 50;
-  const { error } = await supabase.from("tasks").update(update)
-    .eq("id", taskId).eq("org_id", org.orgId)
-    .then((r) => r, () => ({ error: { message: "x" } }));
-  if (error) {
-    await supabase.from("tasks").update({ status })
-      .eq("id", taskId).eq("org_id", org.orgId);
+  let result = await supabase.from("tasks").update(update)
+    .eq("id", taskId).eq("org_id", org.orgId).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  if (result.error && /percent_complete|column|schema cache|PGRST204|x/.test(result.error.message)) {
+    result = await supabase.from("tasks").update({ status })
+      .eq("id", taskId).eq("org_id", org.orgId).select("id");
   }
+  const failure = writeFailure(result, "Could not move the task");
+  if (failure) return { ok: false, error: `${failure} Nothing was changed.` };
   revalidatePath("/dashboard/projects");
   return { ok: true };
 }

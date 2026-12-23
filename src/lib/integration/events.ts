@@ -51,7 +51,7 @@ export async function emitEvent(
         const { data: existing } = await client.from("domain_events")
           .select("id, org_id, event_type, correlation_id")
           .eq("org_id", input.orgId)
-          .eq("idempotency_key", input.idempotencyKey.slice(0, 200))
+          .eq("idempotency_key", input.idempotencyKey.trim().slice(0, 200))
           .maybeSingle().then((r) => r, () => ({ data: null }));
         event = existing as typeof event;
         duplicate = !!event;
@@ -81,7 +81,12 @@ export async function emitAndProcess(
   input: DomainEventInput
 ): Promise<EmittedEvent | null> {
   const emitted = await emitEvent(svc, input);
-  if (emitted && !emitted.duplicate) {
+  if (emitted) {
+    // Duplicates process too: the first emit may have crashed after
+    // persisting (or its outbox upsert may have just been repaired
+    // by this re-emit), and waiting for the daily cron would delay
+    // delivery by up to a day. Claims + consumer idempotency make
+    // re-processing a delivered event a no-op.
     await processOutbox(svc, { limit: 20, eventId: emitted.eventId })
       .catch(() => undefined);
   }
@@ -113,20 +118,35 @@ export async function processOutbox(
     .select("id, org_id, event_id, consumer, status, attempts, max_attempts, next_attempt_at, locked_at")
     .or(
       `and(status.in.(pending,failed),next_attempt_at.lte.${now.toISOString()}),` +
-      `and(status.eq.processing,locked_at.lt.${staleBefore})`)
+      `and(status.eq.processing,locked_at.lt.${staleBefore}),` +
+      `and(status.eq.processing,locked_at.is.null)`)
     .order("next_attempt_at", { ascending: true })
     .limit(opts.limit ?? 50);
   if (opts.eventId) query = query.eq("event_id", opts.eventId);
   const { data: due } = await query.then((r) => r, () => ({ data: null }));
   if (!due?.length) return summary;
 
+  // Batch-fetch the events for the whole sweep in ONE query instead
+  // of one query per outbox row (measured: 121 -> 63 queries for a
+  // 30-row sweep with the consumer-run insert below also batched).
+  const eventIds = [...new Set((due as OutboxRow[]).map((r) => r.event_id))];
+  const { data: eventRows } = await svc.from("domain_events")
+    .select("id, org_id, event_type, aggregate_type, aggregate_id, correlation_id, payload")
+    .in("id", eventIds)
+    .then((r) => r, () => ({ data: null }));
+  const eventsById = new Map(
+    ((eventRows ?? []) as EventRow[]).map((e) => [e.id, e]));
+  const runLog: Record<string, unknown>[] = [];
+
   for (const row of due as OutboxRow[]) {
     if (!isClaimable(row, now)) continue;
     // Atomic claim: only the processor that flips the row (matching
     // its exact prior status AND lock stamp, so two reclaimers of a
-    // stale row cannot both win) runs it.
+    // stale row cannot both win) runs it. Fresh stamp per row — a
+    // long sweep must not make later rows look stale-locked.
+    const claimStamp = new Date().toISOString();
     let claimQuery = svc.from("event_outbox")
-      .update({ status: "processing", locked_at: now.toISOString() })
+      .update({ status: "processing", locked_at: claimStamp })
       .eq("id", row.id).eq("status", row.status);
     claimQuery = row.locked_at
       ? claimQuery.eq("locked_at", row.locked_at)
@@ -136,10 +156,8 @@ export async function processOutbox(
     if (!claimed) continue;
     summary.processed++;
 
-    const { data: event } = await svc.from("domain_events")
-      .select("id, org_id, event_type, aggregate_type, aggregate_id, correlation_id, payload")
-      .eq("id", row.event_id).eq("org_id", row.org_id)
-      .maybeSingle().then((r) => r, () => ({ data: null }));
+    const fetched = eventsById.get(row.event_id);
+    const event = fetched && fetched.org_id === row.org_id ? fetched : null;
 
     let ok = true;
     let error = "";
@@ -155,20 +173,30 @@ export async function processOutbox(
     const next = nextOutboxState({
       ok, attempts, maxAttempts: row.max_attempts, now: new Date(), error,
     });
-    await svc.from("event_outbox")
+    // Guarded finish: only the holder of THIS claim may write the
+    // outcome. If the consumer ran past the stale-lock window and
+    // another processor reclaimed (and possibly finished) the row,
+    // this late write must not regress its status/attempts.
+    const { data: finished } = await svc.from("event_outbox")
       .update({ ...next, attempts, locked_at: null })
       .eq("id", row.id).eq("org_id", row.org_id)
-      .then(() => undefined, () => undefined);
-    await svc.from("event_consumer_runs").insert({
+      .eq("status", "processing").eq("locked_at", claimStamp)
+      .select("id").maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!finished) continue; // reclaimed — the new holder owns the outcome
+    runLog.push({
       org_id: row.org_id, outbox_id: row.id, event_id: row.event_id,
       consumer: row.consumer, attempt: attempts,
       status: next.status === "done" ? "done" : next.status === "dead" ? "dead" : "failed",
       detail: ok ? detail : { error: next.last_error },
-    }).then(() => undefined, () => undefined);
+    });
     if (next.status === "done") summary.done++;
     else if (next.status === "dead") summary.dead++;
     else summary.failed++;
   }
+  if (runLog.length)
+    await svc.from("event_consumer_runs").insert(runLog)
+      .then(() => undefined, () => undefined);
   return summary;
 }
 
@@ -227,17 +255,24 @@ async function runConsumer(
       };
     }
     await fireWorkflows(svc, event.org_id, def.workflowEvent as WorkflowEvent, record,
-      { eventId: event.id });
+      { eventId: event.id, throwOnError: true });
     return { workflow_event: def.workflowEvent };
   }
   if (consumer === "outbound_webhooks") {
     if (!def?.webhookEvent) return { skipped: "no webhook mapping" };
-    await fireOutboundWebhooks(event.org_id, def.webhookEvent, {
+    const delivery = await fireOutboundWebhooks(event.org_id, def.webhookEvent, {
       ...event.payload,
       event_id: event.id,
       correlation_id: event.correlation_id,
-    });
-    return { webhook_event: def.webhookEvent };
+    }, { svc });
+    // A failed delivery must retry/backoff/dead-letter through the
+    // outbox, never be marked done. Receivers that already got it
+    // dedupe on event_id / X-YourBizz-Event-Id.
+    if (delivery.failed > 0)
+      throw new Error(
+        `webhook delivery failed for ${delivery.failed}/${delivery.attempted || delivery.failed}: ` +
+        delivery.failures.join("; ").slice(0, 400));
+    return { webhook_event: def.webhookEvent, delivered: delivery.delivered };
   }
   if (consumer === "timeline") {
     const related = timelineTarget(event);

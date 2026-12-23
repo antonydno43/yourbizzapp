@@ -97,7 +97,12 @@ test("workflow consumer dedupes on (event_id, workflow_id) claim-first", () => {
   assert.match(wf, /event_id: opts\.eventId/);
   assert.match(wf, /duplicate\|unique/);
   const events = read("src/lib/integration/events.ts");
-  assert.match(events, /\{ eventId: event\.id \}/);
+  // The outbox consumer passes the event id for the claim AND
+  // throwOnError, so a lookup/claim failure retries through the
+  // outbox instead of being marked done as "no workflows".
+  assert.match(events, /\{ eventId: event\.id, throwOnError: true \}/);
+  assert.match(wf, /if \(opts\.throwOnError\)\s*\n\s*throw new Error\(`workflow lookup failed:/);
+  assert.match(wf, /claimError && opts\.throwOnError/);
   // Stale processing outbox rows are reclaimable via isClaimable.
   assert.match(events, /isClaimable\(row, now\)/);
   const now = new Date("2026-12-22T10:00:00Z");
@@ -111,7 +116,22 @@ test("workflow consumer dedupes on (event_id, workflow_id) claim-first", () => {
 
 test("delayed workflow runs are claimed atomically in cron", () => {
   const cron = read("src/app/api/cron/daily/route.ts");
-  assert.match(cron, /status: "processing", claimed_at: now\.toISOString\(\)/);
+  // Fresh per-run claim stamp (not the shared cron `now`): it is
+  // this holder's token, and the guarded finish must match it, so a
+  // run reclaimed after the stale window cannot be regressed or
+  // double-logged by the original holder's late write.
+  assert.match(cron, /const claimStamp = new Date\(\)\.toISOString\(\);/);
+  assert.match(cron, /status: "processing", claimed_at: claimStamp/);
+  assert.doesNotMatch(cron,
+    /status: "processing", claimed_at: now\.toISOString\(\)/);
+  // Claim matches the exact prior stamp (or its absence), so two
+  // reclaimers of a stale/unstamped row cannot both win.
+  assert.match(cron, /claimQuery\.eq\("claimed_at", run\.claimed_at\)/);
+  assert.match(cron, /claimQuery\.is\("claimed_at", null\)/);
+  // Guarded finish: only the holder of this claim writes the outcome.
+  assert.match(cron,
+    /finishQuery\.eq\("status", "processing"\)\.eq\("claimed_at", claimStamp\)/);
+  assert.match(cron, /if \(!finished\) continue;/);
   assert.match(cron, /claimed_at\.lt\./); // stale reclaim
   assert.match(cron, /another cron won it/);
 });

@@ -41,6 +41,7 @@ export interface ScreenModule {
 export interface ScreenRecord {
   id: string;
   module_id: string;
+  owner_id?: string | null;
   title: string;
   values?: Record<string, unknown> | null;
   environment?: string | null;
@@ -63,8 +64,15 @@ export const moduleAppName = (m: ScreenModule): string | null =>
 export const logicalSlugOf = (m: ScreenModule): string =>
   String(m.config?.logicalSlug ?? m.draft_config?.logicalSlug ?? m.slug);
 
+/**
+ * Live permissions. Draft permissions govern ONLY a still-draft
+ * module (preview); falling back to draft_config for a published
+ * module let an unpublished draft widen/narrow live access.
+ */
 export const permissionsOf = (m: ScreenModule) =>
-  (m.config?.permissions ?? m.draft_config?.permissions) as
+  ((m.status ?? "published") === "published"
+    ? m.config?.permissions
+    : m.draft_config?.permissions ?? m.config?.permissions) as
     Partial<EntityPermissions> | undefined;
 
 export interface Actor { role: string; crmAccess?: "none" | "view" | "edit" }
@@ -170,7 +178,7 @@ export function filterRecords<T extends ScreenRecord>(
   const active = Object.entries(query.filters ?? {})
     .filter(([key, value]) => value && allowed.get(key)?.options?.includes(value));
   return records.filter((r) =>
-    recordMatchesQuery(r, query.q ?? "") &&
+    recordMatchesQuery(r, query.q ?? "", fields.map((f) => f.key)) &&
     active.every(([key, value]) => Array.isArray(r.values?.[key])
       ? (r.values[key] as unknown[]).map(String).includes(value)
       : String(r.values?.[key] ?? "") === value));
@@ -194,11 +202,13 @@ export interface LookupLink {
 
 export function lookupLinks(
   record: ScreenRecord, fields: ScreenField[], modules: ScreenModule[],
-  actor: Actor, opts: { testMode?: boolean } = {},
+  actor: Actor,
+  opts: { testMode?: boolean; visibleFieldKeys?: readonly string[] } = {},
 ): LookupLink[] {
   const byLogical = new Map(modules.map((m) => [logicalSlugOf(m), m]));
   return fields
-    .filter((f) => f.type === "lookup" && f.lookupEntity)
+    .filter((f) => f.type === "lookup" && f.lookupEntity &&
+      (!opts.visibleFieldKeys || opts.visibleFieldKeys.includes(f.key)))
     .flatMap((field) => {
       const recordId = record.values?.[field.key];
       if (typeof recordId !== "string" || !recordId) return [];
@@ -224,7 +234,12 @@ export interface RelatedGroup {
 export function relatedRecords(
   record: ScreenRecord, current: ScreenModule,
   modules: ScreenModule[], recordsByModule: Map<string, ScreenRecord[]>,
-  actor: Actor, opts: { testMode?: boolean } = {},
+  actor: Actor,
+  opts: { testMode?: boolean; userId?: string;
+          /** moduleId -> owner ids in scope (null/absent = org-wide) */
+          scopeOwnerIdsByModule?: ReadonlyMap<string, readonly string[] | null>;
+          /** moduleId -> field keys this actor may see */
+          visibleFieldKeysByModule?: ReadonlyMap<string, readonly string[]> } = {},
 ): RelatedGroup[] {
   const currentLogical = logicalSlugOf(current);
   const groups: RelatedGroup[] = [];
@@ -235,9 +250,13 @@ export function relatedRecords(
     for (const field of fields) {
       if (field.type !== "lookup" || field.lookupEntity !== currentLogical)
         continue;
+      const visibleKeys = opts.visibleFieldKeysByModule?.get(m.id);
+      if (visibleKeys && !visibleKeys.includes(field.key)) continue;
+      const ownerIds = opts.scopeOwnerIdsByModule?.get(m.id);
       const records = environmentRecords(
         recordsByModule.get(m.id) ?? [], !!opts.testMode,
-      ).filter((r) => r.values?.[field.key] === record.id);
+      ).filter((r) => r.values?.[field.key] === record.id &&
+        (!ownerIds || (!!r.owner_id && ownerIds.includes(r.owner_id))));
       if (records.length) groups.push({ module: m, field, records });
     }
   }
@@ -276,6 +295,8 @@ export interface ScreenField extends Omit<AppField, "type" | "visibleIf" | "defa
   unique?: boolean;
   visibleRoles?: string[];
   visible_roles?: string[];
+  public?: boolean;
+  is_public?: boolean;
 }
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
@@ -616,6 +637,9 @@ export function sanitizeEditorPayload(raw: unknown):
     const lookupEntity = type === "lookup" ? cleanStr(f.lookupEntity, 60) : "";
     if (type === "lookup" && !lookupEntity)
       errors.push(`“${label}” is a lookup — choose which entity it points at.`);
+    if (type === "lookup" && lookupEntity &&
+        !/^[a-z0-9][a-z0-9-]{0,49}$/.test(lookupEntity))
+      errors.push(`“${label}” lookup target “${lookupEntity}” is not a valid entity slug.`);
     // Visibility: simple rule from the builder, or an advanced engine
     // expression passed through untouched (validated, never flattened).
     const rule = fieldVisibility(f as unknown as ScreenField);
@@ -628,10 +652,51 @@ export function sanitizeEditorPayload(raw: unknown):
       def = def.split(",").map((s) => s.trim()).filter(Boolean);
     if (type === "checkbox" && typeof def === "string")
       def = /^(true|yes|on|1)$/i.test(def);
-    const validation = asRecord(f.validation);
-    const visibleRoles = Array.isArray(f.visibleRoles)
-      ? f.visibleRoles.map((r) => cleanStr(r, 30)).filter(Boolean).slice(0, 10)
-      : undefined;
+    // Validation is allowlisted + bounded, never passed through raw
+    // (an unbounded pattern is a ReDoS on every record save).
+    const rawValidation = asRecord(f.validation);
+    let validation: Record<string, unknown> | undefined;
+    if (rawValidation) {
+      validation = {};
+      for (const k of ["min", "max", "minLength", "maxLength"] as const) {
+        const v = rawValidation[k];
+        if (typeof v === "number" && Number.isFinite(v)) validation[k] = v;
+      }
+      if (typeof rawValidation.pattern === "string" && rawValidation.pattern) {
+        if (rawValidation.pattern.length > 200 ||
+            /\([^)]*[+*][^)]*\)\s*[+*{]/.test(rawValidation.pattern))
+          errors.push(`“${label}” pattern is too long or unsafe (nested quantifiers).`);
+        else {
+          try { new RegExp(rawValidation.pattern); validation.pattern = rawValidation.pattern; }
+          catch { errors.push(`“${label}” pattern is not a valid regular expression.`); }
+        }
+      }
+      if (typeof rawValidation.message === "string" && rawValidation.message.trim())
+        validation.message = rawValidation.message.trim().slice(0, 200);
+      if (!Object.keys(validation).length) validation = undefined;
+    }
+    const rawRoles = Array.isArray(f.visibleRoles) ? f.visibleRoles
+      : Array.isArray(f.visible_roles) ? f.visible_roles : null;
+    const ALL = ["owner", "admin", "manager", "rep", "viewer"];
+    let visibleRoles: string[] | undefined;
+    if (rawRoles) {
+      const cleaned = [...new Set(rawRoles
+        .map((r) => cleanStr(r, 30).toLowerCase()).filter(Boolean))];
+      const unknown = cleaned.filter((r) => !ALL.includes(r));
+      if (unknown.length)
+        errors.push(`“${label}” field visibility names unknown role “${unknown[0]}”.`);
+      // Preserve an explicit [] (owner/admin-only) and any subset;
+      // all-roles = unrestricted, stored as absent.
+      visibleRoles = cleaned.length < ALL.length
+        ? cleaned.filter((r) => ALL.includes(r)) : undefined;
+      if (rawRoles.length === 0) visibleRoles = [];
+    }
+    if (type === "select" && typeof def === "string" && def &&
+        options && !options.includes(def))
+      errors.push(`“${label}” default “${def}” is not one of its options.`);
+    if (type === "multi-select" && Array.isArray(def) && options &&
+        def.some((v) => !options.includes(String(v))))
+      errors.push(`“${label}” default is not one of its options.`);
     fields.push({
       key, label, type: type as FieldType,
       ...(options ? { options } : {}),
@@ -643,7 +708,9 @@ export function sanitizeEditorPayload(raw: unknown):
         : advanced ? { visibleIf: advanced } : {}),
       ...(def !== undefined && type !== "computed" ? { defaultValue: def } : {}),
       ...(f.unique === true ? { unique: true } : {}),
-      ...(visibleRoles?.length ? { visibleRoles } : {}),
+      ...(visibleRoles ? { visibleRoles } : {}),
+      ...(f.public === true || f.is_public === true ||
+          f.visibility === "public" ? { public: true } : {}),
       ...(validation ? { validation } : {}),
     } as ScreenField);
   }
@@ -719,6 +786,26 @@ export function destructiveFieldChanges(
     for (const opt of old.options ?? [])
       if (!(next.options ?? []).includes(opt))
         out.push(`Remove option “${opt}” from “${old.label}”`);
+    if ((old.lookupEntity ?? "") !== (next.lookupEntity ?? ""))
+      out.push(`Repoint “${old.label}” lookup ${old.lookupEntity ?? "—"} → ${next.lookupEntity ?? "—"}`);
+    const vis = (f: ScreenField) =>
+      (f.visibleRoles ?? f.visible_roles)?.length
+        ? (f.visibleRoles ?? f.visible_roles)!
+        : (f.visibleRoles ?? f.visible_roles) ? [] : null;
+    const beforeVis = vis(old), afterVis = vis(next);
+    if (beforeVis !== null && afterVis === null)
+      out.push(`Make “${old.label}” visible to every role`);
+    else if (beforeVis !== null && afterVis !== null)
+      for (const role of afterVis)
+        if (!beforeVis.includes(role))
+          out.push(`Make “${old.label}” visible to role “${role}”`);
+    if (old.visibleIf && !next.visibleIf)
+      out.push(`Remove the show/hide rule from “${old.label}”`);
+    if (old.unique && !next.unique)
+      out.push(`Drop uniqueness from “${old.label}”`);
+    if (isComputedField(old) && isComputedField(next) &&
+        fieldComputedFormula(old) !== fieldComputedFormula(next))
+      out.push(`Change “${old.label}” formula`);
   }
   return out;
 }

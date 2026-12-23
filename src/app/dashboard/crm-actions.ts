@@ -8,9 +8,12 @@ import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText } from "@/lib/security";
+import { writeFailure } from "@/lib/write-check";
 import { REQUIRED_FIELD_OPTIONS } from "@/lib/crm";
 import { appAccess } from "@/lib/integration/permissions";
-import { canModuleAccess } from "@/lib/custom-apps/plan";
+import {
+  canModuleAccess, DEFAULT_PERMISSIONS, diffSchema, publishDecision,
+} from "@/lib/custom-apps/plan";
 import {
   createCustomRecordChecked, loadModuleBySlug, modulePermissions,
   moduleStatus, parseManualModuleFields,
@@ -96,7 +99,10 @@ export async function deletePipeline(formData: FormData) {
   const supabase = await createClient();
   const { data: pipeline } = await supabase.from("pipelines")
     .select("is_default").eq("id", id).eq("org_id", org.orgId).maybeSingle();
-  if (pipeline?.is_default) {
+  if (!pipeline)
+    redirect("/dashboard/deals/pipelines?error=" +
+      encodeURIComponent("Pipeline not found in this workspace — nothing was deleted."));
+  if (pipeline.is_default) {
     redirect("/dashboard/deals/pipelines?error=" +
       encodeURIComponent("The default pipeline cannot be deleted."));
   }
@@ -107,7 +113,10 @@ export async function deletePipeline(formData: FormData) {
     redirect("/dashboard/deals/pipelines?error=" +
       encodeURIComponent(`Move its ${count} deal(s) first — pipeline not deleted.`));
   }
-  await supabase.from("pipelines").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("pipelines").delete().eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not delete the pipeline");
+  if (failure)
+    redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent(`${failure} The pipeline was NOT deleted.`));
   revalidatePath("/dashboard/deals");
   redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Pipeline deleted."));
 }
@@ -148,7 +157,7 @@ export async function updateStageSettings(formData: FormData) {
   const playbook = cleanText(formData.get("playbook"), 2000)
     .split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 20);
   const supabase = await createClient();
-  const { error } = await supabase.from("deal_stages").update({
+  const result = await supabase.from("deal_stages").update({
     probability_default: Math.min(100, Math.max(0, Number(formData.get("probability")) || 0)),
     forecast_category: ["pipeline", "best_case", "most_likely", "commit", "closed", "omitted"]
       .includes(String(formData.get("forecast_category")))
@@ -156,8 +165,9 @@ export async function updateStageSettings(formData: FormData) {
     required_fields: required,
     requires_note: formData.get("requires_note") === "on",
     playbook,
-  }).eq("id", stageId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+  }).eq("id", stageId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save stage rules");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/deals");
   redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Stage rules saved."));
 }
@@ -169,7 +179,9 @@ export async function deleteStage(formData: FormData) {
   const supabase = await createClient();
   const { data: stage } = await supabase.from("deal_stages")
     .select("name, pipeline_id").eq("id", stageId).eq("org_id", org.orgId).maybeSingle();
-  if (!stage) redirect("/dashboard/deals/pipelines");
+  if (!stage)
+    redirect("/dashboard/deals/pipelines?error=" +
+      encodeURIComponent("Stage not found in this workspace — nothing was deleted."));
   const { count } = await supabase.from("deals")
     .select("id", { count: "exact", head: true })
     .eq("org_id", org.orgId).eq("stage", stage.name)
@@ -178,7 +190,10 @@ export async function deleteStage(formData: FormData) {
     redirect("/dashboard/deals/pipelines?error=" +
       encodeURIComponent(`“${stage.name}” still has ${count} deal(s) — move them first.`));
   }
-  await supabase.from("deal_stages").delete().eq("id", stageId).eq("org_id", org.orgId);
+  const result = await supabase.from("deal_stages").delete().eq("id", stageId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not delete the stage");
+  if (failure)
+    redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent(`${failure} The stage was NOT deleted.`));
   revalidatePath("/dashboard/deals");
   redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Stage deleted."));
 }
@@ -287,8 +302,43 @@ export async function publishCustomModule(formData: FormData) {
     .eq("org_id", org.orgId).eq("id", id).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   if (!mod) redirect("/dashboard/modules?error=" + encodeURIComponent("Module not found."));
-  const row = mod as { slug: string; status?: string; draft_fields?: unknown; draft_config?: unknown; version?: number };
-  const { error } = await supabase.from("custom_modules").update({
+  const row = mod as {
+    slug: string; name?: string; icon?: string; status?: string;
+    fields?: unknown; config?: unknown;
+    draft_fields?: unknown; draft_config?: unknown; version?: number;
+  };
+  // Destructive-approval gate, same diff/publishDecision as the
+  // Studio custom-app publish: republishing a live module whose
+  // draft removes/retypes fields or widens visibility needs the
+  // explicit approve_destructive tick — the editor's client-side
+  // checkbox alone was bypassable by posting this action directly.
+  if (row.status === "published" && row.draft_fields) {
+    const liveConfig = (row.config ?? {}) as Record<string, unknown>;
+    const draftConfig = (row.draft_config ?? {}) as Record<string, unknown>;
+    const slug = String(liveConfig.logicalSlug ?? draftConfig.logicalSlug ?? row.slug);
+    const changes = diffSchema(
+      [{ slug, fields: (row.fields ?? []) as never, config: liveConfig as never }],
+      [{
+        name: row.name ?? row.slug, slug, icon: row.icon ?? "",
+        fields: row.draft_fields as never,
+        // A draft config without permissions would publish with the
+        // defaults in force — diff against exactly that, so dropping
+        // stored restrictions counts as widening. (diffSchema also
+        // requires permissions to exist.)
+        config: (Object.keys(draftConfig).length
+          ? { ...draftConfig, permissions: {
+              ...DEFAULT_PERMISSIONS,
+              ...((draftConfig.permissions ?? {}) as object),
+            } }
+          : liveConfig) as never,
+      }]);
+    const decision = publishDecision(
+      changes, formData.get("approve_destructive") === "on");
+    if (!decision.ok)
+      redirect(`/dashboard/modules/${row.slug}?screen=design&error=` +
+        encodeURIComponent(decision.reason!));
+  }
+  let publishQuery = supabase.from("custom_modules").update({
     status: "published",
     ...(row.draft_fields ? { fields: row.draft_fields } : {}),
     ...(row.draft_config && Object.keys(row.draft_config as object).length
@@ -296,10 +346,18 @@ export async function publishCustomModule(formData: FormData) {
     draft_fields: null, draft_config: {},
     version: (row.version ?? 1) + (row.status === "published" ? 1 : 0),
     published_at: new Date().toISOString(),
-  }).eq("org_id", org.orgId).eq("id", id);
-  if (error)
+  }).eq("org_id", org.orgId).eq("id", id).select("id");
+  // Optimistic guard: if the module changed since we read it (another
+  // publish/design save), zero rows match instead of clobbering it.
+  if (typeof row.version === "number")
+    publishQuery = publishQuery.eq("version", row.version);
+  const published = await publishQuery;
+  const publishFailure = writeFailure(published, "Could not publish the module");
+  if (publishFailure)
     redirect("/dashboard/modules?error=" + encodeURIComponent(
-      "Apply migration 20261219170000_custom_apps.sql in Supabase first, then publish."));
+      published.error
+        ? "Apply migration 20261219170000_custom_apps.sql in Supabase first, then publish."
+        : `${publishFailure} It was NOT published — reload and try again.`));
   revalidatePath("/dashboard/modules");
   redirect(`/dashboard/modules/${row.slug}?done=` + encodeURIComponent("Module published — live now."));
 }
@@ -314,11 +372,13 @@ export async function togglePlaybookItem(
   const { data: deal } = await supabase.from("deals")
     .select("playbook_done").eq("id", dealId).eq("org_id", org.orgId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
-  const all = ((deal?.playbook_done ?? {}) as Record<string, Record<string, boolean>>);
+  if (!deal) throw new Error("Deal not found in this workspace. Nothing was changed.");
+  const all = ((deal.playbook_done ?? {}) as Record<string, Record<string, boolean>>);
   all[stage] = { ...(all[stage] ?? {}), [item]: done };
-  await supabase.from("deals").update({ playbook_done: all })
-    .eq("id", dealId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  const result = await supabase.from("deals").update({ playbook_done: all })
+    .eq("id", dealId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not update the playbook");
+  if (failure) throw new Error(`${failure} Nothing was changed.`);
   revalidatePath(`/dashboard/deals/${dealId}`);
 }
 
@@ -364,7 +424,10 @@ export async function deleteTerritory(formData: FormData) {
   if (!canDelete(org.role)) throw new Error("No permission.");
   const id = cleanText(formData.get("territory_id"), 60);
   const supabase = await createClient();
-  await supabase.from("territories").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("territories").delete().eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not delete the territory");
+  if (failure)
+    redirect("/dashboard/deals/pipelines?error=" + encodeURIComponent(`${failure} The territory was NOT deleted.`));
   revalidatePath("/dashboard/deals/pipelines");
   redirect("/dashboard/deals/pipelines?done=" + encodeURIComponent("Territory deleted."));
 }

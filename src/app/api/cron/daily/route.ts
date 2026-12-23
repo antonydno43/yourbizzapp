@@ -126,15 +126,22 @@ export async function GET(request: Request) {
     if (delayed?.length) {
       const { runWorkflowActions } = await import("@/lib/workflows");
       for (const run of delayed) {
+        // Fresh claim stamp per run (like the outbox sweep): it is
+        // this holder's token, and the finish below must match it.
+        const claimStamp = new Date().toISOString();
         let claimQuery = svc.from("workflow_delayed_runs")
-          .update({ status: "processing", claimed_at: now.toISOString() })
+          .update({ status: "processing", claimed_at: claimStamp })
           .eq("id", run.id).eq("status", run.status);
-        if (run.status === "processing" && run.claimed_at)
-          claimQuery = claimQuery.eq("claimed_at", run.claimed_at);
+        // Match the exact prior claim stamp (or its absence) so two
+        // reclaimers of a stale/unstamped row cannot both win.
+        claimQuery = run.claimed_at
+          ? claimQuery.eq("claimed_at", run.claimed_at)
+          : claimQuery.is("claimed_at", null);
         const { data: claimed, error: claimError } = await claimQuery
           .select("id").maybeSingle()
           .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
         if (!claimed && !claimError) continue; // another cron won it
+        let fallbackClaim = false;
         if (!claimed && claimError) {
           // Pre-migration fallback claim: atomic pending -> done.
           const { data: fallback } = await svc.from("workflow_delayed_runs")
@@ -142,17 +149,34 @@ export async function GET(request: Request) {
             .eq("id", run.id).eq("status", "pending")
             .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
           if (!fallback) continue;
+          fallbackClaim = true;
         }
-        const results = await runWorkflowActions(
-          svc, run.org_id,
-          (Array.isArray(run.actions) ? run.actions : []) as { type: string }[],
-          (run.record ?? {}) as Record<string, unknown>,
-          { workflowId: run.workflow_id });
-        await svc.from("workflow_delayed_runs")
+        let results: string[];
+        try {
+          results = await runWorkflowActions(
+            svc, run.org_id,
+            (Array.isArray(run.actions) ? run.actions : []) as { type: string }[],
+            (run.record ?? {}) as Record<string, unknown>,
+            { workflowId: run.workflow_id });
+        } catch (e) {
+          results = [`failed: ${e instanceof Error ? e.message : "workflow actions failed"}`];
+        }
+        // Guarded finish (outbox pattern): only the holder of THIS
+        // claim writes the outcome. If execution ran past the stale
+        // window and another cron reclaimed the row, this late write
+        // must not regress its status or double-log the run.
+        let finishQuery = svc.from("workflow_delayed_runs")
           .update({ status: results.some((r) => r.startsWith("failed")) ? "failed" : "done" })
           .eq("id", run.id);
+        finishQuery = fallbackClaim
+          ? finishQuery.eq("status", "done")
+          : finishQuery.eq("status", "processing").eq("claimed_at", claimStamp);
+        const { data: finished } = await finishQuery
+          .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+        if (!finished) continue; // reclaimed — the new holder owns it
         await svc.from("workflow_runs").insert({
-          workflow_id: run.workflow_id, status: "done",
+          workflow_id: run.workflow_id,
+          status: results.some((r) => r.startsWith("failed")) ? "failed" : "done",
           detail: { delayed: true, results },
         }).then(() => undefined, () => undefined);
       }
@@ -485,20 +509,71 @@ export async function GET(request: Request) {
     }
   }
 
-  /* 4) Downgrade expired paid plans */
-  const { data: expired } = await svc
-    .from("subscriptions")
-    .select("org_id, plan")
-    .neq("plan", "free")
-    .not("current_period_end", "is", null)
-    .lt("current_period_end", now.toISOString())
-    .limit(100);
-  for (const sub of expired ?? []) {
-    await svc.from("organizations").update({ plan: "free" }).eq("id", sub.org_id);
-    await svc.from("subscriptions")
-      .update({ plan: "free", status: "cancelled" })
-      .eq("org_id", sub.org_id);
-    summary.downgraded++;
+  /* 4) Downgrade expired paid plans. Each downgrade re-checks expiry
+     under row locks (RPC), so a renewal webhook landing between the
+     read and the write can never be overwritten back to Free; batches
+     loop so a backlog over 100 does not keep paid limits for days. */
+  for (let batch = 0; batch < 20; batch++) {
+    const { data: expired, error: expiredError } = await svc
+      .from("subscriptions")
+      .select("org_id, plan, current_period_end")
+      .neq("plan", "free")
+      .not("current_period_end", "is", null)
+      .lt("current_period_end", now.toISOString())
+      .limit(100);
+    if (expiredError) {
+      console.error("Cron expired-plan read failed:", expiredError.message);
+      break;
+    }
+    if (!expired?.length) break;
+    let progressed = false;
+    for (const sub of expired) {
+      const { data: downgraded, error: rpcError } = await svc.rpc(
+        "downgrade_expired_subscription",
+        { p_org_id: sub.org_id }
+      );
+      if (!rpcError) {
+        if (downgraded === true) {
+          summary.downgraded++;
+          progressed = true;
+        }
+        continue;
+      }
+      const missingRpc =
+        rpcError.code === "PGRST202" ||
+        rpcError.code === "42883" ||
+        /could not find the function|function .* does not exist/i.test(rpcError.message);
+      if (!missingRpc) {
+        console.error("Cron downgrade failed:", rpcError.message);
+        continue;
+      }
+      // Pre-migration fallback: conditional subscription update first
+      // (only if still expired at write time), org second.
+      const { data: updated, error: subUpdateError } = await svc
+        .from("subscriptions")
+        .update({ plan: "free", status: "cancelled", cancel_at_period_end: true })
+        .eq("org_id", sub.org_id)
+        .eq("plan", sub.plan)
+        .lt("current_period_end", now.toISOString())
+        .select("org_id");
+      if (subUpdateError) {
+        console.error("Cron downgrade failed:", subUpdateError.message);
+        continue;
+      }
+      if (!updated?.length) continue; // renewed in the meantime
+      progressed = true;
+      const { error: orgUpdateError } = await svc
+        .from("organizations")
+        .update({ plan: "free" })
+        .eq("id", sub.org_id)
+        .eq("plan", sub.plan);
+      if (orgUpdateError) {
+        console.error("Cron downgrade org update failed:", orgUpdateError.message);
+        continue;
+      }
+      summary.downgraded++;
+    }
+    if (!progressed || expired.length < 100) break;
   }
 
   /* 5) Weekly owner report (Mondays UTC): last 7 days in one email */

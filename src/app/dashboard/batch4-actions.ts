@@ -7,6 +7,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText } from "@/lib/security";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -22,20 +23,23 @@ function rupees(formData: FormData, key: string): number {
 export async function toggleLeadVip(leadId: string, vip: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("leads").update({ is_vip: vip })
-    .eq("id", leadId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  const result = await supabase.from("leads").update({ is_vip: vip })
+    .eq("id", leadId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not update VIP status");
+  if (failure)
+    redirect(`/dashboard/leads/${leadId}?error=` + encodeURIComponent(`${failure} Nothing was changed.`));
   revalidatePath(`/dashboard/leads/${leadId}`);
-  redirect(`/dashboard/leads/${leadId}`);
+  redirect(`/dashboard/leads/${leadId}?done=` + encodeURIComponent(vip ? "Lead marked VIP." : "VIP mark removed."));
 }
 
 export async function toggleDoNotContact(leadId: string, dnc: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("leads").update({ do_not_contact: dnc })
-    .eq("id", leadId).eq("org_id", org.orgId);
-  if (error) redirect(`/dashboard/leads/${leadId}?error=` + encodeURIComponent(
-    `Could not update Do not contact: ${error.message}`));
+  const result = await supabase.from("leads").update({ do_not_contact: dnc })
+    .eq("id", leadId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not update Do not contact");
+  if (failure) redirect(`/dashboard/leads/${leadId}?error=` + encodeURIComponent(
+    `${failure} Nothing was changed.`));
   revalidatePath(`/dashboard/leads/${leadId}`);
   redirect(`/dashboard/leads/${leadId}`);
 }
@@ -73,11 +77,12 @@ export async function scheduleMessage(formData: FormData) {
 export async function saveSignature(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("profiles")
+  const result = await supabase.from("profiles")
     .update({ signature: cleanText(formData.get("signature"), 500) || null })
-    .eq("id", org.userId);
-  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
-    `Could not save signature: ${error.message}`));
+    .eq("id", org.userId).select("id");
+  const failure = writeFailure(result, "Could not save signature");
+  if (failure) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `${failure} Your signature was NOT saved.`));
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent(
     "Signature saved — it is appended to emails you send from lead/contact records."));
@@ -113,7 +118,7 @@ export async function updateInvoiceCollection(formData: FormData) {
   const lateFeeRaw = cleanText(formData.get("late_fee_percent"), 10);
   const lateFee = Number(lateFeeRaw);
   const docTypeRaw = String(formData.get("doc_type") ?? "");
-  const { error } = await supabase.from("invoices").update({
+  const result = await supabase.from("invoices").update({
     promise_to_pay: cleanText(formData.get("promise_to_pay"), 10) || current.promise_to_pay,
     disputed: formData.has("disputed") || formData.has("collection_form")
       ? formData.get("disputed") === "on" : current.disputed,
@@ -129,9 +134,10 @@ export async function updateInvoiceCollection(formData: FormData) {
     transporter: cleanText(formData.get("transporter"), 80) || current.transporter,
     reverse_charge: formData.has("reverse_charge") || formData.has("collection_form")
       ? formData.get("reverse_charge") === "on" : current.reverse_charge,
-  }).eq("id", invoiceId).eq("org_id", org.orgId);
-  if (error) redirect("/dashboard/books?error=" + encodeURIComponent(
-    `Could not save invoice collection details: ${error.message}`));
+  }).eq("id", invoiceId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save invoice collection details");
+  if (failure) redirect("/dashboard/books?error=" + encodeURIComponent(
+    `${failure} Nothing was saved.`));
   revalidatePath("/dashboard/books");
   redirect("/dashboard/books?done=" + encodeURIComponent("Invoice collection details saved."));
 }
@@ -154,14 +160,19 @@ export async function addSerialUnit(formData: FormData) {
 export async function updateOrderDelivery(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("sales_orders").update({
+  const deliveryStatus = String(formData.get("delivery_status") ?? "");
+  if (!["pending", "packed", "shipped", "delivered", "returned"].includes(deliveryStatus))
+    redirect("/dashboard/quotes?error=" + encodeURIComponent(
+      `Unknown delivery status "${deliveryStatus}". Nothing was changed.`));
+  const result = await supabase.from("sales_orders").update({
     tracking_no: cleanText(formData.get("tracking_no"), 80) || null,
     courier: cleanText(formData.get("courier"), 60) || null,
-    delivery_status: ["pending", "packed", "shipped", "delivered", "returned"].includes(
-      String(formData.get("delivery_status")))
-      ? String(formData.get("delivery_status")) : "pending",
+    delivery_status: deliveryStatus,
   }).eq("id", cleanText(formData.get("order_id"), 60)).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+    .select("id");
+  const failure = writeFailure(result, "Could not update delivery");
+  if (failure)
+    redirect("/dashboard/quotes?error=" + encodeURIComponent(`${failure} Delivery was NOT updated.`));
   revalidatePath("/dashboard/quotes");
   redirect("/dashboard/quotes?done=" + encodeURIComponent("Delivery updated."));
 }
@@ -237,13 +248,18 @@ export async function addChangeRequest(formData: FormData) {
 export async function setProjectHealth(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("projects").update({
-    health: ["green", "amber", "red"].includes(String(formData.get("health")))
-      ? String(formData.get("health")) : "green",
-  }).eq("id", cleanText(formData.get("project_id"), 60)).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  const health = String(formData.get("health") ?? "");
+  if (!["green", "amber", "red"].includes(health))
+    redirect("/dashboard/projects?error=" + encodeURIComponent(
+      `Unknown project health "${health}". Nothing was changed.`));
+  const result = await supabase.from("projects").update({ health })
+    .eq("id", cleanText(formData.get("project_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeFailure(result, "Could not save project health");
+  if (failure)
+    redirect("/dashboard/projects?error=" + encodeURIComponent(`${failure} Nothing was changed.`));
   revalidatePath("/dashboard/projects");
-  redirect("/dashboard/projects");
+  redirect("/dashboard/projects?done=" + encodeURIComponent("Project health saved."));
 }
 
 export async function addVisitLog(formData: FormData) {

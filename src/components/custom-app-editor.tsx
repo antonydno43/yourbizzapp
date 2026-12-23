@@ -678,6 +678,9 @@ export function CustomAppEditor(props: CustomAppEditorProps) {
           <form action={props.publishAction} className="mt-3"
             onSubmit={() => setPublishing(true)}>
             <input type="hidden" name="module_id" value={props.moduleId} />
+            {ackDestructive && (
+              <input type="hidden" name="approve_destructive" value="on" />
+            )}
             <button type="submit"
               disabled={publishing || dirty || errors.length > 0 ||
                 (destructive.length > 0 && !ackDestructive)}

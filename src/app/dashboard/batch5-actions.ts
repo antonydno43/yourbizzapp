@@ -11,6 +11,7 @@ import type { FormField } from "@/lib/form-fields";
 import { validateFormSchema, formErrors } from "@/lib/forms/validate";
 import { draftSettingsOf, type WebFormRow } from "@/lib/forms/publish";
 import { emitSafe } from "@/lib/integration/emit";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -325,11 +326,13 @@ export async function addContract(formData: FormData) {
 export async function snoozeTask(taskId: string) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("tasks").update({
+  const result = await supabase.from("tasks").update({
     snoozed_until: new Date(Date.now() + 86400000).toISOString(),
     due_at: new Date(Date.now() + 86400000).toISOString(),
-  }).eq("id", taskId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+  }).eq("id", taskId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not snooze the task");
+  if (failure)
+    redirect("/dashboard/tasks?error=" + encodeURIComponent(`${failure} The task was NOT snoozed.`));
   revalidatePath("/dashboard/tasks");
   redirect("/dashboard/tasks?done=" + encodeURIComponent("Task snoozed to tomorrow."));
 }
@@ -359,21 +362,24 @@ export async function saveFormBuilder(formData: FormData) {
   if (errors.length && (fields as FormField[]).length > 0)
     redirect(`/dashboard/forms/${formId}/builder?error=` +
       encodeURIComponent(`Not saved: ${errors.map((e) => e.message).join(" ")}`));
-  const { error } = await supabase.from("web_forms")
+  const result = await supabase.from("web_forms")
     .update({ draft_fields: fields, draft_settings: settings })
-    .eq("id", formId).eq("org_id", org.orgId);
-  if (error) {
+    .eq("id", formId).eq("org_id", org.orgId).select("id");
+  if (result.error) {
     // Pre-migration fallback: no draft columns yet, save live as before.
-    if (!/column|schema cache|PGRST204|draft_/i.test(error.message))
-      throw new Error(error.message);
+    if (!/column|schema cache|PGRST204|draft_/i.test(result.error.message))
+      throw new Error(result.error.message);
     const retry = await supabase.from("web_forms")
       .update({ fields, display_mode: mode })
-      .eq("id", formId).eq("org_id", org.orgId);
-    if (retry.error) throw new Error(retry.error.message);
+      .eq("id", formId).eq("org_id", org.orgId).select("id");
+    const retryFailure = writeFailure(retry, "Could not save the form");
+    if (retryFailure) throw new Error(`${retryFailure} The form was NOT saved.`);
     revalidatePath("/dashboard/forms");
     redirect(`/dashboard/forms/${formId}/builder?done=` +
       encodeURIComponent(`Form saved — ${fields.length} fields live on the public link. (Apply the forms-versions migration for draft/publish.)`));
   }
+  const failure = writeFailure(result, "Could not save the form draft");
+  if (failure) throw new Error(`${failure} The draft was NOT saved.`);
   revalidatePath("/dashboard/forms");
   redirect(`/dashboard/forms/${formId}/builder?done=` +
     encodeURIComponent(`Draft saved — ${fields.length} fields. Review the preview, then Publish to update the public link.`));

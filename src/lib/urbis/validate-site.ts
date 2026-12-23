@@ -182,6 +182,32 @@ function linkIssue(
   if (!h || h === "#") return "dead '#' / empty link";
   const unsafe = unsafeUrlReason(h);
   if (unsafe) return unsafe;
+  // Prefixed targets the builder itself writes (page-links.ts):
+  // page:<slug> | form:<slug> | action:<name> | whatsapp:<phone>.
+  const prefixed = h.match(/^(page|form|action|whatsapp|wa):(.+)$/i);
+  if (prefixed) {
+    const kind = prefixed[1].toLowerCase();
+    const target = prefixed[2].trim().replace(/^\//, "");
+    if (kind === "page")
+      return slugs.has(target) || target === page.slug
+        ? null : `internal link "${href}" does not resolve to a page in this site`;
+    if (kind === "form")
+      return /^[a-z0-9][a-z0-9-]{0,79}$/.test(target)
+        ? null : `form link "${href}" has an invalid form slug`;
+    if (kind === "whatsapp" || kind === "wa")
+      return target.replace(/\D/g, "").length >= 7
+        ? null : "WhatsApp link has no usable number";
+    const actionBlocks: Record<string, string> = {
+      order: "order", reserve: "reservation", reservation: "reservation",
+      support: "support", enquiry: "enquiry", enquire: "enquiry",
+      menu: "live-menu", catering: "catering", newsletter: "newsletter",
+      reviews: "reviews-submit", contact: "contact", location: "location",
+    };
+    const blockType = actionBlocks[target.toLowerCase()];
+    if (!blockType) return `unknown action link "${href}"`;
+    return page.blocks.some((b) => b.type === blockType && !b.hidden)
+      ? null : `link targets action:${target} but there is no ${blockType} section`;
+  }
   if (/^(https?:\/\/|mailto:|tel:)/i.test(h)) {
     if (/^tel:/i.test(h) && h.replace(/\D/g, "").length < 7) return "phone link has no usable number";
     if (/^mailto:/i.test(h) && !/^mailto:[^@\s]+@[^@\s]+\.[^@\s]+$/i.test(h)) return "malformed email link";
@@ -258,6 +284,8 @@ export function validateSite(
   for (const page of pages) {
     const slug = page.slug || "(missing slug)";
     if (!page.slug) push("error", "missing-slug", "Page has no slug", slug);
+    else if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(page.slug))
+      push("error", "invalid-slug", `Page slug "${page.slug}" is not URL-safe`, slug);
     else if (seenSlugs.has(page.slug)) push("error", "duplicate-slug", `Duplicate page slug "${page.slug}"`, slug);
     seenSlugs.add(page.slug);
     if (!str(page.title)) push("error", "missing-title", "Page has no title", slug);
@@ -265,6 +293,10 @@ export function validateSite(
     // SEO (§44: title + description per page, unique across the site).
     if (!str(page.seoTitle)) push("warning", "missing-seo-title", "Page has no SEO title", slug);
     if (!str(page.seoDescription)) push("warning", "missing-seo-description", "Page has no SEO description", slug);
+    if (str(page.seoTitle).length > 60)
+      push("warning", "seo-title-long", "SEO title is over 60 characters (search results truncate it)", slug);
+    if (str(page.seoDescription).length > 160)
+      push("warning", "seo-description-long", "SEO description is over 160 characters (search results truncate it)", slug);
     const seoKey = norm(str(page.seoTitle));
     if (seoKey) {
       const first = seenSeoTitles.get(seoKey);
@@ -515,6 +547,9 @@ export function validateSite(
             break;
           }
         }
+        if (new Set(fields.map((f) => str(f.key))).size !== fields.length)
+          at("error", "form-field-duplicate",
+            "Form has duplicate field keys (submissions would overwrite each other)");
         const purpose = str(b.purpose);
         if ((purpose === "newsletter" || b.newsletter === true) &&
             fields.length && !fields.some((f) =>
@@ -551,6 +586,21 @@ export function validateSite(
           at("warning", "newsletter-missing-form",
             "Contact section asks for newsletter signup but no form is shown");
         }
+      }
+      if (b.type === "custom-list" &&
+          (b.liveRecords === true || b.allowSubmit === true) &&
+          !str(b.moduleSlug)) {
+        at("error", "custom-list-unbound",
+          "Custom-list block is live/submittable but names no module (moduleSlug) — it would render/submit nothing");
+      }
+      if (b.type === "carousel") {
+        const images = arr(b.images).map(str).filter(Boolean);
+        if (!images.length)
+          at("error", "empty-carousel", "Carousel has no images");
+        for (const url of images)
+          if (isPlaceholderImageUrl(url) || unsafeUrlReason(url))
+            at("error", "placeholder-image",
+              `Carousel image is a placeholder or non-public/non-HTTPS URL: ${url.slice(0, 80)}`);
       }
       if (b.type === "whatsapp" && !str(b.phone)) {
         at("warning", "empty-whatsapp", "WhatsApp section has no phone number (renderer hides it)");

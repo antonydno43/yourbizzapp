@@ -6,6 +6,7 @@ import { getOrgContext, type OrgContext } from "@/lib/org";
 import { rateLimitActor } from "@/lib/rate-limit";
 import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
+import { writeFailure } from "@/lib/write-check";
 
 import {
   appendMessage, createVersion, getOrCreateThread, getProject,
@@ -97,14 +98,15 @@ export async function generateFormDraftAction(formData: FormData) {
     if (!loaded.ok) back(id, undefined, loaded.error);
     const existingForm = loaded.ok ? loaded.data : null;
     if (existingForm) {
-      const { error } = await supabase.from("web_forms").update({
+      const updated = await supabase.from("web_forms").update({
         draft_fields: draft.fields,
         draft_settings: draft.settings,
         headline: draft.headline,
         success_message: draft.successMessage,
         theme: draft.theme,
-      }).eq("org_id", actor.orgId).eq("id", existingFormId);
-      if (error) back(id, undefined, `Could not update the form draft: ${error.message}`);
+      }).eq("org_id", actor.orgId).eq("id", existingFormId).select("id");
+      const updateFailure = writeFailure(updated, "Could not update the form draft");
+      if (updateFailure) back(id, undefined, updateFailure);
       slug = existingForm.slug;
     } else {
       formId = null;
@@ -190,12 +192,29 @@ export async function applyFormProposalAction(formData: FormData) {
     back(id, undefined, "That proposal is no longer pending.");
   const formId = String(payload!.formId ?? "");
   const fields = payload!.fields as FormField[];
-  const { error } = await supabase.from("web_forms")
+  // Atomic claim first: only the caller that flips pending -> applied
+  // (matching the exact prior state) may apply, so a double-click /
+  // retry cannot apply twice or create duplicate versions.
+  const claim = await supabase.from("builder_messages")
+    .update({ payload: { ...payload, state: "applied" } })
+    .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId)
+    .eq("payload->>state", "pending")
+    .select("id");
+  if (writeFailure(claim, "Could not claim the proposal"))
+    back(id, undefined, "That proposal is no longer pending — it was already applied or discarded.");
+  const updated = await supabase.from("web_forms")
     .update({ draft_fields: fields })
-    .eq("org_id", actor.orgId).eq("id", formId);
-  if (error) back(id, undefined, `Could not apply: ${error.message}. If the forms-versions migration is not applied yet, edit in the Forms builder instead.`);
-  await supabase.from("builder_messages").update({ payload: { ...payload, state: "applied" } })
-    .eq("org_id", actor.orgId).eq("id", messageId);
+    .eq("org_id", actor.orgId).eq("id", formId).select("id");
+  const applyFailure = writeFailure(updated, "Could not apply");
+  if (applyFailure) {
+    // Release the claim (guarded) so the proposal can be retried.
+    await supabase.from("builder_messages")
+      .update({ payload: { ...payload, state: "pending" } })
+      .eq("org_id", actor.orgId).eq("id", messageId)
+      .eq("payload->>state", "applied").select("id")
+      .then((r) => r, () => ({ data: null }));
+    back(id, undefined, `${applyFailure}. If the forms-versions migration is not applied yet, edit in the Forms builder instead.`);
+  }
   await createVersion(supabase, actor, {
     projectId: id,
     snapshot: { form: { id: formId, fields } },
@@ -215,9 +234,15 @@ export async function discardFormProposalAction(formData: FormData) {
   const { data: msg } = await supabase.from("builder_messages").select("payload")
     .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId).maybeSingle();
   const payload = (msg as { payload?: Record<string, unknown> } | null)?.payload;
-  if (payload?.kind === "form_edit_proposal")
-    await supabase.from("builder_messages").update({ payload: { ...payload, state: "discarded" } })
-      .eq("org_id", actor.orgId).eq("id", messageId);
+  if (payload?.kind !== "form_edit_proposal" || payload.state !== "pending")
+    back(id, undefined, "That proposal is no longer pending — nothing was discarded.");
+  const discarded = await supabase.from("builder_messages")
+    .update({ payload: { ...payload, state: "discarded" } })
+    .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId)
+    .eq("payload->>state", "pending")
+    .select("id");
+  const discardFailure = writeFailure(discarded, "Could not discard the proposal");
+  if (discardFailure) back(id, undefined, discardFailure);
   revalidatePath(`/dashboard/studio/${id}`);
   back(id, "Proposal discarded — form draft unchanged");
 }

@@ -382,7 +382,7 @@ export interface DomainEventInput {
 }
 
 const SENSITIVE_KEY =
-  /(password|secret|token|api[_-]?key|authorization|cookie|otp|pin\b|card|cvv)/i;
+  /(password|secret|token|api[_-]?key|authorization|cookie|otp|pin\b|card|cvv|credential|(^|[_-])(auth|session|private)([_-]|$))/i;
 const MAX_PAYLOAD_KEYS = 24;
 const MAX_STRING = 300;
 
@@ -422,21 +422,31 @@ function minimizeValue(value: unknown, depth: number): unknown {
   return null;
 }
 
+/** Empty/blank optional ids become null — an empty-string
+ *  idempotency key would collide on the unique (org_id,
+ *  idempotency_key) index across unrelated events, and an
+ *  empty-string uuid column value fails the whole insert. */
+const blankToNull = (v: string | null | undefined): string | null => {
+  const t = typeof v === "string" ? v.trim() : "";
+  return t ? t : null;
+};
+
 /** Row shape for domain_events (ids/timestamps default in Postgres). */
 export function buildEventRow(input: DomainEventInput) {
   const def = EVENT_DEFS[input.eventType];
   if (!def) throw new Error(`Unknown domain event: ${input.eventType}`);
   if (!input.orgId) throw new Error("Domain event requires a workspace id");
+  const correlationId = blankToNull(input.correlationId);
   return {
     org_id: input.orgId,
     event_type: input.eventType,
     schema_version: def.schemaVersion,
-    aggregate_type: input.aggregateType ?? null,
-    aggregate_id: input.aggregateId ?? null,
-    actor_id: input.actorId ?? null,
-    ...(input.correlationId ? { correlation_id: input.correlationId } : {}),
-    causation_id: input.causationId ?? null,
-    idempotency_key: input.idempotencyKey?.slice(0, 200) ?? null,
+    aggregate_type: blankToNull(input.aggregateType),
+    aggregate_id: blankToNull(input.aggregateId),
+    actor_id: blankToNull(input.actorId),
+    ...(correlationId ? { correlation_id: correlationId } : {}),
+    causation_id: blankToNull(input.causationId),
+    idempotency_key: blankToNull(input.idempotencyKey)?.slice(0, 200) ?? null,
     payload: minimizePayload(input.payload),
   };
 }
@@ -503,7 +513,12 @@ export function isClaimable(
 ): boolean {
   if (row.status === "pending" || row.status === "failed")
     return new Date(row.next_attempt_at).getTime() <= now.getTime();
-  if (row.status === "processing" && row.locked_at)
+  if (row.status === "processing") {
+    // The claim update always stamps locked_at atomically, so a
+    // processing row without one is stranded (manual edit / partial
+    // write) and must be reclaimable, not stuck forever.
+    if (!row.locked_at) return true;
     return now.getTime() - new Date(row.locked_at).getTime() > OUTBOX_LOCK_STALE_MS;
+  }
   return false;
 }

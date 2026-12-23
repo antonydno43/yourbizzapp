@@ -1000,9 +1000,14 @@ export async function addSitePage(input: AddSitePageInput): Promise<AddSitePageR
   }
 
   // A live page reclaims its address from any old redirect row.
-  await supabase.from("page_redirects").delete()
-    .eq("org_id", org.orgId).eq("from_slug", slug)
-    .then((r) => r, () => null);
+  // Zero rows is fine (no redirect existed); a real error (other
+  // than the pre-migration missing table) is reported in the result.
+  const reclaim = await supabase.from("page_redirects").delete()
+    .eq("org_id", org.orgId).eq("from_slug", slug).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "delete failed" } }));
+  const reclaimNote = reclaim.error && !isMissingRedirectsTable(reclaim.error as DbError)
+    ? ` Note: an old redirect for /${slug} could not be cleared (${(reclaim.error as DbError).message}) — delete it under Redirects.`
+    : "";
 
   // Nav auto-include: write the new page into every sibling's menu,
   // preserving each page's existing rows + section anchors. Pages
@@ -1049,7 +1054,7 @@ export async function addSitePage(input: AddSitePageInput): Promise<AddSitePageR
     navUpdated, navSkipped,
     warning: resolved.warning ?? undefined,
     message: `Page “${title}” added to your website at /p/${org.orgSlug}/${slug} (draft — publish it to go live).` +
-      slugNote + duplicateNote +
+      slugNote + duplicateNote + reclaimNote +
       (addToNav
         ? ` It was added to the site menu on ${navUpdated} other page${navUpdated === 1 ? "" : "s"}` +
           (navSkipped ? ` (${navSkipped} skipped — no hero/footer section to carry a menu, or menu full)` : "") +

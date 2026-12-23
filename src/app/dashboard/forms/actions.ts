@@ -10,6 +10,7 @@ import {
 } from "@/lib/forms/publish";
 import { normalizeSettings, type FormEnding } from "@/lib/forms/schema";
 import { validateFormSchema, formErrors } from "@/lib/forms/validate";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -116,10 +117,13 @@ export async function saveFormSettingsAction(formData: FormData) {
   if (errors.length)
     back(path, undefined, `Not saved: ${errors.map((e) => e.message).join(" ")}`);
 
-  const { error } = await supabase.from("web_forms")
+  const result = await supabase.from("web_forms")
     .update({ draft_settings: settings })
-    .eq("org_id", actor.orgId).eq("id", formId);
-  if (error) back(path, undefined, migrationHint(error.message));
+    .eq("org_id", actor.orgId).eq("id", formId).select("id");
+  const failure = writeFailure(result, "Could not save form settings");
+  if (failure) back(path, undefined,
+    result.error ? migrationHint(result.error.message)
+      : `${failure} Nothing was saved.`);
   revalidatePath(path);
   back(path, "CRM mapping & endings saved to the draft — Publish to apply them live.");
 }

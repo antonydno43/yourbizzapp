@@ -10,6 +10,12 @@ import { rateLimitRequest } from "@/lib/rate-limit";
  * from lib/plans, then a subscription the checkout can authorize.
  * Activation happens in the webhook (subscription.activated/charged)
  * so a closed browser tab can never lose a paying customer.
+ * Nothing about the workspace's entitlement is written here: the old
+ * code upserted plan/status/razorpay_subscription_id BEFORE payment,
+ * so abandoning checkout rewrote the current subscription (orphaning
+ * a still-renewing Razorpay subscription and pointing Cancel at the
+ * unpaid one). Only the Razorpay plan-id cache is stored; the webhook
+ * activation writes plan/status/subscription-id atomically.
  */
 export async function POST(request: Request) {
   const org = await getOrgContext();
@@ -34,11 +40,29 @@ export async function POST(request: Request) {
   const headers = { Authorization: auth, "Content-Type": "application/json" };
 
   const svc = await createServiceClient();
-  const { data: sub } = await svc
+  const { data: sub, error: subError } = await svc
     .from("subscriptions")
-    .select("razorpay_plan_id, razorpay_subscription_id, plan, status")
+    .select("razorpay_plan_id, razorpay_subscription_id, plan, status, cancel_at_period_end")
     .eq("org_id", org.orgId)
     .maybeSingle();
+  if (subError) {
+    return NextResponse.json(
+      { error: "Could not load your current subscription. Nothing was charged." },
+      { status: 500 }
+    );
+  }
+  // A live recurring subscription that is not already cancelling must
+  // be cancelled first — otherwise both subscriptions keep charging
+  // and their webhooks fight over the workspace plan.
+  if (sub?.razorpay_subscription_id && sub.status === "active" && !sub.cancel_at_period_end) {
+    return NextResponse.json(
+      {
+        error:
+          "This workspace already has an active auto-renewing subscription. Cancel it first (access continues to the period end), then subscribe to the new plan — otherwise both would charge you.",
+      },
+      { status: 409 }
+    );
+  }
 
   let razorpayPlanId = sub?.plan === plan.id ? sub.razorpay_plan_id : null;
   if (!razorpayPlanId) {
@@ -95,17 +119,16 @@ export async function POST(request: Request) {
     );
   }
 
-  await svc.from("subscriptions").upsert(
-    {
-      org_id: org.orgId,
-      plan: plan.id,
-      status: sub?.status === "active" ? "active" : "trialing",
-      razorpay_plan_id: razorpayPlanId,
-      razorpay_subscription_id: subJson.id,
-      cancel_at_period_end: false,
-    },
+  // Cache only the Razorpay plan id (price template). Entitlement
+  // fields are written by webhook activation after real payment; a
+  // cache-write failure must not block checkout.
+  const { error: cacheError } = await svc.from("subscriptions").upsert(
+    { org_id: org.orgId, razorpay_plan_id: razorpayPlanId },
     { onConflict: "org_id" }
   );
+  if (cacheError) {
+    console.error("Razorpay plan-id cache write failed:", cacheError.message);
+  }
 
   return NextResponse.json({
     keyId,

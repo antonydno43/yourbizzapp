@@ -165,8 +165,25 @@ export function stripHiddenFieldValues(
   role: string, config?: ModuleAccessConfig | null
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  const hiddenKeys = new Set(fields
+    .filter((f) => !isFieldVisible(f, role, config)).map((f) => f.key));
+  // A computed field derived (transitively) from a hidden field
+  // leaks that field's value (salary * 1 reveals salary), so it is
+  // hidden too unless the role may see every input.
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const f of fields) {
+      if (hiddenKeys.has(f.key) || !isComputedField(f)) continue;
+      const formula = fieldFormula(f);
+      if (formula && formulaIdentifiers(formula)
+          .some((id) => hiddenKeys.has(id))) {
+        hiddenKeys.add(f.key); grew = true;
+      }
+    }
+  }
   for (const f of fields)
-    if (isFieldVisible(f, role, config) && values && f.key in values &&
+    if (!hiddenKeys.has(f.key) && values && f.key in values &&
         (!f.visibleIf ||
           expressionFieldVisible(f as AppField, values, { role })))
       out[f.key] = values[f.key];
@@ -226,12 +243,19 @@ export function normalizePermissionsInput(
     for (const role of raw[action] ?? [])
       if (!(ALL_ROLES as readonly string[]).includes(String(role).toLowerCase()))
         return { ok: false, error: `Unknown role “${role}” in ${action} permissions.` };
+  const view = cleanRoles(raw.view ?? DEFAULT_PERMISSIONS.view);
   const permissions: EntityPermissions = {
-    view: cleanRoles(raw.view ?? DEFAULT_PERMISSIONS.view),
-    // Viewer can never edit/delete (canModuleAccess enforces it too);
-    // strip here so the stored config never claims otherwise.
-    edit: cleanRoles(raw.edit ?? DEFAULT_PERMISSIONS.edit).filter((r) => r !== "viewer"),
-    delete: cleanRoles(raw.delete ?? DEFAULT_PERMISSIONS.delete).filter((r) => r !== "viewer"),
+    view,
+    // Viewer can never edit/delete, and nobody edits/deletes blind:
+    // edit/delete roles must also be able to view (owner/admin are
+    // exempt — they bypass). canModuleAccess enforces it too; strip
+    // here so the stored config never claims otherwise.
+    edit: cleanRoles(raw.edit ?? DEFAULT_PERMISSIONS.edit)
+      .filter((r) => r !== "viewer" &&
+        (view.includes(r) || r === "owner" || r === "admin")),
+    delete: cleanRoles(raw.delete ?? DEFAULT_PERMISSIONS.delete)
+      .filter((r) => r !== "viewer" &&
+        (view.includes(r) || r === "owner" || r === "admin")),
   };
   const fieldVisibility: Record<string, string[]> = {};
   for (const [key, roles] of Object.entries(input.fieldVisibility ?? {})) {
@@ -345,7 +369,17 @@ export async function buildDraftModules(
     const clash = existing ? await loadModuleBySlug(client, orgId, slug) : null;
     if (clash && clash.app_key !== plan.appKey)
       return { ok: false, error: `A module already uses slug “${slug}”. Rename the entity in the plan and rebuild.` };
-    if (clash) { moduleIds[e.slug] = clash.id; continue; }
+    if (clash) {
+      const patch = moduleStatus(clash) === "published"
+        ? { draft_fields: e.fields, draft_config: storedConfig(plan, e) }
+        : { name: e.name, icon: e.icon, fields: e.fields,
+            draft_fields: e.fields, draft_config: storedConfig(plan, e),
+            app_key: plan.appKey, status: "draft" };
+      const { error } = await client.from("custom_modules").update(patch)
+        .eq("org_id", orgId).eq("id", clash.id);
+      if (error) return { ok: false, error: migrationHint(error.message) };
+      moduleIds[e.slug] = clash.id; continue;
+    }
     const { data, error } = await client.from("custom_modules").insert({
       org_id: orgId, name: e.name, slug, icon: e.icon, fields: e.fields,
       draft_fields: e.fields, draft_config: storedConfig(plan, e),
@@ -381,6 +415,8 @@ export async function publishCustomApp(
 ): Promise<{ ok: true; data: PublishResult } | { ok: false; error: string; changes?: SchemaChange[] }> {
   const errors = planErrors(plan);
   if (errors.length) return { ok: false, error: `Publish blocked by validation: ${errors[0].message}` };
+  if (new Set(Object.values(moduleIds)).size !== plan.entities.length)
+    return { ok: false, error: "Two entities point at the same draft module — build the draft again before publishing." };
   const rows = await loadModulesByIds(client, orgId, Object.values(moduleIds));
   if (rows.length !== plan.entities.length)
     return { ok: false, error: "Draft modules are missing — build the draft again before publishing." };
@@ -625,6 +661,11 @@ export function validatePowerAppRecord(
     const pattern = f.validation?.pattern ?? f.pattern ?? f.regex;
     if (pattern) {
       try {
+        // Schema-authored regex runs on every save: cap length and
+        // reject the classic nested-quantifier ReDoS shape.
+        if (pattern.length > 200 ||
+            /\([^)]*[+*][^)]*\)\s*[+*{]/.test(pattern))
+          throw new Error("unsafe pattern");
         if (!new RegExp(pattern).test(out))
           errors.push(`“${f.label}” does not match the required format.`);
       } catch {
@@ -767,7 +808,15 @@ export function parseManualModuleFields(text: string): {
           case "required": case "*required": field.required = true; break;
           case "default": field.defaultValue = value; break;
           case "pattern": (field.validation ??= {}).pattern = value; break;
-          case "visible": field.visibleRoles = cleanRoles(value.split(",")); break;
+          case "visible": {
+            const wanted = value.split(",").map((r) => r.trim().toLowerCase()).filter(Boolean);
+            const unknown = wanted.filter(
+              (r) => !(ALL_ROLES as readonly string[]).includes(r));
+            if (unknown.length)
+              errors.push(`“${label}”: unknown role “${unknown[0]}” in visible= (use ${ALL_ROLES.join(", ")}).`);
+            field.visibleRoles = cleanRoles(wanted);
+            break;
+          }
           default:
             if (!/^\*?required$/i.test(directive))
               errors.push(`“${label}”: unknown setting “${directive}”.`);
@@ -776,8 +825,14 @@ export function parseManualModuleFields(text: string): {
       if ((field.validation?.min != null && !Number.isFinite(field.validation.min)) ||
           (field.validation?.max != null && !Number.isFinite(field.validation.max)))
         errors.push(`“${label}”: min/max must be numbers.`);
+      if (field.validation?.min != null && field.validation?.max != null &&
+          field.validation.min > field.validation.max)
+        errors.push(`“${label}”: min is greater than max.`);
       if (field.validation?.pattern) {
-        try { new RegExp(field.validation.pattern); }
+        if (field.validation.pattern.length > 200 ||
+            /\([^)]*[+*][^)]*\)\s*[+*{]/.test(field.validation.pattern))
+          errors.push(`“${label}”: pattern is too long or unsafe (nested quantifiers).`);
+        else try { new RegExp(field.validation.pattern); }
         catch { errors.push(`“${label}”: pattern is not a valid regular expression.`); }
       }
     }
@@ -824,6 +879,8 @@ export async function seedSampleRecords(
   client: SupabaseClient, orgId: string, userId: string,
   plan: CustomAppPlan, moduleIds: Record<string, string>
 ): Promise<{ ok: true; created: number } | { ok: false; error: string }> {
+  if (plan.entities.some((e) => !moduleIds[e.slug]))
+    return { ok: false, error: "Build the draft first — sample records need their modules." };
   await clearSampleRecords(client, orgId, Object.values(moduleIds));
   const sampleIdByEntity = new Map<string, string>();
   let created = 0;
@@ -1077,7 +1134,8 @@ async function validateAndCheckIntegrity(
   client: SupabaseClient, actor: RecordActor, mod: ModuleRow,
   fields: RecordField[], values: Record<string, unknown>,
   environment: "live" | "test",
-  opts: { existingValues?: Record<string, unknown> | null; excludeRecordId?: string }
+  opts: { existingValues?: Record<string, unknown> | null; excludeRecordId?: string;
+          contactId?: string | null; accountId?: string | null }
 ): Promise<
   | { ok: true; clean: CleanValues; relatedRecordId: string | null }
   | { ok: false; error: string }
@@ -1100,6 +1158,20 @@ async function validateAndCheckIntegrity(
     client, actor.orgId, mod.id, fields, checked.clean,
     environment, opts.excludeRecordId);
   if (!unique.ok) return unique;
+  // Linked CRM contact/account must belong to THIS workspace — the
+  // FK alone happily stores another tenant's id (existence oracle +
+  // cross-workspace linkage in joins/exports).
+  for (const [table, id, label] of [
+    ["contacts", opts.contactId, "Contact"],
+    ["accounts", opts.accountId, "Account"],
+  ] as const) {
+    if (!id) continue;
+    const { data } = await client.from(table).select("id")
+      .eq("org_id", actor.orgId).eq("id", id).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!data)
+      return { ok: false, error: `${label} not found in this workspace.` };
+  }
   return { ok: true, clean: checked.clean, relatedRecordId: lookups.relatedRecordId };
 }
 
@@ -1114,6 +1186,8 @@ export async function createCustomRecordChecked(
 ): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
   const environment = input.environment ?? "live";
   const status = moduleStatus(mod);
+  if (status === "archived")
+    return { ok: false, error: `“${mod.name}” is archived — restore it before adding records.` };
   if (environment === "live" && status !== "published")
     return { ok: false, error: `“${mod.name}” is still a draft — publish the app before adding live records. Test records can be added in test mode.` };
   if (environment === "test" && !["owner", "admin", "manager"].includes(actor.role))
@@ -1125,7 +1199,8 @@ export async function createCustomRecordChecked(
   if (!title) return { ok: false, error: "Title is required." };
   const fields = fieldsFor(mod, environment);
   const checked = await validateAndCheckIntegrity(
-    client, actor, mod, fields, input.values, environment, {});
+    client, actor, mod, fields, input.values, environment,
+    { contactId: input.contactId, accountId: input.accountId });
   if (!checked.ok) return checked;
 
   const row: Record<string, unknown> = {
@@ -1169,6 +1244,8 @@ export async function updateCustomRecordChecked(
   const row0 = existing as CustomRecordRow;
   const environment: "live" | "test" =
     row0.environment === "test" || row0.is_sample ? "test" : "live";
+  if (moduleStatus(mod) === "archived")
+    return { ok: false, error: `“${mod.name}” is archived — restore it before editing records.` };
   if (environment === "test" && !["owner", "admin", "manager"].includes(actor.role))
     return { ok: false, error: "Only owners, admins and managers can edit test records." };
   const config = moduleAccessConfig(mod, environment === "test");
@@ -1181,7 +1258,8 @@ export async function updateCustomRecordChecked(
   const fields = fieldsFor(mod, environment);
   const checked = await validateAndCheckIntegrity(
     client, actor, mod, fields, input.values, environment,
-    { existingValues: row0.values ?? {}, excludeRecordId: recordId });
+    { existingValues: row0.values ?? {}, excludeRecordId: recordId,
+      contactId: input.contactId, accountId: input.accountId });
   if (!checked.ok) return checked;
 
   const row: Record<string, unknown> = {

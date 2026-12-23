@@ -11,6 +11,7 @@ import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { isEmailConfigured, sendEmail, emailShell } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { inr } from "@/lib/utils";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -22,24 +23,26 @@ async function ctx() {
 export async function bulkContactAction(formData: FormData) {
   const org = await ctx();
   const action = cleanText(formData.get("bulk_action"), 30);
-  const ids = formData.getAll("contact_ids").map(String).filter(Boolean).slice(0, 200);
+  const ids = [...new Set(formData.getAll("contact_ids").map(String).filter(Boolean))].slice(0, 200);
   if (ids.length === 0) redirect("/dashboard/contacts?error=" + encodeURIComponent("Select at least one contact."));
   const supabase = await createClient();
-  let error: { message: string } | null = null;
+  if (org.role === "viewer")
+    redirect("/dashboard/contacts?error=" + encodeURIComponent("Viewers cannot change contacts. Nothing was changed."));
+  let result: { error: { message: string } | null; data?: unknown[] | null };
   if (action === "delete") {
     if (!canDelete(org.role)) throw new Error("Your role cannot delete contacts.");
-    ({ error } = await supabase.from("contacts").delete().eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("contacts").delete().eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (["lead", "customer", "churned"].includes(action)) {
-    ({ error } = await supabase.from("contacts").update({ lifecycle_stage: action })
-      .eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("contacts").update({ lifecycle_stage: action })
+      .eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (action === "whatsapp_opt_out") {
-    ({ error } = await supabase.from("contacts").update({ whatsapp_opt_in: false })
-      .eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("contacts").update({ whatsapp_opt_in: false })
+      .eq("org_id", org.orgId).in("id", ids).select("id");
   } else {
     redirect("/dashboard/contacts?error=" + encodeURIComponent("Unknown bulk action."));
   }
-  if (error) redirect("/dashboard/contacts?error=" + encodeURIComponent(
-    `Bulk action failed: ${error.message}`));
+  const failure = writeFailure(result!, "Bulk action failed", { expected: ids.length, noun: "contacts" });
+  if (failure) redirect("/dashboard/contacts?error=" + encodeURIComponent(failure));
   revalidatePath("/dashboard/contacts");
   redirect("/dashboard/contacts?done=" + encodeURIComponent(`${ids.length} contacts updated.`));
 }
@@ -47,25 +50,27 @@ export async function bulkContactAction(formData: FormData) {
 export async function bulkTaskAction(formData: FormData) {
   const org = await ctx();
   const action = cleanText(formData.get("bulk_action"), 30);
-  const ids = formData.getAll("task_ids").map(String).filter(Boolean).slice(0, 200);
+  const ids = [...new Set(formData.getAll("task_ids").map(String).filter(Boolean))].slice(0, 200);
   if (ids.length === 0) redirect("/dashboard/tasks?error=" + encodeURIComponent("Select at least one task."));
   const supabase = await createClient();
-  let error: { message: string } | null = null;
+  if (org.role === "viewer")
+    redirect("/dashboard/tasks?error=" + encodeURIComponent("Viewers cannot change tasks. Nothing was changed."));
+  let result: { error: { message: string } | null; data?: unknown[] | null };
   if (action === "complete") {
-    ({ error } = await supabase.from("tasks")
+    result = await supabase.from("tasks")
       .update({ status: "done", completed_at: new Date().toISOString() })
-      .eq("org_id", org.orgId).in("id", ids));
+      .eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (action === "delete") {
     if (!canDelete(org.role)) throw new Error("Your role cannot delete tasks.");
-    ({ error } = await supabase.from("tasks").delete().eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("tasks").delete().eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (action === "assign_me") {
-    ({ error } = await supabase.from("tasks").update({ owner_id: org.userId })
-      .eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("tasks").update({ owner_id: org.userId })
+      .eq("org_id", org.orgId).in("id", ids).select("id");
   } else {
     redirect("/dashboard/tasks?error=" + encodeURIComponent("Unknown bulk action."));
   }
-  if (error) redirect("/dashboard/tasks?error=" + encodeURIComponent(
-    `Bulk action failed: ${error.message}`));
+  const failure = writeFailure(result!, "Bulk action failed", { expected: ids.length, noun: "tasks" });
+  if (failure) redirect("/dashboard/tasks?error=" + encodeURIComponent(failure));
   revalidatePath("/dashboard/tasks");
   redirect("/dashboard/tasks?done=" + encodeURIComponent(`${ids.length} tasks updated.`));
 }
@@ -81,15 +86,16 @@ export async function createQuoteAcceptLink(formData: FormData) {
   const plain = crypto.randomBytes(24).toString("hex");
   const hash = crypto.createHash("sha256").update(plain).digest("hex");
   const supabase = await createClient();
-  const { error } = await supabase.from("quotes").update({
+  const result = await supabase.from("quotes").update({
     accept_token_hash: hash,
     status: "sent",
     customer_name: customerName || null,
     customer_email: customerEmail,
     total_paise: Number.isFinite(totalRupees) && totalRupees > 0
       ? Math.round(totalRupees * 100) : 0,
-  }).eq("id", quoteId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+  }).eq("id", quoteId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not create the quote acceptance link");
+  if (failure) throw new Error(`${failure} No acceptance link was created.`);
   revalidatePath("/dashboard/quotes");
   redirect(`/dashboard/quotes?accept_token=${encodeURIComponent(plain)}`);
 }
@@ -145,16 +151,17 @@ export async function updateFormOptions(formData: FormData) {
     .eq("id", formId).eq("org_id", org.orgId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   if (!current) redirect("/dashboard/forms?error=" + encodeURIComponent("Form not found — nothing was saved."));
-  const { error } = await supabase.from("web_forms").update({
+  const result = await supabase.from("web_forms").update({
     success_message: cleanText(formData.get("success_message"), 300) || current.success_message,
     redirect_url: redirectUrl || current.redirect_url,
     multi_step: formData.get("multi_step") === "on" ? true : current.multi_step,
     lead_magnet_url: leadMagnet || current.lead_magnet_url,
     landing_headline: cleanText(formData.get("landing_headline"), 160) || current.landing_headline,
     landing_benefits: cleanText(formData.get("landing_benefits"), 500) || current.landing_benefits,
-  }).eq("id", formId).eq("org_id", org.orgId);
-  if (error) redirect("/dashboard/forms?error=" + encodeURIComponent(
-    `Could not save form options: ${error.message}`));
+  }).eq("id", formId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save form options");
+  if (failure) redirect("/dashboard/forms?error=" + encodeURIComponent(
+    `${failure} Nothing was saved.`));
   revalidatePath("/dashboard/forms");
   redirect("/dashboard/forms?done=" + encodeURIComponent("Form success options saved (blank fields kept their saved values)."));
 }
@@ -163,11 +170,12 @@ export async function updateFormOptions(formData: FormData) {
 export async function toggleWhatsappOptIn(id: string, current: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("contacts")
+  const result = await supabase.from("contacts")
     .update({ whatsapp_opt_in: !current })
-    .eq("id", id).eq("org_id", org.orgId);
-  if (error) redirect("/dashboard/contacts?error=" + encodeURIComponent(
-    `Could not update WhatsApp opt-in: ${error.message}`));
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not update WhatsApp opt-in");
+  if (failure) redirect("/dashboard/contacts?error=" + encodeURIComponent(
+    `${failure} Nothing was changed.`));
   revalidatePath("/dashboard/contacts");
 }
 
@@ -181,9 +189,10 @@ export async function updateCustomDomain(formData: FormData) {
     throw new Error("Enter a valid domain like app.yourcompany.com");
   }
   const supabase = await createClient();
-  const { error } = await supabase.from("organizations")
-    .update({ custom_domain: domain || null }).eq("id", org.orgId);
-  if (error) throw new Error(error.message);
+  const result = await supabase.from("organizations")
+    .update({ custom_domain: domain || null }).eq("id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save the custom domain");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent(
     domain
@@ -198,11 +207,12 @@ export async function updateProjectRate(formData: FormData) {
   const projectId = cleanText(formData.get("project_id"), 60);
   const rateRupees = Number(formData.get("rate_rupees"));
   const supabase = await createClient();
-  const { error } = await supabase.from("projects").update({
+  const result = await supabase.from("projects").update({
     hourly_rate_paise: Number.isFinite(rateRupees) && rateRupees > 0
-      ? Math.round(rateRupees * 100) : 0,
-  }).eq("id", projectId).eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+      ? Math.round(Math.min(rateRupees, 10_000_000) * 100) : 0,
+  }).eq("id", projectId).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not save the project rate");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/projects");
   redirect("/dashboard/projects");
 }
@@ -243,10 +253,12 @@ export async function emailInvoiceWithPaymentLink(invoiceId: string) {
       });
       const json = (await res.json().catch(() => ({}))) as { id?: string; short_url?: string };
       if (res.ok && json.short_url) {
-        paymentUrl = json.short_url;
-        await supabase.from("invoices").update({
+        const saved = await supabase.from("invoices").update({
           payment_link_id: json.id ?? null, payment_link_url: json.short_url,
-        }).eq("id", invoice.id).eq("org_id", org.orgId);
+        }).eq("id", invoice.id).eq("org_id", org.orgId).select("id");
+        // Only claim a payment link in the email if it was stored;
+        // an unstored link cannot be reconciled with this invoice.
+        if (!writeFailure(saved, "save payment link")) paymentUrl = json.short_url;
       }
     } catch { /* email still goes without the link */ }
   }

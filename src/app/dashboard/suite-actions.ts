@@ -12,6 +12,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
+import { writeFailure as writeError } from "@/lib/write-check";
 import { planById } from "@/lib/plans";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { logAudit } from "@/lib/audit";
@@ -40,16 +41,6 @@ function back(path: string, kind: "done" | "error", message: string): never {
   redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
 }
 
-type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
-
-/** Error text for a failed OR zero-row write (RLS-blocked writes return
- *  no error and no rows — reporting those as success is a false success). */
-function writeError(result: WriteResult, what: string): string | null {
-  if (result.error) return `${what}: ${result.error.message}`;
-  if (Array.isArray(result.data) && result.data.length === 0)
-    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
-  return null;
-}
 
 async function auditSafe(
   orgId: string,
@@ -501,13 +492,18 @@ export async function decideLeaveRequest(id: string, decision: "approved" | "rej
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can decide leave.");
   const supabase = await createClient();
-  const { error } = await supabase
+  if (!["approved", "rejected"].includes(decision))
+    throw new Error(`Unknown leave decision "${decision}". Nothing was changed.`);
+  const result = await supabase
     .from("leave_requests")
     .update({ status: decision })
     .eq("id", id)
     .eq("org_id", org.orgId)
-    .eq("status", "pending");
-  if (error) throw new Error(error.message);
+    .eq("status", "pending")
+    .select("id");
+  const failure = writeError(result, "Could not decide the leave request");
+  if (failure)
+    throw new Error(`${failure} It may already have been decided — refresh to check.`);
   await auditSafe(org.orgId, org.userId, `leave.${decision}`, "leave_request", id);
   revalidatePath("/dashboard/people");
 }
@@ -570,12 +566,14 @@ export async function toggleWebForm(id: string, active: boolean) {
       redirect("/dashboard/forms?error=" + encodeURIComponent(
         "This form is a draft — open the builder and Publish it to go live."));
   }
-  const { error } = await supabase
+  const result = await supabase
     .from("web_forms")
     .update({ is_active: active })
     .eq("id", id)
-    .eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeError(result, active ? "Could not resume the form" : "Could not pause the form");
+  if (failure) throw new Error(`${failure} Nothing was changed.`);
   revalidatePath("/dashboard/forms");
 }
 
@@ -597,12 +595,15 @@ export async function adjustStock(id: string, formData: FormData) {
   const before = product.stock_quantity ?? 0;
   const reorderLevel = product.reorder_level ?? 5;
   const next = Math.max(0, before + delta);
-  const { error } = await supabase
+  const result = await supabase
     .from("products")
     .update({ stock_quantity: next })
     .eq("id", id)
-    .eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("org_id", org.orgId)
+    .eq("stock_quantity", before)
+    .select("id");
+  const failure = writeError(result, "Could not adjust stock");
+  if (failure) throw new Error(`${failure} Stock was NOT changed — refresh and retry.`);
   // Low-stock alert event only on crossing into low territory, so
   // Automation is not spammed by every adjustment while already low.
   if (before > reorderLevel && next <= reorderLevel) {
@@ -725,11 +726,15 @@ export async function deleteWorkspace(formData: FormData) {
     .eq("profile_id", org.userId)
     .neq("org_id", org.orgId)
     .limit(1);
-  const { error } = await supabase
+  const result = await supabase
     .from("organizations")
     .delete()
-    .eq("id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("id", org.orgId)
+    .select("id");
+  const failure = writeError(result, "Could not delete the workspace");
+  if (failure)
+    redirect("/dashboard/settings?error=" + encodeURIComponent(
+      `${failure} The workspace was NOT deleted.`));
 
   const { cookies } = await import("next/headers");
   const jar = await cookies();

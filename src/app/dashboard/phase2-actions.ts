@@ -12,6 +12,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
+import { writeFailure as writeError } from "@/lib/write-check";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { emitSafe } from "@/lib/integration/emit";
 import { uploadCheck } from "@/lib/hardening";
@@ -27,16 +28,6 @@ function back(path: string, kind: "done" | "error", message: string): never {
   redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
 }
 
-type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
-
-/** Error text for a failed OR zero-row write (RLS-blocked writes return
- *  no error and no rows — reporting those as success is a false success). */
-function writeError(result: WriteResult, what: string): string | null {
-  if (result.error) return `${what}: ${result.error.message}`;
-  if (Array.isArray(result.data) && result.data.length === 0)
-    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
-  return null;
-}
 
 function rupeesToPaise(v: FormDataEntryValue | null): number {
   const n = Number(v);
@@ -81,16 +72,24 @@ export async function uploadRecordFile(formData: FormData) {
   redirect(back || "/dashboard");
 }
 
-export async function deleteRecordFile(id: string, back: string) {
+export async function deleteRecordFile(id: string, backPath: string) {
   const org = await ctx();
+  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can delete files.");
   const supabase = await createClient();
   const { data: row } = await supabase.from("record_files")
     .select("storage_path").eq("id", id).eq("org_id", org.orgId).maybeSingle();
-  if (row) {
-    await supabase.storage.from("org-files").remove([row.storage_path]);
-    await supabase.from("record_files").delete().eq("id", id).eq("org_id", org.orgId);
-  }
-  revalidatePath(back);
+  if (!row) throw new Error("File not found in this workspace. Nothing was deleted.");
+  // Row first (checked): deleting storage first would strand a row
+  // pointing at a missing file when the row delete is RLS-blocked.
+  const result = await supabase.from("record_files").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete the file");
+  if (failure) throw new Error(`${failure} The file was NOT deleted.`);
+  const { error: storageError } = await supabase.storage
+    .from("org-files").remove([row.storage_path]);
+  if (storageError)
+    throw new Error("The file record was deleted, but the stored file could not be removed from storage — it is no longer listed in the app.");
+  revalidatePath(backPath.startsWith("/dashboard") ? backPath : "/dashboard");
 }
 
 /* ---------- Phase 7: invoice payments ---------- */
@@ -121,14 +120,17 @@ export async function recordInvoicePayment(formData: FormData) {
     .select("amount_paise").eq("invoice_id", invoiceId).eq("org_id", org.orgId);
   const paid = (payments ?? []).reduce((s, p) => s + p.amount_paise, 0);
   const status = paid >= invoice.total_paise ? "paid" : "partially_paid";
-  await supabase.from("invoices").update({
+  const updated = await supabase.from("invoices").update({
     status,
     amount_paid_paise: Math.min(paid, invoice.total_paise),
     paid_at: status === "paid" ? new Date().toISOString() : null,
     // A payment link created for the old balance would over-collect after a
     // part-payment; clear it so the next link is for the amount still due.
     ...(status === "partially_paid" ? { payment_link_id: null, payment_link_url: null } : {}),
-  }).eq("id", invoiceId).eq("org_id", org.orgId);
+  }).eq("id", invoiceId).eq("org_id", org.orgId).select("id");
+  const updateFailure = writeError(updated, "Could not update the invoice balance");
+  if (updateFailure)
+    throw new Error(`${updateFailure} The payment row was recorded, but the invoice balance/status was NOT updated — do not record the payment again; fix the invoice status manually.`);
   // Domain events via outbox (Phase 6): payment + paid transition.
   await emitSafe(supabase, {
     orgId: org.orgId, eventType: "invoice.payment_recorded",
@@ -170,22 +172,28 @@ export async function addDealItem(formData: FormData) {
 
 export async function deleteDealItem(id: string, dealId: string) {
   const org = await ctx();
+  if (org.role === "viewer") throw new Error("Viewers cannot change deal items. Nothing was deleted.");
   const supabase = await createClient();
-  await supabase.from("deal_items").delete().eq("id", id).eq("org_id", org.orgId);
-  await syncDealAmount(org.orgId, dealId);
+  const result = await supabase.from("deal_items").delete()
+    .eq("id", id).eq("org_id", org.orgId).eq("deal_id", dealId).select("id");
+  const failure = writeError(result, "Could not delete the deal item");
+  if (failure) throw new Error(`${failure} The item was NOT deleted.`);
+  const syncFailure = await syncDealAmount(org.orgId, dealId);
+  if (syncFailure)
+    throw new Error("The item was deleted, but the deal amount could not be recalculated — edit the deal amount manually.");
   revalidatePath(`/dashboard/deals/${dealId}`);
 }
 
-async function syncDealAmount(orgId: string, dealId: string) {
+async function syncDealAmount(orgId: string, dealId: string): Promise<string | null> {
   const supabase = await createClient();
-  const { data: items } = await supabase.from("deal_items")
+  const { data: items, error } = await supabase.from("deal_items")
     .select("qty, unit_price_paise").eq("deal_id", dealId).eq("org_id", orgId);
-  if (items) {
-    // Removing the last item zeroes the amount instead of leaving a stale total.
-    const total = items.reduce((s, i) => s + Math.round(Number(i.qty) * i.unit_price_paise), 0);
-    await supabase.from("deals").update({ amount_paise: total })
-      .eq("id", dealId).eq("org_id", orgId);
-  }
+  if (error || !items) return "could not read deal items";
+  // Removing the last item zeroes the amount instead of leaving a stale total.
+  const total = items.reduce((s, i) => s + Math.round(Number(i.qty) * i.unit_price_paise), 0);
+  const result = await supabase.from("deals").update({ amount_paise: total })
+    .eq("id", dealId).eq("org_id", orgId).select("id");
+  return writeError(result, "Could not update the deal amount");
 }
 
 /* ---------- Phase 7: assignment rules ---------- */
@@ -208,7 +216,10 @@ export async function deleteAssignmentRule(id: string) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can change assignment rules.");
   const supabase = await createClient();
-  await supabase.from("assignment_rules").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("assignment_rules").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete the assignment rule");
+  if (failure) throw new Error(`${failure} The rule was NOT deleted.`);
   revalidatePath("/dashboard/settings");
 }
 
@@ -413,14 +424,21 @@ export async function updateBranding(formData: FormData) {
   const brandColor = cleanText(formData.get("brand_color"), 9);
   const logoUrl = cleanText(formData.get("logo_url"), 500);
   const currency = cleanText(formData.get("currency"), 3).toUpperCase();
+  if (brandColor && !/^#[0-9a-fA-F]{6}$/.test(brandColor))
+    throw new Error("Brand colour must be a hex colour like #176b3a. Nothing was saved.");
+  if (logoUrl && !logoUrl.startsWith("https://"))
+    throw new Error("Logo URL must start with https://. Nothing was saved.");
+  if (currency && !["INR", "USD", "AED", "SGD", "GBP", "EUR"].includes(currency))
+    throw new Error(`Unsupported currency "${currency}". Nothing was saved.`);
   const supabase = await createClient();
-  const { error } = await supabase.from("organizations").update({
-    brand_color: /^#[0-9a-fA-F]{6}$/.test(brandColor) ? brandColor : null,
-    logo_url: logoUrl.startsWith("https://") ? logoUrl : null,
+  const result = await supabase.from("organizations").update({
+    brand_color: brandColor || null,
+    logo_url: logoUrl || null,
     custom_brand_name: cleanText(formData.get("custom_brand_name"), 60) || null,
-    currency: ["INR", "USD", "AED", "SGD", "GBP", "EUR"].includes(currency) ? currency : "INR",
-  }).eq("id", org.orgId);
-  if (error) throw new Error(error.message);
+    currency: currency || "INR",
+  }).eq("id", org.orgId).select("id");
+  const failure = writeError(result, "Could not save branding");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings");
 }
@@ -430,10 +448,21 @@ export async function ensureReferralCode() {
   const supabase = await createClient();
   const { data: row } = await supabase.from("organizations")
     .select("referral_code").eq("id", org.orgId).maybeSingle();
-  if (!row?.referral_code) {
+  if (!row)
+    redirect("/dashboard/billing?error=" + encodeURIComponent("Workspace not found — no referral code was created."));
+  if (!row.referral_code) {
     const code = `YB-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
-    await supabase.from("organizations")
-      .update({ referral_code: code }).eq("id", org.orgId);
+    const result = await supabase.from("organizations")
+      .update({ referral_code: code }).eq("id", org.orgId)
+      .is("referral_code", null).select("id");
+    if (writeError(result, "referral")) {
+      // Lost a race (code now set) is fine; still missing is not.
+      const { data: again } = await supabase.from("organizations")
+        .select("referral_code").eq("id", org.orgId).maybeSingle();
+      if (!again?.referral_code)
+        redirect("/dashboard/billing?error=" + encodeURIComponent(
+          "Your referral code could not be created — refresh and try again."));
+    }
   }
   revalidatePath("/dashboard/billing");
   redirect("/dashboard/billing");

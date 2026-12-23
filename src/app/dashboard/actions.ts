@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete, inviteRoleError } from "@/lib/org";
+import { writeFailure as writeError } from "@/lib/write-check";
 import { scoreLead, winProbability } from "@/lib/ai-engine";
 import { afterMutation } from "@/lib/workflows";
 import { sendWhatsApp, normalizePhone, isWhatsAppConfigured } from "@/lib/whatsapp";
@@ -81,16 +82,6 @@ function back(path: string, kind: "done" | "error", message: string): never {
   redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
 }
 
-type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
-
-/** Error text for a failed OR zero-row write (RLS-blocked writes return
- *  no error and no rows — reporting those as success is a false success). */
-function writeError(result: WriteResult, what: string): string | null {
-  if (result.error) return `${what}: ${result.error.message}`;
-  if (Array.isArray(result.data) && result.data.length === 0)
-    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
-  return null;
-}
 
 
 /** Viewers are read-only everywhere; reps may edit records RLS lets
@@ -152,8 +143,21 @@ export async function createLead(formData: FormData) {
 
 export async function updateLead(id: string, formData: FormData) {
   const org = await ctx();
+  viewerBlocked(org.role, `/dashboard/leads/${id}`, "leads");
   const supabase = await createClient();
   const status = String(formData.get("status") ?? "new");
+  const firstName = String(formData.get("first_name") ?? "").trim();
+  const lastName = String(formData.get("last_name") ?? "").trim();
+  const email = String(formData.get("email") ?? "").trim() || null;
+  if (!firstName || !lastName)
+    back(`/dashboard/leads/${id}`, "error",
+      "First and last name are required. Nothing was changed.");
+  if (!["new", "contacted", "qualified", "unqualified", "converted"].includes(status))
+    back(`/dashboard/leads/${id}`, "error",
+      `Unknown lead status "${status}". Nothing was changed.`);
+  if (email && !isValidEmail(email))
+    back(`/dashboard/leads/${id}`, "error",
+      "That email address is not valid. Nothing was changed.");
   const { data: lead } = await supabase
     .from("leads")
     .select("source, email, phone, company, created_at")
@@ -169,23 +173,25 @@ export async function updateLead(id: string, formData: FormData) {
     daysSinceCreated: lead ? Math.floor((Date.now() - new Date(lead.created_at).getTime()) / 86400000) : 0,
     activityCount: 0, lastActivityDaysAgo: null,
   });
-  const { error } = await supabase
+  const result = await supabase
     .from("leads")
     .update({
-      first_name: String(formData.get("first_name") ?? "").trim(),
-      last_name: String(formData.get("last_name") ?? "").trim(),
+      first_name: firstName,
+      last_name: lastName,
       company: String(formData.get("company") ?? "").trim() || null,
-      email: String(formData.get("email") ?? "").trim() || null,
+      email,
       phone: String(formData.get("phone") ?? "").trim() || null,
       source: String(formData.get("source") ?? "website"),
       status, rating: band, score,
     })
     .eq("id", id)
-    .eq("org_id", org.orgId);
-  if (error) throw new Error(error.message);
+    .eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeError(result, "Could not update lead");
+  if (failure) back(`/dashboard/leads/${id}`, "error", `${failure} The lead was NOT updated.`);
   await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "lead.updated", targetType: "lead", targetId: id });
   revalidatePath("/dashboard/leads");
-  redirect("/dashboard/leads");
+  redirect("/dashboard/leads?done=" + encodeURIComponent("Lead updated."));
 }
 
 export async function deleteLead(id: string) {
@@ -1351,13 +1357,16 @@ export async function createInvite(formData: FormData) {
 
   // Fresh token every time; any older pending invite for this email is
   // revoked so only the newest link works. Only the hash is stored.
-  await supabase
+  const revoked = await supabase
     .from("organization_invites")
     .update({ revoked_at: new Date().toISOString() })
     .eq("org_id", org.orgId)
     .eq("email", email)
     .is("accepted_at", null)
-    .is("revoked_at", null);
+    .is("revoked_at", null)
+    .select("id");
+  if (revoked.error)
+    throw new Error(`Could not revoke the previous invite for ${email}: ${revoked.error.message} No new invite was created.`);
   const token = generateInviteToken();
   const { error } = await supabase.from("organization_invites").insert({
     org_id: org.orgId, email, role,
@@ -1434,15 +1443,19 @@ export async function resendInvite(inviteId: string) {
   if (!isEmailConfigured()) throw new Error("Email is not configured (RESEND_API_KEY / RESEND_FROM_EMAIL). Configure Resend, then resend — invite links are stored hashed and cannot be shown again.");
   // Rotate the token: the old link stops working, a fresh 7-day link goes out.
   const token = generateInviteToken();
-  const { error: rotateError } = await supabase
+  const rotated = await supabase
     .from("organization_invites")
     .update({
       token_hash: hashInviteToken(token),
       expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
     })
     .eq("id", invite.id)
-    .eq("org_id", org.orgId);
-  if (rotateError) throw new Error(rotateError.message);
+    .eq("org_id", org.orgId)
+    .is("accepted_at", null)
+    .is("revoked_at", null)
+    .select("id");
+  const rotateFailure = writeError(rotated, "Could not rotate the invite link");
+  if (rotateFailure) throw new Error(`${rotateFailure} No invite email was sent.`);
   const base = await appBaseUrl();
   const link = base ? `${base}/invite/${token}` : `/invite/${token}`;
   const res = await sendEmail({
@@ -1624,11 +1637,13 @@ export async function updateOrgName(formData: FormData) {
   const name = String(formData.get("name") ?? "").trim();
   if (!name) redirect("/dashboard/settings?error=" + encodeURIComponent("Workspace name cannot be blank."));
   const supabase = await createClient();
-  const { error } = await supabase
+  const result = await supabase
     .from("organizations")
-    .update({ name })
-    .eq("id", org.orgId);
-  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(`Could not rename workspace: ${error.message}`));
+    .update({ name: name.slice(0, 120) })
+    .eq("id", org.orgId)
+    .select("id");
+  const failure = writeError(result, "Could not rename workspace");
+  if (failure) redirect("/dashboard/settings?error=" + encodeURIComponent(`${failure} The workspace was NOT renamed.`));
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent("Workspace renamed."));
 }
@@ -1636,11 +1651,13 @@ export async function updateOrgName(formData: FormData) {
 export async function updateProfile(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase
+  const result = await supabase
     .from("profiles")
-    .update({ full_name: String(formData.get("full_name") ?? "").trim() || null })
-    .eq("id", org.userId);
-  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(`Could not save profile: ${error.message}`));
+    .update({ full_name: String(formData.get("full_name") ?? "").trim().slice(0, 120) || null })
+    .eq("id", org.userId)
+    .select("id");
+  const failure = writeError(result, "Could not save profile");
+  if (failure) redirect("/dashboard/settings?error=" + encodeURIComponent(`${failure} Your profile was NOT saved.`));
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent("Profile saved."));
 }

@@ -1472,29 +1472,70 @@ export async function resumeWorkflowApproval(
   if (approval.status === "pending")
     return { status: "waiting", resumed: 0, results: ["approval still pending"] };
 
-  const { data: parked } = await svc.from("workflow_delayed_runs")
-    .select("*").eq("org_id", orgId).eq("status", "pending")
-    .order("created_at", { ascending: true }).limit(200)
-    .then((r) => r, () => ({ data: null }));
-  const mine = ((parked ?? []) as Rec[]).filter((run) =>
+  // Server-side gate lookup (jsonb containment) instead of scanning
+  // the org's pending delayed runs: the old scan capped at 200 rows,
+  // so an approval parked behind >200 pending delays never resumed,
+  // and every resume transferred up to 200 full action lists. Stale
+  // 'processing' rows are included so a resume that crashed
+  // mid-execute can be reclaimed instead of stranding the steps.
+  // Falls back to the scan if containment is unavailable.
+  let parked: Rec[] | null = null;
+  try {
+    const { data, error } = await svc.from("workflow_delayed_runs")
+      .select("*").eq("org_id", orgId)
+      .in("status", ["pending", "processing"])
+      .contains("actions", [{ type: "approval_gate", approval_id: approvalId }])
+      .order("created_at", { ascending: true }).limit(50)
+      .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+    if (!error && data) parked = data as Rec[];
+  } catch { /* fall through to scan */ }
+  if (!parked) {
+    const { data } = await svc.from("workflow_delayed_runs")
+      .select("*").eq("org_id", orgId).eq("status", "pending")
+      .order("created_at", { ascending: true }).limit(200)
+      .then((r) => r, () => ({ data: null }));
+    parked = (data ?? []) as Rec[];
+  }
+  const staleBefore = Date.now() - 10 * 60 * 1000;
+  const mine = parked.filter((run) =>
     Array.isArray(run.actions) &&
     (run.actions as WorkflowAction[]).some((a) =>
-      a.type === "approval_gate" && str(a.approval_id) === approvalId));
+      a.type === "approval_gate" && str(a.approval_id) === approvalId) &&
+    (run.status === "pending" ||
+      (run.status === "processing" &&
+        (!run.claimed_at ||
+          new Date(String(run.claimed_at)).getTime() < staleBefore))));
 
   const results: string[] = [];
   let resumed = 0;
   for (const run of mine) {
     // Claim first so a double-decide / double-call cannot double-run.
-    let claimed = await svc.from("workflow_delayed_runs")
-      .update({ status: "processing" })
-      .eq("id", run.id as string).eq("status", "pending")
+    // Reclaiming a stale processing row also matches its exact prior
+    // claimed_at stamp, so two reclaimers cannot both win.
+    const claimStamp = new Date().toISOString();
+    const guardClaim = <T extends {
+      eq: (k: string, v: unknown) => T;
+      is: (k: string, v: null) => T;
+    }>(q: T): T => {
+      let guarded = q.eq("id", run.id as string)
+        .eq("status", String(run.status));
+      if (run.status === "processing")
+        guarded = run.claimed_at
+          ? guarded.eq("claimed_at", run.claimed_at as string)
+          : guarded.is("claimed_at", null);
+      return guarded;
+    };
+    let claimedStatus = "processing";
+    let claimed = await guardClaim(svc.from("workflow_delayed_runs")
+      .update({ status: "processing", claimed_at: claimStamp }))
       .select("id").maybeSingle()
       .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
     if (!claimed.data && claimed.error) {
-      // Pre-20261222100000: no 'processing' status — claim to done.
-      claimed = await svc.from("workflow_delayed_runs")
-        .update({ status: "done" })
-        .eq("id", run.id as string).eq("status", "pending")
+      // Pre-20261222100000: no 'processing' status / claimed_at
+      // column — claim to done (still atomic on the prior status).
+      claimedStatus = "done";
+      claimed = await guardClaim(svc.from("workflow_delayed_runs")
+        .update({ status: "done" }))
         .select("id").maybeSingle()
         .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
     }
@@ -1507,13 +1548,18 @@ export async function resumeWorkflowApproval(
     let runResults: string[];
     let runStatus: string;
     if (approval.status === "approved") {
-      const outcome = await executeActions(svc, orgId, actions, record, {
-        workflowId: run.workflow_id as string,
-        recordTable: resolveActionTable({ type: "" }, record, null),
-      });
-      runResults = outcome.results;
-      runStatus = outcome.waitingApprovalId ? "waiting"
-        : runResults.some((r) => r.startsWith("failed")) ? "failed" : "done";
+      try {
+        const outcome = await executeActions(svc, orgId, actions, record, {
+          workflowId: run.workflow_id as string,
+          recordTable: resolveActionTable({ type: "" }, record, null),
+        });
+        runResults = outcome.results;
+        runStatus = outcome.waitingApprovalId ? "waiting"
+          : runResults.some((r) => r.startsWith("failed")) ? "failed" : "done";
+      } catch (e) {
+        runResults = [`failed: ${e instanceof Error ? e.message : "resume failed"}`];
+        runStatus = "failed";
+      }
     } else {
       runResults = [`approval rejected — ${actions.length} parked step(s) cancelled`];
       runStatus = "skipped";
@@ -1521,10 +1567,14 @@ export async function resumeWorkflowApproval(
     results.push(...runResults);
     // Delayed-run status check has no waiting/skipped: parked row is
     // done either way; the workflow_runs log carries the true state.
-    await svc.from("workflow_delayed_runs")
+    // Guarded by our claim so a stale-reclaimer that already
+    // finished the row is not overwritten by this late write.
+    let finishQuery = svc.from("workflow_delayed_runs")
       .update({ status: runStatus === "failed" ? "failed" : "done" })
-      .eq("id", run.id as string)
-      .then(() => undefined, () => undefined);
+      .eq("id", run.id as string).eq("status", claimedStatus);
+    if (claimedStatus === "processing")
+      finishQuery = finishQuery.eq("claimed_at", claimStamp);
+    await finishQuery.then(() => undefined, () => undefined);
     const log = {
       workflow_id: run.workflow_id,
       record_id: uuidOrNull(record.id),
@@ -1556,22 +1606,34 @@ export async function resumeWorkflowApproval(
  * (unique (event_id, workflow_id), migration 20261222100000) — an
  * outbox re-delivery after a crash hits the unique index and skips
  * instead of re-sending/re-creating. Pre-migration the claim insert
- * fails for a non-duplicate reason and we degrade to the old
- * run-then-log behaviour (best-effort, never a hard failure).
+ * fails because the event_id column / 'processing' status do not
+ * exist yet and we degrade to the old run-then-log behaviour. A
+ * TRANSIENT claim failure is different: executing unclaimed would
+ * double-run on outbox retry, so with opts.throwOnError (the outbox
+ * consumer) it throws and the delivery retries instead. Likewise a
+ * failed workflows lookup throws under throwOnError rather than
+ * looking exactly like "no workflows" and marking the event done.
+ * Direct callers keep the legacy never-throw behaviour.
  */
 export async function fireWorkflows(
   svc: SupabaseClient,
   orgId: string,
   event: WorkflowEvent,
   record: Rec,
-  opts: { eventId?: string | null } = {}
+  opts: { eventId?: string | null; throwOnError?: boolean } = {}
 ): Promise<void> {
-  const { data: workflows } = await svc
+  const { data: workflows, error: lookupError } = await svc
     .from("workflows")
     .select("id, org_id, name, conditions, actions")
     .eq("org_id", orgId)
     .eq("trigger_event", event)
-    .eq("is_active", true);
+    .eq("is_active", true)
+    .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+  if (lookupError) {
+    if (opts.throwOnError)
+      throw new Error(`workflow lookup failed: ${lookupError.message}`);
+    return;
+  }
   if (!workflows?.length) return;
   const recordTable = tableForEvent(event) ??
     normalizeRecordTable(record._table ?? record.table ?? record.record_type);
@@ -1593,6 +1655,13 @@ export async function fireWorkflows(
       if (claim?.id) claimId = claim.id as string;
       else if (claimError && /duplicate|unique/i.test(claimError.message))
         continue; // already handled for this event — never re-run
+      else if (claimError && opts.throwOnError &&
+               !/event_id|schema cache|column|workflow_runs_status_check/i
+                 .test(claimError.message))
+        // Transient claim failure: do not execute unclaimed (the
+        // outbox retry would run this workflow a second time).
+        // Workflows already finished above claim-skip on retry.
+        throw new Error(`workflow claim failed: ${claimError.message}`);
     }
     const finishRun = async (
       status: string, detail: Rec,
@@ -1611,6 +1680,10 @@ export async function fireWorkflows(
       return !error;
     };
 
+    // One workflow throwing unexpectedly must neither block its
+    // siblings nor leave its claim stuck in 'processing' (which
+    // would make every outbox retry claim-skip it forever).
+    try {
     const guard = workflowLoopGuard({
       workflowId: wf.id, event, record,
       conditions: wf.conditions, actions: wf.actions,
@@ -1646,6 +1719,12 @@ export async function fireWorkflows(
       { event, results,
         ...(evaluation.enforced
           ? { condition_detail: evaluation.detail } : {}) });
+    } catch (e) {
+      await finishRun("failed", {
+        event,
+        results: [`failed: ${e instanceof Error ? e.message : "workflow failed"}`],
+      }).catch(() => false);
+    }
   }
 }
 

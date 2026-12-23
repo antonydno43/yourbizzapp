@@ -2,10 +2,11 @@
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
-import { getOrgContext, type OrgContext } from "@/lib/org";
+import { canManage, getOrgContext, type OrgContext } from "@/lib/org";
 import { rateLimitActor } from "@/lib/rate-limit";
 import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
+import { writeFailure } from "@/lib/write-check";
 
 import {
   appendMessage, createVersion, getOrCreateThread, getProject,
@@ -33,6 +34,14 @@ import {
 async function ctx() {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
+  // Every custom-app lifecycle action here mutates schema/records
+  // (build draft, seed/clear samples, publish, rollback, apply
+  // proposal): manager+ only, same gate as the Design tab. RLS
+  // blocked most writes for rep/viewer, but sample seeding rides
+  // the member-insert record policy and slipped through.
+  if (!canManage(org!.role))
+    redirect("/dashboard/studio?error=" + encodeURIComponent(
+      "Only owners, admins and managers can build or publish custom apps."));
   return {
     org,
     actor: { orgId: org.orgId, userId: org.userId, role: org.role } as StudioActor,
@@ -196,10 +205,14 @@ export async function publishCustomAppAction(formData: FormData) {
     projectId: id, snapshot: appSnapshot(plan!, rows) as Record<string, unknown>,
     changeSummary: `Published ${plan!.appName}`,
   });
-  if (version.ok)
-    await supabase.from("builder_projects")
+  let linkNote = "";
+  if (version.ok) {
+    const linked = await supabase.from("builder_projects")
       .update({ published_version_id: version.data.id })
-      .eq("org_id", actor.orgId).eq("id", id);
+      .eq("org_id", actor.orgId).eq("id", id).select("id");
+    if (writeFailure(linked, "link"))
+      linkNote = " The project’s published-version link could not be saved — the app itself is live; republish to relink.";
+  }
   await savePlan(supabase, actor, id, plan!, "published");
   await recordRun(supabase, actor, { projectId: id, kind: "publish", status: "succeeded" });
   await say(supabase, actor, id,
@@ -207,7 +220,7 @@ export async function publishCustomAppAction(formData: FormData) {
     { kind: "custom_app_published", changes: data!.changes });
   revalidatePath(`/dashboard/studio/${id}`);
   revalidatePath("/dashboard/modules");
-  back(id, `Custom app published — ${data!.published.map((p) => p.name).join(", ")} live`);
+  back(id, `Custom app published — ${data!.published.map((p) => p.name).join(", ")} live.${linkNote}`);
 }
 
 /** Rollback: version snapshot → draft (publish gate still applies). */
@@ -258,16 +271,29 @@ export async function applyAppProposalAction(formData: FormData) {
   const plan = payload!.plan as CustomAppPlan;
   const errors = planErrors(plan);
   if (errors.length) back(id, undefined, `Proposal is invalid: ${errors[0].message}`);
+  // Atomic claim first: only the caller that flips pending -> applied
+  // may build, so a double-click / retry cannot double-apply.
+  const claim = await supabase.from("builder_messages")
+    .update({ payload: { ...payload, state: "applied" } })
+    .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId)
+    .eq("payload->>state", "pending")
+    .select("id");
+  if (writeFailure(claim, "Could not claim the proposal"))
+    back(id, undefined, "That proposal is no longer pending — it was already applied or discarded.");
+  const releaseClaim = async () => {
+    await supabase.from("builder_messages")
+      .update({ payload: { ...payload, state: "pending" } })
+      .eq("org_id", actor.orgId).eq("id", messageId)
+      .eq("payload->>state", "applied").select("id")
+      .then((r) => r, () => ({ data: null }));
+  };
   const moduleIds = moduleIdsOf(project.artifact_ref);
   let nextModuleIds = moduleIds;
   if (Object.keys(moduleIds).length) {
     const built = await buildDraftModules(supabase, actor.orgId, plan);
-    if (!built.ok) back(id, undefined, built.error);
+    if (!built.ok) { await releaseClaim(); back(id, undefined, built.error); }
     nextModuleIds = built.ok ? built.moduleIds : moduleIds;
   }
-  await supabase.from("builder_messages")
-    .update({ payload: { ...payload, state: "applied" } })
-    .eq("org_id", actor.orgId).eq("id", messageId);
   const rows = await loadModulesByIds(supabase, actor.orgId, Object.values(nextModuleIds));
   await createVersion(supabase, actor, {
     projectId: id, snapshot: appSnapshot(plan, rows) as Record<string, unknown>,
@@ -292,10 +318,15 @@ export async function discardAppProposalAction(formData: FormData) {
   const { data: msg } = await supabase.from("builder_messages").select("payload")
     .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId).maybeSingle();
   const payload = (msg as { payload?: Record<string, unknown> } | null)?.payload;
-  if (payload?.kind === "custom_app_edit_proposal")
-    await supabase.from("builder_messages")
-      .update({ payload: { ...payload, state: "discarded" } })
-      .eq("org_id", actor.orgId).eq("id", messageId);
+  if (payload?.kind !== "custom_app_edit_proposal" || payload.state !== "pending")
+    back(id, undefined, "That proposal is no longer pending — nothing was discarded.");
+  const discarded = await supabase.from("builder_messages")
+    .update({ payload: { ...payload, state: "discarded" } })
+    .eq("org_id", actor.orgId).eq("project_id", id).eq("id", messageId)
+    .eq("payload->>state", "pending")
+    .select("id");
+  const discardFailure = writeFailure(discarded, "Could not discard the proposal");
+  if (discardFailure) back(id, undefined, discardFailure);
   revalidatePath(`/dashboard/studio/${id}`);
   back(id, "Proposal discarded — app draft unchanged");
 }

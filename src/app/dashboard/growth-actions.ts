@@ -14,6 +14,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
+import { writeFailure as writeError } from "@/lib/write-check";
 import { planById } from "@/lib/plans";
 import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { parseCsv, normalizeHeader } from "@/lib/csv";
@@ -39,16 +40,6 @@ function back(path: string, kind: "done" | "error", message: string): never {
   redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(message)}`);
 }
 
-type WriteResult = { error: { message: string } | null; data?: unknown[] | null };
-
-/** Error text for a failed OR zero-row write (RLS-blocked writes
- *  return no error and no rows — success would be a false success). */
-function writeError(result: WriteResult, what: string): string | null {
-  if (result.error) return `${what}: ${result.error.message}`;
-  if (Array.isArray(result.data) && result.data.length === 0)
-    return `${what}: nothing was changed (record not found, or your role cannot change it).`;
-  return null;
-}
 
 async function auditSafe(orgId: string, actorId: string, action: string, targetType: string, targetId?: string | null) {
   try {
@@ -363,7 +354,10 @@ export async function deleteCustomField(id: string) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can delete custom fields.");
   const supabase = await createClient();
-  await supabase.from("custom_fields").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("custom_fields").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeError(result, "Could not delete the custom field");
+  if (failure) throw new Error(`${failure} The custom field was NOT deleted.`);
   revalidatePath("/dashboard/settings");
 }
 
@@ -433,9 +427,14 @@ export async function saveView(formData: FormData) {
 export async function deleteView(id: string, entity: string) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("saved_views").delete()
-    .eq("id", id).eq("org_id", org.orgId).eq("profile_id", org.userId);
-  revalidatePath(`/dashboard/${entity}`);
+  const result = await supabase.from("saved_views").delete()
+    .eq("id", id).eq("org_id", org.orgId).eq("profile_id", org.userId)
+    .select("id");
+  const failure = writeError(result, "Could not delete the saved view");
+  if (failure) throw new Error(`${failure} The view was NOT deleted.`);
+  // entity is caller-supplied; only plain dashboard segments may be
+  // revalidated (no path traversal into arbitrary routes).
+  if (/^[a-z][a-z0-9-]*$/.test(entity)) revalidatePath(`/dashboard/${entity}`);
 }
 
 /* ================= BATCH 2: INVOICE PAYMENT LINK / EMAIL ================= */
@@ -482,9 +481,13 @@ export async function createInvoicePaymentLink(invoiceId: string) {
     redirect("/dashboard/books?error=" + encodeURIComponent(
       `Razorpay payment link failed: ${json.error?.description ?? `HTTP ${res.status}`}`));
   }
-  await supabase.from("invoices").update({
+  const saved = await supabase.from("invoices").update({
     payment_link_id: json.id ?? null, payment_link_url: json.short_url,
-  }).eq("id", invoice.id).eq("org_id", org.orgId);
+  }).eq("id", invoice.id).eq("org_id", org.orgId).select("id");
+  const saveFailure = writeError(saved, "Could not save the payment link");
+  if (saveFailure)
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      `${saveFailure} A Razorpay link was created but NOT stored on the invoice — do not share it; retry to create a stored link.`));
   await auditSafe(org.orgId, org.userId, "invoice.payment_link", "invoice", invoice.id);
   revalidatePath("/dashboard/books");
   redirect("/dashboard/books");
@@ -525,14 +528,17 @@ export async function emailInvoice(invoiceId: string, kind: "invoice" | "reminde
     status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
     related_type: "invoice", related_id: invoice.id,
   });
+  let reminderNote = "";
   if (res.ok && kind === "reminder") {
-    await supabase.from("invoices")
+    const marked = await supabase.from("invoices")
       .update({ reminder_sent_at: new Date().toISOString() })
-      .eq("id", invoice.id).eq("org_id", org.orgId);
+      .eq("id", invoice.id).eq("org_id", org.orgId).select("id");
+    if (writeError(marked, "reminder"))
+      reminderNote = " The reminder date could not be recorded on the invoice.";
   }
   revalidatePath("/dashboard/books");
   redirect(res.ok
-    ? "/dashboard/books?done=" + encodeURIComponent(`Invoice ${invoice.number} emailed to ${invoice.customer_email}.`)
+    ? "/dashboard/books?done=" + encodeURIComponent(`Invoice ${invoice.number} emailed to ${invoice.customer_email}.${reminderNote}`)
     : "/dashboard/books?error=" + encodeURIComponent(`Email failed: ${res.error}`));
 }
 
@@ -890,9 +896,13 @@ export async function cancelSubscription() {
   let localFailure: string | null = null;
   try {
     const svc = await createServiceClient();
+    // Match the exact subscription Razorpay just cancelled: if a new
+    // subscription replaced this row in the meantime, zero rows change
+    // and we report it instead of cancelling the new one locally.
     const updated = await svc.from("subscriptions")
       .update({ status: "cancelled", cancel_at_period_end: true })
       .eq("org_id", org.orgId)
+      .eq("razorpay_subscription_id", sub.razorpay_subscription_id)
       .select("org_id");
     if (updated.error) localFailure = updated.error.message;
     else if (!updated.data?.length) localFailure = "no local subscription row was updated";

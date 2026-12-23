@@ -17,6 +17,7 @@ import {
 } from "./schema";
 import { validateFormSchema, formErrors } from "./validate";
 import { buildVersionSnapshot } from "./submission";
+import { writeFailure } from "@/lib/write-check";
 
 export const FORMS_MIGRATION_FILE = "20261219150000_forms_versions.sql";
 
@@ -135,7 +136,7 @@ export async function publishForm(
     }).select("id").single();
   if (versionError) return fail(migrationHint(versionError.message));
 
-  const { data: updated, error: updateError } = await supabase
+  const { data: updatedRows, error: updateError } = await supabase
     .from("web_forms").update({
       fields,
       settings,
@@ -143,8 +144,18 @@ export async function publishForm(
       status: "published",
       is_active: true,
       published_version_id: (version as { id: string }).id,
-    }).eq("org_id", actor.orgId).eq("id", formId).select("*").single();
-  if (updateError) return fail(migrationHint(updateError.message));
+    }).eq("org_id", actor.orgId).eq("id", formId).select("*");
+  const publishFailure = writeFailure(
+    { error: updateError, data: updatedRows }, "Could not publish the form");
+  if (publishFailure) {
+    // Remove the orphan version snapshot so a retry starts clean.
+    await supabase.from("form_versions").delete()
+      .eq("org_id", actor.orgId).eq("id", (version as { id: string }).id)
+      .select("id");
+    return fail(updateError ? migrationHint(updateError.message)
+      : `${publishFailure} The form was NOT published.`);
+  }
+  const updated = (updatedRows as unknown[])[0];
 
   return {
     ok: true,
@@ -167,9 +178,13 @@ export async function archiveForm(
   const patch = archived
     ? { status: "archived", is_active: false }
     : { status: loaded.data.published_version_id ? "published" : "draft", is_active: false };
-  const { error } = await supabase.from("web_forms").update(patch)
-    .eq("org_id", actor.orgId).eq("id", formId);
-  if (error) return fail(migrationHint(error.message));
+  const result = await supabase.from("web_forms").update(patch)
+    .eq("org_id", actor.orgId).eq("id", formId).select("id");
+  const failure = writeFailure(result,
+    archived ? "Could not archive the form" : "Could not unarchive the form");
+  if (failure) return fail(result.error
+    ? migrationHint(result.error.message)
+    : `${failure} Nothing was changed.`);
   return { ok: true, data: true };
 }
 
@@ -206,11 +221,14 @@ export async function restoreFormVersion(
   if (error) return fail(migrationHint(error.message));
   if (!version) return fail("That version does not exist for this form.");
   const snapshot = (version as { snapshot: Record<string, unknown> }).snapshot ?? {};
-  const { error: updateError } = await supabase.from("web_forms").update({
+  const result = await supabase.from("web_forms").update({
     draft_fields: snapshot.fields ?? [],
     draft_settings: snapshot.settings ?? {},
-  }).eq("org_id", actor.orgId).eq("id", formId);
-  if (updateError) return fail(migrationHint(updateError.message));
+  }).eq("org_id", actor.orgId).eq("id", formId).select("id");
+  const failure = writeFailure(result, "Could not restore that version");
+  if (failure) return fail(result.error
+    ? migrationHint(result.error.message)
+    : `${failure} The draft was NOT changed.`);
   return { ok: true, data: { versionNumber: (version as { version_number: number }).version_number } };
 }
 

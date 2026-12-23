@@ -11,6 +11,7 @@ import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
 import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { emitSafe } from "@/lib/integration/emit";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -46,8 +47,12 @@ export async function deleteDepartment(formData: FormData) {
   const org = await ctx();
   if (!canDelete(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  await supabase.from("departments").delete()
-    .eq("id", cleanText(formData.get("department_id"), 60)).eq("org_id", org.orgId);
+  const result = await supabase.from("departments").delete()
+    .eq("id", cleanText(formData.get("department_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeFailure(result, "Could not delete the department");
+  if (failure)
+    redirect(`${SETTINGS}?error=` + encodeURIComponent(`${failure} The department was NOT deleted.`));
   revalidatePath("/dashboard/cases");
   redirect(`${SETTINGS}?done=` + encodeURIComponent("Department deleted (tickets kept)."));
 }
@@ -62,11 +67,15 @@ export async function updateSlaPolicies(formData: FormData) {
     const frt = Number(formData.get(`frt_${priority}`));
     const res = Number(formData.get(`res_${priority}`));
     if (!Number.isFinite(frt) || frt <= 0 || !Number.isFinite(res) || res <= 0) continue;
-    const { error } = await supabase.from("sla_policies").upsert({
+    const result = await supabase.from("sla_policies").upsert({
       org_id: org.orgId, priority,
-      first_response_hours: frt, resolution_hours: res,
-    }, { onConflict: "org_id,priority" });
-    if (error) redirect(`${SETTINGS}?error=` + encodeURIComponent(MIGRATION_HINT));
+      first_response_hours: Math.min(frt, 8760),
+      resolution_hours: Math.min(res, 8760),
+    }, { onConflict: "org_id,priority" }).select("id");
+    if (writeFailure(result, "sla"))
+      redirect(`${SETTINGS}?error=` + encodeURIComponent(
+        result.error ? MIGRATION_HINT
+          : `SLA policy for ${priority} was NOT saved — nothing was changed for it.`));
   }
   revalidatePath("/dashboard/cases");
   redirect(`${SETTINGS}?done=` + encodeURIComponent(
@@ -98,8 +107,12 @@ export async function deleteMacro(formData: FormData) {
   const org = await ctx();
   if (!canDelete(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  await supabase.from("macros").delete()
-    .eq("id", cleanText(formData.get("macro_id"), 60)).eq("org_id", org.orgId);
+  const result = await supabase.from("macros").delete()
+    .eq("id", cleanText(formData.get("macro_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeFailure(result, "Could not delete the macro");
+  if (failure)
+    redirect(`${SETTINGS}?error=` + encodeURIComponent(`${failure} The macro was NOT deleted.`));
   redirect(`${SETTINGS}?done=` + encodeURIComponent("Macro deleted."));
 }
 
@@ -140,10 +153,13 @@ export async function applyMacro(caseId: string, formData: FormData) {
       ...macro.add_tags.split(",").map((t: string) => t.trim()).filter(Boolean)])].join(", ");
   }
   if (!ticket.first_response_at) update.first_response_at = now;
-  const { error: updateError } = await supabase.from("cases")
-    .update(update).eq("id", caseId).eq("org_id", org.orgId);
-  if (updateError) redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
-    `Macro changes not saved: ${updateError.message}`));
+  const result = Object.keys(update).length
+    ? await supabase.from("cases")
+        .update(update).eq("id", caseId).eq("org_id", org.orgId).select("id")
+    : { error: null, data: [{ id: caseId }] };
+  const failure = writeFailure(result, "Macro changes not saved");
+  if (failure) redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+    `${failure} The reply above may already be posted; the ticket fields were NOT changed.`));
   await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, macro.body);
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");
@@ -178,8 +194,12 @@ export async function deleteCaseView(formData: FormData) {
   const org = await ctx();
   if (!canDelete(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  await supabase.from("case_views").delete()
-    .eq("id", cleanText(formData.get("view_id"), 60)).eq("org_id", org.orgId);
+  const result = await supabase.from("case_views").delete()
+    .eq("id", cleanText(formData.get("view_id"), 60)).eq("org_id", org.orgId)
+    .select("id");
+  const failure = writeFailure(result, "Could not delete the view");
+  if (failure)
+    redirect(`${SETTINGS}?error=` + encodeURIComponent(`${failure} The view was NOT deleted.`));
   redirect(`${SETTINGS}?done=` + encodeURIComponent("View deleted."));
 }
 
@@ -231,9 +251,12 @@ export async function replyToCase(caseId: string, formData: FormData) {
   } else if (kind === "public" && ticket.status === "open") {
     update.status = "in_progress";
   }
+  let statusNote = "";
   if (Object.keys(update).length > 0) {
-    await supabase.from("cases").update(update).eq("id", caseId).eq("org_id", org.orgId)
-      .then(() => undefined, () => undefined);
+    const result = await supabase.from("cases").update(update)
+      .eq("id", caseId).eq("org_id", org.orgId).select("id");
+    if (writeFailure(result, "status"))
+      statusNote = " The ticket status could not be updated — change it above.";
   }
   if (kind === "public") {
     await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, body);
@@ -241,7 +264,7 @@ export async function replyToCase(caseId: string, formData: FormData) {
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");
   redirect(`/dashboard/cases/${caseId}?done=` + encodeURIComponent(
-    kind === "internal" ? "Internal note added." : "Reply posted."));
+    (kind === "internal" ? "Internal note added." : "Reply posted.") + statusNote));
 }
 
 export async function updateCaseFields(caseId: string, formData: FormData) {
@@ -251,25 +274,54 @@ export async function updateCaseFields(caseId: string, formData: FormData) {
     .select("status, owner_id, contact_id")
     .eq("id", caseId).eq("org_id", org.orgId).maybeSingle()
     .then((r) => r, () => ({ data: null }));
+  if (!before)
+    redirect("/dashboard/cases?error=" + encodeURIComponent(
+      "Ticket not found in this workspace — nothing was changed."));
+  const status = cleanText(formData.get("status"), 20) || "open";
+  const priority = cleanText(formData.get("priority"), 20) || "medium";
+  const ticketType = cleanText(formData.get("ticket_type"), 30) || "question";
+  if (!["open", "in_progress", "waiting", "resolved", "closed"].includes(status) ||
+      !["low", "medium", "high", "urgent"].includes(priority))
+    redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+      "Unknown ticket status or priority — nothing was changed."));
+  const departmentId = cleanText(formData.get("department_id"), 60) || null;
+  const ownerId = cleanText(formData.get("owner_id"), 60) || null;
+  if (departmentId) {
+    const { data: dept } = await supabase.from("departments").select("id")
+      .eq("id", departmentId).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!dept)
+      redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+        "That department is not in this workspace — nothing was changed."));
+  }
+  if (ownerId) {
+    const { data: member } = await supabase.from("organization_members")
+      .select("profile_id").eq("org_id", org.orgId).eq("profile_id", ownerId)
+      .maybeSingle();
+    if (!member)
+      redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+        "That assignee is not a member of this workspace — nothing was changed."));
+  }
   const update: Record<string, unknown> = {
-    status: cleanText(formData.get("status"), 20) || "open",
-    priority: cleanText(formData.get("priority"), 20) || "medium",
-    ticket_type: cleanText(formData.get("ticket_type"), 30) || "question",
-    department_id: cleanText(formData.get("department_id"), 60) || null,
-    owner_id: cleanText(formData.get("owner_id"), 60) || null,
+    status, priority, ticket_type: ticketType,
+    department_id: departmentId, owner_id: ownerId,
     category: cleanText(formData.get("category"), 80) || null,
   };
   if (["resolved", "closed"].includes(String(update.status))) {
     update.resolved_at = new Date().toISOString();
   }
-  const { error } = await supabase.from("cases").update(update)
-    .eq("id", caseId).eq("org_id", org.orgId);
-  if (error) {
+  let result = await supabase.from("cases").update(update)
+    .eq("id", caseId).eq("org_id", org.orgId).select("id");
+  if (result.error && /ticket_type|department_id|category|column|schema cache|PGRST204/i.test(result.error.message)) {
     // Pre-migration fallback: status + priority only.
-    await supabase.from("cases")
+    result = await supabase.from("cases")
       .update({ status: update.status, priority: update.priority })
-      .eq("id", caseId).eq("org_id", org.orgId);
+      .eq("id", caseId).eq("org_id", org.orgId).select("id");
   }
+  const failure = writeFailure(result, "Could not update the ticket");
+  if (failure)
+    redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+      `${failure} The ticket was NOT updated.`));
   // Domain events via outbox (Phase 6) on actual changes only.
   if (before && update.owner_id && update.owner_id !== before.owner_id) {
     await emitSafe(supabase, {
@@ -300,10 +352,17 @@ export async function addCaseTime(caseId: string, formData: FormData) {
   const { data: ticket } = await supabase.from("cases")
     .select("time_spent_minutes").eq("id", caseId).eq("org_id", org.orgId)
     .maybeSingle().then((r) => r, () => ({ data: null }));
-  await supabase.from("cases")
-    .update({ time_spent_minutes: (ticket?.time_spent_minutes ?? 0) + minutes })
+  if (!ticket)
+    redirect("/dashboard/cases?error=" + encodeURIComponent(
+      "Ticket not found in this workspace — no time was logged."));
+  const result = await supabase.from("cases")
+    .update({ time_spent_minutes: (ticket.time_spent_minutes ?? 0) + minutes })
     .eq("id", caseId).eq("org_id", org.orgId)
-    .then(() => undefined, () => undefined);
+    .eq("time_spent_minutes", ticket.time_spent_minutes ?? 0).select("id");
+  const failure = writeFailure(result, "Could not log time");
+  if (failure)
+    redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
+      `${failure} No time was logged — refresh and retry.`));
   revalidatePath(`/dashboard/cases/${caseId}`);
   redirect(`/dashboard/cases/${caseId}?done=` + encodeURIComponent(`${minutes} minutes logged.`));
 }

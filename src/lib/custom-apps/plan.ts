@@ -74,6 +74,11 @@ export interface AppField {
   /** No two live records of the entity may share this value (checked when existing values are supplied). */
   unique?: boolean;
   validation?: FieldValidation;
+  /** Roles that may see this field; absent = unrestricted, [] = owner/admin only. */
+  visibleRoles?: string[];
+  visible_roles?: string[];
+  /** Explicit public-page marking (custom-list embed allowlist). */
+  public?: boolean;
 }
 
 export interface EntityPermissions {
@@ -118,6 +123,9 @@ export interface EntityConfig {
   workflows: { name: string; trigger: string; action: string }[];
   screens?: ScreenSpec[];
   validationRules?: ValidationRule[];
+  /** field key -> roles that may see it ([] = owner/admin only). */
+  fieldVisibility?: Record<string, string[]>;
+  recordScope?: "own" | "team" | "org";
 }
 
 export interface AppEntity {
@@ -620,8 +628,14 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
   const issues: PlanIssue[] = [];
   if (!plan.entities.length) issues.push({ severity: "error", message: "Plan has no entities." });
   if (plan.entities.length > 12) issues.push({ severity: "error", message: "Too many entities (max 12)." });
+  if (plan.appKey && !/^[a-z0-9][a-z0-9-]{0,49}$/.test(plan.appKey))
+    issues.push({ severity: "error", message: `App key “${plan.appKey}” is not a valid slug.` });
   const slugs = new Set<string>();
   for (const e of plan.entities) {
+    if (e.slug && !/^[a-z0-9][a-z0-9-]{0,49}$/.test(e.slug))
+      issues.push({ severity: "error", message: `Entity slug “${e.slug}” is not a valid slug.` });
+    if (!e.name?.trim() || e.name.length > 60)
+      issues.push({ severity: "error", message: `Entity “${e.slug}” needs a name of at most 60 characters.` });
     if (!e.slug || slugs.has(e.slug))
       issues.push({ severity: "error", message: `Duplicate or empty entity slug “${e.slug}”.` });
     slugs.add(e.slug);
@@ -631,6 +645,18 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
     for (const f of e.fields) {
       if (!f.key || keys.has(f.key))
         issues.push({ severity: "error", message: `${e.name}: duplicate field “${f.label}”.` });
+      if (f.key && !/^[a-z][a-z0-9_]{0,49}$/.test(f.key))
+        issues.push({ severity: "error", message: `${e.name}: field key “${f.key}” must be lowercase letters, digits and underscores.` });
+      if (["is_test", "page_id", "submitted_at", "_public_submission", "__proto__", "constructor", "prototype"].includes(f.key))
+        issues.push({ severity: "error", message: `${e.name}: field key “${f.key}” is reserved.` });
+      if (!f.label?.trim() || f.label.length > 60)
+        issues.push({ severity: "error", message: `${e.name}: field “${f.key}” needs a label of at most 60 characters.` });
+      if (f.options && (f.options.some((o) => !String(o).trim()) ||
+          new Set(f.options).size !== f.options.length))
+        issues.push({ severity: "error", message: `${e.name}.${f.label}: options must be non-empty and unique.` });
+      for (const role of f.visibleRoles ?? f.visible_roles ?? [])
+        if (!ALL_ROLES.includes(role as typeof ALL_ROLES[number]))
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: unknown role “${role}” in field visibility.` });
       keys.add(f.key);
       if (!FIELD_TYPES.includes(f.type))
         issues.push({ severity: "error", message: `${e.name}.${f.label}: unknown type “${f.type}”.` });
@@ -747,6 +773,48 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
           issues.push({ severity: "error", message: `${e.name}: unknown role “${role}” in ${action} permissions.` });
     if (!e.config.permissions.view.length)
       issues.push({ severity: "warning", message: `${e.name}: nobody can view (owner/admin still can).` });
+    for (const action of ["edit", "delete"] as const) {
+      if (e.config.permissions[action].includes("viewer"))
+        issues.push({ severity: "error", message: `${e.name}: viewer can never ${action} records.` });
+      for (const role of e.config.permissions[action])
+        if (!e.config.permissions.view.includes(role) &&
+            !["owner", "admin"].includes(role))
+          issues.push({ severity: "error", message: `${e.name}: role “${role}” can ${action} but not view — blind ${action} is not allowed.` });
+    }
+    // Config references must name real fields/entities (a stale view,
+    // form, dashboard or relationship silently renders nothing).
+    const refLists: [string, string[] | undefined][] = [
+      ["list view", e.config.views?.listColumns],
+      ["detail view", e.config.views?.detailFields],
+      ["searchable", e.config.views?.searchable],
+      ["form", e.config.form?.fields],
+    ];
+    for (const [what, list] of refLists)
+      for (const key of list ?? [])
+        if (!fieldKeys.includes(key))
+          issues.push({ severity: "error", message: `${e.name}: ${what} references unknown field “${key}”.` });
+    for (const w of e.config.dashboard?.widgets ?? [])
+      if (w.kind !== "count" && (!w.field || !fieldKeys.includes(w.field)))
+        issues.push({ severity: "error", message: `${e.name}: dashboard widget “${w.label}” references unknown field “${w.field}”.` });
+    for (const rel of e.config.relationships ?? []) {
+      if (!fieldKeys.includes(rel.field))
+        issues.push({ severity: "error", message: `${e.name}: relationship references unknown field “${rel.field}”.` });
+      if (!plan.entities.some((x) => x.slug === rel.toEntity))
+        issues.push({ severity: "error", message: `${e.name}: relationship targets unknown entity “${rel.toEntity}”.` });
+    }
+    for (const [key, roles] of Object.entries(e.config.fieldVisibility ?? {})) {
+      if (!fieldKeys.includes(key))
+        issues.push({ severity: "error", message: `${e.name}: field visibility names unknown field “${key}”.` });
+      for (const role of roles ?? [])
+        if (!ALL_ROLES.includes(role as typeof ALL_ROLES[number]))
+          issues.push({ severity: "error", message: `${e.name}: unknown role “${role}” in visibility for “${key}”.` });
+    }
+    if (e.config.recordScope &&
+        !["own", "team", "org"].includes(e.config.recordScope))
+      issues.push({ severity: "error", message: `${e.name}: unknown record scope “${e.config.recordScope}”.` });
+    for (const wf of e.config.workflows ?? [])
+      if (!["custom_record.created", "custom_record.updated", "custom_record.deleted"].includes(wf.trigger))
+        issues.push({ severity: "error", message: `${e.name}: workflow “${wf.name}” trigger “${wf.trigger}” is not a custom-record trigger.` });
   }
   return issues;
 }
@@ -802,19 +870,63 @@ export function diffSchema(
         if (!(nf.options ?? []).includes(opt))
           changes.push({ kind: "destructive", entity: old.slug,
             detail: `Remove option “${opt}” from ${next.name}.${of_.label}` });
+      if ((of_.lookupEntity ?? "") !== (nf.lookupEntity ?? ""))
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Repoint ${next.name}.${of_.label} lookup ${of_.lookupEntity ?? "—"} → ${nf.lookupEntity ?? "—"} (existing links would point at the wrong entity)` });
+      // Field-visibility widening (field-level or config mirror).
+      const visOf = (f: AppField, cfg?: Partial<EntityConfig> | null) =>
+        cfg?.fieldVisibility && f.key in cfg.fieldVisibility
+          ? cfg.fieldVisibility[f.key]
+          : (f.visibleRoles ?? f.visible_roles)?.length
+            ? (f.visibleRoles ?? f.visible_roles)! : null;
+      const beforeVis = visOf(of_, old.config);
+      const afterVis = visOf(nf, next.config);
+      if (beforeVis !== null && afterVis === null)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Make ${next.name}.${of_.label} visible to every role` });
+      else if (beforeVis !== null && afterVis !== null)
+        for (const role of afterVis)
+          if (!beforeVis.includes(role))
+            changes.push({ kind: "destructive", entity: old.slug,
+              detail: `Make ${next.name}.${of_.label} visible to role “${role}”` });
+      if (of_.visibleIf && !nf.visibleIf)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Remove the show/hide rule from ${next.name}.${of_.label} (it would always show)` });
+      if (of_.unique && !nf.unique)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Drop uniqueness from ${next.name}.${of_.label}` });
+      // Validation loosening.
+      const ov = of_.validation ?? {}, nv = nf.validation ?? {};
+      const loosened =
+        (ov.pattern && ov.pattern !== nv.pattern) ||
+        (ov.min !== undefined && (nv.min === undefined || nv.min < ov.min)) ||
+        (ov.max !== undefined && (nv.max === undefined || nv.max > ov.max)) ||
+        (ov.minLength !== undefined &&
+          (nv.minLength === undefined || nv.minLength < ov.minLength)) ||
+        (ov.maxLength !== undefined &&
+          (nv.maxLength === undefined || nv.maxLength > ov.maxLength));
+      if (loosened)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Loosen validation on ${next.name}.${of_.label}` });
     }
     for (const nf of next.fields)
       if (!old.fields.some((f) => f.key === nf.key))
         changes.push({ kind: "additive", entity: old.slug,
           detail: `Add field “${nf.label}” (${nf.type}) to ${next.name}` });
-    const oldPerms = old.config?.permissions;
-    if (oldPerms) {
-      for (const action of ["view", "edit", "delete"] as const)
-        for (const role of next.config.permissions[action])
-          if (!oldPerms[action].includes(role))
-            changes.push({ kind: "destructive", entity: old.slug,
-              detail: `Widen ${next.name} ${action} permission to role “${role}”` });
-    }
+    // Absent stored permissions mean the DEFAULTS were in force —
+    // widening past them is still destructive.
+    const oldPerms = { ...DEFAULT_PERMISSIONS, ...(old.config?.permissions ?? {}) };
+    for (const action of ["view", "edit", "delete"] as const)
+      for (const role of next.config.permissions[action])
+        if (!oldPerms[action].includes(role))
+          changes.push({ kind: "destructive", entity: old.slug,
+            detail: `Widen ${next.name} ${action} permission to role “${role}”` });
+    const scopeRank = { own: 0, team: 1, org: 2 } as const;
+    const oldScope = old.config?.recordScope ?? "org";
+    const newScope = next.config.recordScope ?? "org";
+    if (scopeRank[newScope] > scopeRank[oldScope])
+      changes.push({ kind: "destructive", entity: old.slug,
+        detail: `Widen ${next.name} record scope ${oldScope} → ${newScope}` });
   }
   for (const e of draft)
     if (!published.some((p) => p.slug === e.slug))
@@ -855,7 +967,12 @@ export function canModuleAccess(input: {
   if (input.action !== "view" && (input.role === "viewer" || input.crmAccess === "view"))
     return false;
   const perms = { ...DEFAULT_PERMISSIONS, ...(input.permissions ?? {}) };
-  return perms[input.action].includes(input.role);
+  if (!perms[input.action].includes(input.role)) return false;
+  // No blind edit/delete: a role that cannot view the entity cannot
+  // mutate its records by guessing ids through an alternate path.
+  if (input.action !== "view" && !perms.view.includes(input.role))
+    return false;
+  return true;
 }
 
 /* ---------------- records: validation, samples, analytics, search ---------------- */
@@ -1057,8 +1174,18 @@ export const isLiveRecord = (r: RecordLike) =>
   r.environment !== "test" && !r.is_sample;
 
 /** Analytics over LIVE records only (samples/test excluded defensively). */
-export function moduleAnalytics(fields: AppField[], records: RecordLike[]) {
+export function moduleAnalytics(
+  fields: AppField[], records: RecordLike[],
+  opts: { includeRestricted?: boolean } = {},
+) {
   const live = records.filter(isLiveRecord);
+  // A field restricted by visibleRoles must not leak through sums /
+  // group-by counts to roles that cannot see it. Callers that have
+  // already role-filtered `fields` may pass includeRestricted.
+  if (!opts.includeRestricted)
+    fields = fields.filter((f) =>
+      !((f.visibleRoles ?? f.visible_roles)?.length &&
+        (f.visibleRoles ?? f.visible_roles)!.length < ALL_ROLES.length));
   const groupBy: Record<string, Record<string, number>> = {};
   const sums: Record<string, number> = {};
   for (const f of fields) {
@@ -1078,14 +1205,67 @@ export function moduleAnalytics(fields: AppField[], records: RecordLike[]) {
   return { total: live.length, testCount: records.length - live.length, groupBy, sums };
 }
 
-export function recordMatchesQuery(r: RecordLike, q: string): boolean {
+/**
+ * Search match. Without `allowedKeys` only the title is searched:
+ * matching against every stored value would turn global/Urbis search
+ * into an oracle for fields the searcher may not see (the record
+ * title surfaces when a hidden value matches). Screens that have
+ * role-filtered their fields pass those keys explicitly.
+ */
+export function recordMatchesQuery(
+  r: RecordLike, q: string, allowedKeys?: readonly string[],
+): boolean {
   const needle = q.trim().toLowerCase();
   if (!needle) return true;
-  return r.title.toLowerCase().includes(needle) ||
-    JSON.stringify(r.values ?? {}).toLowerCase().includes(needle);
+  if (r.title.toLowerCase().includes(needle)) return true;
+  if (!allowedKeys?.length) return false;
+  const values = r.values ?? {};
+  return allowedKeys.some((key) => {
+    const v = values[key];
+    return v != null && String(Array.isArray(v) ? v.join(" ") : v)
+      .toLowerCase().includes(needle);
+  });
 }
 
 /* ---------------- chat edit intents on the plan ---------------- */
+
+/**
+ * Re-derive the structural config (relationships/views/form/screens)
+ * after a chat field edit WITHOUT resetting the access config.
+ * The old code replaced config wholesale with configFor(), which
+ * silently restored default permissions and dropped fieldVisibility,
+ * recordScope and validationRules — a chat "add a field" widened
+ * access on the next publish.
+ */
+function refreshEntityConfig(e: AppEntity): void {
+  const fresh = configFor(e.name, e.slug, e.fields);
+  const keys = new Set(e.fields.map((f) => f.key));
+  const keep = (list: string[] | undefined, fallback: string[]) => {
+    const kept = (list ?? []).filter((k) => keys.has(k));
+    return kept.length ? kept : fallback;
+  };
+  e.config = {
+    ...e.config,
+    relationships: fresh.relationships,
+    views: {
+      listColumns: keep(e.config.views?.listColumns, fresh.views.listColumns),
+      detailFields: keep(e.config.views?.detailFields, fresh.views.detailFields),
+      searchable: keep(e.config.views?.searchable, fresh.views.searchable),
+    },
+    form: { fields: keep(e.config.form?.fields, fresh.form.fields) },
+    dashboard: e.config.dashboard?.widgets?.length
+      ? { widgets: e.config.dashboard.widgets.filter(
+          (w) => w.kind === "count" || (w.field && keys.has(w.field))) }
+      : fresh.dashboard,
+    screens: (e.config.screens?.length ? e.config.screens : fresh.screens)
+      ?.map((sc) => ({ ...sc, fields: (sc.fields ?? []).filter((k) => keys.has(k)) })),
+    // permissions / fieldVisibility / recordScope / validationRules /
+    // workflows: preserved from e.config by the spread above.
+  };
+  if (e.config.fieldVisibility)
+    e.config.fieldVisibility = Object.fromEntries(
+      Object.entries(e.config.fieldVisibility).filter(([k]) => keys.has(k)));
+}
 
 export function applyAppEditIntent(
   plan: CustomAppPlan, prompt: string
@@ -1120,7 +1300,7 @@ export function applyAppEditIntent(
     if (errs.length)
       return { clarification: `I could not build that formula: ${errs.join(" ")} Numeric fields on ${target.name}: ${target.fields.filter((f) => ["number", "currency", "computed"].includes(f.type)).map((f) => f.key).join(", ") || "none yet"}.` };
     target.fields.push(F(label, "computed", { formula }));
-    target.config = configFor(target.name, target.slug, target.fields);
+    refreshEntityConfig(target);
     return { plan: next, summary: [`Add ${label} (computed: ${formula}) field to ${target.name}`] };
   }
   const addField = text.match(/add (?:a |an )?(.+?) field(?: to (.+?))?$/i);
@@ -1142,7 +1322,7 @@ export function applyAppEditIntent(
       return { clarification: `${target.name} already has a ${label} field.` };
     target.fields.push(F(label, type,
       type === "multi-select" ? { options: ["Option 1", "Option 2"] } : {}));
-    target.config = configFor(target.name, target.slug, target.fields);
+    refreshEntityConfig(target);
     return { plan: next, summary: [`Add ${label} (${type}) field to ${target.name}`] };
   }
   const removeField = text.match(/remove (?:the )?(.+?) field(?: from (.+?))?$/i);
@@ -1152,7 +1332,7 @@ export function applyAppEditIntent(
     if (!target || !target.fields.some((f) => f.key === key))
       return { clarification: `I could not find a “${removeField[1]}” field${target ? ` on ${target.name}` : ""}.` };
     target.fields = target.fields.filter((f) => f.key !== key);
-    target.config = configFor(target.name, target.slug, target.fields);
+    refreshEntityConfig(target);
     return { plan: next, summary: [`Remove ${removeField[1]} field from ${target.name} (destructive — needs explicit approval at Publish)`] };
   }
   const addEntity = text.match(/add (?:a |an )?(.+?) (?:entity|module|table)$/i);

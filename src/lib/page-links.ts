@@ -112,7 +112,7 @@ export function resolvePageLink(
       }
       default: { // whatsapp / wa
         const digits = target.replace(/\D/g, "");
-        return digits.length >= 7
+        return digits.length >= 7 && digits.length <= 15
           ? { href: `https://wa.me/${digits}`, kind: "whatsapp", external: true }
           : null;
       }
@@ -140,10 +140,18 @@ export function resolvePageLink(
     return { href: value, kind: "anchor", external: false };
   }
 
-  if (/^https:\/\//i.test(value))
-    return { href: value, kind: "external", external: true };
-  if (/^www\./i.test(value))
-    return { href: `https://${value}`, kind: "external", external: true };
+  if (/^https:\/\//i.test(value) || /^www\./i.test(value)) {
+    const href = /^www\./i.test(value) ? `https://${value}` : value;
+    // Reject whitespace/quotes/control chars and credential-bearing
+    // or hostless URLs instead of shipping them as hrefs.
+    if (/[\s"'<>\\\u0000-\u001f]/.test(href)) return null;
+    try {
+      const u = new URL(href);
+      if (u.protocol !== "https:" || !u.hostname.includes(".") ||
+          u.username || u.password) return null;
+    } catch { return null; }
+    return { href, kind: "external", external: true };
+  }
   if (/^mailto:[^@\s]+@[^@\s]+\.[^@\s]+$/i.test(value))
     return { href: value, kind: "email", external: false };
   if (/^tel:\+?[\d\s-]{7,}$/i.test(value))
@@ -194,14 +202,26 @@ export function resolveNavLinks(raw: unknown, ctx: LinkContext): NavLink[] {
   for (const entry of raw) {
     if (!entry || typeof entry !== "object") continue;
     const record = entry as Record<string, unknown>;
-    const label = typeof record.label === "string" ? record.label.trim() : "";
+    const label = typeof record.label === "string"
+      ? record.label.trim().slice(0, 80) : "";
     if (!label) continue;
     const resolved = resolveStoredLink(record, ctx);
     if (!resolved || seen.has(resolved.href)) continue;
     seen.add(resolved.href);
-    const slug = typeof record.slug === "string" ? record.slug
-      : resolved.kind === "page"
-        ? resolved.href.split("/").filter(Boolean).pop() ?? "" : "";
+    // Preview hrefs end in /preview, so recover the slug from the
+    // preview id map or the stored target, not the href tail.
+    const previewSlug = ctx.mode === "preview" && ctx.previewIdBySlug
+      ? Object.entries(ctx.previewIdBySlug)
+          .find(([, id]) => resolved.href === `/dashboard/pages/${id}/preview`)?.[0]
+      : undefined;
+    const decoded = decodeLinkTarget(
+      typeof record.href === "string" ? record.href
+        : typeof record.url === "string" ? record.url : "");
+    const slug = typeof record.slug === "string" && record.slug
+      ? record.slug
+      : previewSlug ?? (decoded.kind === "page" ? decoded.value
+        : resolved.kind === "page"
+          ? resolved.href.split("/").filter(Boolean).pop() ?? "" : "");
     out.push({
       label, href: resolved.href, kind: resolved.kind,
       current: !!ctx.currentSlug && slug === ctx.currentSlug,

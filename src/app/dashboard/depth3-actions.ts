@@ -10,6 +10,7 @@ import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText } from "@/lib/security";
 import { dryRunWorkflow, runWorkflowActions } from "@/lib/workflows";
 import { emitSafe } from "@/lib/integration/emit";
+import { writeFailure } from "@/lib/write-check";
 import { processOutbox } from "@/lib/integration/events";
 import { WORKFLOW_TRIGGERS } from "@/lib/integration/events-core";
 import {
@@ -52,6 +53,9 @@ export async function runPayroll(formData: FormData) {
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers run payroll.");
   const month = cleanText(formData.get("month"), 7) ||
     new Date().toISOString().slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+    redirect("/dashboard/people?error=" + encodeURIComponent(
+      "Payroll month must be YYYY-MM. Payroll was NOT run."));
   const supabase = await createClient();
   const { data: employees } = await supabase.from("employees")
     .select("id, full_name, salary_paise, basic_paise, pf_enabled, esi_enabled, status")
@@ -105,14 +109,21 @@ export async function runPayroll(formData: FormData) {
       lop_days: lopDays, lop_paise: lop, net_paise: net,
     };
   });
-  const { error: slipError } = await supabase.from("payslips")
-    .upsert(slips, { onConflict: "run_id,employee_id" });
-  if (slipError) redirect("/dashboard/people?error=" + encodeURIComponent(HINT));
-  await supabase.from("payroll_runs").update({ total_net_paise: totalNet })
-    .eq("id", run.id).eq("org_id", org.orgId);
+  const slipResult = await supabase.from("payslips")
+    .upsert(slips, { onConflict: "run_id,employee_id" }).select("id");
+  const slipFailure = writeFailure(slipResult, "Could not save payslips",
+    { expected: slips.length, noun: "payslips" });
+  if (slipFailure) redirect("/dashboard/people?error=" + encodeURIComponent(
+    slipResult.error ? HINT : `${slipFailure} Payroll was NOT completed.`));
+  const totalResult = await supabase.from("payroll_runs")
+    .update({ total_net_paise: totalNet })
+    .eq("id", run.id).eq("org_id", org.orgId).select("id");
   revalidatePath("/dashboard/people");
-  redirect("/dashboard/people?done=" + encodeURIComponent(
-    `Payroll for ${month} ready — ${slips.length} payslips, net ₹${(totalNet / 100).toLocaleString("en-IN")}.`));
+  redirect(writeFailure(totalResult, "total")
+    ? "/dashboard/people?error=" + encodeURIComponent(
+        `Payslips for ${month} were saved, but the payroll run total could not be updated — re-run payroll to fix the total.`)
+    : "/dashboard/people?done=" + encodeURIComponent(
+        `Payroll for ${month} ready — ${slips.length} payslips, net ₹${(totalNet / 100).toLocaleString("en-IN")}.`));
 }
 
 export async function finalizePayroll(formData: FormData) {
@@ -134,16 +145,29 @@ export async function finalizePayroll(formData: FormData) {
 
 export async function assignShift(formData: FormData) {
   const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/people?error=" + encodeURIComponent(
+      "Only owners, admins and managers can assign shifts. Nothing was changed."));
+  const employeeId = cleanText(formData.get("employee_id"), 60);
+  const workDate = cleanText(formData.get("work_date"), 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate))
+    redirect("/dashboard/people?error=" + encodeURIComponent(
+      "Shift date must be a valid date. Nothing was changed."));
   const supabase = await createClient();
-  const { error } = await supabase.from("shifts").upsert({
-    org_id: org.orgId,
-    employee_id: cleanText(formData.get("employee_id"), 60),
-    work_date: cleanText(formData.get("work_date"), 20),
+  const { data: employee } = await supabase.from("employees").select("id")
+    .eq("id", employeeId).eq("org_id", org.orgId).maybeSingle();
+  if (!employee)
+    redirect("/dashboard/people?error=" + encodeURIComponent(
+      "Employee not found in this workspace. Nothing was changed."));
+  const result = await supabase.from("shifts").upsert({
+    org_id: org.orgId, employee_id: employeeId, work_date: workDate,
     shift_name: cleanText(formData.get("shift_name"), 40) || "General",
     start_time: cleanText(formData.get("start_time"), 10) || "09:00",
     end_time: cleanText(formData.get("end_time"), 10) || "18:00",
-  }, { onConflict: "employee_id,work_date" });
-  if (error) redirect("/dashboard/people?error=" + encodeURIComponent(HINT));
+  }, { onConflict: "employee_id,work_date" }).select("id");
+  const failure = writeFailure(result, "Could not assign the shift");
+  if (failure) redirect("/dashboard/people?error=" + encodeURIComponent(
+    result.error ? HINT : `${failure} Nothing was changed.`));
   revalidatePath("/dashboard/people");
   redirect("/dashboard/people?done=" + encodeURIComponent("Shift assigned."));
 }
@@ -479,12 +503,13 @@ export async function retryOutboxEvent(formData: FormData) {
   if (row.status === "done")
     redirect("/dashboard/automation?done=" + encodeURIComponent(
       "That delivery already succeeded — nothing to retry."));
-  const { error } = await svc.from("event_outbox").update({
+  const result = await svc.from("event_outbox").update({
     status: "pending", attempts: 0, locked_at: null, last_error: null,
     next_attempt_at: new Date().toISOString(),
-  }).eq("id", outboxId).eq("org_id", org.orgId);
-  if (error) redirect("/dashboard/automation?error=" + encodeURIComponent(
-    `Retry not queued: ${error.message}`));
+  }).eq("id", outboxId).eq("org_id", org.orgId).neq("status", "done").select("id");
+  const failure = writeFailure(result, "Retry not queued");
+  if (failure) redirect("/dashboard/automation?error=" + encodeURIComponent(
+    `${failure} Nothing was changed.`));
   let outcome = "queued — the retry sweeper will deliver it";
   try {
     const summary = await processOutbox(svc, { eventId: row.event_id, limit: 5 });
@@ -503,11 +528,13 @@ export async function generateWebhookToken(workflowId: string) {
   const token = `ybz_${randomBytes(24).toString("base64url")}`;
   const hash = createHash("sha256").update(token).digest("hex");
   const supabase = await createClient();
-  const { error } = await supabase.from("workflows")
+  const result = await supabase.from("workflows")
     .update({ webhook_token_hash: hash })
-    .eq("id", workflowId).eq("org_id", org.orgId)
-    .then((r) => r, () => ({ error: { message: "x" } }));
-  if (error) redirect(`/dashboard/automation/${workflowId}?error=` + encodeURIComponent(HINT));
+    .eq("id", workflowId).eq("org_id", org.orgId).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  const failure = writeFailure(result, "Could not generate the webhook token");
+  if (failure) redirect(`/dashboard/automation/${workflowId}?error=` + encodeURIComponent(
+    result.error ? HINT : `${failure} No token was created.`));
   redirect(`/dashboard/automation/${workflowId}?token=${encodeURIComponent(token)}`);
 }
 
@@ -519,14 +546,16 @@ export async function saveDashboard(formData: FormData) {
   const name = cleanText(formData.get("name"), 100);
   let widgets: unknown = [];
   try { widgets = JSON.parse(String(formData.get("widgets_json") ?? "[]")); } catch { /* empty */ }
-  if (!name || !Array.isArray(widgets)) {
-    redirect("/dashboard/reports?error=" + encodeURIComponent("Dashboard needs a name and widgets."));
+  if (!name || !Array.isArray(widgets) || widgets.length > 50) {
+    redirect("/dashboard/reports?error=" + encodeURIComponent("Dashboard needs a name and at most 50 widgets. Nothing was saved."));
   }
   const supabase = await createClient();
-  const { error } = await supabase.from("analytics_dashboards").upsert({
+  const result = await supabase.from("analytics_dashboards").upsert({
     org_id: org.orgId, name, widgets,
-  }, { onConflict: "org_id,name" });
-  if (error) redirect("/dashboard/reports?error=" + encodeURIComponent(HINT));
+  }, { onConflict: "org_id,name" }).select("id");
+  const failure = writeFailure(result, "Could not save the dashboard");
+  if (failure) redirect("/dashboard/reports?error=" + encodeURIComponent(
+    result.error ? HINT : `${failure} Nothing was saved.`));
   revalidatePath("/dashboard/reports");
   redirect("/dashboard/reports?done=" + encodeURIComponent(`Dashboard “${name}” saved.`));
 }
@@ -551,13 +580,17 @@ export async function setKpiTarget(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  const { error } = await supabase.from("kpi_targets").upsert({
-    org_id: org.orgId,
-    metric: cleanText(formData.get("metric"), 60),
-    target: Number(formData.get("target")) || 0,
-    period: "month",
-  }, { onConflict: "org_id,metric,period" });
-  if (error) redirect("/dashboard/reports?error=" + encodeURIComponent(HINT));
+  const metric = cleanText(formData.get("metric"), 60);
+  const target = Number(formData.get("target"));
+  if (!metric || !Number.isFinite(target))
+    redirect("/dashboard/reports?error=" + encodeURIComponent(
+      "KPI target needs a metric and a numeric target. Nothing was saved."));
+  const result = await supabase.from("kpi_targets").upsert({
+    org_id: org.orgId, metric, target, period: "month",
+  }, { onConflict: "org_id,metric,period" }).select("id");
+  const failure = writeFailure(result, "Could not set the KPI target");
+  if (failure) redirect("/dashboard/reports?error=" + encodeURIComponent(
+    result.error ? HINT : `${failure} Nothing was saved.`));
   revalidatePath("/dashboard/reports");
   redirect("/dashboard/reports?done=" + encodeURIComponent("KPI target set."));
 }
@@ -594,10 +627,16 @@ export async function createPosOrder(formData: FormData) {
       .in("status", ["open", "kot_sent", "billed"])
       .order("created_at", { ascending: false }).limit(1).maybeSingle()
       .then((r) => r, () => ({ data: null }));
+    if (!table)
+      redirect("/dashboard/pos?error=" + encodeURIComponent(
+        "That table is not in this workspace — no order was started."));
     if (existing) redirect(`/dashboard/pos?order=${existing.id}`);
-    await supabase.from("pos_tables").update({ status: "occupied" })
-      .eq("id", tableId).eq("org_id", org.orgId)
-      .then(() => undefined, () => undefined);
+    const occupied = await supabase.from("pos_tables").update({ status: "occupied" })
+      .eq("id", tableId).eq("org_id", org.orgId).select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (writeFailure(occupied, "occupy"))
+      redirect("/dashboard/pos?error=" + encodeURIComponent(
+        "The table could not be marked occupied — no order was started. Refresh and retry."));
   }
   const { data: order, error } = await supabase.from("pos_orders").insert({
     org_id: org.orgId, table_id: tableId, table_name: tableName,
@@ -612,16 +651,19 @@ export async function addPosItem(formData: FormData) {
   const org = await ctx();
   const orderId = cleanText(formData.get("order_id"), 60);
   const productId = cleanText(formData.get("product_id"), 60);
-  const qty = Math.max(1, Number(formData.get("qty")) || 1);
+  const qty = Math.min(1000, Math.max(1, Math.trunc(Number(formData.get("qty")) || 1)));
   const supabase = await createClient();
   const [{ data: order }, { data: product }] = await Promise.all([
-    supabase.from("pos_orders").select("items, discount_paise")
+    supabase.from("pos_orders").select("items, discount_paise, status")
       .eq("id", orderId).eq("org_id", org.orgId).maybeSingle()
       .then((r) => r, () => ({ data: null })),
     supabase.from("products").select("id, name, price_paise")
       .eq("id", productId).eq("org_id", org.orgId).maybeSingle(),
   ]);
-  if (!order || !product) redirect("/dashboard/pos");
+  if (!order || !product)
+    redirect("/dashboard/pos?error=" + encodeURIComponent("Order or item not found — nothing was added."));
+  if (order.status === "paid")
+    redirect(`/dashboard/pos?order=${orderId}&error=` + encodeURIComponent("That bill is already settled — items cannot be added."));
   const items = (Array.isArray(order.items) ? order.items : []) as
     { name: string; qty: number; price_paise: number; product_id?: string }[];
   // Keep the catalogue link so settling can deduct the right stock;
@@ -631,11 +673,14 @@ export async function addPosItem(formData: FormData) {
   else items.push({ name: product.name, qty, price_paise: product.price_paise, product_id: product.id });
   const subtotal = items.reduce((s, i) => s + i.qty * i.price_paise, 0);
   const tax = Math.round((subtotal - (order.discount_paise ?? 0)) * 0.05);
-  await supabase.from("pos_orders").update({
+  const result = await supabase.from("pos_orders").update({
     items, subtotal_paise: subtotal, tax_paise: tax,
     total_paise: subtotal - (order.discount_paise ?? 0) + tax,
     updated_at: new Date().toISOString(),
-  }).eq("id", orderId).eq("org_id", org.orgId);
+  }).eq("id", orderId).eq("org_id", org.orgId).neq("status", "paid").select("id");
+  const failure = writeFailure(result, "Could not add the item");
+  if (failure)
+    redirect(`/dashboard/pos?order=${orderId}&error=` + encodeURIComponent(`${failure} The item was NOT added.`));
   revalidatePath("/dashboard/pos");
   redirect(`/dashboard/pos?order=${orderId}`);
 }
@@ -644,11 +689,14 @@ export async function sendKot(formData: FormData) {
   const org = await ctx();
   const orderId = cleanText(formData.get("order_id"), 60);
   const supabase = await createClient();
-  await supabase.from("pos_orders").update({
+  const result = await supabase.from("pos_orders").update({
     status: "kot_sent",
     kot_number: `KOT-${Date.now().toString().slice(-6)}`,
     updated_at: new Date().toISOString(),
-  }).eq("id", orderId).eq("org_id", org.orgId);
+  }).eq("id", orderId).eq("org_id", org.orgId).neq("status", "paid").select("id");
+  const failure = writeFailure(result, "Could not send the KOT");
+  if (failure)
+    redirect(`/dashboard/pos?order=${orderId}&error=` + encodeURIComponent(`${failure} The KOT was NOT sent.`));
   revalidatePath("/dashboard/pos");
   redirect(`/dashboard/pos?order=${orderId}&done=` +
     encodeURIComponent("KOT sent to kitchen 👨‍🍳"));
@@ -829,11 +877,14 @@ export async function settlePosOrder(formData: FormData) {
     bill_number: `BILL-${Date.now().toString().slice(-6)}`,
   }).then((r) => r, () => ({ error: { message: "x" } }));
   if (mirrorError) {
-    await supabase.from("pos_orders").update({ status: order.status })
-      .eq("id", orderId).eq("org_id", org.orgId)
-      .then(() => undefined, () => undefined);
+    const rolledBack = await supabase.from("pos_orders")
+      .update({ status: order.status })
+      .eq("id", orderId).eq("org_id", org.orgId).select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
     redirect(`/dashboard/pos?order=${orderId}&error=` +
-      encodeURIComponent("Bill not settled: the sale could not be recorded. The order is still open — try again."));
+      encodeURIComponent(writeFailure(rolledBack, "rollback")
+        ? "Bill not settled: the sale could not be recorded, and the order could not be reopened — it still shows paid. Do not charge again; contact support / fix the order status."
+        : "Bill not settled: the sale could not be recorded. The order is still open — try again."));
   }
   // Domain event via outbox (Phase 6): POS order settled.
   await emitSafe(supabase, {
@@ -851,11 +902,11 @@ export async function settlePosOrder(formData: FormData) {
     paymentMode: mode, discountPaise: discount,
   });
   if (order.table_id) {
-    const { error: tableError } = await supabase.from("pos_tables")
+    const tableResult = await supabase.from("pos_tables")
       .update({ status: "free" })
-      .eq("id", order.table_id).eq("org_id", org.orgId)
-      .then((r) => r, () => ({ error: { message: "x" } }));
-    if (tableError)
+      .eq("id", order.table_id).eq("org_id", org.orgId).select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (writeFailure(tableResult, "free table"))
       notes.push("the table still shows occupied; tap it to check");
   }
   revalidatePath("/dashboard/pos");

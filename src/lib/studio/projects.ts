@@ -7,6 +7,7 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { canManage, type OrgRole } from "@/lib/org";
+import { writeFailure } from "@/lib/write-check";
 import {
   inferProjectType,
   projectNameFromBrief,
@@ -287,12 +288,14 @@ export async function deleteProject(
   projectId: string
 ): Promise<Result<true>> {
   if (!canManage(actor.role)) return fail(EDITOR_ONLY);
-  const { error } = await supabase
+  const result = await supabase
     .from("builder_projects")
     .delete()
     .eq("org_id", actor.orgId)
-    .eq("id", projectId);
-  if (error) return fail(error);
+    .eq("id", projectId)
+    .select("id");
+  const failure = writeFailure(result, "Could not delete the project");
+  if (failure) return fail({ message: `${failure} The project was NOT deleted.` });
   return { ok: true, data: true };
 }
 
@@ -383,11 +386,15 @@ export async function createVersion(
     .single();
   if (error) return fail(error);
   const version = data as BuilderVersion;
-  await supabase
+  const pointed = await supabase
     .from("builder_projects")
     .update({ active_version_id: version.id })
     .eq("org_id", actor.orgId)
-    .eq("id", input.projectId);
+    .eq("id", input.projectId)
+    .select("id");
+  const failure = writeFailure(pointed, "Could not activate the new version");
+  if (failure)
+    return fail({ message: `${failure} Version ${version.version_number} was saved but is NOT the active version.` });
   return { ok: true, data: version };
 }
 

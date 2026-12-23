@@ -14,6 +14,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { istToday } from "@/lib/utils";
+import { writeFailure } from "@/lib/write-check";
 import { cookies } from "next/headers";
 
 async function ctx() {
@@ -32,33 +33,35 @@ function rupeesToPaise(v: FormDataEntryValue | null): number {
 export async function bulkLeadAction(formData: FormData) {
   const org = await ctx();
   const action = cleanText(formData.get("bulk_action"), 30);
-  const ids = formData.getAll("lead_ids").map(String).filter(Boolean).slice(0, 200);
+  const ids = [...new Set(formData.getAll("lead_ids").map(String).filter(Boolean))].slice(0, 200);
   if (ids.length === 0) redirect("/dashboard/leads?error=" + encodeURIComponent("Select at least one lead."));
   const supabase = await createClient();
-  let bulkError: { message: string } | null = null;
+  if (org.role === "viewer")
+    redirect("/dashboard/leads?error=" + encodeURIComponent("Viewers cannot change leads. Nothing was changed."));
+  let result: { error: { message: string } | null; data?: unknown[] | null };
   if (action === "delete") {
     if (!canDelete(org.role)) throw new Error("Your role cannot delete leads.");
-    ({ error: bulkError } = await supabase.from("leads").delete().eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("leads").delete().eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (["new", "contacted", "qualified", "unqualified"].includes(action)) {
-    ({ error: bulkError } = await supabase.from("leads").update({ status: action }).eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("leads").update({ status: action }).eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (action === "assign_me") {
-    ({ error: bulkError } = await supabase.from("leads").update({ owner_id: org.userId }).eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("leads").update({ owner_id: org.userId }).eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (action === "set_territory") {
     const territory = cleanText(formData.get("bulk_value"), 80);
     if (!territory) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a territory name first."));
-    const { error } = await supabase.from("leads").update({ territory })
-      .eq("org_id", org.orgId).in("id", ids);
-    if (error) redirect("/dashboard/leads?error=" + encodeURIComponent(
+    result = await supabase.from("leads").update({ territory })
+      .eq("org_id", org.orgId).in("id", ids).select("id");
+    if (result.error) redirect("/dashboard/leads?error=" + encodeURIComponent(
       "Run migration 20261216170000_crm_depth.sql first for territories."));
   } else if (action === "set_source") {
     const source = cleanText(formData.get("bulk_value"), 60);
     if (!source) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a source first."));
-    ({ error: bulkError } = await supabase.from("leads").update({ source }).eq("org_id", org.orgId).in("id", ids));
+    result = await supabase.from("leads").update({ source }).eq("org_id", org.orgId).in("id", ids).select("id");
   } else {
     throw new Error("Unknown bulk action.");
   }
-  if (bulkError) redirect("/dashboard/leads?error=" + encodeURIComponent(
-    `Bulk action failed: ${bulkError.message}`));
+  const failure = writeFailure(result!, "Bulk action failed", { expected: ids.length, noun: "leads" });
+  if (failure) redirect("/dashboard/leads?error=" + encodeURIComponent(failure));
   revalidatePath("/dashboard/leads");
   redirect("/dashboard/leads?done=" + encodeURIComponent(`${ids.length} leads updated.`));
 }
@@ -78,16 +81,25 @@ export async function mergeDuplicateLeads() {
   const seen = new Set<string>();
   const dupes: string[] = [];
   for (const lead of leads ?? []) {
-    const email = (lead.email ?? "").toLowerCase();
+    const email = (lead.email ?? "").trim().toLowerCase();
+    if (!email) continue;
     if (seen.has(email)) dupes.push(lead.id);
     else seen.add(email);
   }
+  let removed = 0;
   if (dupes.length > 0) {
-    await supabase.from("leads").delete().eq("org_id", org.orgId).in("id", dupes);
+    const result = await supabase.from("leads").delete()
+      .eq("org_id", org.orgId).in("id", dupes).select("id");
+    const failure = writeFailure(result, "Could not merge duplicate leads",
+      { expected: dupes.length, noun: "duplicate leads" });
+    if (failure)
+      redirect("/dashboard/leads?error=" + encodeURIComponent(
+        `${failure} Duplicates were NOT fully merged.`));
+    removed = dupes.length;
   }
   revalidatePath("/dashboard/leads");
   redirect("/dashboard/leads?done=" + encodeURIComponent(
-    dupes.length ? `Merged ${dupes.length} duplicate leads (kept the earliest of each).` : "No duplicate leads found."));
+    removed ? `Merged ${removed} duplicate leads (kept the earliest of each).` : "No duplicate leads found."));
 }
 
 /* ---------- Phase 2: Books recurring invoices + credit notes ---------- */
@@ -122,9 +134,13 @@ export async function createRecurringInvoice(formData: FormData) {
 export async function toggleRecurringInvoice(id: string, active: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("recurring_invoices")
-    .update({ active: !active }).eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("recurring_invoices")
+    .update({ active: !active }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not change the recurring invoice");
+  if (failure)
+    redirect("/dashboard/books?error=" + encodeURIComponent(`${failure} Nothing was changed.`));
   revalidatePath("/dashboard/books");
+  redirect("/dashboard/books?done=" + encodeURIComponent(active ? "Recurring invoice paused." : "Recurring invoice resumed."));
 }
 
 export async function createCreditNote(formData: FormData) {
@@ -133,6 +149,13 @@ export async function createCreditNote(formData: FormData) {
   const amount = rupeesToPaise(formData.get("amount_rupees"));
   if (amount <= 0) throw new Error("Credit amount must be more than ₹0.");
   const supabase = await createClient();
+  if (invoiceId) {
+    const { data: target } = await supabase.from("invoices").select("id, status")
+      .eq("id", invoiceId).eq("org_id", org.orgId).maybeSingle();
+    if (!target) throw new Error("Invoice not found in this workspace. No credit note was issued.");
+    if (target.status === "cancelled")
+      throw new Error("That invoice is cancelled. No credit note was issued.");
+  }
   const { count } = await supabase.from("credit_notes")
     .select("id", { count: "exact", head: true }).eq("org_id", org.orgId);
   const { error } = await supabase.from("credit_notes").insert({
@@ -153,11 +176,18 @@ export async function createCreditNote(formData: FormData) {
     if (invoice && invoice.status !== "cancelled") {
       const paid = Math.min(invoice.total_paise,
         (invoice.amount_paid_paise ?? 0) + amount);
-      await supabase.from("invoices").update({
+      const applied = await supabase.from("invoices").update({
         amount_paid_paise: paid,
         ...(paid >= invoice.total_paise
           ? { status: "paid", paid_at: new Date().toISOString() } : {}),
-      }).eq("id", invoiceId).eq("org_id", org.orgId);
+      }).eq("id", invoiceId).eq("org_id", org.orgId)
+        .eq("amount_paid_paise", invoice.amount_paid_paise ?? 0).select("id");
+      if (writeFailure(applied, "apply"))
+        redirect("/dashboard/books?error=" + encodeURIComponent(
+          "Credit note issued, but the invoice balance could NOT be reduced — adjust the invoice manually. Do not issue another credit note for this."));
+    } else {
+      redirect("/dashboard/books?error=" + encodeURIComponent(
+        "Credit note issued, but its invoice could not be found to reduce the balance — check Books manually."));
     }
   }
   revalidatePath("/dashboard/books");
@@ -183,9 +213,15 @@ export async function createCannedReply(formData: FormData) {
 
 export async function deleteCannedReply(id: string) {
   const org = await ctx();
+  if (!canDelete(org.role)) throw new Error("Your role cannot delete canned replies.");
   const supabase = await createClient();
-  await supabase.from("canned_replies").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("canned_replies").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not delete the canned reply");
+  if (failure)
+    redirect("/dashboard/cases?error=" + encodeURIComponent(`${failure} The canned reply was NOT deleted.`));
   revalidatePath("/dashboard/cases");
+  redirect("/dashboard/cases?done=" + encodeURIComponent("Canned reply deleted."));
 }
 
 /* ---------- Phase 2: Inventory purchase orders ---------- */
@@ -218,26 +254,43 @@ export async function receivePurchaseOrder(id: string) {
   const supabase = await createClient();
   const { data: po } = await supabase.from("purchase_orders")
     .select("*").eq("id", id).eq("org_id", org.orgId).maybeSingle();
-  if (!po || po.status !== "ordered") return;
+  if (!po)
+    redirect("/dashboard/inventory?error=" + encodeURIComponent("Purchase order not found — nothing was received."));
+  if (po.status !== "ordered")
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(
+      `That purchase order is "${po.status}", not "ordered" — stock was NOT received again.`));
+  // Claim first so a double-submit cannot add stock twice.
+  const claimed = await supabase.from("purchase_orders")
+    .update({ status: "received" }).eq("id", id).eq("org_id", org.orgId)
+    .eq("status", "ordered").select("id");
+  const claimFailure = writeFailure(claimed, "Could not receive the purchase order");
+  if (claimFailure)
+    redirect("/dashboard/inventory?error=" + encodeURIComponent(`${claimFailure} No stock was added.`));
   const items = (po.items ?? []) as { name: string; qty: number; unit_price_paise: number }[];
+  let failedItems = 0;
   for (const item of items) {
     const { data: product } = await supabase.from("products")
       .select("id, stock_quantity").eq("org_id", org.orgId)
       .ilike("name", item.name).maybeSingle();
     if (product) {
-      await supabase.from("products")
+      const result = await supabase.from("products")
         .update({ stock_quantity: product.stock_quantity + item.qty })
-        .eq("id", product.id).eq("org_id", org.orgId);
+        .eq("id", product.id).eq("org_id", org.orgId)
+        .eq("stock_quantity", product.stock_quantity).select("id");
+      if (writeFailure(result, "stock")) failedItems++;
     } else {
-      await supabase.from("products").insert({
+      const inserted = await supabase.from("products").insert({
         org_id: org.orgId, name: item.name,
         price_paise: item.unit_price_paise, stock_quantity: item.qty,
-      });
+      }).select("id");
+      if (writeFailure(inserted, "insert")) failedItems++;
     }
   }
-  await supabase.from("purchase_orders")
-    .update({ status: "received" }).eq("id", id).eq("org_id", org.orgId);
   revalidatePath("/dashboard/inventory");
+  redirect(failedItems
+    ? "/dashboard/inventory?error=" + encodeURIComponent(
+        `Purchase order marked received, but stock for ${failedItems} item(s) could NOT be updated — adjust those items manually. Do not receive this order again.`)
+    : "/dashboard/inventory?done=" + encodeURIComponent("Purchase order received — stock updated."));
 }
 
 /* ---------- Phase 2: People attendance ---------- */
@@ -248,12 +301,17 @@ export async function markAttendance(formData: FormData) {
   const status = cleanText(formData.get("status"), 20) || "present";
   const workDate = cleanText(formData.get("work_date"), 10) || istToday();
   if (!["present", "absent", "half_day", "leave"].includes(status)) throw new Error("Invalid status.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate)) throw new Error("Work date must be a valid date. Nothing was saved.");
   const supabase = await createClient();
-  const { error } = await supabase.from("attendance").upsert(
+  const { data: employee } = await supabase.from("employees").select("id")
+    .eq("id", employeeId).eq("org_id", org.orgId).maybeSingle();
+  if (!employee) throw new Error("Employee not found in this workspace. Nothing was saved.");
+  const result = await supabase.from("attendance").upsert(
     { org_id: org.orgId, employee_id: employeeId, work_date: workDate, status },
     { onConflict: "employee_id,work_date" }
-  );
-  if (error) throw new Error(error.message);
+  ).select("id");
+  const failure = writeFailure(result, "Could not mark attendance");
+  if (failure) throw new Error(`${failure} Nothing was saved.`);
   revalidatePath("/dashboard/people");
   redirect("/dashboard/people");
 }
@@ -278,9 +336,12 @@ export async function addMilestone(formData: FormData) {
 export async function toggleMilestone(id: string, done: boolean) {
   const org = await ctx();
   const supabase = await createClient();
-  await supabase.from("project_milestones")
+  const result = await supabase.from("project_milestones")
     .update({ done_at: done ? null : new Date().toISOString() })
-    .eq("id", id).eq("org_id", org.orgId);
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not update the milestone");
+  if (failure)
+    redirect("/dashboard/projects?error=" + encodeURIComponent(`${failure} Nothing was changed.`));
   revalidatePath("/dashboard/projects");
 }
 
@@ -321,10 +382,15 @@ export async function revokeApiKey(id: string) {
   const org = await ctx();
   if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can revoke API keys.");
   const supabase = await createClient();
-  await supabase.from("api_keys")
+  const result = await supabase.from("api_keys")
     .update({ revoked_at: new Date().toISOString() })
-    .eq("id", id).eq("org_id", org.orgId);
+    .eq("id", id).eq("org_id", org.orgId).is("revoked_at", null).select("id");
+  const failure = writeFailure(result, "Could not revoke the API key");
+  if (failure)
+    redirect("/dashboard/settings?error=" + encodeURIComponent(
+      `${failure} The key may still be active — check the list below.`));
   revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("API key revoked."));
 }
 
 export async function createOutboundWebhook(formData: FormData) {
@@ -350,8 +416,13 @@ export async function deleteOutboundWebhook(id: string) {
   const org = await ctx();
   if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can delete webhooks.");
   const supabase = await createClient();
-  await supabase.from("outbound_webhooks").delete().eq("id", id).eq("org_id", org.orgId);
+  const result = await supabase.from("outbound_webhooks").delete()
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not delete the webhook");
+  if (failure)
+    redirect("/dashboard/settings?error=" + encodeURIComponent(`${failure} The webhook was NOT deleted.`));
   revalidatePath("/dashboard/settings");
+  redirect("/dashboard/settings?done=" + encodeURIComponent("Webhook deleted."));
 }
 
 /* ---------- Phase 5: locale ---------- */
@@ -361,9 +432,11 @@ export async function setLocale(formData: FormData) {
   const rawLocale = cleanText(formData.get("locale"), 10);
   const locale = ["hi", "ta", "te", "mr"].includes(rawLocale) ? rawLocale : "en";
   const supabase = await createClient();
-  const { error } = await supabase.from("profiles").update({ locale }).eq("id", org.userId);
-  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
-    `Could not save language: ${error.message}`));
+  const result = await supabase.from("profiles").update({ locale })
+    .eq("id", org.userId).select("id");
+  const failure = writeFailure(result, "Could not save language");
+  if (failure) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `${failure} Your language was NOT saved.`));
   (await cookies()).set("yourbizz_locale", locale, {
     path: "/", maxAge: 60 * 60 * 24 * 365, sameSite: "lax",
   });

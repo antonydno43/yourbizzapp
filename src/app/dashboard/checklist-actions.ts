@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { cleanText } from "@/lib/security";
+import { writeFailure } from "@/lib/write-check";
 
 /** Toggle one interactive checklist item (People onboarding/exit). */
 export async function toggleChecklistState(formData: FormData) {
@@ -17,11 +18,14 @@ export async function toggleChecklistState(formData: FormData) {
     redirect("/dashboard/people?error=" + encodeURIComponent("Checklist item not identified — nothing was saved."));
   }
   const supabase = await createClient();
-  const { error } = await supabase.from("checklist_state").upsert(
+  if (org.role === "viewer")
+    redirect("/dashboard/people?error=" + encodeURIComponent("Viewers cannot change checklists. Nothing was saved."));
+  const result = await supabase.from("checklist_state").upsert(
     { org_id: org.orgId, scope, item_key: itemKey, done, done_by: org.userId, updated_at: new Date().toISOString() },
     { onConflict: "org_id,scope,item_key" },
-  );
-  if (error) redirect("/dashboard/people?error=" + encodeURIComponent(
-    `Checklist not saved: ${error.message}`));
+  ).select("id");
+  const failure = writeFailure(result, "Checklist not saved");
+  if (failure) redirect("/dashboard/people?error=" + encodeURIComponent(
+    `${failure} Nothing was saved.`));
   revalidatePath("/dashboard/people");
 }

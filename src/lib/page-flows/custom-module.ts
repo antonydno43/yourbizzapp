@@ -52,6 +52,10 @@ export interface ModuleField {
   required?: boolean;
   /** Explicit public marking from the module schema, when present. */
   public?: boolean;
+  /** Role-restricted in the workspace (visibleRoles / fieldVisibility):
+   *  never shown on, or collected from, a public page — an explicit
+   *  public marking does not override a role restriction. */
+  restricted?: boolean;
 }
 
 export interface PublicModuleRecord {
@@ -100,7 +104,10 @@ const SYSTEM_KEYS = new Set([
   "moderated_at", "_public_submission", "source",
 ]);
 
-export function normalizeModuleFields(raw: unknown): ModuleField[] {
+export function normalizeModuleFields(
+  raw: unknown,
+  fieldVisibility?: Record<string, string[]> | null,
+): ModuleField[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const fields: ModuleField[] = [];
@@ -120,6 +127,11 @@ export function normalizeModuleFields(raw: unknown): ModuleField[] {
       ...(o.public === true || o.is_public === true ||
           o.visibility === "public"
         ? { public: true } : {}),
+      ...((fieldVisibility && key in fieldVisibility &&
+            (fieldVisibility[key]?.length ?? 0) < 5) ||
+          (Array.isArray(o.visibleRoles) && o.visibleRoles.length < 5) ||
+          (Array.isArray(o.visible_roles) && o.visible_roles.length < 5)
+        ? { restricted: true } : {}),
     });
     if (fields.length >= 40) break;
   }
@@ -139,13 +151,15 @@ export function publicDisplayFields(fields: ModuleField[]): ModuleField[] {
   const marked = fields.filter((f) => f.public);
   const pool = marked.length ? marked : fields;
   return pool
-    .filter((f) => DISPLAY_TYPES.has(f.type) && !isPrivateField(f))
+    .filter((f) => !f.restricted && DISPLAY_TYPES.has(f.type) && !isPrivateField(f))
     .slice(0, 12);
 }
 
 /** Fields the visitor form may collect (status/system excluded). */
 export function publicFormFields(fields: ModuleField[]): ModuleField[] {
-  return fields.filter((f) => SUBMIT_TYPES.has(f.type)).slice(0, 20);
+  // Restricted/internal fields are not visitor-collectable either:
+  // a public form must not let a visitor set a manager-only field.
+  return fields.filter((f) => !f.restricted && SUBMIT_TYPES.has(f.type)).slice(0, 20);
 }
 
 const PUBLIC_STATUSES = new Set([
@@ -206,7 +220,7 @@ async function loadModule(
   const cleanSlug = cleanText(slug, 60).toLowerCase();
   if (!/^[a-z0-9][a-z0-9-]{0,49}$/.test(cleanSlug)) return null;
   const full = await svc.from("custom_modules")
-    .select("id, name, slug, fields, status")
+    .select("id, name, slug, fields, status, config")
     .eq("org_id", orgId).eq("slug", cleanSlug).maybeSingle()
     .then((r) => r, () => ({ data: null }));
   const row = (full.data ?? (await svc.from("custom_modules")
@@ -217,7 +231,12 @@ async function loadModule(
   // Draft/archived modules are not public. Missing status = legacy
   // module from before the lifecycle column (published by default).
   if (row.status != null && row.status !== "published") return null;
-  return { row, fields: normalizeModuleFields(row.fields) };
+  const config = rec(row.config);
+  const fieldVisibility = rec(config.fieldVisibility) as
+    Record<string, string[]>;
+  return { row, fields: normalizeModuleFields(
+    row.fields,
+    Object.keys(fieldVisibility).length ? fieldVisibility : null) };
 }
 
 /** Every published module of the workspace (palette picker source). */
@@ -274,7 +293,8 @@ export async function loadPublicModule(
   const full = await svc.from("custom_records")
     .select("id, title, values, created_at, environment, is_sample")
     .eq("org_id", orgId).eq("module_id", String(row.id))
-    .order("created_at", { ascending: false }).limit(limit * 2)
+    .eq("environment", "live").eq("is_sample", false)
+    .order("created_at", { ascending: false }).limit(limit * 4)
     .then((r) => r, () => ({ data: null, error: { message: "query failed" } }));
   let rows = full.data as Row[] | null;
   if (!rows) {
@@ -323,13 +343,16 @@ export function validateCustomRecordValues(
     const blank = raw == null || raw === "" ||
       (Array.isArray(raw) && raw.length === 0);
     if (blank) {
-      if (f.required && f.type !== "checkbox")
-        errors[f.key] = `${f.label} is required.`;
+      if (f.required)
+        errors[f.key] = f.type === "checkbox"
+          ? `${f.label} must be ticked.` : `${f.label} is required.`;
       continue;
     }
     switch (f.type) {
       case "checkbox":
         values[f.key] = raw === true || raw === "on" || raw === "true";
+        if (f.required && values[f.key] !== true)
+          errors[f.key] = `${f.label} must be ticked.`;
         break;
       case "number":
       case "currency": {

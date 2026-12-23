@@ -9,6 +9,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { isDoNotContact } from "@/lib/do-not-contact";
 import { normalizePhone, sendWhatsApp } from "@/lib/whatsapp";
+import { writeFailure } from "@/lib/write-check";
 
 type Row = Record<string, unknown>;
 
@@ -98,15 +99,16 @@ export async function updateTicketStatusCore(
     ...(!ticket.first_response_at
       ? { first_response_at: new Date().toISOString() } : {}),
   };
-  const { error } = await client.from("cases").update(patch)
-    .eq("id", input.caseId).eq("org_id", input.orgId)
-    .then((r) => r, () => ({ error: { message: "pre-migration" } }));
-  if (error) {
-    const retry = await client.from("cases").update({ status: input.status })
-      .eq("id", input.caseId).eq("org_id", input.orgId)
-      .then((r) => r, () => ({ error: { message: "update failed" } }));
-    if (retry.error) throw new Error(retry.error.message);
+  let result = await client.from("cases").update(patch)
+    .eq("id", input.caseId).eq("org_id", input.orgId).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (result.error && /first_response_at|column|schema cache|PGRST204|pre-migration/i.test(result.error.message)) {
+    result = await client.from("cases").update({ status: input.status })
+      .eq("id", input.caseId).eq("org_id", input.orgId).select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
   }
+  const failure = writeFailure(result, "Could not update the ticket status");
+  if (failure) throw new Error(`${failure} The ticket status was NOT changed.`);
   let whatsappNotified = false;
   if (ticket.contact_id &&
       ["resolved", "closed", "in_progress"].includes(input.status) &&

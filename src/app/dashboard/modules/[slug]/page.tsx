@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
+import { writeFailure } from "@/lib/write-check";
 import { PageHeader, Card, inputCls } from "@/components/ui";
 import {
   createCustomRecord, publishCustomModule,
@@ -16,12 +17,14 @@ import { fmtDate } from "@/lib/utils";
 import { appAccess } from "@/lib/integration/permissions";
 import { canModuleAccess } from "@/lib/custom-apps/plan";
 import {
-  logicalSlug, moduleAccessConfig, modulePermissions, moduleStatus,
+  logicalSlug, moduleAccessConfig, modulePermissions, moduleRecordScope,
+  moduleStatus, scopeAllowsOwner, scopeOwnerIds, stripHiddenFieldValues,
   visibleFieldsForRole, type ModuleRow,
 } from "@/lib/custom-apps/service";
 import {
-  computeWidgets, dashboardWidgets, detailScreenFields, environmentRecords,
-  filterRecords, filterableFields, formScreenFields, isComputedField,
+  canOpenModule, computeWidgets, dashboardWidgets, detailScreenFields,
+  environmentRecords, filterRecords, filterableFields, formScreenFields,
+  isComputedField,
   isFieldVisible, listColumnFields, lookupLinks, moduleAppName, paginate,
   parseScreen, relatedRecords, resolveRecordValues, sanitizeEditorPayload,
   screenFieldType, screenHref, siblingModules, sortRecords,
@@ -100,8 +103,15 @@ export default async function ModuleRecordsPage({
       supabase.from("custom_records")
         .select("*, contacts(first_name, last_name), accounts(name)")
         .eq("org_id", org.orgId).eq("module_id", mod.id)
+        .eq("environment", testMode ? "test" : "live")
         .order("created_at", { ascending: false }).limit(FETCH_LIMIT)
-        .then((r) => r, () => ({ data: null })),
+        .then((r) => r, () => ({ data: null }))
+        .then(async (r) => r.data ? r : supabase.from("custom_records")
+          // Pre-migration: no environment column; env filter below.
+          .select("*, contacts(first_name, last_name), accounts(name)")
+          .eq("org_id", org.orgId).eq("module_id", mod.id)
+          .order("created_at", { ascending: false }).limit(FETCH_LIMIT)
+          .then((x) => x, () => ({ data: null }))),
       supabase.from("contacts").select("id, first_name, last_name")
         .eq("org_id", org.orgId).order("first_name").limit(200),
       supabase.from("accounts").select("id, name")
@@ -112,7 +122,15 @@ export default async function ModuleRecordsPage({
   const modules = (allModules ?? []) as ModuleRow[];
   const siblings = siblingModules(modules, mod, actor);
   const allRecords = (records ?? []) as Record<string, unknown>[];
-  const visible = environmentRecords(allRecords as unknown as ScreenRecord[], testMode);
+  const recordScope = moduleRecordScope(mod, testMode);
+  const actorScope = { userId: org.userId, role: org.role };
+  // Record-owner scope applies to EVERY screen (list/detail/
+  // dashboard/edit), not just the checked write paths.
+  const visible = environmentRecords(
+    allRecords as unknown as ScreenRecord[], testMode,
+  ).filter((r) => scopeAllowsOwner(
+    actorScope, recordScope,
+    (r as unknown as Record<string, unknown>).owner_id as string | null));
   const filters: Record<string, string> = {};
   for (const f of filterableFields(displayFields))
     if (query[`f_${f.key}`]) filters[f.key] = query[`f_${f.key}`]!;
@@ -130,16 +148,22 @@ export default async function ModuleRecordsPage({
   const modulesByLogical = new Map(modules.map((m) => [logicalSlug(m), m]));
   const lookupOptions: Record<string, { id: string; title: string }[]> = {};
   const recordTitleById = new Map<string, string>();
-  for (const f of fields.filter((x) => screenFieldType(x) === "lookup" && x.lookupEntity)) {
+  for (const f of displayFields.filter((x) => screenFieldType(x) === "lookup" && x.lookupEntity)) {
     const target = modulesByLogical.get(f.lookupEntity!);
-    if (!target) { lookupOptions[f.key] = []; continue; }
+    // Titles of a module this role cannot open (or records outside
+    // its scope) never leak through lookup options/detail labels.
+    if (!target || !canOpenModule(target, actor)) {
+      lookupOptions[f.key] = []; continue;
+    }
     const { data: targetRecords } = await supabase.from("custom_records")
-      .select("id, title, environment, is_sample")
+      .select("id, title, environment, is_sample, owner_id")
       .eq("org_id", org.orgId).eq("module_id", target.id)
       .order("created_at", { ascending: false }).limit(200)
       .then((r) => r, () => ({ data: null }));
+    const targetScope = moduleRecordScope(target, testMode);
     const opts = environmentRecords(
       (targetRecords ?? []) as unknown as ScreenRecord[], testMode)
+      .filter((r) => scopeAllowsOwner(actorScope, targetScope, r.owner_id))
       .map((r) => ({ id: String(r.id), title: String(r.title) }));
     lookupOptions[f.key] = opts;
     for (const o of opts) recordTitleById.set(o.id, o.title);
@@ -162,13 +186,22 @@ export default async function ModuleRecordsPage({
     const byModule = new Map<string, ScreenRecord[]>();
     await Promise.all(pointing.map(async (m) => {
       const { data } = await supabase.from("custom_records")
-        .select("id, module_id, title, values, environment, is_sample, created_at")
+        .select("id, module_id, title, values, environment, is_sample, created_at, owner_id")
         .eq("org_id", org.orgId).eq("module_id", m.id)
         .order("created_at", { ascending: false }).limit(FETCH_LIMIT)
         .then((r) => r, () => ({ data: null }));
       byModule.set(m.id, (data ?? []) as unknown as ScreenRecord[]);
     }));
-    related = relatedRecords(current, mod, modules, byModule, actor, { testMode });
+    related = relatedRecords(current, mod, modules, byModule, actor, {
+      testMode, userId: org.userId,
+      scopeOwnerIdsByModule: new Map(modules.map((m) => [m.id,
+        scopeOwnerIds(actorScope, moduleRecordScope(m, testMode))])),
+      visibleFieldKeysByModule: new Map(modules.map((m) => [m.id,
+        visibleFieldsForRole(
+          ((testMode && m.draft_fields?.length ? m.draft_fields : m.fields) ?? []) as never,
+          org.role, moduleAccessConfig(m, testMode),
+        ).map((f) => f.key)])),
+    });
   }
 
   const href = (s: Parameters<typeof screenHref>[1]) =>
@@ -209,6 +242,8 @@ export default async function ModuleRecordsPage({
       .then((r) => r, () => ({ data: null }));
     if (!row) redirect("/dashboard/modules");
     const existing = row as ModuleRow;
+    if (moduleStatus(existing) === "archived")
+      redirect(back("error", "This module is archived — restore it before designing."));
     const base = (existing.draft_config && Object.keys(existing.draft_config).length
       ? existing.draft_config : existing.config ?? {}) as ScreenConfig;
     const p = checked.ok ? checked.payload : null;
@@ -232,14 +267,15 @@ export default async function ModuleRecordsPage({
         { kind: "dashboard", title: `${existing.name} dashboard`, fields: [], widgets: p!.dashboard.widgets },
       ],
     };
-    const { error } = await supabase2.from("custom_modules")
+    const saved = await supabase2.from("custom_modules")
       .update({ draft_fields: p!.fields, draft_config: draftConfig })
-      .eq("org_id", org2!.orgId).eq("id", existing.id);
-    if (error)
+      .eq("org_id", org2!.orgId).eq("id", existing.id).select("id");
+    const saveFailure = writeFailure(saved, "Could not save the draft");
+    if (saveFailure)
       redirect(back("error",
-        /draft_|config|schema cache|column/i.test(error.message)
+        saved.error && /draft_|config|schema cache|column/i.test(saved.error.message)
           ? "Draft columns not found yet. Apply migration 20261219170000_custom_apps.sql in Supabase, wait ~30 seconds, then save again."
-          : error.message));
+          : `${saveFailure} The draft was NOT saved.`));
     revalidatePath(`/dashboard/modules/${slug}`);
     revalidatePath("/dashboard/modules");
     redirect(back("done",
@@ -563,8 +599,9 @@ export default async function ModuleRecordsPage({
               const account = currentRow.accounts as unknown as { name: string } | null;
               const values = resolveRecordValues(
                 fields, currentRow.values as Record<string, unknown>);
-              const links = new Map(lookupLinks(current, fields, modules, actor, { testMode })
-                .map((l) => [l.field.key, l]));
+              const links = new Map(lookupLinks(current, fields, modules, actor, {
+                  testMode, visibleFieldKeys: displayFields.map((f) => f.key),
+                }).map((l) => [l.field.key, l]));
               const shown = detailScreenFields(displayFields, config)
                 .filter((f) => isFieldVisible(f, values, { role: org.role }) &&
                   values[f.key] !== undefined && values[f.key] !== "" &&
@@ -669,7 +706,10 @@ export default async function ModuleRecordsPage({
                     ? href({ kind: "detail", recordId: String(currentRow.id) })
                     : href({ kind: "list" })}
                   initialTitle={currentRow ? String(currentRow.title) : ""}
-                  initialValues={(currentRow?.values ?? {}) as Record<string, unknown>}
+                  initialValues={stripHiddenFieldValues(
+                    fields as never,
+                    (currentRow?.values ?? {}) as Record<string, unknown>,
+                    org.role, moduleAccessConfig(mod, testMode))}
                   recordId={currentRow ? String(currentRow.id) : undefined}
                   testMode={testMode}
                   lookupOptions={lookupOptions}

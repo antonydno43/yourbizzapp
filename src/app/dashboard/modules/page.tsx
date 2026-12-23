@@ -8,7 +8,10 @@ import { createCustomModule, deleteCustomModule, publishCustomModule } from "../
 import { appAccess } from "@/lib/integration/permissions";
 import { canModuleAccess } from "@/lib/custom-apps/plan";
 import { groupApps, screenHref, type ScreenModule } from "@/lib/custom-apps/screens";
-import { modulePermissions, moduleStatus, type ModuleRow } from "@/lib/custom-apps/service";
+import {
+  moduleAccessConfig, modulePermissions, moduleRecordScope, moduleStatus,
+  scopeAllowsOwner, visibleFieldsForRole, type ModuleRow,
+} from "@/lib/custom-apps/service";
 import type { ModuleField } from "@/lib/crm";
 import { JustCreatedBadge } from "@/components/urbis";
 import { ListToolbar, NoResults } from "@/components/list-toolbar";
@@ -46,12 +49,19 @@ export default async function ModulesPage({
   let fetchedRecords = 0;
   if (list.length > 0) {
     const { data: records } = await supabase.from("custom_records")
-      .select("*").eq("org_id", org.orgId).limit(5000)
+      .select("module_id, environment, is_sample, owner_id")
+      .eq("org_id", org.orgId).limit(5000)
       .then((r) => r, () => ({ data: null }));
     fetchedRecords = records?.length ?? 0;
-    for (const r of (records ?? []) as { module_id: string; environment?: string; is_sample?: boolean }[])
-      if (r.environment !== "test" && !r.is_sample)
+    const byId = new Map(list.map((m) => [m.id, m]));
+    for (const r of (records ?? []) as { module_id: string; environment?: string; is_sample?: boolean; owner_id?: string | null }[]) {
+      const owner = byId.get(r.module_id);
+      if (!owner) continue; // restricted/draft module: no count leak
+      if (r.environment !== "test" && !r.is_sample &&
+          scopeAllowsOwner({ userId: org.userId, role: org.role },
+            moduleRecordScope(owner), r.owner_id))
         counts.set(r.module_id, (counts.get(r.module_id) ?? 0) + 1);
+    }
   }
 
   const statusCounts = countBy(list, (m) => moduleStatus(m));
@@ -104,7 +114,13 @@ export default async function ModulesPage({
           role: org.role, crmAccess: appAccess(org, "crm"),
         });
         const tile = (mod: ScreenModule) => {
-          const fields = (Array.isArray(mod.fields) ? mod.fields : []) as ModuleField[];
+          const row = mod as unknown as ModuleRow;
+          const fields = visibleFieldsForRole(
+            (Array.isArray(mod.fields) ? mod.fields : []) as never,
+            org.role, moduleAccessConfig(row)) as unknown as ModuleField[];
+          const canEditModule = canModuleAccess({
+            permissions: modulePermissions(row), role: org.role,
+            action: "edit", crmAccess: appAccess(org, "crm") });
           return (
             <Card key={mod.id} className={`group relative overflow-hidden p-5 transition hover:-translate-y-0.5 hover:shadow-lg ${query.highlight === mod.id ? "bg-[#eef6ee] ring-2 ring-inset ring-[#176b3a]" : ""}`}>
               <div aria-hidden className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400" />
@@ -133,7 +149,7 @@ export default async function ModulesPage({
                 className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-100 pt-3">
                 {([
                   ["dashboard", "📊 Dashboard"], ["list", "☰ List"],
-                  ["new", "+ New"],
+                  ...(canEditModule ? [["new", "+ New"] as const] : []),
                   ...(manager ? [["design", "🎨 Design"] as const] : []),
                 ] as const).map(([kind, label]) => (
                   <Link key={kind}

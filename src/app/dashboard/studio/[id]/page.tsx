@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { canManage, getOrgContext } from "@/lib/org";
+import { writeFailure } from "@/lib/write-check";
 import { PageHeader, Card, Badge, DoneErrorBanner } from "@/components/ui";
 import {
   getOrCreateThread,
@@ -443,14 +444,19 @@ export default async function StudioProjectPage({
                     const moduleId = ((proj!.artifact_ref?.module_ids ?? {}) as Record<string, string>)[entitySlug];
                     if (moduleId) {
                       const ent = nextPlan.entities.find((x) => x.slug === entitySlug)!;
-                      await supabase2.from("custom_modules").update({
+                      const synced = await supabase2.from("custom_modules").update({
                         draft_fields: payload!.fields,
                         draft_config: {
                           ...ent.config, logicalSlug: ent.slug,
                           appName: nextPlan.appName, appKey: nextPlan.appKey,
                         },
                       }).eq("org_id", org2!.orgId).eq("id", moduleId)
-                        .then((r) => r, () => ({ error: null }));
+                        .select("id")
+                        .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+                      const syncFailure = writeFailure(synced, "Could not sync the module draft");
+                      if (syncFailure)
+                        redirect(back("error",
+                          `Plan saved, but ${syncFailure} Publish would use the stale module draft — save again before publishing.`));
                     }
                     revalidatePath(`/dashboard/studio/${id}`);
                     redirect(back("done",

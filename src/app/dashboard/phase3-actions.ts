@@ -7,6 +7,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText } from "@/lib/security";
+import { writeFailure } from "@/lib/write-check";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -27,12 +28,13 @@ export async function saveUserPrefs(formData: FormData) {
     hideChecklist: formData.get("hide_checklist") === "on",
     compactLists: formData.get("compact_lists") === "on",
   };
-  const { error } = await supabase.from("user_prefs").upsert(
+  const result = await supabase.from("user_prefs").upsert(
     { profile_id: org.userId, prefs, updated_at: new Date().toISOString() },
     { onConflict: "profile_id" }
-  );
-  if (error) redirect("/dashboard/settings?error=" + encodeURIComponent(
-    `Could not save preferences: ${error.message}`));
+  ).select("profile_id");
+  const failure = writeFailure(result, "Could not save preferences");
+  if (failure) redirect("/dashboard/settings?error=" + encodeURIComponent(
+    `${failure} Nothing was saved.`));
   revalidatePath("/dashboard");
   redirect("/dashboard/settings?done=" + encodeURIComponent("Preferences saved."));
 }
@@ -42,15 +44,35 @@ export async function inlineLeadStatus(formData: FormData) {
   const org = await ctx();
   const id = cleanText(formData.get("lead_id"), 60);
   const status = cleanText(formData.get("status"), 30);
+  // "converted" only via Convert (creates contact/account); an inline
+  // status flip would strand the lead with no converted records.
   if (!["new", "contacted", "qualified", "unqualified", "converted"].includes(status)) {
-    throw new Error("Invalid status.");
+    throw new Error("Invalid status. Nothing was changed.");
   }
+  if (org.role === "viewer") throw new Error("Viewers cannot change leads. Nothing was changed.");
   const supabase = await createClient();
-  await supabase.from("leads")
-    .update({ status, first_response_at: new Date().toISOString() })
-    .eq("id", id).eq("org_id", org.orgId);
+  const { data: lead } = await supabase.from("leads")
+    .select("status, first_response_at").eq("id", id).eq("org_id", org.orgId)
+    .maybeSingle().then((r) => r, () => ({ data: null }));
+  if (!lead) throw new Error("Lead not found in this workspace. Nothing was changed.");
+  if (status === "converted" && lead.status !== "converted")
+    throw new Error("Use Convert on the lead page to convert — inline status cannot create the contact/account. Nothing was changed.");
+  if (status === "converted" && lead.status === "converted")
+    redirect("/dashboard/leads?done=" + encodeURIComponent("Lead is already converted — nothing changed."));
+  let result = await supabase.from("leads")
+    .update({
+      status,
+      ...(lead.first_response_at
+        ? {} : { first_response_at: new Date().toISOString() }),
+    })
+    .eq("id", id).eq("org_id", org.orgId).select("id");
+  if (result.error && /first_response_at|column|schema cache|PGRST204/i.test(result.error.message))
+    result = await supabase.from("leads").update({ status })
+      .eq("id", id).eq("org_id", org.orgId).select("id");
+  const failure = writeFailure(result, "Could not update the lead status");
+  if (failure) throw new Error(`${failure} Nothing was changed.`);
   revalidatePath("/dashboard/leads");
-  redirect("/dashboard/leads");
+  redirect("/dashboard/leads?done=" + encodeURIComponent("Lead status updated."));
 }
 
 /* Phase 14: feedback / NPS */
@@ -205,7 +227,8 @@ export async function archiveOldRecords(formData: FormData) {
     .select("id");
   if (leadsError || casesError) {
     redirect("/dashboard/settings?error=" + encodeURIComponent(
-      `Archive failed: ${(leadsError ?? casesError)?.message}. Nothing was reported as archived.`));
+      `Archive partly failed: ${(leadsError ?? casesError)?.message}. ` +
+      `${leads?.length ?? 0} lead(s) and ${cases?.length ?? 0} ticket(s) were archived before the failure.`));
   }
   revalidatePath("/dashboard/settings");
   redirect("/dashboard/settings?done=" + encodeURIComponent(

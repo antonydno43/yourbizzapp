@@ -158,8 +158,51 @@ export function resolveRef(r: string, ctx: ExprContext): unknown {
   return bag && Object.prototype.hasOwnProperty.call(bag, m[2]) ? bag[m[2]] : undefined;
 }
 
-const operandValue = (o: Operand, ctx: ExprContext): unknown =>
-  "ref" in o ? resolveRef(o.ref, ctx) : o.value;
+const operandValue = (o: Operand, ctx: ExprContext): unknown => {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return undefined;
+  const keys = Object.keys(o);
+  if (keys.length !== 1) return undefined;
+  if ("ref" in o) return typeof o.ref === "string" ? resolveRef(o.ref, ctx) : undefined;
+  const v = (o as { value: unknown }).value;
+  return v === null || ["string", "number", "boolean"].includes(typeof v)
+    ? v : undefined;
+};
+
+/** Structural validity mirror of validateExpression (no field list):
+ *  evaluation must fail closed on ANY malformed node — notably
+ *  {op:"not",arg:<garbage>} must not become !false === true and
+ *  reveal a conditionally-hidden field. */
+function isWellFormed(node: unknown, depth: number): boolean {
+  if (depth > MAX_DEPTH || !node || typeof node !== "object" ||
+      Array.isArray(node)) return false;
+  const n = node as Record<string, unknown>;
+  if (typeof n.op !== "string" ||
+      !(EXPR_OPS as readonly string[]).includes(n.op)) return false;
+  if (n.op === "and" || n.op === "or")
+    return Array.isArray(n.args) && n.args.length >= 1 &&
+      n.args.length <= MAX_ARGS &&
+      n.args.every((a) => isWellFormed(a, depth + 1));
+  if (n.op === "not") return isWellFormed(n.arg, depth + 1);
+  const operandOk = (o: unknown): boolean => {
+    if (!o || typeof o !== "object" || Array.isArray(o)) return false;
+    const keys = Object.keys(o as object);
+    if (keys.length !== 1) return false;
+    if ("ref" in (o as object)) {
+      const r = (o as { ref: unknown }).ref;
+      if (typeof r !== "string") return false;
+      const m = r.match(/^\$(field|user|this)\.([a-z][a-z0-9_]{0,49})$/);
+      return !!m && !FORBIDDEN_KEYS.has(m[2]) &&
+        (m[1] !== "user" || (USER_REFS as readonly string[]).includes(m[2]));
+    }
+    const v = (o as { value: unknown }).value;
+    return v === null ||
+      (["string", "number", "boolean"].includes(typeof v) &&
+        (typeof v !== "string" || v.length <= 500) &&
+        (typeof v !== "number" || Number.isFinite(v)));
+  };
+  if (n.op === "isBlank") return operandOk(n.arg);
+  return operandOk(n.left) && operandOk(n.right);
+}
 
 const isBlankValue = (v: unknown): boolean =>
   v == null || (typeof v === "string" && v.trim() === "") ||
@@ -216,6 +259,7 @@ function compare(op: CompareOp, a: unknown, b: unknown): boolean {
  * never throw, never guess true.
  */
 export function evaluateExpression(expr: Expr, ctx: ExprContext): boolean {
+  if (!isWellFormed(expr, 0)) return false;
   const walk = (node: unknown, depth: number): boolean => {
     if (depth > MAX_DEPTH || !node || typeof node !== "object") return false;
     const n = node as Record<string, unknown>;
@@ -277,7 +321,12 @@ export function parseFormula(formula: string): ParsedFormula | { error: string }
     if (c === ")") { toks.push({ t: "rparen" }); i++; continue; }
     const rest = src.slice(i);
     const num = rest.match(/^\d+(\.\d+)?/);
-    if (num) { toks.push({ t: "num", v: Number(num[0]) }); i += num[0].length; continue; }
+    if (num) {
+      const v = Number(num[0]);
+      if (!Number.isFinite(v) || Math.abs(v) > 1e15)
+        return { error: "Formula number is too large." };
+      toks.push({ t: "num", v }); i += num[0].length; continue;
+    }
     const refM = rest.match(/^\$field\.([a-z][a-z0-9_]{0,49})/) ??
       rest.match(/^([a-z][a-z0-9_]{0,49})/);
     if (refM) {

@@ -14,6 +14,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText } from "@/lib/security";
 import { planById } from "@/lib/plans";
+import { writeFailure } from "@/lib/write-check";
 import {
   draftFieldsOf, draftSettingsOf, formStatusOf, insertDraftForm,
   loadForm, publishForm, type WebFormRow,
@@ -85,22 +86,26 @@ export async function quickEditEmbeddedForm(input: {
     ? form.submit_label ?? null
     : cleanText(input.submitLabel, 60) || null;
 
-  const { error } = await c.supabase.from("web_forms")
+  const result = await c.supabase.from("web_forms")
     .update({ name, submit_label: submitLabel, draft_fields: applied.fields })
-    .eq("org_id", c.org.orgId).eq("id", formId);
-  if (error) {
+    .eq("org_id", c.org.orgId).eq("id", formId).select("id");
+  if (result.error) {
     // Pre-migration fallback: no draft columns, save live as before.
-    if (!/column|schema cache|PGRST204|draft_/i.test(error.message))
-      return { ok: false, error: error.message };
+    if (!/column|schema cache|PGRST204|draft_/i.test(result.error.message))
+      return { ok: false, error: result.error.message };
     const retry = await c.supabase.from("web_forms")
       .update({ name, submit_label: submitLabel, fields: applied.fields })
-      .eq("org_id", c.org.orgId).eq("id", formId);
-    if (retry.error) return { ok: false, error: retry.error.message };
+      .eq("org_id", c.org.orgId).eq("id", formId).select("id");
+    const retryFailure = writeFailure(retry, "Could not update the form");
+    if (retryFailure)
+      return { ok: false, error: `${retryFailure} Nothing was changed.` };
     revalidatePath("/dashboard/forms");
     return { ok: true, data: summaryOf({ ...form, name, submit_label: submitLabel }, applied.fields),
       message: `“${name}” updated in Forms — the live page shows the same form.` };
   }
 
+  const failure = writeFailure(result, "Could not update the form");
+  if (failure) return { ok: false, error: `${failure} Nothing was changed.` };
   let message = `“${name}” draft updated in Forms — publish it there to go live.`;
   if (formStatusOf(form) === "published") {
     const published = await publishForm(c.supabase,

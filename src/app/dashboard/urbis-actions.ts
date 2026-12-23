@@ -10,6 +10,7 @@ import { getOrgContext, canDelete, canManage } from "@/lib/org";
 import { rateLimitActor } from "@/lib/rate-limit";
 import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
+import { writeFailure } from "@/lib/write-check";
 import { escapeHtml, isValidEmail } from "@/lib/security";
 import { emailShell, isEmailConfigured, sendEmail } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
@@ -2110,7 +2111,7 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       if (Object.keys(learned).length && parsed.entity) {
         await supabase.from("ai_patterns").upsert(
           { org_id: org.orgId, pattern_key: `default:${parsed.entity}`, pattern_value: learned, updated_at: new Date().toISOString() },
-          { onConflict: "org_id,pattern_key" });
+          { onConflict: "org_id,pattern_key" }).select("org_id");
       }
     } catch { /* pre-migration */ }
     return { ok: true, message, href, actionId, ...(links?.length ? { links } : {}) };
@@ -2163,8 +2164,10 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       const meta = TABLES[parsed.entity];
       const { data: before } = await supabase.from(meta.table).select("*").eq("id", targetId).eq("org_id", org.orgId).maybeSingle();
       if (!before) return fail(`That ${parsed.entity} was not found in this workspace — nothing was deleted.`);
-      const { error } = await supabase.from(meta.table).delete().eq("id", targetId).eq("org_id", org.orgId);
-      if (error) return fail(error.message);
+      const deleted = await supabase.from(meta.table).delete()
+        .eq("id", targetId).eq("org_id", org.orgId).select("id");
+      const deleteFailure = writeFailure(deleted, `Could not delete the ${parsed.entity}`);
+      if (deleteFailure) return fail(`${deleteFailure} Nothing was deleted.`);
       await emitSafe(supabase, deleteEvent({
         orgId: org.orgId, actorId: org.userId, entity: parsed.entity,
         id: targetId,
@@ -2219,11 +2222,12 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
           return fail(`Email failed (${res.error ?? "unknown error"}) — the invoice was not sent and its status is unchanged.`);
         let statusNote = "";
         if (beforeRow.status === "draft") {
-          const { error } = await supabase.from("invoices")
+          const moved = await supabase.from("invoices")
             .update({ status: "sent" })
-            .eq("id", targetId).eq("org_id", org.orgId);
-          statusNote = error
-            ? ` Email sent, but the status could not move draft → sent (${error.message}) — update it in Books.`
+            .eq("id", targetId).eq("org_id", org.orgId).select("id");
+          const moveFailure = writeFailure(moved, "status update");
+          statusNote = moveFailure
+            ? ` Email sent, but the status could not move draft → sent (${moveFailure}) — update it in Books.`
             : " Status moved draft → sent.";
         }
         return done(
@@ -2257,18 +2261,20 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
           return fail(`The payment could not be saved (${paymentError?.message ?? "unknown"}) — nothing was recorded.`);
         const paidTotal = already + amountPaise;
         const status = paidTotal >= total ? "paid" : "partially_paid";
-        const { error } = await supabase.from("invoices").update({
+        const balance = await supabase.from("invoices").update({
           status,
           amount_paid_paise: Math.min(paidTotal, total),
           paid_at: status === "paid" ? new Date().toISOString() : null,
           ...(status === "partially_paid"
             ? { payment_link_id: null, payment_link_url: null } : {}),
-        }).eq("id", targetId).eq("org_id", org.orgId);
-        if (error) {
-          await supabase.from("invoice_payments").delete()
-            .eq("id", String(payment.id)).eq("org_id", org.orgId)
-            .then(() => undefined, () => undefined);
-          return fail(`Payment row saved but the invoice balance could not update (${error.message}) — the payment row was removed; record it in Books.`);
+        }).eq("id", targetId).eq("org_id", org.orgId).select("id");
+        const balanceFailure = writeFailure(balance, "Could not update the invoice balance");
+        if (balanceFailure) {
+          const rolledBack = await supabase.from("invoice_payments").delete()
+            .eq("id", String(payment.id)).eq("org_id", org.orgId).select("id")
+            .then((r) => r, () => ({ data: null, error: { message: "delete failed" } }));
+          const rollbackFailure = writeFailure(rolledBack, "payment rollback");
+          return fail(`Payment row saved but the invoice balance could not update (${balanceFailure}) — ${rollbackFailure ? `the payment row could NOT be removed either (${rollbackFailure}); fix it in Books before recording again` : "the payment row was removed; record it in Books"}.`);
         }
         await emitSafe(supabase, {
           orgId: org.orgId, eventType: "invoice.payment_recorded",
@@ -2327,13 +2333,24 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         const total = Number(beforeRow.total_paise ?? 0);
         const paid = Math.min(total,
           Number(beforeRow.amount_paid_paise ?? 0) + amountPaise);
-        const { error } = await supabase.from("invoices").update({
+        const balance = await supabase.from("invoices").update({
           amount_paid_paise: paid,
           ...(paid >= total
             ? { status: "paid", paid_at: new Date().toISOString() } : {}),
-        }).eq("id", targetId).eq("org_id", org.orgId);
-        if (error)
-          return fail(`Credit note ${note.number} was saved but the invoice balance could not update (${error.message}) — check Books before re-issuing.`);
+        }).eq("id", targetId).eq("org_id", org.orgId).select("id");
+        const balanceFailure = writeFailure(balance, "Could not update the invoice balance");
+        if (balanceFailure) {
+          // Zero rows proves the balance did not move, so the note can
+          // be rolled back; a DB error might have applied, so keep it.
+          if (!balance.error) {
+            const rolledBack = await supabase.from("credit_notes").delete()
+              .eq("id", note.id).eq("org_id", org.orgId).select("id")
+              .then((r) => r, () => ({ data: null, error: { message: "delete failed" } }));
+            if (!writeFailure(rolledBack, "credit-note rollback"))
+              return fail(`The invoice balance could not update (${balanceFailure}) — credit note ${note.number} was removed again; nothing was issued.`);
+          }
+          return fail(`Credit note ${note.number} was saved but the invoice balance could not update (${balanceFailure}) — check Books before re-issuing.`);
+        }
         await emitSafe(supabase, {
           orgId: org.orgId, eventType: "invoice.updated",
           aggregateType: "invoice", aggregateId: targetId,
@@ -2367,10 +2384,11 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         if (!Number.isFinite(wanted))
           return fail("Tell me the stock quantity first — nothing was changed.");
         const next = Math.max(0, Math.trunc(wanted));
-        const { error } = await supabase.from("products")
+        const stocked = await supabase.from("products")
           .update({ stock_quantity: next })
-          .eq("id", targetId).eq("org_id", org.orgId);
-        if (error) return fail(error.message);
+          .eq("id", targetId).eq("org_id", org.orgId).select("id");
+        const stockFailure = writeFailure(stocked, "Could not update stock");
+        if (stockFailure) return fail(`${stockFailure} Stock was NOT changed.`);
         const delta = next - current;
         let logNote = "";
         if (delta !== 0) {
@@ -2494,9 +2512,21 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
             paymentNote = ` The payment record could not be saved (${paymentError?.message ?? "unknown"}) — check Books.`;
           else paymentId = String(payment.id);
         }
-        const { error } = await supabase.from("invoices").update(plan.patch)
-          .eq("id", targetId).eq("org_id", org.orgId);
-        if (error) return fail(error.message);
+        const marked = await supabase.from("invoices").update(plan.patch)
+          .eq("id", targetId).eq("org_id", org.orgId).select("id");
+        const markFailure = writeFailure(marked, "Could not mark the invoice paid");
+        if (markFailure) {
+          let rollbackNote = "";
+          if (paymentId) {
+            const rolledBack = await supabase.from("invoice_payments").delete()
+              .eq("id", paymentId).eq("org_id", org.orgId).select("id")
+              .then((r) => r, () => ({ data: null, error: { message: "delete failed" } }));
+            rollbackNote = writeFailure(rolledBack, "payment rollback")
+              ? " The payment record could not be removed — check Books before retrying."
+              : " The payment record was removed again.";
+          }
+          return fail(`${markFailure} The invoice was NOT marked paid.${rollbackNote}`);
+        }
         for (const event of markPaidEvents({
           orgId: org.orgId, actorId: org.userId, invoiceId: targetId,
           totalPaise: plan.patch.amount_paid_paise,
@@ -2531,10 +2561,11 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
               unit_price_paise: rows[0].unit_price_paise }
           : null;
         if (rows.length === 1) {
-          const { error } = await supabase.from("quote_items")
+          const itemUpdated = await supabase.from("quote_items")
             .update({ qty: 1, unit_price_paise: Math.round(amount * 100) })
-            .eq("id", String(rows[0].id));
-          if (error) return fail(error.message);
+            .eq("id", String(rows[0].id)).select("id");
+          const itemFailure = writeFailure(itemUpdated, "Could not update the quote amount");
+          if (itemFailure) return fail(`${itemFailure} The quote was NOT changed.`);
         } else {
           const { error } = await supabase.from("quote_items").insert({
             quote_id: targetId, description: `Quote for ${name || "customer"}`,
@@ -2543,9 +2574,11 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
           if (error) return fail(error.message);
         }
         if (Object.keys(patch).length) {
-          const { error } = await supabase.from(meta.table).update(patch)
-            .eq("id", targetId).eq("org_id", org.orgId);
-          if (error) return fail(error.message);
+          const quoteUpdated = await supabase.from(meta.table).update(patch)
+            .eq("id", targetId).eq("org_id", org.orgId).select("id");
+          const quoteFailure = writeFailure(quoteUpdated, "Could not update the quote");
+          if (quoteFailure)
+            return fail(`Quote amount updated, but ${quoteFailure} — check the quote in Quotes.`);
         }
         return done(`Updated quote amount to ₹${amount.toLocaleString("en-IN")}.`,
           destinationFor("quote", targetId),
@@ -2553,8 +2586,10 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
             prior: {}, quoteItem: priorItem });
       }
       if (!Object.keys(patch).length) return fail("I could not tell what to change. Try: move <deal> to Proposal, or mark <task> complete.");
-      const { error } = await supabase.from(meta.table).update(patch).eq("id", targetId).eq("org_id", org.orgId);
-      if (error) return fail(error.message);
+      const updated = await supabase.from(meta.table).update(patch)
+        .eq("id", targetId).eq("org_id", org.orgId).select("id");
+      const updateFailure = writeFailure(updated, `Could not update the ${parsed.entity}`);
+      if (updateFailure) return fail(`${updateFailure} Nothing was changed.`);
       for (const event of updateEvents({
         orgId: org.orgId, actorId: org.userId, entity: parsed.entity,
         id: targetId, before: before as Record<string, unknown>, patch,
@@ -2651,12 +2686,13 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
         const notifyEmail = rawDraft?.notify?.mode === "email"
           ? rawDraft.notify.email : undefined;
         if (notifyEmail) {
-          const { error: notifyError } = await supabase.from("web_forms")
+          const notified = await supabase.from("web_forms")
             .update({ notify_email: notifyEmail })
-            .eq("id", inserted.data.id).eq("org_id", org.orgId)
-            .then((r) => r, () => ({ error: { message: "update failed" } }));
-          if (notifyError)
-            notifyNote = ` Notify email could not be saved (${notifyError.message}) — set it in Forms settings.`;
+            .eq("id", inserted.data.id).eq("org_id", org.orgId).select("id")
+            .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+          const notifyFailure = writeFailure(notified, "notify email");
+          if (notifyFailure)
+            notifyNote = ` Notify email could not be saved (${notifyFailure}) — set it in Forms settings.`;
         }
         const dest = destinationFor("form", inserted.data.id);
         return done(
@@ -3159,53 +3195,126 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
 export async function undoUrbis(actionId: string): Promise<UrbisResult> {
   const org = await getOrgContext();
   if (!org) return { ok: false, message: "No workspace selected." };
+  if (!rateLimitActor("urbis-undo", org.orgId, org.userId, RATE_BUDGETS.urbisExecute))
+    return { ok: false, message: RATE_LIMIT_MESSAGE };
+  if (org.role === "viewer")
+    return { ok: false, message: "Viewers cannot make changes. Ask an admin for edit access." };
   const supabase = await createClient();
   const { data: action } = await supabase.from("ai_actions").select("*")
     .eq("id", actionId).eq("org_id", org.orgId).maybeSingle();
   if (!action?.undo_payload) return { ok: false, message: "Nothing to undo (or migration not applied)." };
+  if (action.status === "undone")
+    return { ok: false, message: "Already undone — nothing was changed again." };
+  // Only the person who ran the action, or a manager+, may undo it.
+  if (action.user_id && action.user_id !== org.userId && !canManage(org.role))
+    return { ok: false, message: "Only the person who did this, or a manager, can undo it." };
   const undo = action.undo_payload as Record<string, unknown>;
   // Phase 7: undo may only touch the tables Urbis itself writes, and
   // a restored row is forced into THIS workspace — a crafted
   // undo_payload can never aim at another table or tenant.
   const UNDO_TABLES = new Set([...Object.values(TABLES).map((t) => t.table), "leave_requests", "attendance"]);
-  if (!UNDO_TABLES.has(String(undo.table)))
+  if (!UNDO_TABLES.has(String(undo.table)) ||
+      !["delete", "update", "restore"].includes(String(undo.type)))
     return { ok: false, message: "This action cannot be undone automatically." };
-  let error: { message: string } | null = null;
-  if (undo.type === "delete") ({ error } = await supabase.from(String(undo.table)).delete().eq("id", String(undo.id)).eq("org_id", org.orgId));
-  else if (undo.type === "update") {
+  // Role/app permission for the entity being touched, rechecked now
+  // (not as it was when the action ran). Restoring a deleted record
+  // additionally needs delete rights, like the original delete did.
+  if (action.entity) {
+    const denied = entityPermissionError(org,
+      permissionEntity(String(action.entity)), "edit");
+    if (denied) return { ok: false, message: denied };
+  }
+  if (undo.type === "restore" && !canDelete(org.role))
+    return { ok: false, message: "Your role cannot restore deleted records." };
+
+  // Atomic claim BEFORE any side effect: only the caller that flips
+  // the exact prior status -> undone may undo, so a double-click or
+  // retry can never replay a restore insert or a second delete.
+  const priorStatus = String(action.status ?? "done");
+  const claim = await supabase.from("ai_actions")
+    .update({ status: "undone" })
+    .eq("id", actionId).eq("org_id", org.orgId).eq("status", priorStatus)
+    .select("id");
+  if (writeFailure(claim, "claim"))
+    return { ok: false, message: "Already undone (or changed since) — nothing was changed again." };
+  const releaseClaim = async (): Promise<boolean> => {
+    const released = await supabase.from("ai_actions")
+      .update({ status: priorStatus })
+      .eq("id", actionId).eq("org_id", org.orgId).eq("status", "undone")
+      .select("id").then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+    return !writeFailure(released, "release");
+  };
+
+  const notes: string[] = [];
+  let failure: string | null = null;
+  if (undo.type === "delete") {
+    const deleted = await supabase.from(String(undo.table)).delete()
+      .eq("id", String(undo.id)).eq("org_id", org.orgId).select("id");
+    if (deleted.error) failure = deleted.error.message;
+    else if (!deleted.data?.length) notes.push("the record was already gone");
+  } else if (undo.type === "restore") {
+    const restored = await supabase.from(String(undo.table))
+      .insert({ ...(undo.row as Record<string, unknown>), org_id: org.orgId })
+      .select("id");
+    failure = writeFailure(restored, "Could not restore the record");
+  } else {
     const prior = { ...(undo.prior as Record<string, unknown>) };
     delete prior.org_id; delete prior.id;
-    if (Object.keys(prior).length)
-      ({ error } = await supabase.from(String(undo.table)).update(prior).eq("id", String(undo.id)).eq("org_id", org.orgId));
+    if (Object.keys(prior).length) {
+      const updated = await supabase.from(String(undo.table)).update(prior)
+        .eq("id", String(undo.id)).eq("org_id", org.orgId).select("id");
+      failure = writeFailure(updated, "Could not undo the change");
+    }
     // Quote-amount undo restores/removes the line item it touched.
-    if (!error && "quoteItem" in undo) {
+    if (!failure && "quoteItem" in undo) {
       const item = undo.quoteItem as
         { id: string; qty: unknown; unit_price_paise: unknown } | null;
-      if (item)
-        await supabase.from("quote_items")
+      if (item) {
+        const itemUpdated = await supabase.from("quote_items")
           .update({ qty: item.qty, unit_price_paise: item.unit_price_paise })
-          .eq("id", item.id).then(() => undefined, () => undefined);
-      else
-        await supabase.from("quote_items").delete()
-          .eq("quote_id", String(undo.id))
-          .then(() => undefined, () => undefined);
+          .eq("id", item.id).select("id")
+          .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+        const f = writeFailure(itemUpdated, "Could not restore the quote line item");
+        if (f) notes.push(`${f} — fix the quote amount in Quotes`);
+      } else {
+        const itemsDeleted = await supabase.from("quote_items").delete()
+          .eq("quote_id", String(undo.id)).select("id")
+          .then((r) => r, () => ({ data: null, error: { message: "delete failed" } }));
+        if (itemsDeleted.error)
+          notes.push(`the added quote line item could not be removed (${itemsDeleted.error.message}) — remove it in Quotes`);
+        else if (!itemsDeleted.data?.length)
+          notes.push("the added quote line item was already gone");
+      }
     }
     // Credit-note undo also removes the note it issued.
-    if (!error && undo.creditNoteId)
-      await supabase.from("credit_notes").delete()
-        .eq("id", String(undo.creditNoteId)).eq("org_id", org.orgId)
-        .then(() => undefined, () => undefined);
+    if (!failure && undo.creditNoteId) {
+      const noteDeleted = await supabase.from("credit_notes").delete()
+        .eq("id", String(undo.creditNoteId)).eq("org_id", org.orgId).select("id")
+        .then((r) => r, () => ({ data: null, error: { message: "delete failed" } }));
+      if (noteDeleted.error)
+        notes.push(`the credit note could not be removed (${noteDeleted.error.message}) — remove it in Books`);
+      else if (!noteDeleted.data?.length)
+        notes.push("the credit note was already gone");
+    }
     // Mark-paid undo also removes the payment row it recorded.
-    if (!error && undo.paymentId)
-      await supabase.from("invoice_payments").delete()
-        .eq("id", String(undo.paymentId)).eq("org_id", org.orgId)
-        .then(() => undefined, () => undefined);
+    if (!failure && undo.paymentId) {
+      const paymentDeleted = await supabase.from("invoice_payments").delete()
+        .eq("id", String(undo.paymentId)).eq("org_id", org.orgId).select("id")
+        .then((r) => r, () => ({ data: null, error: { message: "delete failed" } }));
+      if (paymentDeleted.error)
+        notes.push(`the payment record could not be removed (${paymentDeleted.error.message}) — remove it in Books`);
+      else if (!paymentDeleted.data?.length)
+        notes.push("the payment record was already gone");
+    }
   }
-  else if (undo.type === "restore") ({ error } = await supabase.from(String(undo.table)).insert({ ...(undo.row as Record<string, unknown>), org_id: org.orgId }));
-  else return { ok: false, message: "This action cannot be undone automatically." };
-  if (error) return { ok: false, message: error.message };
-  await supabase.from("ai_actions").update({ status: "undone" }).eq("id", actionId).eq("org_id", org.orgId);
-  return { ok: true, message: "Undone." };
+  if (failure) {
+    // Nothing (provably) changed: release the claim so it can retry.
+    const released = await releaseClaim();
+    return { ok: false, message: released
+      ? `${failure} Nothing was undone.`
+      : `${failure} The action is marked undone, so it cannot be retried automatically — check the record manually.` };
+  }
+  return { ok: true, message: notes.length ? `Undone (${notes.join("; ")}).` : "Undone." };
 }
 
 /**
