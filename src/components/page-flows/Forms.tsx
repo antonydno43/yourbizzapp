@@ -425,8 +425,13 @@ export function SupportBlock({
         ]} />
         <TextField name="subject" label="Subject" required className="sm:col-span-2"
           placeholder="Short summary of the issue" />
-        <TextField name="order_number" label="Order / booking number (optional)"
-          className="sm:col-span-2" />
+        <SelectField name="priority" label="Priority" options={[
+          { value: "low", label: "Low" },
+          { value: "medium", label: "Medium" },
+          { value: "high", label: "High" },
+          { value: "urgent", label: "Urgent" },
+        ]} />
+        <TextField name="order_number" label="Order / booking number (optional)" />
         <TextAreaField name="message" label="How can we help?" required rows={4}
           className="sm:col-span-2" />
         <ConsentField muted={ctx.theme.muted}>

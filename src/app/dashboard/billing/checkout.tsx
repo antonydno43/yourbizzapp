@@ -64,7 +64,7 @@ export function CheckoutButton({ plan, label, interval }: { plan: "starter" | "g
             setError("Payment succeeded but verification failed — contact support with your payment ID.");
           }
         },
-        theme: { color: "#4f46e5" },
+        theme: { color: "#176b3a" },
       });
       rz.open();
     } catch (e) {
@@ -123,7 +123,7 @@ export function SubscribeButton({ plan, label }: { plan: "starter" | "growth" | 
           router.push("/dashboard/billing?upgraded=1");
           router.refresh();
         },
-        theme: { color: "#4f46e5" },
+        theme: { color: "#176b3a" },
       });
       rz.open();
     } catch (e) {

@@ -257,7 +257,7 @@ export async function emailInvoiceWithPaymentLink(invoiceId: string) {
     <p>Hello ${escapeHtml(invoice.customer_name)},</p>
     <p>Here is invoice <b>${escapeHtml(invoice.number)}</b> from <b>${escapeHtml(business)}</b>:
     total <b>${inr(invoice.total_paise)}</b> (incl. ${invoice.tax_percent}% GST)${invoice.due_date ? `, due by ${escapeHtml(invoice.due_date)}` : ""}.</p>
-    ${paymentUrl ? `<p><a href="${escapeHtml(paymentUrl)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>` : ""}
+    ${paymentUrl ? `<p><a href="${escapeHtml(paymentUrl)}" style="display:inline-block;background:#176b3a;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>` : ""}
     <p>Thank you for your business.</p>`;
   const res = await sendEmail({ to: invoice.customer_email, subject, sender, html: emailShell(subject, body, sender) });
   await supabase.from("email_logs").insert({

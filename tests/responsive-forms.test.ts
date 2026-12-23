@@ -92,7 +92,10 @@ test("sticky/fixed chrome cannot cover or overflow the form on mobile", () => {
   const pub = src("src/app/p/[orgSlug]/[pageSlug]/page.tsx");
   assert.match(pub, /max-w-\[calc\(100vw-2rem\)\] rounded-full bg-\[#25D366\]/);
   const nav = src("src/components/public-page/PublicNav.tsx");
-  assert.match(nav, /max-w-\[46vw\] truncate/);
+  // Brand/CTA wrap instead of truncating (ram: "srii" showed as "s...");
+  // width caps keep the sticky chrome inside the viewport.
+  assert.match(nav, /max-w-\[52vw\][^"]*break-words/);
+  assert.doesNotMatch(nav, /className="[^"]*\btruncate\b/);
   const menu = src("src/components/page-flows/MenuOrder.tsx");
   assert.match(menu, /sticky bottom-5 z-30[^"]*flex flex-wrap/);
 });

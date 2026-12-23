@@ -3,15 +3,16 @@
 /**
  * Page-card actions with hierarchy: Edit is primary; Preview / View
  * live / Publish are secondary; Duplicate and Delete live in an
- * overflow (⋯) menu. Delete asks for confirmation naming the page
+ * overflow (more-actions) menu. Delete asks for confirmation naming the page
  * (soft-delete, restorable from Recently deleted). Every action shows
  * a pending state while its server action runs.
  */
 import { useEffect, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { togglePublish, duplicatePage, deletePage } from "@/app/dashboard/pages/actions";
+import { Icon } from "@/components/icons";
 
-const btn = "rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition hover:border-emerald-700 hover:text-emerald-900 disabled:opacity-50";
+const btn = "inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition hover:border-emerald-700 hover:text-emerald-900 disabled:opacity-50";
 const menuItem = "flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium transition hover:bg-emerald-50 disabled:opacity-50";
 
 export function PageCardActions({ id, title, isPublished, publicPath, canEdit = true }: {
@@ -52,16 +53,19 @@ export function PageCardActions({ id, title, isPublished, publicPath, canEdit = 
   return (
     <div className="relative mt-4 flex flex-wrap items-center gap-2 text-sm">
       <Link href={`/dashboard/pages/${id}`}
-        className="rounded-lg bg-emerald-900 px-4 py-1.5 font-semibold text-yellow-200">{canEdit ? "Edit" : "Open"}</Link>
+        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-900 px-4 py-1.5 font-semibold text-yellow-200">
+        <Icon name={canEdit ? "edit" : "eye"} className="h-4 w-4" />{canEdit ? "Edit" : "Open"}</Link>
       <a href={`/dashboard/pages/${id}/preview`} target="_blank" rel="noreferrer" className={btn}
         title="Private preview — only your workspace can see it, works before publishing">
-        Preview</a>
+        <Icon name="eye" className="h-4 w-4" />Preview</a>
       {isPublished && (
-        <a href={publicPath} target="_blank" rel="noreferrer" className={btn}>View live ↗</a>
+        <a href={publicPath} target="_blank" rel="noreferrer" className={btn}>
+          <Icon name="external" className="h-4 w-4" />View live</a>
       )}
       {canEdit && (<>
       <button type="button" disabled={pending} className={btn}
         onClick={() => run("publish", togglePublish, { publish: isPublished ? "0" : "1" })}>
+        <Icon name="globe" className="h-4 w-4" />
         {pending && busyAction === "publish"
           ? (isPublished ? "Unpublishing…" : "Publishing…")
           : (isPublished ? "Unpublish" : "Publish")}
@@ -70,7 +74,7 @@ export function PageCardActions({ id, title, isPublished, publicPath, canEdit = 
         <button type="button" aria-haspopup="menu" aria-expanded={menu}
           aria-label={`More actions for ${title}`} disabled={pending}
           onClick={() => { setMenu(!menu); setConfirmDelete(false); }}
-          className={`${btn} px-2.5 font-bold leading-none`}>⋯</button>
+          className={`${btn} px-2.5`}><Icon name="more" className="h-5 w-5" strokeWidth={2.4} /></button>
         {menu && (
           <div role="menu" aria-label={`Actions for ${title}`}
             className="absolute bottom-full right-0 z-40 mb-2 w-64 max-w-[calc(100vw-3rem)] rounded-2xl border border-[#e7dfd0] bg-[#fffdf7] p-1.5 shadow-2xl">
@@ -78,12 +82,13 @@ export function PageCardActions({ id, title, isPublished, publicPath, canEdit = 
               <>
                 <button type="button" role="menuitem" disabled={pending} className={menuItem}
                   onClick={() => run("duplicate", duplicatePage)}>
+                  <Icon name="copy" className="h-4 w-4" />
                   {pending && busyAction === "duplicate" ? "Duplicating…" : "Duplicate page"}
                 </button>
                 <button type="button" role="menuitem" disabled={pending}
                   className={`${menuItem} text-red-700 hover:bg-red-50`}
                   onClick={() => setConfirmDelete(true)}>
-                  Delete page…
+                  <Icon name="trash" className="h-4 w-4" />Delete page…
                 </button>
               </>
             ) : (

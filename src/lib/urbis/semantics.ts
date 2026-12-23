@@ -260,8 +260,10 @@ export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
     terms: ["sequence", "cadence", "drip", "nurture", "sequenceu"],
   },
   wiki: {
-    phrases: ["team wiki", "wiki page", "wiki article", "internal wiki",
+    phrases: ["team wiki", "wiki page", "wiki pages", "wiki article", "wiki articles",
+      "internal wiki",
       "sop document", "playbook page", "knowledge base", "knowledge base article",
+      "knowledge base articles",
       "help article", "process document", "training manual", "staff handbook",
       "internal guide", "how to guide"],
     terms: ["wiki", "sop", "playbook", "handbook", "documentation", "wikiyu"],
@@ -273,10 +275,11 @@ export const ENTITY_CONCEPTS: Record<UrbisEntity, Concept> = {
     terms: ["attendance", "varugai", "haziri", "haazri", "attendanceu"],
   },
   pos: {
-    phrases: ["pos sale", "pos order", "counter sale", "point of sale",
-      "pos bill", "counter bill", "table bill", "billing counter sale",
+    phrases: ["pos sale", "pos sales", "pos order", "counter sale", "point of sale",
+      "pos bill", "counter bill", "counter bills", "table bill", "billing counter sale",
       "walk in sale", "retail sale", "checkout bill", "khata sale"],
-    terms: ["pos", "khata"],
+    // "possale" is the common run-together spelling of the phrase.
+    terms: ["pos", "khata", "possale", "possales"],
   },
   leave: {
     phrases: ["leave request", "time off request", "holiday request",

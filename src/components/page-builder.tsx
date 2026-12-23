@@ -22,14 +22,17 @@ import {
   type PageBlock, type PageDesign,
 } from "@/lib/urbis/generate";
 import { BlockPalette } from "@/components/block-palette";
+import { Icon } from "@/components/icons";
 import { SitePagesPanel } from "@/components/site-pages-panel";
 import { CarouselBlock } from "@/components/public-page/Carousel";
 import { CustomListBlock } from "@/components/public-page/CustomListBlock";
 import { PageImg } from "@/components/public-page/PageImg";
 import {
   improveCopy, improveLayout, addSection, suggestSections, applyPagePrompt,
-  reorderBlocks, SECTION_LABELS, type TransformResult,
+  reorderBlocks, SECTION_LABELS, type EditChoice, type EditSuggestion,
+  type TransformResult,
 } from "@/lib/urbis/page-ai";
+import { applySectionAction } from "@/lib/urbis/edit-intents";
 import { PageBuilderChat, type PageChatTurn } from "@/components/page-builder-chat";
 import {
   PAGE_ACTIONS, autoSectionNav, buildStoredNav, decodeLinkTarget,
@@ -66,6 +69,7 @@ const LABELS: Record<string, string> = {
   ...SECTION_LABELS,
   carousel: "Carousel", quote: "Quote request",
   appointment: "Appointment", "custom-list": "Custom list",
+  "app-screen": "App screens",
   "live-menu": "Live menu", order: "Order online",
   reservation: "Reservation", enquiry: "Enquiry",
   catering: "Catering", support: "Support",
@@ -400,12 +404,14 @@ function FormQuickEditPanel({ form, canEdit, onSaved }: {
   );
 }
 
-export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analytics, canEdit = true }: {
+export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analytics, canEdit = true, customModules = [] }: {
   page: PageEditorData;
   publicUrl: string;
   /** Non-managers (rep/viewer): view-only, no autosave/publish. */
   canEdit?: boolean;
   forms?: EmbeddedFormOption[];
+  /** All published custom modules — palette live-record picker. */
+  customModules?: { name: string; slug: string }[];
   /** Other pages of this workspace — link targets + site navigation. */
   siblings?: { id: string; slug: string; title: string; is_published?: boolean }[];
   analytics?: { views: number; enquiries: number; orders?: number };
@@ -469,6 +475,9 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   }, []);
   const [published, setPublished] = useState(page.is_published);
   const [pendingAi, setPendingAi] = useState<TransformResult | null>(null);
+  // Did-you-mean picks + suggestion chips from the last Urbis reply.
+  const [chatChoices, setChatChoices] = useState<EditChoice[]>([]);
+  const [chatChips, setChatChips] = useState<EditSuggestion[]>([]);
   const [chatTurns, setChatTurns] = useState<PageChatTurn[]>([]);
   const [chatSync, setChatSync] = useState<"loading" | "server" | "device">("loading");
   const [toast, setToast] = useState<{ title: string; lines: string[] } | null>(null);
@@ -779,6 +788,11 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       setDesign((prev) => ({ ...prev, ...result.design }));
     }
     setPendingAi(null);
+    setChatChoices([]);
+    // Next-step chips ride along with the applied edit.
+    setChatChips(result.suggestions ?? []);
+    if (result.intent === "select-section" && result.changedSectionIds?.[0])
+      setSelectedId(result.changedSectionIds[0]);
     setToast({ title: label, lines: result.summary });
     appendTurns([
       ...(userText ? [turn("user", userText)] : []),
@@ -789,16 +803,32 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     if (focusId) requestAnimationFrame(() =>
       document.getElementById(`canvas-block-${focusId}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
   }
-  /** Free-text prompt: propose in chat, apply only on confirm. */
+  /** Free-text prompt: propose in chat, apply only on confirm.
+   *  Ambiguous section names answer with did-you-mean chips and
+   *  vague style asks with suggestion chips — never a dead reply. */
   function runAiPrompt(text: string) {
     const result = applyPagePrompt(blocks, text, selectedId ?? undefined,
       { pageTitle: title });
     if (!result) {
+      setChatChoices([]);
+      setChatChips([
+        { label: "Improve copy", prompt: "improve copy" },
+        { label: "Improve layout", prompt: "improve layout" },
+        { label: "Change the font", prompt: "change the font" },
+      ]);
       appendTurns([turn("user", text), turn("assistant",
-        "I couldn't tell what to change — try “improve copy”, “add FAQ”, “centre this”, or “change heading to …”.")]);
+        "I couldn't tell what to change — try “improve copy”, “add FAQ”, “centre this”, or “change heading to …”. Or tap a suggestion:")]);
       return;
     }
-    const noChange = !result.theme && !result.design
+    setChatChoices(result.choices ?? []);
+    setChatChips(result.suggestions ?? []);
+    if (result.clarification) {
+      appendTurns([turn("user", text),
+        turn("assistant", result.clarification, result.summary)]);
+      return;
+    }
+    const noChange = result.intent !== "select-section"
+      && !result.theme && !result.design
       && (!result.pageTitle || result.pageTitle === title)
       && JSON.stringify(result.blocks) === JSON.stringify(blocks);
     if (noChange) {
@@ -808,6 +838,50 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     }
     appendTurns([turn("user", text), turn("assistant", "Here's what I'd change — apply it?")]);
     setPendingAi(result);
+  }
+  /** Did-you-mean chip: run the pending action on the chosen section
+   *  through the same confirm card as a typed prompt. */
+  function runChatChoice(choice: EditChoice) {
+    const result: TransformResult | null = choice.sectionId && choice.action
+      ? applySectionAction(blocks, choice.action, choice.sectionId,
+          { pageTitle: title },
+          { value: choice.value, anchorId: choice.anchorId })
+      : choice.prompt
+        ? applyPagePrompt(blocks, choice.prompt, selectedId ?? undefined,
+            { pageTitle: title })
+        : null;
+    if (!result) return;
+    setChatChoices("choices" in result ? result.choices ?? [] : []);
+    setChatChips(result.suggestions ?? []);
+    const clarification: string | null =
+      ("needsClarification" in result &&
+        typeof result.needsClarification === "string"
+        ? result.needsClarification : null) ??
+      ("clarification" in result &&
+        typeof result.clarification === "string"
+        ? result.clarification : null);
+    if (clarification) {
+      appendTurns([turn("user", choice.label),
+        turn("assistant", clarification)]);
+      return;
+    }
+    appendTurns([turn("user", choice.label),
+      turn("assistant", "Here's what I'd change — apply it?")]);
+    setPendingAi(result);
+  }
+  /** Suggestion chip: an explicit tap is confirmation — apply now. */
+  function runChatChip(chip: EditSuggestion) {
+    const result = applyPagePrompt(blocks, chip.prompt,
+      selectedId ?? undefined, { pageTitle: title });
+    if (!result) return;
+    if (result.clarification) {
+      setChatChoices(result.choices ?? []);
+      setChatChips(result.suggestions ?? []);
+      appendTurns([turn("user", chip.label),
+        turn("assistant", result.clarification)]);
+      return;
+    }
+    applyTransform(result, chip.label, chip.label);
   }
   /** Record one undo snapshot at the start of a slider/resize gesture. */
   const beginGesture = () => {
@@ -866,11 +940,15 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     && str(b.phone))?.phone);
   const paletteEmail = str(blocks.find((b) =>
     ["contact", "location"].includes(b.type) && str(b.email))?.email);
-  const paletteModules = [...new Map(blocks
-    .filter((b) => b.type === "custom-list" && str(b.moduleSlug))
-    .map((b) => [str(b.moduleSlug),
-      { name: str(b.moduleName) || str(b.moduleSlug), slug: str(b.moduleSlug) }]))
-    .values()];
+  // Any published custom module can be picked (server-loaded), plus
+  // modules already named by blocks on this page (e.g. since archived).
+  const paletteModules = [...new Map([
+    ...customModules.map((m) => [m.slug, m] as const),
+    ...blocks
+      .filter((b) => b.type === "custom-list" && str(b.moduleSlug))
+      .map((b) => [str(b.moduleSlug),
+        { name: str(b.moduleName) || str(b.moduleSlug), slug: str(b.moduleSlug) }] as const),
+  ]).values()];
   const blockPalette = (heading?: string) => (
     <BlockPalette heading={heading} onAdd={addPaletteBlock}
       businessName={title} phone={palettePhone || undefined}
@@ -1042,14 +1120,14 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       </div>
       {siteNavEditor}
       <div className="flex flex-wrap gap-1">
-        <button className={chip} onClick={() => setTab("design")}>🎨 Fonts & colours</button>
-        <button className={chip} onClick={() => setTab("settings")}>⚙ SEO & web address</button>
-        <button className={chip} onClick={() => setTab("settings")}>🗂 Website pages</button>
-        <button className={chip} onClick={() => setTab("analytics")}>📈 Analytics</button>
+        <button className={`${chip} inline-flex items-center gap-1.5`} onClick={() => setTab("design")}><Icon name="design" className="h-3.5 w-3.5" />Fonts & colours</button>
+        <button className={`${chip} inline-flex items-center gap-1.5`} onClick={() => setTab("settings")}><Icon name="settings" className="h-3.5 w-3.5" />SEO & web address</button>
+        <button className={`${chip} inline-flex items-center gap-1.5`} onClick={() => setTab("settings")}><Icon name="pages" className="h-3.5 w-3.5" />Website pages</button>
+        <button className={`${chip} inline-flex items-center gap-1.5`} onClick={() => setTab("analytics")}><Icon name="analytics" className="h-3.5 w-3.5" />Analytics</button>
       </div>
       <button onClick={() => void publish()} disabled={publishing || previewing}
         className="w-full rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200 disabled:opacity-50">
-        {publishing ? "Publishing…" : published ? "Publish changes" : "🌐 Publish page"}</button>
+        {publishing ? "Publishing…" : published ? "Publish changes" : <span className="inline-flex items-center gap-1.5"><Icon name="globe" className="h-4 w-4" />Publish page</span>}</button>
     </div>
   );
 
@@ -1352,7 +1430,27 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
           emptyLabel="Add slide photos in the panel — the slider auto-plays on the live page." />); break;
       case "custom-list": inner = (
         <CustomListBlock block={b} theme={d} brand={title} interactive={false}
-          emptyLabel="Add list items in the panel — they show here and on the live page." />); break;
+          emptyLabel={(b.liveRecords === true || b.allowSubmit === true) && str(b.moduleSlug)
+            ? `Live records from your ${str(b.moduleName) || str(b.moduleSlug)} module show here on the published page${b.allowSubmit === true ? ", with a submit form (entries held for approval)" : ""}.`
+            : "Add list items in the panel — they show here and on the live page."} />); break;
+      case "app-screen": {
+        const screens = (Array.isArray(b.screens) ? b.screens : [])
+          .filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
+        inner = (
+          <div className="rounded-3xl p-5 shadow-sm" style={{ background: d.surface }}>
+            {head("Explore")}
+            <div className="mt-3 flex flex-wrap gap-2">
+              {screens.map((sc, i) => (
+                <span key={i} className="rounded-full border border-black/20 px-3 py-1.5 text-sm font-semibold">
+                  {str(sc.label) || `Screen ${i + 1}`}</span>
+              ))}
+            </div>
+            <p className="mt-3 text-sm" style={{ color: d.muted }}>
+              In-page screens: visitors switch tabs here and jump to
+              sections on this page — no page change.</p>
+          </div>);
+        break;
+      }
       case "reviews": {
         const quotes = items
           .map((it) => ({ quote: str(it.quote) || str(it.text), name: str(it.name) || str(it.author) || str(it.customer_name), sample: it.sample === true }))
@@ -1536,7 +1634,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         <button className="rounded-lg border px-2 py-1" title="Duplicate"
           onClick={() => setBlocks([...blocks.slice(0, selectedIdx + 1), { ...selected, id: blockId() }, ...blocks.slice(selectedIdx + 1)])}>⧉</button>
         <button className="rounded-lg border px-2 py-1" title={selected.hidden ? "Show" : "Hide"}
-          onClick={() => patchRecord(selected.id, { hidden: !selected.hidden })}>{selected.hidden ? "👁 Show" : "🙈 Hide"}</button>
+          onClick={() => patchRecord(selected.id, { hidden: !selected.hidden })}>{selected.hidden ? <span className="inline-flex items-center gap-1"><Icon name="eye" className="h-3.5 w-3.5" />Show</span> : <span className="inline-flex items-center gap-1"><Icon name="eyeOff" className="h-3.5 w-3.5" />Hide</span>}</button>
         <button className="rounded-lg border border-red-200 px-2 py-1 text-red-700"
           onClick={() => {
             const rest = blocks.filter((b) => b.id !== selected.id);
@@ -1713,9 +1811,47 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         <label className="block text-xs font-semibold text-slate-600">Slide photo URLs (one per line)
           <textarea key={selected.id} className={input} rows={4} defaultValue={strArr(selected.images).join("\n")}
             onBlur={(e) => patchRecord(selected.id, { images: e.target.value.split("\n").map((x) => x.trim()).filter(Boolean) })} /></label>)}
-      {selected.type === "custom-list" && str(selected.moduleName) && (
-        <p className="text-xs text-slate-500">
-          Linked custom module: <b>{str(selected.moduleName)}</b> — items below are what visitors see.</p>)}
+      {selected.type === "custom-list" && (
+        <div className="space-y-2 rounded-2xl bg-slate-50 p-3">
+          <label className="block text-xs font-semibold text-slate-600">
+            Custom module (live records)
+            <select className={input} value={str(selected.moduleSlug)}
+              onChange={(e) => {
+                const mod = paletteModules.find((m) => m.slug === e.target.value);
+                patchRecord(selected.id, mod
+                  ? { moduleSlug: mod.slug, moduleName: mod.name,
+                      liveRecords: true, allowSubmit: true, items: [] }
+                  : { moduleSlug: "", moduleName: "",
+                      liveRecords: false, allowSubmit: false });
+              }}>
+              <option value="">None — editable list items below</option>
+              {paletteModules.map((m) => (
+                <option key={m.slug} value={m.slug}>{m.name}</option>
+              ))}
+            </select></label>
+          {str(selected.moduleSlug) && (
+            <>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" checked={selected.liveRecords === true}
+                  onChange={(e) => patchRecord(selected.id,
+                    { liveRecords: e.target.checked })} />
+                Show live published records (private fields never show)
+              </label>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" checked={selected.allowSubmit === true}
+                  onChange={(e) => patchRecord(selected.id,
+                    { allowSubmit: e.target.checked })} />
+                Let visitors submit a new record (held for your approval)
+              </label>
+            </>
+          )}
+          {!paletteModules.length && (
+            <p className="text-xs text-slate-500">
+              No custom modules yet — create one in Custom modules, then
+              bind it here for live records.</p>
+          )}
+        </div>
+      )}
       {selected.type === "gallery" && <label className="block text-xs font-semibold text-slate-600">Image URLs (one per line)
         <textarea key={selected.id} className={input} rows={4} defaultValue={strArr(selected.images).join("\n")}
           onBlur={(e) => patchRecord(selected.id, { images: e.target.value.split("\n").map((s) => s.trim()).filter(Boolean) })} /></label>}
@@ -1794,22 +1930,24 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        {([["build", "🔨 Build"], ["design", "🎨 Design"], ["settings", "⚙ Settings"], ["analytics", "📈 Analytics"]] as const).map(([k, label]) => (
-          <button key={k} onClick={() => setTab(k)}
-            className={`rounded-full px-4 py-2 text-sm font-semibold ${tab === k ? "bg-emerald-900 text-yellow-200" : "border border-[#e7dfd0] bg-white"}`}>{label}</button>
+        {([["build", "Build"], ["design", "Design"], ["settings", "Settings"], ["analytics", "Analytics"]] as const).map(([k, label]) => (
+          <button key={k} onClick={() => setTab(k)} aria-pressed={tab === k}
+            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold ${tab === k ? "bg-emerald-900 text-yellow-200" : "border border-[#e7dfd0] bg-white"}`}>
+            <Icon name={k === "settings" ? "settings" : k} className="h-4 w-4" />{label}</button>
         ))}
         <span className="mx-1 hidden h-6 w-px bg-slate-300 sm:block" />
-        {([["desktop", "🖥 Desktop"], ["tablet", "▭ Tablet"], ["mobile", "📱 Mobile"]] as const).map(([k, label]) => (
+        {([["desktop", "Desktop"], ["tablet", "Tablet"], ["mobile", "Mobile"]] as const).map(([k, label]) => (
           <button key={k} onClick={() => setDevice(k)} aria-label={`${k} preview`} aria-pressed={device === k}
-            className={`rounded-full px-3 py-2 text-sm ${device === k ? "bg-yellow-300 font-semibold" : "border border-[#e7dfd0] bg-white"}`}>{label}</button>
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-sm ${device === k ? "bg-yellow-300 font-semibold" : "border border-[#e7dfd0] bg-white"}`}>
+            <Icon name={k} className="h-4 w-4" />{label}</button>
         ))}
-        <button onClick={undo} disabled={!undoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Undo">↩</button>
-        <button onClick={redo} disabled={!redoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Redo">↪</button>
+        <button onClick={undo} disabled={!undoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Undo"><Icon name="undo" className="h-4 w-4" /></button>
+        <button onClick={redo} disabled={!redoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Redo"><Icon name="redo" className="h-4 w-4" /></button>
         <span className="flex-1" />
         <span className="text-xs text-slate-500">{dirty ? "Unsaved changes…" : msg || (published ? "Live" : "Draft")}</span>
         <button onClick={() => void openPreview()} disabled={previewing || publishing}
           className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold disabled:opacity-50">
-          {previewing ? "Saving…" : "👁 Preview"}</button>
+          {previewing ? "Saving…" : <span className="inline-flex items-center gap-1.5"><Icon name="eye" className="h-4 w-4" />Preview</span>}</button>
         {published
           ? <a href={publicUrl} target="_blank" rel="noreferrer" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium">View live ↗</a>
           : <button onClick={() => void openPreview(true)} disabled={previewing || publishing}
@@ -1818,7 +1956,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         <button onClick={() => void publish()} disabled={!canEdit || publishing || previewing}
           title={canEdit ? undefined : "View-only access — ask an owner, admin or manager to publish"}
           className="rounded-xl bg-emerald-900 px-5 py-2.5 text-sm font-semibold text-yellow-200 disabled:opacity-50">
-          {publishing ? "Publishing…" : published ? "Publish changes" : "🌐 Publish"}</button>
+          {publishing ? "Publishing…" : published ? "Publish changes" : <span className="inline-flex items-center gap-1.5"><Icon name="globe" className="h-4 w-4" />Publish</span>}</button>
       </div>
       {!canEdit && (
         <p className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
@@ -2008,11 +2146,16 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                 })),
               ]}
               pendingSummary={pendingAi?.summary ?? null}
+              choices={chatChoices}
+              suggestionChips={chatChips}
+              onChoice={runChatChoice}
+              onSuggestionChip={runChatChip}
               onSend={runAiPrompt}
               onSuggestion={(run) => run()}
               onConfirmPending={() => { if (pendingAi) applyTransform(pendingAi, "Applied Urbis change"); }}
               onCancelPending={() => {
                 setPendingAi(null);
+                setChatChips([]);
                 appendTurns([turn("assistant", "Cancelled — nothing changed.")]);
               }}
             />
@@ -2034,7 +2177,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                     <button aria-label="Move up" className="px-1" onClick={(e) => { e.stopPropagation(); move(i, -1); }}>↑</button>
                     <button aria-label="Move down" className="px-1" onClick={(e) => { e.stopPropagation(); move(i, 1); }}>↓</button>
                     <button aria-label={b.hidden ? "Show" : "Hide"} className="px-1"
-                      onClick={(e) => { e.stopPropagation(); patchRecord(b.id, { hidden: !b.hidden }); }}>{b.hidden ? "👁" : "🙈"}</button>
+                      onClick={(e) => { e.stopPropagation(); patchRecord(b.id, { hidden: !b.hidden }); }}><Icon name={b.hidden ? "eye" : "eyeOff"} className="h-4 w-4" /></button>
                   </div>
                 ))}
                 {!blocks.length && <p className="text-sm text-slate-500">No sections yet.</p>}
@@ -2081,7 +2224,10 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                     `whitespace-nowrap ${current ? "font-bold underline underline-offset-4" : ""}`;
                   return (
                   <div className={`flex flex-wrap items-center gap-x-3 gap-y-2 pt-5 ${canvasPad}`}>
-                    <span className="min-w-0 max-w-[45%] shrink truncate font-bold" style={{ fontFamily: d.headingFont }}>{d.brandName || title}</span>
+                    {/* Brand never truncates/clips (ram: "srii" -> "s..."):
+                        shrink-0 + wrap; nav wraps/scrolls, menu button on
+                        tablet/mobile, before the brand loses a letter. */}
+                    <span className="max-w-full shrink-0 font-bold leading-tight break-words [overflow-wrap:anywhere]" style={{ fontFamily: d.headingFont }}>{d.brandName || title}</span>
                     {device === "desktop" && items.length > 0 && (
                       // Wraps to a second row instead of clipping:
                       // nav is shrinkable (min-w-0, flex-1) and every
@@ -2097,8 +2243,8 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
                       <button type="button" aria-expanded={navOpen} aria-label="Site menu"
                         onClick={(e) => { e.stopPropagation(); setNavOpen((v) => !v); }}
                         className="ml-auto shrink-0 rounded-full border border-black/10 px-3 py-1.5 text-sm font-semibold">
-                        {navOpen ? "✕ Close" : "☰ Menu"}</button>)}
-                    <span className="shrink-0 px-4 py-2 text-sm font-semibold"
+                        <span className="inline-flex items-center gap-1.5"><Icon name={navOpen ? "x" : "menu"} className="h-4 w-4" />{navOpen ? "Close" : "Menu"}</span></button>)}
+                    <span className="max-w-full shrink-0 px-4 py-2 text-center text-sm font-semibold leading-tight break-words"
                       style={{ background: d.button, color: d.buttonText, borderRadius: d.radius }}>
                       {str(blocks.find((b) => b.type === "hero")?.cta) || "Enquire"}</span>
                     {device !== "desktop" && navOpen && items.length > 0 && (
@@ -2140,7 +2286,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
           </ul>
           <div className="mt-3 flex gap-2">
             <button onClick={() => { undo(); setToast(null); setMsg("Undone — draft autosaves."); }}
-              className="rounded-lg bg-yellow-300 px-3 py-1.5 text-xs font-bold text-emerald-950">↩ Undo</button>
+              className="inline-flex items-center gap-1 rounded-lg bg-yellow-300 px-3 py-1.5 text-xs font-bold text-emerald-950"><Icon name="undo" className="h-3.5 w-3.5" />Undo</button>
             <button onClick={() => setToast(null)}
               className="rounded-lg border border-yellow-50/40 px-3 py-1.5 text-xs font-medium">Keep</button>
           </div>
@@ -2152,16 +2298,17 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
           className="fixed inset-0 z-50 flex flex-col bg-black/75 p-3 sm:p-5"
           onClick={(e) => { if (e.target === e.currentTarget) setPreviewOpen(false); }}>
           <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center gap-2 pb-3">
-            <p className="text-sm font-bold text-white">👁 Draft preview — {title}</p>
+            <p className="inline-flex items-center gap-1.5 text-sm font-bold text-white"><Icon name="eye" className="h-4 w-4" />Draft preview — {title}</p>
             <span className="flex-1" />
-            {([["desktop", "🖥 Desktop"], ["tablet", "▭ Tablet 768"], ["mobile", "📱 Mobile 390"]] as const).map(([k, label]) => (
+            {([["desktop", "Desktop"], ["tablet", "Tablet 768"], ["mobile", "Mobile 390"]] as const).map(([k, label]) => (
               <button key={k} onClick={() => setPreviewDevice(k)} aria-pressed={previewDevice === k}
-                className={`rounded-full px-3 py-1.5 text-sm ${previewDevice === k ? "bg-yellow-300 font-semibold text-emerald-950" : "bg-white/15 text-white"}`}>{label}</button>
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm ${previewDevice === k ? "bg-yellow-300 font-semibold text-emerald-950" : "bg-white/15 text-white"}`}>
+                <Icon name={k} className="h-4 w-4" />{label}</button>
             ))}
             <a href={`/dashboard/pages/${page.id}/preview`} target="_blank" rel="noreferrer"
               className="rounded-full bg-white/15 px-3 py-1.5 text-sm text-white">Open full ↗</a>
             <button onClick={() => setPreviewOpen(false)} aria-label="Close preview"
-              className="rounded-full bg-white px-3 py-1.5 text-sm font-semibold">✕ Close</button>
+              className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-sm font-semibold"><Icon name="x" className="h-4 w-4" />Close</button>
           </div>
           <div className="mx-auto w-full flex-1 overflow-auto">
             <iframe key={previewKey} title="Draft page preview" data-preview-device={previewDevice}

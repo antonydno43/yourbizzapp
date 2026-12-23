@@ -9,12 +9,15 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { PageChatTurn } from "@/app/dashboard/pages/editor-actions";
+import type { EditChoice, EditSuggestion } from "@/lib/urbis/page-ai";
 
 export type { PageChatTurn };
 
 export function PageBuilderChat({
   turns, syncNote, targetLabel, suggestions, pendingSummary,
+  choices, suggestionChips,
   onSend, onSuggestion, onConfirmPending, onCancelPending,
+  onChoice, onSuggestionChip,
 }: {
   turns: PageChatTurn[];
   /** Where history is stored right now, shown under the header. */
@@ -23,17 +26,23 @@ export function PageBuilderChat({
   suggestions: { label: string; run: () => void }[];
   /** Diff summary of the unconfirmed transform, if any. */
   pendingSummary: string[] | null;
+  /** Did-you-mean picks for an ambiguous/unmatched section name. */
+  choices?: EditChoice[];
+  /** Style/next-step suggestion chips from the last Urbis reply. */
+  suggestionChips?: EditSuggestion[];
   onSend: (text: string) => void;
   onSuggestion: (run: () => void) => void;
   onConfirmPending: () => void;
   onCancelPending: () => void;
+  onChoice?: (choice: EditChoice) => void;
+  onSuggestionChip?: (chip: EditSuggestion) => void;
 }) {
   const [draft, setDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [turns.length, pendingSummary]);
+  }, [turns.length, pendingSummary, choices, suggestionChips]);
 
   const send = () => {
     const text = draft.trim();
@@ -87,6 +96,27 @@ export function PageBuilderChat({
                 className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium">
                 Cancel</button>
             </div>
+          </div>
+        )}
+        {!!choices?.length && (
+          <div aria-label="Did you mean" className="flex flex-wrap gap-1 px-1">
+            {choices.map((c) => (
+              <button key={`${c.sectionId ?? ""}-${c.label}`}
+                className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-950 hover:border-amber-600"
+                onClick={() => onChoice?.(c)}>
+                {c.label}{c.hint ? <span className="opacity-60"> · {c.hint}</span> : null}
+              </button>
+            ))}
+          </div>
+        )}
+        {!!suggestionChips?.length && (
+          <div aria-label="Suggestions" className="flex flex-wrap gap-1 px-1">
+            {suggestionChips.map((s) => (
+              <button key={s.label} className={chip}
+                onClick={() => onSuggestionChip?.(s)}>
+                ✦ {s.label}
+              </button>
+            ))}
           </div>
         )}
       </div>

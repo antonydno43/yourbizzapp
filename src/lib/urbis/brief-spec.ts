@@ -27,14 +27,14 @@ export interface BriefSection { type: string; heading: string; purpose: string }
 
 /**
  * Requested integration flows. `key` is the flow, `blockType` is the
- * exact functional block type generation emits for it. Legacy block
- * names map onto these (testimonials -> reviews, whatsapp ->
- * whatsapp-cta, contact -> location, form+purpose -> enquiry /
- * newsletter); gallery already had the exact name. Analytics is a
- * flow with no visible block: it rides on page meta / hero / footer.
+ * exact block type generation emits for it: the functional type on
+ * an integration brief (reviews, location, whatsapp-cta), the
+ * legacy section type on a classic brief (testimonials, contact).
+ * Analytics is a flow with no visible block: it rides on page
+ * meta / hero / footer.
  */
 export type BriefFlowKey =
-  | "live-menu" | "order" | "reservation" | "enquiry" | "catering"
+  | "live-menu" | "order" | "products" | "reservation" | "enquiry" | "catering"
   | "support" | "reviews-submit" | "newsletter" | "whatsapp-cta"
   | "location" | "gallery" | "reviews" | "analytics"
   | "carousel" | "quote" | "appointment";
@@ -330,7 +330,12 @@ const SECTION_PATTERNS: [string, RegExp, string, string][] = [
   ["hero", /\bhero\b|\bheader section\b/i, "Hero", "Headline, tagline and primary buttons"],
   ["about", /\b(about( us)?|our story|story|who we are)\b/i, "Our story", "Story and trust"],
   ["live-menu", /\b(live menu|menu (?:from|synced|linked|connected|pulled)[^.;]{0,40}\b(?:inventory|stock|products?)\b|real[- ]time menu|inventory[- ](?:linked|synced) menu)\b/i, "Our menu", "Live menu bound to inventory — items and prices update from stock, never hard-coded"],
-  ["menu", /\b(menu|price list|services( section)?|programs?|treatments?|classes|courses|offerings|what we offer)\b/i, "Our menu", "Menu categories with items and prices"],
+  // The offerings section wears the trade's own label: a coaching
+  // institute lists Courses, a hotel Rooms, a boutique Collections,
+  // a photographer Packages, an agency Listings. All are the same
+  // categorised services block — dropping the section because the
+  // label is not "Menu"/"Services" loses the brief's categories.
+  ["menu", /\b(menu|price list|services( section)?|programs?|treatments?|classes|courses|rooms|collections|packages|listings|offerings|what we offer)\b/i, "Our menu", "Menu categories with items and prices"],
   ["order", /\b(online order(?:ing|s)?|order online|add to cart|shopping cart|checkout|place (?:an )?order|take orders online)\b/i, "Order online", "Cart and checkout bound to inventory/orders"],
   ["reservation", /\b(table reservations?|reserve a table|book a table|reservations?)\b/i, "Reserve a table", "Table reservation with date, time and party size"],
   ["catering", /\b(catering|custom cakes?|party orders?|bulk orders?)\b/i, "Catering & custom orders", "Catering / custom-order enquiry with event date and guests"],
@@ -350,7 +355,7 @@ const SECTION_PATTERNS: [string, RegExp, string, string][] = [
   ["newsletter", /\b(newsletter|mailing list|subscribe|signup form|sign[- ]up)\b/i, "Newsletter signup", "Email capture for offers and updates"],
   ["faq", /\b(faqs?|frequently asked|questions)\b/i, "Questions, answered", "Remove pre-sale doubts"],
   ["pricing", /\bpricing\b/i, "Pricing", "Transparent price list"],
-  ["products", /\b(products|shop section|best ?sellers)\b/i, "Popular picks", "Products with prices"],
+  ["products", /\b(products|products? catalogue|products? catalog|shop section|best ?sellers)\b/i, "Popular picks", "Products with prices"],
   ["form", /\b(enquiry form|booking form|reservation form|lead form)\b/i, "Send an enquiry", "Lead capture into CRM"],
   ["cta", /\bcall to action\b|\bcta section\b/i, "Ready when you are", "Second chance at the primary action"],
   ["footer", /\bfooter\b/i, "Footer", "Nav, credits and social links"],
@@ -368,12 +373,13 @@ const SECTION_BY_TYPE = new Map(
  * are incidental mentions, not sections.
  */
 const SECTION_LABEL =
-  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|live menu|menu|services|programs|treatments|online ordering|order online|order|reserve a table|table reservation|reservation|reserve|catering|custom cakes?|support|leave a review|write a review|review submission|enquiry|whatsapp|carousel|slider|slideshow|quote request|request a quote|book an appointment|appointment|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products|enquiry form|booking form|call to action|footer)\s*:/gi;
+  /(?:^|[.;\n]\s*|:\s*)(hero|about(?:\s+us)?|our story|live menu|menu|services|programs|treatments|courses|classes|rooms|collections|packages|listings|online ordering|order online|order|reserve a table|table reservation|reservation|reserve|catering|custom cakes?|support|leave a review|write a review|review submission|enquiry|whatsapp|carousel|slider|slideshow|quote request|request a quote|book an appointment|appointment|gallery|photo gallery|customer reviews|reviews?|testimonials?|location(?:\s+(?:and|&)\s+(?:opening\s+)?hours)?|opening hours|find us|contact(?:\s+(?:and|&)\s+newsletter)?|newsletter(?:\s+signup)?|faqs?|frequently asked questions|pricing|products? catalogue|products? catalog|products|enquiry form|booking form|call to action|footer)\s*:/gi;
 
 function labelSectionType(label: string): string {
   const t = label.toLowerCase().replace(/\s+/g, " ");
   if (/^live menu/.test(t)) return "live-menu";
-  if (/^(services|programs|treatments)$/.test(t)) return "menu";
+  if (/^(services|programs|treatments|courses|classes|rooms|collections|packages|listings)$/.test(t)) return "menu";
+  if (/^products?( catalogue| catalog)?$/.test(t)) return "products";
   if (/^order|online ordering/.test(t)) return "order";
   if (/^reserve|reservation|table reservation/.test(t)) return "reservation";
   if (/^catering|custom cake/.test(t)) return "catering";
@@ -447,11 +453,22 @@ function extractSections(prompt: string): BriefSection[] {
     if (m && m.index !== undefined)
       hits.push({ section: { type, heading, purpose }, pos: m.index });
   }
-  // Contact + newsletter in one breath is one combined section.
-  const hasContact = hits.some((h) => h.section.type === "contact");
-  const hasNewsletter = hits.some((h) => h.section.type === "newsletter");
+  // Contact + newsletter in one breath ("contact and newsletter
+  // signup") is one combined section. Asked apart in a flow list
+  // ("newsletter signup, gallery, reviews and contact section")
+  // they are two asks — combining them there swallows the
+  // standalone newsletter block into a contact form.
+  const contactHit = hits.find((h) => h.section.type === "contact");
+  const newsletterHit = hits.find((h) => h.section.type === "newsletter");
+  const between = contactHit && newsletterHit
+    ? scope.slice(Math.min(contactHit.pos, newsletterHit.pos),
+        Math.max(contactHit.pos, newsletterHit.pos)) : "";
+  const inOneBreath = Boolean(contactHit && newsletterHit) &&
+    between.length <= 32 &&
+    !/\b(gallery|reviews?|testimonials?|services|menu|about|pricing|faqs?|footer|hero|hours|location)\b/i
+      .test(between.replace(/^(?:contact|newsletter)\b/i, ""));
   let ordered = hits.sort((a, b) => a.pos - b.pos).map((h) => h.section);
-  if (hasContact && hasNewsletter) {
+  if (inOneBreath) {
     const firstPos = Math.min(
       hits.find((h) => h.section.type === "contact")!.pos,
       hits.find((h) => h.section.type === "newsletter")!.pos);
@@ -723,6 +740,16 @@ const FLOW_DEFS: {
       delivery: /\bdelivery\b/i.test(t), pickup: /\b(pickup|pick[- ]up|takeaway)\b/i.test(t),
       onlinePayment: /\b(pay online|online payment|upi|razorpay|cards?)\b/i.test(t),
     }) },
+  { key: "products", heading: "Popular picks",
+    purpose: "Product catalogue bound to Inventory — products and prices update from stock",
+    // "products" / "product catalogue" in a page brief is a request
+    // for the catalogue block, not prose. Bare "catalogue" is not:
+    // a course catalogue is the courses section, not inventory.
+    pattern: /\b(products|products? catalogue|products? catalog|shop section|best ?sellers)\b/i,
+    options: (t) => ({
+      catalogue: /\bcatalogue|catalog\b/i.test(t),
+      inventory: true,
+    }) },
   { key: "reservation", heading: "Reserve a table",
     purpose: "Table reservation with date, time and party size",
     pattern: /\b(table reservations?|reserve a table|book a table|reservations?|reserve (?:your|a) (?:table|slot|seat))\b/i,
@@ -848,20 +875,26 @@ const INTEGRATION_FLOWS = new Set<BriefFlowKey>([
 
 /* ---------------- main extractor ---------------- */
 
-const BUSINESS_TYPES: [RegExp, string][] = [
-  [/coffee shop|coffee house/i, "coffee shop"],
-  [/caf[eé]/i, "café"],
-  [/bakery/i, "bakery"],
-  [/restaurant/i, "restaurant"],
-  [/salon/i, "salon"],
-  [/dental clinic/i, "dental clinic"],
-  [/clinic/i, "clinic"],
-  [/gym|fitness studio/i, "gym"],
-  [/photography studio/i, "photography studio"],
-  [/school/i, "school"],
-  [/hotel|resort/i, "hotel"],
-  [/boutique/i, "boutique"],
-  [/jewellery shop|jewelry shop/i, "jewellery shop"],
+/** Business-type phrases with the industry each belongs to. The
+ *  type is only taken when it AGREES with the detected industry —
+ *  the old priority-ordered list was split-brain: "coffee shop"
+ *  anywhere in the brief set the copy's business type while a stray
+ *  earlier keyword set the catalogue industry, producing coffee
+ *  copy over salon services. */
+const BUSINESS_TYPES: [RegExp, string, string][] = [
+  [/\b(?:coffee shop|coffee house)\b/i, "coffee shop", "cafe"],
+  [/\bcaf[eé]\b/i, "café", "cafe"],
+  [/\bbakery\b/i, "bakery", "cafe"],
+  [/\brestaurant\b/i, "restaurant", "restaurant"],
+  [/\bsalon\b/i, "salon", "salon"],
+  [/\bdental clinic\b/i, "dental clinic", "clinic"],
+  [/\bclinic\b/i, "clinic", "clinic"],
+  [/\b(?:gym|fitness studio)\b/i, "gym", "gym"],
+  [/\bphotography studio\b/i, "photography studio", "photography"],
+  [/\bschool\b/i, "school", "school"],
+  [/\b(?:hotel|resort)\b/i, "hotel", "hotel"],
+  [/\bboutique\b/i, "boutique", "boutique"],
+  [/\b(?:jewellery shop|jewelry shop)\b/i, "jewellery shop", "jewellery"],
 ];
 
 const GENERATED_TAGLINES: Record<string, string> = {
@@ -883,7 +916,8 @@ export function extractBriefSpec(prompt: string): BriefSpec {
   // name, vibe, colour, button or tagline.
   const text = resolveBracketSlots(raw);
   const industry = detectIndustryKey(text);
-  const businessType = BUSINESS_TYPES.find(([re]) => re.test(text))?.[1]
+  const businessType = BUSINESS_TYPES
+    .find(([re, , key]) => key === industry && re.test(text))?.[1]
     ?? (industry !== "generic" ? getIndustry(industry).label : null);
 
   const called = text.match(
@@ -946,11 +980,21 @@ export function extractBriefSpec(prompt: string): BriefSpec {
   // The services/menu section is only a "menu" for food businesses.
   // A clinic has treatments, a gym has programs, a salon has
   // services — heading them "Our menu" is template thinking.
+  // The brief's own section label wins ("Rooms:" -> "Our rooms");
+  // otherwise the industry's label. Never "Our menu" outside food.
+  const offeringsLabel = text.match(
+    /(?:^|[.;\n]\s*|:\s*)(courses|rooms|collections|packages|listings|treatments|programs|services|menu)\s*:/i)?.[1]
+    .toLowerCase();
   const menuHeading =
-    industry === "cafe" || industry === "restaurant" ? "Our menu"
+    offeringsLabel ? `Our ${offeringsLabel}`
+    : industry === "cafe" || industry === "restaurant" ? "Our menu"
     : industry === "clinic" || /\btreatments?\b/i.test(text) ? "Our treatments"
     : industry === "gym" || /\bprograms?\b/i.test(text) ? "Our programs"
     : industry === "coaching" || industry === "school" ? "Our courses"
+    : industry === "hotel" ? "Our rooms"
+    : industry === "boutique" ? "Our collections"
+    : industry === "photography" ? "Our packages"
+    : industry === "realestate" ? "Our listings"
     : "Our services";
   const sections = extractSections(text).map((s) =>
     s.type === "menu" ? { ...s, heading: menuHeading } : s);
@@ -1032,11 +1076,21 @@ export function extractBriefSpec(prompt: string): BriefSpec {
   const socialGeneric = /\bsocial (links?|media|icons?)\b/i.test(text);
 
   const nav = extractNav(text);
-  const flows = extractFlows(text, sections, nav, galleryCount);
+  const extractedFlows = extractFlows(text, sections, nav, galleryCount);
   const integration = nav.length >= 3 ||
-    flows.some((f) => INTEGRATION_FLOWS.has(f.key)) ||
-    flows.some((f) => f.key === "newsletter" && f.options.doubleOptIn) ||
-    flows.some((f) => f.key === "enquiry" && f.options.crmLead);
+    extractedFlows.some((f) => INTEGRATION_FLOWS.has(f.key)) ||
+    extractedFlows.some((f) => f.key === "newsletter" && f.options.doubleOptIn) ||
+    extractedFlows.some((f) => f.key === "enquiry" && f.options.crmLead);
+  // blockType names the exact block generation emits. Integration
+  // briefs get the functional types (reviews, location); a classic
+  // brief keeps the legacy section types (testimonials, contact)
+  // for the same asks — claiming "reviews" there made the site
+  // validator report a missing flow block that was present under
+  // its legacy name.
+  const flows = integration ? extractedFlows : extractedFlows.map((f) =>
+    f.key === "reviews" ? { ...f, blockType: "testimonials" }
+    : f.key === "location" ? { ...f, blockType: "contact" }
+    : f);
   const navItems: BriefNavItem[] = nav.map((label) => {
     const target = navTargetForLabel(label);
     return { label, target, href: `#section-${target}` };

@@ -69,8 +69,19 @@ function nameInPrompt(prompt: string): boolean {
     .some((m) => !/[\[\]]/.test(m[1]) &&
       !/\b(view menu|visit us|book now|order now|call us|tagline)\b/i.test(m[1]));
   if (quoted && /\b(?:called|named|business|shop|store|brand)\b/i.test(prompt)) return true;
-  const forName = prompt.match(/\bfor\s+(?:my\s+|our\s+|the\s+)?([A-Z][a-zA-Z&'.]+(?:\s+[A-Z][a-zA-Z&'.]+)+)/);
-  return Boolean(forName);
+  // "for Sri Salon" and single-word names alike ("for Annapoorna",
+  // "for FitZone", "for PixelWorks" — a capitalised word after
+  // "for" is a proper noun). Cities and generic capitalised words
+  // are not names: "SEO for Chennai" must still ask the name.
+  for (const m of prompt.matchAll(
+    /\bfor\s+(?:my\s+|our\s+|the\s+)?([A-Z][a-zA-Z&'.]+(?:\s+[A-Z][a-zA-Z&'.]+)*)/g)) {
+    const first = m[1].split(/\s+/)[0].replace(/[.']+$/, "");
+    if (CITIES.some((c) => c.toLowerCase() === first.toLowerCase()))
+      continue;
+    if (!/^(The|My|Our|India|Tamil|English|Hindi|Diwali|Pongal|Christmas|Eid|Ramadan|NEET|JEE|CBSE|ICSE|SSC|UPSC|GATE|IELTS|TOEFL|Salon|Spa|Clinic|Hospital|Gym|Restaurant|Cafe|Bakery|School|Academy|Agency|Boutique|Store|Shop|Hotel|Pharmacy|Website|Page|Business|Customers?|Clients?|Team|Staff)$/
+      .test(first)) return true;
+  }
+  return false;
 }
 
 function cityInPrompt(prompt: string): boolean {

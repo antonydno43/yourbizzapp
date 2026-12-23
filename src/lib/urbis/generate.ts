@@ -12,7 +12,7 @@
  */
 import {
   INDUSTRIES, FORM_PURPOSES, CITIES, getIndustry, detectIndustryKey, detectVariant,
-  industryKeywords, inferDietary,
+  industryKeywords, inferDietary, findForeignIndustryTerms,
   unsplash, type GoalKey, type ToneKey, type IndustryKB, type FormFieldDef,
   type DietaryTag,
 } from "./knowledge.ts";
@@ -818,6 +818,13 @@ function detectLocation(prompt: string): string | null {
   const m = prompt.match(/\b(?:in|at|near)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/);
   if (m && !/^(January|February|March|April|May|June|July|August|September|October|November|December|The|My|Our|India)$/.test(m[1]))
     return m[1];
+  // Lowercase unknown town at a clause end: "coffee shop in mannai"
+  // (ram's brief) is a place, "salon in style" / "book in minutes"
+  // are not.
+  const lower = prompt.match(
+    /\b(?:in|at|near)\s+([a-z]{3,}(?:\s+[a-z]{3,})?)\s*(?:[.,;]|$|\bwith\b|\bto get\b|\bfor\b|\bnamed\b|\bcalled\b)/);
+  if (lower && !/^(style|minutes|minute|seconds|town|city|india|house|store|shop|person|advance|detail|details|bulk|stock|demand|progress|mind|time|place|order|general|particular|total|all|one|the|a|an|my|our|your|this|that|it|them|us|you|me|him|her|english|hindi|tamil|telugu|kannada|malayalam|january|february|march|april|may|june|july|august|september|october|november|december)\b/.test(lower[1]))
+    return lower[1].replace(/\b\w/g, (c) => c.toUpperCase());
   return null;
 }
 const SERVICE_STOP = /^(and|with|services?|service|offerings?|menu|treatments?|prices?|pricing|for|the|a|an|our|my|include|including|like|rs|inr|only|just|at|starting|from)$/i;
@@ -885,23 +892,47 @@ export function extractSubject(prompt: string, businessName = ""): string | null
   s = s.replace(/\bwith (services|prices|pricing|booking|enquiry|online booking)\b[^.;]*/g, " ");
   const cityAlt = CITIES.map((c) => c.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   s = s.replace(new RegExp(`\\b(in|at|near)\\s+(${cityAlt})\\b`, "gi"), " ");
-  // Prefer the segment after "for" ("website for X", "page for my X").
+  // Prefer the segment after "for" ("website for X", "page for my X")
+  // — unless the business is named before it and the for-segment is
+  // audience/goal ("coffee shop website for students", "salon page
+  // for bookings"): then the subject sits before "for".
   const forMatch = s.match(/\bfor\s+(?:my\s+|our\s+|a\s+|an\s+|the\s+)?([^.;,]+)/);
-  let seg = forMatch ? forMatch[1] : s;
+  if (forMatch && forMatch.index !== undefined) {
+    const before = s.slice(0, forMatch.index);
+    const beforeIndustry = detectIndustryKey(before);
+    if (beforeIndustry !== "generic" &&
+        detectIndustryKey(forMatch[1]) !== beforeIndustry) {
+      const seg = before.replace(/\b(website|webpage|page|site)\b.*$/, " ");
+      return extractSubject(seg.trim(), businessName);
+    }
+  }
+  // Trim before the $-anchored tail strips: the padded prompt left
+  // a trailing space that defeated them, so "sri coffee shop in
+  // mannai" kept name+city as a fake "niche" subject and generation
+  // composed generic derived services instead of the café catalogue.
+  let seg = (forMatch ? forMatch[1] : s).trim();
   // Audience tail: "tiffin subscription for hostel students" (second for)
-  seg = seg.replace(/\bfor\s+.*$/, " ");
+  seg = seg.replace(/\bfor\s+.*$/, " ").trim();
   // Feature/style tail is never the subject: "photography studio with
   // light and dark theme" is a photography studio — treating the theme
   // clause as the subject produced "Your neighbourhood with light and
   // dark theme experts". Same for "salon with online booking".
-  seg = seg.replace(/\bwith\b.*$/, " ");
-  seg = seg.replace(/\b(booking|appointment|enquiry|inquiry|registration|admission|order|orders)\s*$/, " ");
-  seg = seg.replace(/\b(in|at|near)\s+[a-z]+(?:\s+[a-z]+)?$/, " ");
+  seg = seg.replace(/\bwith\b.*$/, " ").trim();
+  // Name tail: "coffee shop called sri" / "bakery named srii".
+  seg = seg.replace(/\b(called|named)\s+.*$/, " ").trim();
+  seg = seg.replace(/\b(booking|appointment|enquiry|inquiry|registration|admission|order|orders)\s*$/, " ").trim();
+  seg = seg.replace(/\b(in|at|near)\s+[a-z]+(?:\s+[a-z]+)?$/, " ").trim();
   seg = seg.replace(SUBJECT_STRIP, " ").replace(/[^a-z\s-]/g, " ").replace(/\s+/g, " ").trim();
   // Drop the business name itself ("website for Sri Salon" -> salon).
+  // Near-spellings count: the page may be named "srii" while the
+  // prompt says "sri coffee shop" — the name is not a niche.
   if (businessName) {
-    const nameWords = new Set(businessName.toLowerCase().split(/\s+/));
-    seg = seg.split(" ").filter((w) => !nameWords.has(w)).join(" ").trim();
+    const nameWords = businessName.toLowerCase().split(/[^a-z]+/)
+      .filter((w) => w.length > 1);
+    const isNameWord = (w: string) => nameWords.some((n) =>
+      n === w || (n.length >= 3 && w.length >= 3 &&
+        (n.startsWith(w) || w.startsWith(n))));
+    seg = seg.split(" ").filter((w) => !isNameWord(w)).join(" ").trim();
   }
   const words = seg.split(" ").filter((w) => w.length > 1);
   if (!words.length) return null;
@@ -1001,7 +1032,7 @@ function derivedServices(subject: string, a: PromptAnalysis, rng: () => number) 
   ].map((s) => s.name.includes("Trial") ? { ...s, price: 0 } : s);
   if (/groom|pet|dog|cat/.test(subject)) return [
     mk("Bath & basic groom", 0.8, `Gentle bath, blow-dry, nail trim and ear cleaning for your pet.`),
-    mk(`Full ${subject}`, 1.4, `Complete ${subject} — bath, haircut, de-shedding and finishing touches.`),
+    mk(`Full ${subject}`, 1.4, `Complete ${subject} — bath, coat trim, de-shedding and finishing touches.`),
     mk("Puppy first groom", 0.7, `A calm, positive first grooming experience for young pets.`),
     mk("Monthly care plan", 3, `Regular ${subject} visits on schedule, priority slots for members.`),
   ];
@@ -1060,8 +1091,17 @@ function effectiveIndustry(a: PromptAnalysis, rng: () => number): IndustryKB {
   const filler = new Set(["studio", "service", "services", "centre", "center",
     "shop", "store", "company", "business", "expert", "experts", "online",
     "near", "best", "top", "new", "local", "professional", "solutions"]);
-  const nicheWords = subject.split(" ").filter((w) =>
-    w.length > 2 && !vocab.has(w) && !filler.has(w));
+  const subjectWords = subject.split(" ");
+  // A lone word before a full industry phrase is the business name,
+  // not a niche: "sri coffee shop" is a coffee shop (café catalogue),
+  // while "drone photography" (one vocab word) is a real niche.
+  const vocabCount = subjectWords.filter((w) =>
+    vocab.has(w) || filler.has(w)).length;
+  const firstVocabAt = subjectWords.findIndex((w) =>
+    vocab.has(w) || filler.has(w));
+  const nicheWords = subjectWords.filter((w, i) =>
+    w.length > 2 && !vocab.has(w) && !filler.has(w) &&
+    !(vocabCount >= 2 && i < firstVocabAt));
   const specific = (a.knownIndustry && nicheWords.length > 0) ||
     Boolean(a.audience && ["pregnant women", "hostel students", "pet owners", "collectors"].includes(a.audience));
   if (!a.knownIndustry) {
@@ -2032,8 +2072,22 @@ function buildPage(prompt: string, businessName: string,
   const ctaBank = [...new Set([
     ...(ind.ctas[goal] ?? []), ...GOAL_CTA_BANK[goal],
     ...(GOAL_CTA_GENERIC[goal] ?? [])])];
-  const cta = spec.buttons[0] ??
+  // Coherence gate (CTA): a CTA from another trade's catalogue
+  // ("Book my chair" on a coffee shop) is replaced from this
+  // industry's bank. A button the brief itself named is user
+  // intent and stays.
+  const coherenceOpts = {
+    subject: a.subject,
+    allowed: [...spec.buttons, ...a.services.map((s) => s.name),
+      ...(ctx?.products ?? []).map((p) => p.name)],
+  };
+  const foreignIn = (text: string) =>
+    findForeignIndustryTerms(text, a.industry, coherenceOpts);
+  let cta = spec.buttons[0] ??
     stratifiedPick(ctaBank, variantIndex, promptOffset + 31, 3);
+  if (!spec.buttons.length && foreignIn(cta).length)
+    cta = ctaBank.find((c) => !foreignIn(c).length) ??
+      GOAL_CTA_GENERIC[goal][0];
   const subStart = stratifiedIndex(
     variantIndex, promptOffset + 41, subBank.length, 7);
   const baseSub = fill(subBank[subStart], fctx);
@@ -2091,6 +2145,45 @@ function buildPage(prompt: string, businessName: string,
         inferDietary(item.name, item.desc),
     })) as typeof services;
   }
+  /* Coherence gate (services): any item carrying another trade's
+   * signature/catalogue terms is regenerated from THIS industry's
+   * catalogue (or subject-derived services for an unknown trade) —
+   * never shipped, never silently dropped without replacement when
+   * the catalogue has more to offer. Prompt-named services and real
+   * workspace products are user intent and exempt (coherenceOpts). */
+  {
+    const present = new Set(services.map((s) => s.name.toLowerCase()));
+    const pool: { name: string; price: number; desc: string;
+      features?: string[]; dietary?: DietaryTag[] }[] = [
+      ...ind.services,
+      ...(ind.menuCategories ?? []).flatMap((c) => c.items),
+      ...(a.subject ? derivedServices(a.subject, a, mulberry32(a.seed)) : []),
+    ].filter((s) => !present.has(s.name.toLowerCase()) &&
+      !foreignIn(`${s.name} ${s.desc}`).length);
+    services = services.flatMap((item) => {
+      if (item.category && foreignIn(item.category).length)
+        item = { ...item,
+          category: foodIndustry ? "Our menu" : "Our services" };
+      if (!foreignIn(`${item.name} ${item.desc}`).length) return [item];
+      const replacement = pool.shift();
+      if (!replacement) return [];
+      return [{ name: replacement.name, price: replacement.price,
+        desc: replacement.desc,
+        features: replacement.features ??
+          [replacement.desc, "No hidden charges"],
+        ...(replacement.dietary ? { dietary: replacement.dietary } : {}),
+        ...(item.category ? { category: item.category } : {}) }];
+    });
+  }
+  // Category headings get the same gate ("Hair" over a café menu
+  // becomes the industry's own menu/services heading).
+  const repairedCategories = spec.menuCategories.map((cat) => ({
+    ...cat,
+    name: foreignIn(cat.name).length
+      ? (foodIndustry ? "Our menu" : "Our services") : cat.name,
+    items: cat.items.filter((i) =>
+      !foreignIn(`${i.name} ${i.desc}`).length),
+  })).filter((cat) => cat.items.length);
   const priced = services.filter((s) => s.price > 0);
 
   /* Coherence gate (§32.4): every headline/sub/about must be about THIS
@@ -2156,7 +2249,54 @@ function buildPage(prompt: string, businessName: string,
   const imageAlt = `${subjectLabel} at ${title}${location ? ` in ${location}` : ""}`;
   const primaryButton = { id: "btn-primary", label: cta, href: "#enquire", kind: "primary" };
 
-  const formDraft = generateFormDraft(prompt, answers);
+  /* Coherence gate (FAQs/testimonials): foreign-trade items are
+   * filtered and backfilled from this industry's own pool (or
+   * subject copy for an unknown trade), so a coffee page never
+   * answers salon questions or quotes a haircut review. */
+  const faqPool = (() => {
+    const clean = ind.faqs.filter(([q, ans]) =>
+      !foreignIn(`${fill(q, fctx)} ${fill(ans, fctx)}`).length);
+    if (clean.length >= 3) return clean;
+    const fallback = a.subject
+      ? subjectCopy(a.subject, a).faqs : getIndustry("generic").faqs;
+    return [...clean, ...fallback.filter(([q]) =>
+      !clean.some(([cq]) => cq === q))];
+  })();
+  const testimonialPool = (() => {
+    const clean = ind.testimonials.filter((t) =>
+      !foreignIn(`${t.quote} ${t.role}`).length);
+    if (clean.length >= 2) return clean;
+    const subject = a.subject ?? ind.label;
+    return [...clean,
+      { name: "Happy customer", role: "Verified enquiry",
+        quote: `Booked ${subject} through this page — confirmed on WhatsApp, done exactly as quoted.` },
+      { name: "Regular client", role: "Repeat customer",
+        quote: `We keep coming back for ${subject}. Fair price, punctual, no upselling.` },
+    ].slice(0, Math.max(3, clean.length));
+  })();
+  // A form purpose from another trade (stale guided answer: salon
+  // booking form on a coffee-shop build) is regenerated without the
+  // mismatched purpose answer.
+  const PURPOSE_INDUSTRY: Record<string, string[]> = {
+    "salon-booking": ["salon"], "clinic-appointment": ["clinic"],
+    "gym-trial": ["gym"], "restaurant-reservation": ["cafe", "restaurant"],
+    "school-admissions": ["school"], "coaching-enquiry": ["coaching", "school"],
+    "realestate-enquiry": ["realestate"],
+  };
+  let formDraft = generateFormDraft(prompt, answers);
+  if (PURPOSE_INDUSTRY[formDraft.purpose] &&
+      !PURPOSE_INDUSTRY[formDraft.purpose].includes(a.industry)) {
+    const { formPurpose: _dropped, ...restAnswers } = answers;
+    const restMap = { ...(answers.answers ?? {}) };
+    delete restMap.formPurpose;
+    formDraft = generateFormDraft(prompt,
+      { ...restAnswers, answers: restMap });
+    // Detection itself must never reintroduce the mismatch.
+    if (PURPOSE_INDUSTRY[formDraft.purpose] &&
+        !PURPOSE_INDUSTRY[formDraft.purpose].includes(a.industry))
+      formDraft = generateFormDraft(
+        `enquiry form for ${a.subject ?? ind.label}`, {});
+  }
   // Curated pool, deduped. Hero takes [0], about [1]; the gallery
   // starts after them (see galleryImages below) so the same photo
   // does not lead three sections. Live search replaces these with
@@ -2205,8 +2345,13 @@ function buildPage(prompt: string, businessName: string,
     const salt = [...type].reduce((n, c) => n + c.charCodeAt(0), 0);
     return fill(stratifiedPick(bank, variantIndex, promptOffset + salt, 3), fctx);
   };
-  const eyebrow = fill(stratifiedPick(
+  // Coherence gate (eyebrow): the variant label is this industry's
+  // own; if anything foreign still lands here, fall back to the
+  // industry/subject label rather than another trade's category.
+  const eyebrowRaw = fill(stratifiedPick(
     EYEBROW_BANK, variantIndex, promptOffset + 97, 3), fctx);
+  const eyebrow = foreignIn(eyebrowRaw).length
+    ? (variantLabel ?? titleCase(a.subject ?? ind.label)) : eyebrowRaw;
 
   const mapsHref =
     `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
@@ -2292,7 +2437,7 @@ function buildPage(prompt: string, businessName: string,
         : headingFor("services"),
       variant: variantFor("services"),
       ...(spec.menuCategories.length
-        ? { categories: spec.menuCategories.map((c) => ({
+        ? { categories: repairedCategories.map((c) => ({
             name: c.name,
             items: c.items.map((i) => ({ name: i.name, price: i.price, desc: i.desc,
               dietary: i.dietary ?? inferDietary(i.name, i.desc) })),
@@ -2305,6 +2450,10 @@ function buildPage(prompt: string, businessName: string,
         features: s.features, ...(s.dietary ? { dietary: s.dietary } : {}) })) },
     products: { id: blockId(), type: "products", heading: headingFor("products"),
       variant: archetype.variants.products,
+      // Same shape as the palette's Products (Inventory) block: the
+      // catalogue is bound to stock; items are the starter fallback
+      // until real products exist in Inventory.
+      source: "inventory", binding: "inventory", live: true,
       items: (priced.length ? priced : services).slice(0, 6) },
     gallery: { id: blockId(), type: "gallery",
       heading: spec.sections.find((x) => x.type === "gallery")?.heading ?? headingFor("gallery"),
@@ -2326,15 +2475,15 @@ function buildPage(prompt: string, businessName: string,
       heading: sampleReviews ? "Customer reviews (sample)" : headingFor("testimonials"),
       variant: variantFor("testimonials"),
       ...(sampleReviews ? { sample: true } : {}),
-      items: rotateFrom(ind.testimonials, 3,
-        stratifiedIndex(variantIndex, promptOffset + 101, ind.testimonials.length, 2)).map((t) => sampleReviews
+      items: rotateFrom(testimonialPool, 3,
+        stratifiedIndex(variantIndex, promptOffset + 101, testimonialPool.length, 2)).map((t) => sampleReviews
         ? { ...t, rating: 5, sample: true,
             role: "Sample review — replace with a real customer review" }
         : { ...t, rating: 5 }) },
     faq: { id: blockId(), type: "faq", heading: headingFor("faq"),
       variant: variantFor("faq"),
-      items: rotateFrom(ind.faqs, 4,
-        stratifiedIndex(variantIndex, promptOffset + 103, ind.faqs.length, 3)).map(([q, ans]) =>
+      items: rotateFrom(faqPool, 4,
+        stratifiedIndex(variantIndex, promptOffset + 103, faqPool.length, 3)).map(([q, ans]) =>
         ({ q: fill(q, fctx), a: fill(ans, fctx) })) },
     form: { id: blockId(), type: "form",
       heading: goal === "booking" ? formDraft.headline
@@ -2370,17 +2519,18 @@ function buildPage(prompt: string, businessName: string,
       showForm: spec.newsletter || spec.sections.some(
         (x) => x.type === "contact" || x.type === "contact-newsletter"),
       newsletter: spec.newsletter },
+    // A standalone newsletter signup is the functional newsletter
+    // block (same shape as the palette block) whether or not the
+    // brief also asked for integration flows. Only the combined
+    // "Contact and newsletter" section below stays a legacy form.
     newsletter: { id: blockId(),
-      type: spec.integration ? "newsletter" : "form",
-      ...(spec.integration ? { legacyType: "form" } : {}),
+      type: "newsletter", legacyType: "form",
       heading: "Join our newsletter",
       sub: `Seasonal specials, new ${spec.menuCategories.length ? "menu items" : "offers"} and events from ${title} — once in a while, never spam.`,
       formSlug: "", purpose: "newsletter",
-      fields: spec.integration
-        ? [F("name", "Your name", "name", false),
-           F("email", "Email for our newsletter", "email", true),
-           F("consent", "Email me updates and offers", "checkbox", true)]
-        : newsletterFields,
+      fields: [F("name", "Your name", "name", false),
+        F("email", "Email for our newsletter", "email", true),
+        F("consent", "Email me updates and offers", "checkbox", true)],
       doubleOptIn: Boolean(flowOpt("newsletter", "doubleOptIn")),
       consentText: flowOpt("newsletter", "doubleOptIn")
         ? "We will email a confirmation link — click it to finish subscribing. Unsubscribe anytime."
@@ -2561,9 +2711,9 @@ function buildPage(prompt: string, businessName: string,
         ? galleryImages.map((image, i) => ({ image,
             title: `${imageAlt} — photo ${i + 1}` }))
         : kind === "quotes"
-          ? rotateFrom(ind.testimonials, 4,
+          ? rotateFrom(testimonialPool, 4,
               stratifiedIndex(variantIndex, promptOffset + 101,
-                ind.testimonials.length, 2)).map((t) => ({
+                testimonialPool.length, 2)).map((t) => ({
               quote: t.quote, name: t.name, sample: true,
               role: "Sample review — replace with a real customer review" }))
           : (priced.length ? priced : services).slice(0, 6).map((it) => ({
@@ -2720,6 +2870,53 @@ function buildPage(prompt: string, businessName: string,
       blocksByType.hero.navLinks = syncedNav;
       blocksByType.footer.navLinks = syncedNav;
     }
+  }
+  // Every requested flow lands as a block, integration brief or
+  // not. The integration branch above already placed its flows;
+  // this safety net covers the rest — a coaching combo asking for
+  // "demo class enquiry form, newsletter signup, gallery, reviews"
+  // has no integration-triggering flow, and its newsletter used to
+  // vanish because the goal order has no newsletter slot. Legacy
+  // equivalents satisfy a flow (form = enquiry, testimonials =
+  // reviews, contact = location, contact-newsletter = newsletter)
+  // so classic briefs keep their exact structure.
+  {
+    const FLOW_BLOCK: Partial<Record<BriefFlowKey,
+      { key: string; satisfiedBy: string[] }>> = {
+      "live-menu": { key: "live-menu", satisfiedBy: ["live-menu"] },
+      order: { key: "order", satisfiedBy: ["order"] },
+      products: { key: "products", satisfiedBy: ["products"] },
+      reservation: { key: "reservation", satisfiedBy: ["reservation"] },
+      enquiry: { key: "enquiry", satisfiedBy: ["enquiry", "form"] },
+      catering: { key: "catering", satisfiedBy: ["catering"] },
+      support: { key: "support", satisfiedBy: ["support"] },
+      "reviews-submit": { key: "reviews-submit",
+        satisfiedBy: ["reviews-submit"] },
+      newsletter: { key: "newsletter",
+        satisfiedBy: ["newsletter", "contact-newsletter"] },
+      "whatsapp-cta": { key: "whatsapp-cta",
+        satisfiedBy: ["whatsapp-cta"] },
+      location: { key: "location",
+        satisfiedBy: ["location", "contact", "contact-newsletter"] },
+      gallery: { key: "gallery", satisfiedBy: ["gallery"] },
+      reviews: { key: "testimonials",
+        satisfiedBy: ["testimonials", "reviews"] },
+      carousel: { key: "carousel", satisfiedBy: ["carousel"] },
+      quote: { key: "quote", satisfiedBy: ["quote"] },
+      appointment: { key: "appointment", satisfiedBy: ["appointment"] },
+    };
+    for (const flow of spec.flows) {
+      const entry = FLOW_BLOCK[flow.key];
+      if (!entry || !blocksByType[entry.key]) continue;
+      if (entry.satisfiedBy.some((k) => order.includes(k))) continue;
+      const rank = FLOW_RANK[entry.key] ?? 65;
+      const at = order.findIndex((x) => (FLOW_RANK[x] ?? 65) > rank);
+      if (at < 0) order.push(entry.key); else order.splice(at, 0, entry.key);
+    }
+    if (!order.includes("hero")) order.unshift("hero");
+    if (!order.includes("footer")) order.push("footer");
+    order = ["hero",
+      ...order.filter((t) => t !== "hero" && t !== "footer"), "footer"];
   }
   // Guided sections answer: the included sections are the user's
   // list (hero/footer always frame the page), with the goal's key
@@ -3020,6 +3217,8 @@ export function coherenceContextFor(prompt: string, businessName = "",
     businessName: businessName || a.businessNameHint || undefined,
     industry: a.industry, subject: a.subject,
     keywords: industryKeywords(a.industry), serviceNames,
+    allowedPhrases: [...serviceNames, ...spec.buttons,
+      ...a.services.map((s) => s.name)],
     ...(spec.galleryCount ? { galleryCount: spec.galleryCount } : {}),
     ...(spec.integration
       ? { requestedFlows: spec.flows.map((f) => f.blockType),
@@ -3058,6 +3257,25 @@ function detectFormPurpose(prompt: string): string {
       /\b(request|get|ask for)\b[^.]*\b(quotation|quote|estimate)\b/.test(t))
     return "quote";
   if (/\b(feedback|review form|satisfaction|nps|rating form)\b/.test(t)) return "feedback";
+  if (/\b(event|workshop|seminar|conference|webinar|registration|register for)\b/.test(t) &&
+      !/\b(admission|demo class|table reservation|site visit)\b/.test(t))
+    return "event-registration";
+  // The detected industry decides the trade-specific form, not a
+  // stray keyword: "spa-like ambience coffee shop" gets a café
+  // form, never the salon booking form with haircut options.
+  const industry = analyzePrompt(prompt).industry;
+  const byIndustry: Record<string, string> = {
+    salon: "salon-booking", clinic: "clinic-appointment",
+    gym: "gym-trial", school: "school-admissions",
+    coaching: "coaching-enquiry", realestate: "realestate-enquiry",
+    restaurant: /\border(s|ing)?\b/.test(t) &&
+      !/\b(reserve a table|table reservation)\b/.test(t)
+      ? "order" : "restaurant-reservation",
+    cafe: /\border(s|ing)?\b/.test(t) &&
+      !/\b(reserve a table|table reservation)\b/.test(t)
+      ? "order" : "restaurant-reservation",
+  };
+  if (byIndustry[industry]) return byIndustry[industry];
   if (/\b(admission|admissions)\b/.test(t) && /\b(coaching|tuition|academy|course|neet|jee)\b/.test(t)) return "coaching-enquiry";
   if (/\b(school|kindergarten|playschool|pre-?school|montessori|admissions?)\b/.test(t)) return "school-admissions";
   if (/\b(coaching|tuition|demo class|course enquiry|neet|jee|spoken english|academy)\b/.test(t)) return "coaching-enquiry";

@@ -727,6 +727,73 @@ export function honestRedirect(promptRaw: string): HonestRedirect | null {
   return null;
 }
 
+/**
+ * Embed-into-page intent: "embed the feedback form into my salon
+ * page", "add appointment booking to my website", "put the product
+ * catalogue on my boutique website", "my clinic website needs a
+ * newsletter signup". The DESTINATION is the page, so this routes to
+ * Pages (page/generate, the shape the guided page flow consumes and
+ * whose generator reads the embedded flows out of the prompt) — never
+ * to the embedded thing's own app as a standalone record (a form
+ * generate, an appointment clarify-for-date, a campaign create, a
+ * product clarify-for-price, a module build). The contrast case stays
+ * untouched: "create a form FOR my salon website" names the form as
+ * the artefact and the website as context, so it still builds a form.
+ * Returns what to embed (+ the business name when "…page for X" names
+ * it), or null when the prompt is not an embed-into-page request.
+ */
+export function embedIntoPage(prompt: string):
+  { what: string; name: string } | null {
+  const PAGE_DEST =
+    "(?:landing pages?|web ?pages?|homepages?|websites?|webpages?|sites?|pages?)";
+  // Search/delete/update of something already on a page is not an
+  // embed ("show forms embedded in my website" searches Forms).
+  if (/^\s*(?:please\s+)?(?:show|list|find|search|delete|remove|update|edit|rename)\b/i
+      .test(prompt)) return null;
+  let what = "";
+  let name = "";
+  const verbFirst = prompt.match(new RegExp(
+    "^\\s*(?:please\\s+)?(?:embed|add|put|insert|include|attach|place|" +
+    "integrate|install|i\\s+(?:want|need)|want|need)\\s+" +
+    "(?:a\\s+|an\\s+|the\\s+|my\\s+)?(.+?)\\s+" +
+    "(?:into|in|on|onto|to)\\s+(?:(?:my|our|the|this|that)\\s+)?" +
+    "(?:[\\w'-]+\\s+){0,3}?" + PAGE_DEST + "\\b" +
+    "(?:\\s+for\\s+([A-Za-z][A-Za-z0-9 .&'-]{1,60}))?\\s*[?.!]*$", "i"));
+  const needs = !verbFirst && prompt.match(new RegExp(
+    "^\\s*(?:(?:my|our|the)\\s+)?(?:[\\w'-]+\\s+){0,3}?" + PAGE_DEST +
+    "\\s+(?:needs|requires|wants|should have|must have)\\s+" +
+    "(?:a\\s+|an\\s+|the\\s+)?(.+?)\\s*[?.!]*$", "i"));
+  const embedded = !verbFirst && !needs && prompt.match(new RegExp(
+    "^\\s*(?:please\\s+)?(.+?)\\s+embedded\\s+(?:in|into|on)\\s+" +
+    "(?:(?:my|our|the|this|that)\\s+)?(?:[\\w'-]+\\s+){0,3}?" + PAGE_DEST +
+    "\\b(?:\\s+for\\s+([A-Za-z][A-Za-z0-9 .&'-]{1,60}))?\\s*[?.!]*$", "i"));
+  const m = verbFirst || needs || embedded;
+  if (!m) return null;
+  // "create website with X embedded in the page" is a page build the
+  // direct-page path already owns; the embedded noun phrase here is
+  // the whole brief, not a block to add.
+  if (embedded && /\b(websites?|webpages?|homepages?|landing pages?|sites?|pages?)\b/i
+      .test(m[1])) return null;
+  what = m[1].replace(/\s+/g, " ").trim();
+  name = (m[2] ?? "").trim();
+  // "add a task to my website" / "add a reminder on my website" is a
+  // task about the website, not a block embedded in it.
+  if (/^(?:a\s+|an\s+|the\s+)?(?:tasks?|to-?dos?|reminders?)\b/i.test(what))
+    return null;
+  // A long brief that merely ends near a page word is owned by the
+  // build-brief path, not this short embed shape.
+  if (!what || what.split(/\s+/).length > 10 || isJunkName(what))
+    return null;
+  // A lone industry word after "for" is context, not a business name
+  // ("…to my website for salon" must not name the page "Salon").
+  if (name) {
+    name = cleanName(name);
+    if (/^(salon|gym|clinic|agency|shop|store|restaurant|cafe|bakery|school|business|company|website|page|app|hotel|spa|studio)$/i
+        .test(name)) name = "";
+  }
+  return { what, name };
+}
+
 export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // Actions accept 4000 chars; truncating at 500 silently dropped the
   // tail of long briefs (sections, palette, buttons) before execution.
@@ -831,7 +898,11 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   if (/^\s*(please\s+)?(set|create|add|new)\s+(a\s+|an\s+)?reminder\b/i.test(prompt))
     entity = "task";
   if (/\bfollow[ -]?up\b/i.test(prompt) &&
-      !/\b(sequence|cadence|workflow|automation|campaign)\b/i.test(prompt) &&
+      // A workflow named (even mistyped: "create worflow lead follow
+      // up…", which the semantic layer already scored as workflow)
+      // is the artefact; "follow up" is its subject, not a task.
+      entity !== "workflow" &&
+      !/\b(sequence|cadence|workflow|workflo|worflow|automation|campaign)\b/i.test(prompt) &&
       (!entity || entity === "task" ||
        /^\s*(please\s+)?(add|create|new|set)\b[^.]*\bfollow[ -]?up\b/i.test(prompt) ||
        /^\s*follow[ -]?up\b/i.test(prompt)))
@@ -865,6 +936,24 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
       summary: "Purchase orders are drafted in Inventory.",
       clarify: { question: "Purchase orders live in Inventory (buying from suppliers), separate from sales orders. I can draft one for low-stock items, or open Inventory.",
         options: ["Draft purchase order for low stock"] } };
+  }
+  // Embed-into-page: the page is the destination, whatever app the
+  // embedded block belongs to. page/generate is the shape the guided
+  // Pages flow consumes (routePrompt needsGuided, generator reads the
+  // flows from the prompt); fields.action marks it so the Do-router
+  // never re-hijacks "add a support ticket form to my website" into a
+  // Desk ticket tool. Checked before the named app actions below,
+  // which would otherwise claim the embedded noun (form/module/…).
+  const embed = embedIntoPage(prompt);
+  if (embed) {
+    fields.action = "embed_block";
+    fields.embed = embed.what;
+    if (embed.name && !isJunkName(embed.name)) fields.name = embed.name;
+    delete fields.amount; delete fields.date; delete fields.time;
+    delete fields.source; // "website" here is the destination, not a lead source
+    return { kind: "generate", entity: "page", prompt, fields,
+      targetQuery: null, confidence: 0.93,
+      summary: `Add ${embed.what} to your page in Pages` };
   }
   /* ---- Named app actions (Phase 4 integration sweep) ----
    * Send invoice / record payment / credit note / stock update /
@@ -1028,13 +1117,25 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
         (/\b(sops?|playbooks?|handbooks?)\b/i.test(prompt) &&
          /\b(create|add|new|write|make)\b/i.test(prompt) &&
          !/\b(website|landing|tracker|module|app|form)\b/i.test(prompt))) {
-      const isCreate = /\b(create|add|new|write|make|draft)\b/i.test(prompt);
-      const isDelete = /\b(delete|remove)\b/i.test(prompt);
-      const isUpdate = /\b(update|edit|rename|change)\b/i.test(prompt);
+      // Create verbs incl. the typo ("creat wiki page…") and the
+      // verb-last Tamil/Hindi forms ("wiki page banao…",
+      // "knowledge base article uruvakku…") — without them those
+      // fell through to search. "open wiki page X" stays a search.
+      const isCreate = /\b(create|creat|cretae|add|new|write|make|draft|banao|bana|uruvakku|uruvakkunga|pannu|pannunga|jodo|likho|ezhudhu|ser|seru|serunga)\b/i.test(prompt);
+      const isDelete = /\b(delete|remove|hatao|mitao|azhi|azhiyu|neekku|neekunga)\b/i.test(prompt);
+      const isUpdate = /\b(update|edit|rename|change|maathu|maathunga|badlo)\b/i.test(prompt);
       const nameMatch = prompt.match(
-        /\b(?:wiki(?:\s+(?:page|article|doc))?|knowledge base(?:\s+article)?|sop|playbook|handbook)\s*(?:called|named|titled|:|-|about|for|on)?\s+(.+)$/i);
+        /\b(?:wiki(?:\s+(?:pages?|articles?|docs?))?|knowledge base(?:\s+articles?)?|sop|playbook|handbook)\s*(?:called|named|titled|:|-|about|for|on)?\s+(.+)$/i);
       const rawName = nameMatch
-        ? tc(nameMatch[1].replace(/\b(page|article)\b/gi, " ")) : "";
+        ? tc(nameMatch[1]
+            .replace(/\b(pages?|articles?)\b/gi, " ")
+            // Verb-last create verb sits between noun and title:
+            // "wiki page banao Acme Traders" is titled Acme Traders.
+            .replace(/^(?:banao|bana|uruvakku|uruvakkunga|creat|create|add|make|write|pannu|pannunga|jodo|likho|ezhudhu|ser|seru|serunga)\s+/i, " ")
+            // Count/show tails are not titles: "evlo wiki pages
+            // irukku", "wiki pages kaattu", "…refund sop 5000 tomorrow".
+            .replace(/\s+\d[\d,]*\s+(?:tomorrow|today|yesterday)\s*$/i, " ")
+            .replace(/(?:^|\s+)(?:irukku|iruku|hai|hain|kaattu|kaatunga|kaattunga|dikhao|batao|tomorrow|today|yesterday)\s*$/i, " ")) : "";
       let name = /^(page|article|doc|the|a|an)$/i.test(rawName) ? "" : rawName;
       if (fields.newName)
         name = name.replace(new RegExp(
@@ -1055,7 +1156,7 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
         return { kind: isDelete ? "delete" : "update", entity: "wiki",
           prompt, fields, targetQuery: name || null, confidence: 0.9,
           summary: `${isDelete ? "Delete" : "Update"} Team Wiki page${name ? `: ${name}` : ""}` };
-      return { kind: /\b(how many|total|count|summary|report)\b/i.test(prompt)
+      return { kind: /\b(how many|total|count|summary|report|evlo|evvalavu|kitna|kitne|kitni)\b/i.test(prompt)
           ? "report" : "search",
         entity: "wiki", prompt, fields,
         targetQuery: name && !/^(pages?|articles?)$/i.test(name) ? name : null,
@@ -1073,8 +1174,13 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
         !/^\s*(?:please\s+)?(?:delete|remove|update|edit)\b/i.test(prompt)) ||
         /\bmark\s+.+\b(present|absent|half[ -]?day)\b/i.test(prompt) ||
         /\b(who|show|list)\b[^.]*\b(present|absent)\b/i.test(prompt)) {
-      const isReport = /\b(show|list|find|search|who|how many|report|summary)\b/i.test(prompt) &&
-        !/\b(mark|record|check)\b/i.test(prompt);
+      // Show/count asks in English, Tamil and Hindi are reports,
+      // never a mark-present for a person named "Kaattu"/"Irukku":
+      // "attendance kaattu/dikhao", "evlo/kitne attendance irukku/hai".
+      // Only an explicit mark/record/check-in creates attendance.
+      const isReport = /\b(show|list|find|search|who|how many|report|summary|total|count|kaattu|kaatunga|kaattunga|dikhao|dikha|thedu|dhoondho|batao|paaru|evlo|evvalavu|kitna|kitne|kitni)\b/i.test(prompt) &&
+        !/\b(mark|record)\b/i.test(prompt) &&
+        !/\bcheck[ -](?:in|out)\b|\bcheckin\b/i.test(prompt);
       if (isReport)
         return { kind: "report", entity: "attendance", prompt, fields,
           targetQuery: null, confidence: 0.9,
@@ -1126,9 +1232,11 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
     // POS counter sale vs sales order: explicit POS/counter wording
     // records a pos_sales row; "sales order"/plain "order" stays a
     // sales order in Inventory. Never silently one for the other.
-    if (/\b(pos|point of sale|counter sale|counter bill|table bill|khata sale)\b/i.test(prompt) &&
+    if (/\b(pos|possales?|point of sale|counter sale|counter bill|table bill|khata sale)\b/i.test(prompt) &&
         /\b(create|new|add|record|order|sale|bill|start|open|make)\b/i.test(prompt) &&
-        !/\b(show|list|summary|report|z[ -]?report|day summary|how much|total|delete|remove|update|edit)\b/i.test(prompt)) {
+        // "find pos sale today" searches POS — the noun "sale" is not
+        // a create verb when a search/count verb leads the prompt.
+        !/\b(show|list|find|search|summary|report|z[ -]?report|day summary|how much|how many|total|count|kaattu|kaatunga|dikhao|batao|thedu|evlo|evvalavu|kitna|kitne|kitni|delete|remove|update|edit)\b/i.test(prompt)) {
       const table = prompt.match(/\btable\s*(\d{1,3})\b/i);
       const forName = prompt.match(/\bfor\s+([A-Za-z][\w .&'-]*?)(?:\s+\d|\s+(?:cash|upi|card|khata)|$)/i);
       const qtyItem = prompt.match(/\b(\d{1,3})\s+(?:x\s+)?([A-Za-z][\w ]*?)(?:\s+(?:₹|rs\.?)?\s*\d{2,7}\s*$|\s+(?:cash|upi|card|khata)\b|$)/i);
@@ -1142,7 +1250,11 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
       const mode = prompt.match(/\b(cash|upi|card|khata)\b/i);
       if (mode) fields.paymentMode = mode[1].toLowerCase();
       const amt = moneyIn(prompt.replace(/\btable\s*\d{1,3}\b/i, " ")
-        .replace(/\b(cash|upi|card|khata)\b/gi, " "));
+        .replace(/\b(cash|upi|card|khata)\b/gi, " "))
+        // "create possale today 5000 tomorrow": the amount is mid-
+        // prompt, where moneyIn's sale/trailing patterns miss it but
+        // the generic extractor already found it.
+        ?? (typeof fields.amount === "number" ? fields.amount : null);
       if (!amt) return amountClarify("pos", "POS sale");
       fields.amount = amt;
       return { kind: "create", entity: "pos", prompt, fields,
@@ -1301,7 +1413,18 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // clear cases). Phone/company context already resolved customer above.
   const customerResolved = /\bcustomers?\b/i.test(prompt) &&
     (Boolean(phone) || /\b(corp|ltd|limited|traders|hospital|industries|enterprises|solutions|labs|retail|stores?)\b/i.test(prompt));
-  if (!briefPage && !directPage &&
+  // "leae" is one edit from both lead and leave — context decides:
+  // leave is date-bound ("create leae Arun tomorrow"), a lead is
+  // contact-bound ("create leae Arun phone 9876543210"). With neither
+  // signal the ambiguity clarify below still asks.
+  const leadLeavePair = ranked.length > 1 &&
+    [ranked[0].entity, ranked[1].entity].sort().join("/") === "lead/leave" &&
+    ranked[0].matched.some((m) => ranked[1].matched.includes(m));
+  const leadLeaveResolved = leadLeavePair &&
+    (Boolean(phone || email) || Boolean(fields.date));
+  if (leadLeaveResolved)
+    entity = phone || email ? "lead" : "leave";
+  if (!briefPage && !directPage && !leadLeaveResolved &&
       (kind === "create" || kind === "generate" || kind === "delete" || kind === "update") &&
       entity && ranked.length > 1 && isAmbiguous(ranked, prompt) && !customerResolved &&
       ranked[1].score >= 1.2 &&
@@ -1403,10 +1526,16 @@ export function parsePrompt(promptRaw: string, now = new Date()): ParsedAction {
   // part of the name, not a phone label). Primary extraction above
   // only knows canonical entity words, so these clarified for a name
   // the user had already given.
+  // The matched token may belong to the runner-up when one mistyped
+  // word rivalled two entities and context picked the second
+  // ("leae" -> leave): the name still follows that same token.
+  const nameRank = ranked[0]?.entity === entity ? ranked[0]
+    : ranked.find((r) => r.entity === entity && r.matched[0] &&
+        ranked[0]?.matched.includes(r.matched[0]));
   if (!name && !briefPage && (kind === "create" || kind === "generate") &&
       entity && entity !== "task" && entity !== "workflow" &&
-      ranked[0]?.entity === entity && ranked[0].matched[0]) {
-    const matched = ranked[0].matched[0];
+      nameRank?.matched[0]) {
+    const matched = nameRank.matched[0];
     const at = prompt.toLowerCase().indexOf(matched.toLowerCase());
     if (at >= 0) {
       const rest = prompt.slice(at + matched.length)

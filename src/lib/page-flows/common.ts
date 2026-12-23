@@ -36,7 +36,8 @@ import { resolveSenderIdentity, type SenderIdentity } from "../email.ts";
 import { loadSenderIdentity } from "../email-identity.ts";
 
 export type Svc = SupabaseClient;
-export type FlowName = "menu" | "order" | "reservation" | "enquiry";
+export type FlowName =
+  | "menu" | "order" | "reservation" | "enquiry" | "custom-record";
 
 export interface FlowStep {
   step: string;
@@ -256,6 +257,7 @@ export const FLOW_RATE_LIMITS: Record<Exclude<FlowName, "menu">, { limit: number
   order: { limit: 30, windowMs: 60 * 60 * 1000 },
   reservation: { limit: 20, windowMs: 60 * 60 * 1000 },
   enquiry: { limit: ENQUIRY_RATE_LIMIT * 2, windowMs: ENQUIRY_RATE_WINDOW_MS },
+  "custom-record": { limit: 20, windowMs: 60 * 60 * 1000 },
 };
 
 export interface GuardOutcome {
@@ -379,9 +381,16 @@ export async function claimSubmission(
   if (data) {
     return { ...base, submissionId: String((data as { id: string }).id), duplicate: null };
   }
-  if (isMissingColumnError(error as DbError) ||
-      (error as DbError)?.code === "PGRST205" ||
-      /page_flow_submissions/.test(String((error as DbError)?.message ?? ""))) {
+  // Unique violation FIRST: Postgres names the constraint
+  // (page_flow_submissions_idempotency_uidx) in the message, so a
+  // "message mentions the table => table missing" check ahead of
+  // this made hard idempotency unreachable and double submits
+  // created second records.
+  if (!(isUniqueViolation(error as DbError) && clientKey) &&
+      (isMissingColumnError(error as DbError) ||
+       (error as DbError)?.code === "PGRST205" ||
+       /relation .*page_flow_submissions.* does not exist|could not find the table/i
+         .test(String((error as DbError)?.message ?? "")))) {
     return { ...base, submissionId: null, duplicate: null, tableMissing: true };
   }
   if (isUniqueViolation(error as DbError) && clientKey) {

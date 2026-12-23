@@ -59,26 +59,31 @@ export function PublicNav({
   return (
     <header className="sticky top-0 z-30 border-b border-black/5 backdrop-blur"
       style={{ background: `color-mix(in srgb, ${bg} 88%, transparent)`, color: text }}>
-      <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-5 py-3">
-        <a href={brandHref} onClick={(e) => go(e, brandHref)}
-          className="min-w-0 truncate text-lg font-bold" style={{ fontFamily: headingFont }}>
+      <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3">
+        {/* Brand is never truncated or clipped (ram: "srii" showed as
+            "s..."): shrink-0 + wrap, capped at a sensible width; the
+            nav scrolls / collapses to the hamburger before the brand
+            gives up a single letter. */}
+        <a href={brandHref} onClick={(e) => go(e, brandHref)} title={brand}
+          className="max-w-full shrink-0 text-lg font-bold leading-tight break-words [overflow-wrap:anywhere] sm:max-w-[22rem]"
+          style={{ fontFamily: headingFont }}>
           {brand}
         </a>
         {links.length > 0 && (
-          <nav aria-label="Page sections" className="hidden items-center gap-5 text-sm font-medium md:flex"
+          <nav aria-label="Page sections" className="hidden min-w-0 flex-1 items-center justify-end gap-5 overflow-x-auto text-sm font-medium [scrollbar-width:none] lg:flex [&::-webkit-scrollbar]:hidden"
             style={{ color: muted }}>
             {links.map((l) => (
               <a key={l.href + l.label} href={l.href} onClick={(e) => go(e, l.href)}
-                aria-current={l.current ? "page" : undefined} className={linkCls(l.current)}>
+                aria-current={l.current ? "page" : undefined} className={`shrink-0 whitespace-nowrap ${linkCls(l.current)}`}>
                 {l.label}
               </a>
             ))}
           </nav>
         )}
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-2">
           <a href={ctaHref} onClick={(e) => go(e, ctaHref)}
             {...(ctaExternal ? { target: "_blank", rel: "noreferrer" } : {})}
-            className="max-w-[46vw] truncate px-3.5 py-2.5 text-sm font-semibold shadow sm:max-w-none sm:px-5"
+            className="max-w-[52vw] px-3.5 py-2.5 text-center text-sm font-semibold leading-tight break-words shadow sm:max-w-[16rem] sm:px-5"
             style={{ background: button, color: buttonText, borderRadius: radius }}>
             {ctaLabel}
           </a>
@@ -86,7 +91,7 @@ export function PublicNav({
             <button type="button" onClick={() => setOpen((v) => !v)}
               aria-expanded={open} aria-controls="public-nav-menu"
               aria-label={open ? "Close menu" : "Open menu"}
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-black/10 md:hidden"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-black/10 lg:hidden"
               style={{ color: text }}>
               <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden>
                 {open ? (
@@ -101,7 +106,7 @@ export function PublicNav({
       </div>
       {open && links.length > 0 && (
         <nav id="public-nav-menu" aria-label="Page sections"
-          className="border-t border-black/5 px-5 py-2 md:hidden" style={{ color: muted }}>
+          className="border-t border-black/5 px-5 py-2 lg:hidden" style={{ color: muted }}>
           {links.map((l) => (
             <a key={l.href + l.label} href={l.href} onClick={(e) => go(e, l.href)}
               aria-current={l.current ? "page" : undefined}

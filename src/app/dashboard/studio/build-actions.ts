@@ -14,7 +14,7 @@ import {
 import { classifyStudioError, STUDIO_MIGRATION_FILE } from "@/lib/studio/types";
 import { buildSitePlan, generateSiteWithLiveImages, type SitePlan } from "@/lib/urbis/site-plan";
 import { validateSite } from "@/lib/urbis/validate-site";
-import { dbSafePageTheme, isPageThemeConstraintError, pageThemeDesign, pageThemeWriteAttempts, type PageBlock } from "@/lib/urbis/generate";
+import { coherenceContextFor, dbSafePageTheme, isPageThemeConstraintError, pageThemeDesign, pageThemeWriteAttempts, type PageBlock } from "@/lib/urbis/generate";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -123,7 +123,8 @@ export async function buildSiteAction(formData: FormData) {
   if (!plan) back(id, undefined, "Generate and review the plan first.");
   await updateProject(supabase, actor, id, { status: "building" });
   const site = await generateSiteWithLiveImages(plan!, { orgName });
-  const issues = validateSite(site.pages.map((p) => ({ slug: p.slug, title: p.title, blocks: p.blocks, seoTitle: p.seoTitle, seoDescription: p.seoDescription })));
+  const issues = validateSite(site.pages.map((p) => ({ slug: p.slug, title: p.title, blocks: p.blocks, seoTitle: p.seoTitle, seoDescription: p.seoDescription })),
+    coherenceContextFor(plan!.prompt, plan!.businessName));
   const errors = issues.filter((i) => i.severity === "error");
   if (errors.length) {
     await updateProject(supabase, actor, id, { status: "needs_review" });
@@ -226,11 +227,12 @@ export async function publishSiteAction(formData: FormData) {
     return !Array.isArray(b) || !b.some((x) => x && !x.hidden);
   }))
     back(id, undefined, "A project page is blank — add at least one section to every page before publishing.");
+  const publishPlan = (project.plan?.sitePlan ?? null) as SitePlan | null;
   const issues = validateSite(rows.map((r) => ({
     slug: String(r.slug), title: String(r.title),
     blocks: (r.draft_blocks ?? r.blocks ?? []) as PageBlock[],
     seoTitle: String(r.seo_title ?? ""), seoDescription: String(r.seo_description ?? ""),
-  })));
+  })), publishPlan ? coherenceContextFor(publishPlan.prompt, publishPlan.businessName) : undefined);
   const errors = issues.filter((i) => i.severity === "error");
   if (errors.length) back(id, undefined, `Publish blocked by validation: ${errors[0].message}`);
   for (const r of rows) {

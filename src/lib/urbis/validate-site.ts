@@ -10,6 +10,9 @@
  */
 
 import { unsafeUrlReason } from "../hardening.ts";
+import {
+  detectIndustryKey, findForeignIndustryTerms,
+} from "./knowledge.ts";
 
 export interface SiteBlockLike {
   id: string;
@@ -52,6 +55,10 @@ export interface ValidateContext {
   requestedFlows?: string[];
   /** Briefed nav labels, in order. Generated nav must match exactly. */
   nav?: string[];
+  /** Exact phrases the user/workspace supplied (prompt-named
+   *  services, brief buttons, real products). Industry coherence
+   *  never flags user intent as leakage. */
+  allowedPhrases?: string[];
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -295,6 +302,93 @@ export function validateSite(
       if (n > 2 && type !== "cta") {
         push("warning", "repeated-section-type",
           `Section type "${type}" repeats ${n} times on one page`, slug);
+      }
+    }
+
+    /* Industry coherence: services, CTA, eyebrow/category, FAQs and
+     * testimonials must belong to THIS business's industry. The
+     * screenshot failure — coffee-shop copy over salon services
+     * ("Haircut & styling"), a salon CTA ("Book my chair") and a
+     * "Spa & wellness" eyebrow — passed every structural check.
+     * With ctx.industry (generation/site-plan) a mismatch is an
+     * error; without it, the industry is inferred from the page's
+     * own hero/about copy (never from the suspect blocks) and a
+     * mismatch is a warning, so a stored page is still flagged at
+     * publish without hard-blocking a deliberate hybrid. */
+    {
+      const heroBlock = visible.find((b) => b.type === "hero");
+      const aboutBlock = visible.find((b) => b.type === "about");
+      const copyIndustry = detectIndustryKey([
+        str(page.title), str(page.seoTitle), str(page.seoDescription),
+        str(heroBlock?.heading), str(heroBlock?.sub),
+        str(aboutBlock?.text),
+      ].join(" "));
+      const industry = ctx.industry ?? ctx.subject
+        ? (ctx.industry ?? detectIndustryKey(ctx.subject ?? ""))
+        : copyIndustry;
+      const severity = ctx.industry || ctx.subject ? "error" : "warning";
+      if (industry && (industry !== "generic" ||
+          ctx.industry === "generic" || ctx.subject)) {
+        const check = (text: string, what: string, blockId: string) => {
+          const foreign = findForeignIndustryTerms(text, industry, {
+            subject: ctx.subject, allowed: ctx.allowedPhrases,
+          });
+          if (foreign.length)
+            push(severity, "industry-mismatch",
+              `${what} "${text.slice(0, 60)}" belongs to the ` +
+              `${foreign[0].industry} catalogue ("${foreign[0].term}"), ` +
+              `not this ${industry} business`,
+              slug, blockId);
+        };
+        for (const b of visible) {
+          if (b.type === "hero") {
+            if (str(b.eyebrow)) check(str(b.eyebrow), "Hero eyebrow", b.id);
+            if (str(b.cta)) check(str(b.cta), "Hero CTA", b.id);
+            for (const raw of arr(b.buttons)) {
+              const label = str((raw as Record<string, unknown>)?.label);
+              if (label) check(label, "Hero button", b.id);
+            }
+          } else if (b.type === "cta") {
+            if (str(b.cta)) check(str(b.cta), "CTA button", b.id);
+          } else if (["services", "pricing", "products"].includes(b.type)) {
+            for (const raw of arr(b.items)) {
+              const item = (raw ?? {}) as Record<string, unknown>;
+              const name = str(item.name);
+              if (name) check(
+                `${name} ${str(item.desc) || str(item.description)}`,
+                `${b.type} item`, b.id);
+              if (str(item.category))
+                check(str(item.category), `${b.type} category`, b.id);
+            }
+            for (const raw of arr(b.categories)) {
+              const cat = (raw ?? {}) as Record<string, unknown>;
+              if (str(cat.name))
+                check(str(cat.name), `${b.type} category`, b.id);
+              for (const rawItem of arr(cat.items)) {
+                const item = (rawItem ?? {}) as Record<string, unknown>;
+                if (str(item.name)) check(
+                  `${str(item.name)} ${str(item.desc)}`,
+                  `${b.type} item`, b.id);
+              }
+            }
+          } else if (b.type === "faq") {
+            for (const raw of arr(b.items)) {
+              const item = (raw ?? {}) as Record<string, unknown>;
+              const text = `${str(item.q)} ${str(item.a)}`.trim();
+              if (text) check(text, "FAQ", b.id);
+            }
+          } else if (b.type === "testimonials" || b.type === "reviews") {
+            for (const raw of arr(b.items)) {
+              const item = (raw ?? {}) as Record<string, unknown>;
+              const text = `${str(item.quote)} ${str(item.role)}`.trim();
+              // Sample-role boilerplate is not content.
+              if (text && !/^sample review/i.test(str(item.role)))
+                check(text, "Testimonial", b.id);
+              else if (str(item.quote))
+                check(str(item.quote), "Testimonial", b.id);
+            }
+          }
+        }
       }
     }
 

@@ -1375,7 +1375,7 @@ export async function createInvite(formData: FormData) {
       html: emailShell(
         `Join ${org.orgName} on YourBizz`,
         `<p>You've been invited to join <b>${escapeHtml(org.orgName)}</b> as <b>${escapeHtml(role)}</b>.</p>
-         <p><a href="${link}" style="display:inline-block;background:#4f46e5;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700">Accept invite</a></p>
+         <p><a href="${link}" style="display:inline-block;background:#176b3a;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700">Accept invite</a></p>
          <p style="font-size:13px">Or paste this link: ${link}</p>
          <p style="font-size:13px">No account yet? Sign up with this exact email address and you'll land back here to accept. The link expires in 7 days.</p>`
       ),
@@ -1451,7 +1451,7 @@ export async function resendInvite(inviteId: string) {
     html: emailShell(
       `Join ${org.orgName} on YourBizz`,
       `<p>This is a reminder of your invite to join <b>${escapeHtml(org.orgName)}</b> as <b>${escapeHtml(invite.role)}</b>.</p>
-       <p><a href="${link}" style="display:inline-block;background:#4f46e5;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700">Accept invite</a></p>
+       <p><a href="${link}" style="display:inline-block;background:#176b3a;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700">Accept invite</a></p>
        <p style="font-size:13px">Or paste this link: ${link}</p>`,
     ),
   });

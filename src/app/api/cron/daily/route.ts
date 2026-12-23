@@ -281,7 +281,7 @@ export async function GET(request: Request) {
         `<p>A friendly reminder that invoice <b>${escapeHtml(invoice.number)}</b> ` +
         `for <b>${inr(due)}</b> is due by ${escapeHtml(invoice.due_date)}.</p>` +
         (invoice.payment_link_url
-          ? `<p><a href="${escapeHtml(invoice.payment_link_url)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>`
+          ? `<p><a href="${escapeHtml(invoice.payment_link_url)}" style="display:inline-block;background:#176b3a;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Pay ${inr(due)} securely</a></p>`
           : "") +
         `<p>Thank you for your business.</p>`;
       const sent = await sendOnce({

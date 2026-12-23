@@ -3,14 +3,28 @@
  * Every function returns a NEW blocks array + human summary lines;
  * the editor shows the diff summary and only applies on confirm.
  */
-import { blockId, type PageBlock, type PageDesign, type PageTheme } from "./generate.ts";
 import {
-  applyEditIntent, splitEditClauses, type EditIntentOptions,
+  blockId, createPaletteBlock,
+  type PageBlock, type PageDesign, type PageTheme,
+} from "./generate.ts";
+import {
+  applyEditIntent, nextStepSuggestions, splitEditClauses,
+  type EditChoice, type EditIntentOptions, type EditSuggestion,
 } from "./edit-intents.ts";
+
+export type { EditChoice, EditSuggestion };
 
 export interface TransformResult {
   blocks: PageBlock[];
   summary: string[];
+  /** Did-you-mean question when the named section/record was
+   *  ambiguous or unmatched; blocks are unchanged and `choices`
+   *  carries the tappable picks. The editor shows this instead of
+   *  the old dead-end "couldn't tell what to change". */
+  clarification?: string;
+  choices?: EditChoice[];
+  /** Suggestion chips (style options / next steps) for the editor. */
+  suggestions?: EditSuggestion[];
   /** Page-level theme/design change (colour intents) to persist. */
   theme?: PageTheme;
   design?: PageDesign;
@@ -150,11 +164,14 @@ export function improveCopy(blocks: PageBlock[], selectedId?: string): Transform
 }
 
 const LAYOUT_VARIANTS: Record<string, string[]> = {
-  services: ["cards", "list", "grid"],
-  pricing: ["grid", "cards", "list"],
-  testimonials: ["quotes", "grid", "list"],
+  services: ["cards", "list", "grid", "carousel"],
+  pricing: ["grid", "cards", "list", "carousel"],
+  testimonials: ["quotes", "grid", "list", "carousel"],
+  reviews: ["quotes", "grid", "list", "carousel"],
+  products: ["grid", "cards", "list", "carousel"],
+  "custom-list": ["cards", "list", "grid", "carousel"],
   faq: ["accordion", "open", "grid"],
-  gallery: ["grid", "masonry", "list"],
+  gallery: ["grid", "masonry", "list", "carousel"],
 };
 const cycle = (options: string[], current: unknown) =>
   options[(options.indexOf(String(current ?? "")) + 1) % options.length];
@@ -277,6 +294,14 @@ export const SECTION_LABELS: Record<string, string> = {
   gallery: "Gallery", testimonials: "Testimonials", faq: "FAQ", contact: "Contact",
   form: "Enquiry form", products: "Products", cta: "Call to action",
   whatsapp: "WhatsApp button", footer: "Footer",
+  catering: "Catering", newsletter: "Newsletter signup",
+  support: "Support tickets", appointment: "Appointment booking",
+  "live-menu": "Live menu", order: "Order online", quote: "Quote request",
+  reservation: "Reservation", reviews: "Customer reviews",
+  "reviews-submit": "Leave a review", enquiry: "Enquiry",
+  location: "Location & hours", carousel: "Carousel",
+  "custom-list": "Custom module list", "whatsapp-cta": "WhatsApp button",
+  "app-screen": "App screens",
 };
 /** Sections this page is missing, most valuable first. */
 export function suggestSections(blocks: PageBlock[]): string[] {
@@ -285,14 +310,27 @@ export function suggestSections(blocks: PageBlock[]): string[] {
     .filter((t) => !have.has(t));
 }
 export function addSection(blocks: PageBlock[], type: string, afterId?: string): TransformResult {
-  const make = SECTION_TEMPLATES[type];
-  if (!make) return { blocks, summary: [`Unknown section “${type}”.`] };
+  const make = SECTION_TEMPLATES[type] as (() => PageBlock) | undefined;
+  // Functional embeds (catering, newsletter, support, appointment,
+  // live menu, ordering, quote, reservation, reviews, carousel,
+  // custom module…) come from the palette factory — the same real,
+  // wired block the palette adds, not a second template copy here.
+  const palette = make ? null : createPaletteBlock(type, {
+    businessName: String(blocks.find((b) => b.type === "hero")?.heading ?? "") || undefined,
+    phone: String(blocks.find((b) => b.type === "contact")?.phone ?? "") || undefined,
+    email: String(blocks.find((b) => b.type === "contact")?.email ?? "") || undefined,
+  });
+  if (!make && !palette) {
+    return { blocks, summary: [
+      `Unknown section “${type}”. Sections you can add: enquiry form, catering, newsletter signup, appointment booking, support tickets, live menu, online ordering, quote request, pricing, FAQ, gallery, testimonials, contact, services.`] };
+  }
   const next = clone(blocks);
-  const block = make();
+  const block = make ? make() : palette!;
   const at = afterId ? next.findIndex((b) => b.id === afterId) : -1;
   if (at >= 0) next.splice(at + 1, 0, block);
-  else if (type === "footer" || type === "whatsapp") next.push(block);
+  else if (type === "footer") next.push(block);
   else {
+    // Everything else (WhatsApp included) goes above the footer.
     const footerIdx = next.findIndex((b) => b.type === "footer");
     if (footerIdx >= 0) next.splice(footerIdx, 0, block); else next.push(block);
   }
@@ -320,10 +358,19 @@ export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?
     let theme: PageTheme | undefined;
     let design: PageDesign | undefined;
     const failed: string[] = [];
+    let clarification: string | undefined;
+    let choices: EditChoice[] | undefined;
+    let suggestions: EditSuggestion[] | undefined;
     for (const clause of clauses) {
       const r = applyPagePrompt(current, clause, selectedId,
         { ...opts, pageTitle });
       if (!r) { failed.push(clause); continue; }
+      if (r.clarification && !clarification) {
+        clarification = r.clarification;
+        choices = r.choices;
+        suggestions = r.suggestions;
+        continue;
+      }
       current = r.blocks;
       summary.push(...r.summary);
       if (r.intent) intents.push(r.intent);
@@ -331,33 +378,69 @@ export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?
       if (r.theme) theme = r.theme;
       if (r.design) design = { ...design, ...r.design };
       if (r.pageTitle !== undefined) pageTitle = r.pageTitle;
+      if (r.suggestions?.length) suggestions = r.suggestions;
     }
-    if (!summary.length) return null;
+    if (!summary.length && !clarification) return null;
     for (const clause of failed) {
       summary.push(`I couldn't do “${clause}” — try that part on its own.`);
     }
     return { blocks: current, summary, theme, design,
+      clarification, choices, suggestions,
       pageTitle: pageTitle !== opts.pageTitle ? pageTitle : undefined,
       changedSectionIds: [...changed],
       intent: intents.length ? [...new Set(intents)].join("+") : "multi-edit" };
   }
   const t = prompt.toLowerCase();
-  if (/improve (the )?copy|rewrite|better (words|copy|text)/.test(t)) return improveCopy(blocks, selectedId);
-  if (/improve (the )?layout|better layout|rearrange|tidy/.test(t)) return improveLayout(blocks, selectedId);
+  if (/improve (the )?copy|rewrite|better (words|copy|text)/.test(t)) {
+    const r = improveCopy(blocks, selectedId);
+    return { ...r, intent: "improve-copy",
+      suggestions: nextStepSuggestions(r.blocks, "improve-copy") };
+  }
+  if (/improve (the )?layout|better layout|rearrange|tidy/.test(t)) {
+    const r = improveLayout(blocks, selectedId);
+    return { ...r, intent: "improve-layout",
+      suggestions: nextStepSuggestions(r.blocks, "improve-layout") };
+  }
   // Follow-up edit intents ("add another button that opens WhatsApp",
-  // premium hero, theme, reorder, …). A clarification means the
-  // prompt was not a recognised edit — fall through to legacy ops,
-  // then null so the editor asks for a clearer instruction.
+  // premium hero, theme, reorder, …). A did-you-mean clarification
+  // (ambiguous/unmatched section, vague style ask) is surfaced with
+  // its choices/chips — never dropped into a dead reply. Only a
+  // wholly unrecognised prompt falls through to legacy ops, then
+  // null so the editor asks for a clearer instruction.
   const edit = applyEditIntent(blocks, prompt, selectedId, opts);
   if (!edit.needsClarification) {
     return { blocks: edit.blocks, summary: edit.summary,
       theme: edit.theme, design: edit.design, pageTitle: edit.pageTitle,
+      choices: edit.choices, suggestions: edit.suggestions,
       changedSectionIds: edit.changedSectionIds, intent: edit.intent };
   }
-  const addMatch = t.match(/add (?:a |an |the )?(faq|pricing|gallery|testimonials?|services?|form|contact|whatsapp|cta|call to action|about|products?|hero|footer)/);
+  if (edit.choices?.length ||
+      ["font", "theme", "align", "style", "change-text", "spacing",
+        "remove-section", "hide-section", "show-section",
+        "duplicate-section", "reorder", "select-section",
+        "change-heading", "change-button-text", "remove-button",
+        "rename-text", "add-section", "add-button", "carousel",
+        "premium-hero", "bind-form"].includes(edit.intent)) {
+    return { blocks, summary: [], clarification: edit.needsClarification,
+      choices: edit.choices, suggestions: edit.suggestions,
+      changedSectionIds: [], intent: edit.intent };
+  }
+  const addMatch = t.match(/(?:add|embed|insert|put|include) (?:a |an |the )?(catering form|support ticket form|newsletter signup|appointment booking|live menu|online ordering|quote request form|enquiry form|catering|newsletter|appointment|support|faq|pricing|gallery|testimonials?|services?|form|contact|whatsapp|cta|call to action|about|products?|hero|footer|carousel|reservation)/);
   if (addMatch) {
-    const type = addMatch[1].replace(/s$/, "").replace("call to action", "cta").replace("testimonial", "testimonials");
-    return addSection(blocks, type === "service" ? "services" : type, selectedId);
+    const type = addMatch[1]
+      .replace("catering form", "catering")
+      .replace("support ticket form", "support")
+      .replace("newsletter signup", "newsletter")
+      .replace("appointment booking", "appointment")
+      .replace("live menu", "live-menu")
+      .replace("online ordering", "order")
+      .replace("quote request form", "quote")
+      .replace("enquiry form", "form")
+      .replace(/s$/, "").replace("call to action", "cta")
+      .replace("testimonial", "testimonials");
+    return addSection(blocks,
+      type === "service" ? "services" : type === "product" ? "products" : type,
+      selectedId);
   }
   const next = clone(blocks);
   const scope = selectedId ? next.filter((b) => b.id === selectedId) : next;
@@ -383,6 +466,9 @@ export function applyPagePrompt(blocks: PageBlock[], prompt: string, selectedId?
   else if (/hide|remove this|delete this/.test(t) && selectedId) {
     return { blocks: next.filter((b) => b.id !== selectedId), summary: ["Section removed (undo available)"] };
   }
-  if (summary.length) return { blocks: next, summary };
+  if (summary.length) {
+    return { blocks: next, summary,
+      suggestions: nextStepSuggestions(next, "legacy-edit") };
+  }
   return null;
 }

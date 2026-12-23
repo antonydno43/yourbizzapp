@@ -386,7 +386,7 @@ export default async function SettingsPage({
           <p className="mt-1 text-xs text-slate-500">Brand colour, logo and white-label name show on the customer portal and quote pages. Currency formats amounts on those customer-facing pages; dashboard and GST invoice amounts stay in ₹ (INR).</p>
           <form action={updateBranding} className="mt-4 grid gap-3 sm:grid-cols-2">
             <Field label="Brand colour">
-              <input name="brand_color" type="color" defaultValue={orgRow?.brand_color ?? "#4f46e5"} className="h-11 w-full rounded-xl border border-slate-300 bg-white px-2" />
+              <input name="brand_color" type="color" defaultValue={orgRow?.brand_color ?? "#176b3a"} className="h-11 w-full rounded-xl border border-slate-300 bg-white px-2" />
             </Field>
             <Field label="Currency">
               <select name="currency" className={inputCls} defaultValue={orgRow?.currency ?? "INR"}>

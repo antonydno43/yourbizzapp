@@ -20,3 +20,5 @@ export * from "./menu.ts";
 export * from "./order.ts";
 export * from "./reservation.ts";
 export * from "./enquiry.ts";
+export * from "./custom-module.ts";
+export * from "./app-blocks.ts";

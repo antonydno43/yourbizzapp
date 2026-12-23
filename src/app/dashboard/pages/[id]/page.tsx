@@ -21,7 +21,7 @@ export default async function PageBuilderPage({ params, searchParams }: {
   if (!page) notFound();
   if ((page as Record<string, unknown>).deleted_at)
     redirect("/dashboard/pages?error=That page is deleted — restore it from Recently deleted before editing.");
-  const [{ data: forms }, { count: enquiries }, { data: siblings }, buildProject] = await Promise.all([
+  const [{ data: forms }, { count: enquiries }, { data: siblings }, buildProject, customModules] = await Promise.all([
     // Full form summaries (id + fields) so the editor can link to
     // Forms and quick-edit the SAME record a section embeds.
     (async () => {
@@ -77,6 +77,23 @@ export default async function PageBuilderPage({ params, searchParams }: {
       .eq("org_id", org.orgId).eq("page_id", id)
       .order("created_at", { ascending: false }).limit(1).maybeSingle()
       .then((r) => r.data ?? null, () => null),
+    // Every published custom module of this workspace, so the block
+    // palette can bind a live custom-module section to any of them
+    // (previously only modules already named by a block were offered).
+    (async () => {
+      const full = await supabase.from("custom_modules")
+        .select("name, slug, status").eq("org_id", org.orgId)
+        .order("name").limit(100)
+        .then((r) => r, () => ({ data: null }));
+      const rows = (full.data ?? (await supabase.from("custom_modules")
+        .select("name, slug").eq("org_id", org.orgId)
+        .order("name").limit(100)
+        .then((r) => r.data ?? [], () => []))) as Record<string, unknown>[];
+      return rows
+        .filter((m) => m.status == null || m.status === "published")
+        .map((m) => ({ name: String(m.name), slug: String(m.slug) }))
+        .filter((m) => m.name && m.slug);
+    })(),
   ]);
   return (
     <div className="w-full space-y-3">
@@ -98,6 +115,7 @@ export default async function PageBuilderPage({ params, searchParams }: {
       )}
       <PageBuilder canEdit={canManage(org.role)} page={{ ...page, theme: effectivePageTheme(page.theme, ((page as Record<string, unknown>).draft_design ?? (page as Record<string, unknown>).design) as Record<string, unknown> | null) }} publicUrl={`/p/${org.orgSlug}/${page.slug}`}
         forms={forms ?? []}
+        customModules={customModules}
         siblings={(siblings ?? []) as { id: string; slug: string; title: string; is_published: boolean }[]}
         analytics={{ views: Number(page.views ?? 0), enquiries: enquiries ?? 0 }} />
     </div>

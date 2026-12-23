@@ -37,13 +37,15 @@ import * as reviewsFlow from "@/lib/page-flows/reviews";
 import * as whatsappFlow from "@/lib/page-flows/whatsapp";
 import * as analyticsFlow from "@/lib/page-flows/analytics";
 import * as qaFlow from "@/lib/page-flows/qa";
+import * as customModuleFlow from "@/lib/page-flows/custom-module";
 import type {
   FlowFn, MenuCategoryData, MenuItemData, QaData, QaMatrixRow, QaSubmission,
 } from "./types";
 
 export type FlowName =
   | "menu" | "order" | "reservation" | "enquiry" | "catering"
-  | "support" | "newsletter" | "reviews" | "whatsapp" | "analytics" | "qa";
+  | "support" | "newsletter" | "reviews" | "whatsapp" | "analytics" | "qa"
+  | "custom-module";
 
 const EXPORT_CANDIDATES: Record<string, string[]> = {
   menu: ["getLiveMenu", "liveMenu", "menuFlow", "default"],
@@ -62,6 +64,8 @@ const EXPORT_CANDIDATES: Record<string, string[]> = {
   "qa-list": ["listFlowSubmissions", "listSubmissions", "qaSubmissions", "getQaData"],
   "qa-run": ["runFlowQaTests", "runTests", "runQaTests", "runAllTests"],
   "qa-delete": ["deleteFlowTestData", "deleteTestData", "deleteQaTestData"],
+  "custom-module": ["submitCustomRecord"],
+  "custom-module-list": ["loadPublicModule"],
 };
 
 const FLOW_MODULES: Record<FlowName, Record<string, unknown>> = {
@@ -76,6 +80,7 @@ const FLOW_MODULES: Record<FlowName, Record<string, unknown>> = {
   whatsapp: whatsappFlow as Record<string, unknown>,
   analytics: analyticsFlow as Record<string, unknown>,
   qa: qaFlow as Record<string, unknown>,
+  "custom-module": customModuleFlow as Record<string, unknown>,
 };
 
 /** Load a flow module by name. */
@@ -356,4 +361,37 @@ export async function loadQaData(
     return { submissions: [], matrix: [], gaps: rendererGaps,
       unavailable: "QA data could not be loaded just now — please refresh to retry." };
   }
+}
+
+/* ---------------- custom-module live block data ---------------- */
+
+/**
+ * Load live records for every owner-bound custom-list block on a
+ * page, keyed by block id. Blocks that never opted in
+ * (liveRecords/allowSubmit) are absent from the map, so the
+ * renderer keeps their static items — naming a module alone never
+ * publishes its records. Failures degrade to an absent entry (the
+ * block shows its empty/static state), never fabricated records.
+ */
+export async function loadCustomModuleBlocks(
+  client: unknown, orgId: string,
+  blocks: Record<string, unknown>[],
+): Promise<Map<string, import("@/lib/page-flows/custom-module").PublicModuleData>> {
+  const out = new Map();
+  const bound = (Array.isArray(blocks) ? blocks : []).filter(
+    (b) => b?.type === "custom-list" &&
+      typeof b.moduleSlug === "string" && b.moduleSlug &&
+      (b.liveRecords === true || b.allowSubmit === true));
+  if (!bound.length) return out;
+  const fn = await loadFlow("custom-module", "custom-module-list")
+    .catch(() => null);
+  if (!fn) return out;
+  await Promise.all(bound.map(async (block) => {
+    try {
+      const data = await fn(client, orgId, block as never);
+      if (data && typeof data === "object")
+        out.set(String(block.id), data);
+    } catch { /* absent entry = honest empty/static fallback */ }
+  }));
+  return out;
 }

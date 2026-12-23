@@ -380,7 +380,31 @@ export function PreviewBlocks({ blocks, title, brand, themeKey, design, testimon
           emptyLabel="Add slide photos in the editor — the slider auto-plays on the live page." />);
       case "custom-list": return (
         <CustomListBlock block={b} theme={theme} brand={brand}
-          emptyLabel="Add list items in the editor — they show here and on the live page." />);
+          emptyLabel={(b.liveRecords === true || b.allowSubmit === true) && str(b.moduleSlug)
+            ? `Live records from your ${str(b.moduleName) || str(b.moduleSlug)} module (list → detail${b.allowSubmit === true ? " + submit form, entries held for approval" : ""}) run on the published page.`
+            : "Add list items in the editor — they show here and on the live page."} />);
+      case "app-screen": {
+        const screens = (Array.isArray(b.screens) ? b.screens : [])
+          .filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
+        if (!screens.length) return null;
+        return (
+          <section className="rounded-3xl p-5 shadow-sm sm:p-8"
+            style={{ background: theme.surface }}>
+            {head(b, "Explore")}
+            <div className="mt-4 flex flex-wrap gap-2">
+              {screens.map((sc, i) => (
+                <span key={i} className="rounded-full border border-black/20 px-3 py-1.5 text-sm font-semibold">
+                  {str(sc.label) || `Screen ${i + 1}`}</span>
+              ))}
+            </div>
+            {str(screens[0]?.body) && (
+              <p className="mt-3" style={{ color: theme.muted }}>
+                {str(screens[0].body)}</p>
+            )}
+            <p className="mt-2 text-xs" style={{ color: theme.muted }}>
+              In-page screens switch inside this section on the live page.</p>
+          </section>);
+      }
       case "live-menu": case "order": case "reservation": case "enquiry":
       case "catering": case "support": case "newsletter":
       case "reviews-submit": case "location": case "whatsapp-cta":

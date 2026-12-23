@@ -17,7 +17,8 @@
  * page-level, not block-level, in the existing schema.
  */
 import {
-  blockId, PAGE_THEMES, type PageBlock, type PageDesign, type PageTheme,
+  blockId, BLOCK_VARIANTS, createPaletteBlock, PAGE_THEMES,
+  type PageBlock, type PageDesign, type PageTheme,
 } from "./generate.ts";
 
 export interface EditButton {
@@ -42,6 +43,38 @@ export interface EditIntentOptions {
   /** Current page title, so a name/title rename can rewrite it too.
    *  Integrators should pass this and persist `result.pageTitle`. */
   pageTitle?: string;
+  /** The workspace's custom modules, so "embed my Classes module"
+   *  binds to the real module (and an unknown name offers the real
+   *  ones as choices instead of inventing a binding). */
+  customModules?: { name: string; slug: string }[];
+}
+
+/** A pending section action a did-you-mean chip can apply. */
+export type SectionAction =
+  | "delete" | "hide" | "show" | "duplicate" | "edit" | "rename-heading"
+  | "move-up" | "move-down" | "move-top" | "move-bottom"
+  | "move-before" | "move-after";
+
+/** One tappable did-you-mean choice. Either it carries a pending
+ *  section action (applySectionAction) or a canonical prompt that
+ *  re-runs unambiguously through applyEditIntent/applyPagePrompt. */
+export interface EditChoice {
+  label: string;
+  hint?: string;
+  sectionId?: string;
+  action?: SectionAction;
+  /** New heading for action "rename-heading". */
+  value?: string;
+  /** Anchor section for move-before/move-after. */
+  anchorId?: string;
+  prompt?: string;
+}
+
+/** One tappable suggestion chip; `prompt` is a real edit instruction
+ *  the editor re-runs through the same machinery on click. */
+export interface EditSuggestion {
+  label: string;
+  prompt: string;
 }
 
 export interface EditIntentResult {
@@ -52,6 +85,12 @@ export interface EditIntentResult {
   intent: string;
   /** Set when Urbis must ask instead of guessing; blocks unchanged. */
   needsClarification?: string;
+  /** Did-you-mean choices for the editor to render as chips when the
+   *  named section/record was ambiguous or unmatched — never a
+   *  dead-end "couldn't tell" while a plausible target exists. */
+  choices?: EditChoice[];
+  /** Suggestion chips (style options, next steps) for the editor. */
+  suggestions?: EditSuggestion[];
   /** Page-level theme/design change for the integrator to persist. */
   theme?: PageTheme;
   design?: PageDesign;
@@ -67,19 +106,41 @@ const clone = (blocks: PageBlock[]): PageBlock[] =>
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const digits = (v: string): string => v.replace(/\D/g, "");
 
+/**
+ * Section types a user can name, using the palette's own block-type
+ * names (generate.ts BLOCK_PALETTE) — functional embeds included:
+ * "catering form" is the catering block, not the enquiry form, and
+ * "support ticket form" is Desk support. Earliest mention wins in
+ * sectionTypeIn, so the specific modifier ("catering", "support")
+ * beats the generic trailing "form"; list order breaks exact ties
+ * ("contact form" -> form, "leave a review" -> reviews-submit).
+ */
 const SECTION_SYNONYMS: [string, RegExp][] = [
-  ["testimonials", /\b(testimonials?|reviews?|customer (stories|quotes))\b/],
+  ["catering", /\bcatering\b/],
+  ["support", /\b(support( ticket)?|help ?desk|raise a ticket|ticket form)\b/],
+  ["newsletter", /\b(newsletter|mailing list|email signup|subscribe)\b/],
+  ["appointment", /\b(appointments?|booking section|book an appointment|schedule a (visit|call|appointment))\b/],
+  ["reservation", /\b(reservations?|reserve a table|table booking)\b/],
+  ["live-menu", /\b(live menu|menu)\b/],
+  ["order", /\b(online ordering|ordering|order online|online orders?|checkout)\b/],
+  ["quote", /\b(quote( request)?|request a quote|get a quote)\b/],
+  ["reviews-submit", /\b(leave a review|review form|submit a review)\b/],
+  ["reviews", /\b(customer reviews|reviews)\b/],
+  ["testimonials", /\b(testimonials?|customer (stories|quotes))\b/],
   ["faq", /\b(faqs?|frequently asked questions|questions( section)?)\b/],
   ["gallery", /\b(gallery|photos?|portfolio|pictures?)\b/],
-  ["pricing", /\b(pricing|prices?|plans?( and| &) prices?|rate card)\b/],
-  ["form", /\b(enquiry form|lead form|contact form|booking form|form)\b/],
+  ["carousel", /\b(carousel|slider|slideshow)\b/],
+  ["pricing", /\b(pricing|prices?|plans?|rate card)\b/],
+  ["form", /\b(enquiry form|inquiry form|lead form|contact form|booking form|feedback form|form)\b/],
+  ["location", /\b(location( section)?|find us)\b/],
   ["contact", /\b(contact( section| details| info)?|address section)\b/],
   ["whatsapp", /\bwhatsapp( button| section)?\b/],
   ["services", /\b(services?( section)?|what we (do|offer))\b/],
   ["products", /\b(products?|catalogue|catalog|shop section)\b/],
   ["about", /\b(about( us)?( section)?|our story)\b/],
   ["cta", /\b(call to action|cta( section| banner)?)\b/],
-  ["hero", /\b(hero|banner section|header section)\b/],
+  ["hero", /\b(hero|banner|header)( section)?\b/],
+  ["custom-list", /\b(custom (module|list)|module list)\b/],
   ["footer", /\bfooter\b/],
 ];
 export const EDIT_SECTION_LABELS: Record<string, string> = {
@@ -87,10 +148,18 @@ export const EDIT_SECTION_LABELS: Record<string, string> = {
   gallery: "Gallery", testimonials: "Testimonials", faq: "FAQ",
   contact: "Contact", form: "Enquiry form", products: "Products",
   cta: "Call to action", whatsapp: "WhatsApp button", footer: "Footer",
+  catering: "Catering", enquiry: "Enquiry", "live-menu": "Live menu",
+  menu: "Menu", location: "Location & hours", reservation: "Reservation",
+  order: "Order online", newsletter: "Newsletter signup", reviews: "Customer reviews",
+  "reviews-submit": "Leave a review", carousel: "Carousel",
+  quote: "Quote request", appointment: "Appointment booking", support: "Support tickets",
+  "custom-list": "Custom module list", "whatsapp-cta": "WhatsApp button",
+  "app-screen": "App screens",
 };
 function sectionTypeIn(text: string): string | null {
   // Earliest mention wins: "move the form before the faq" moves the
-  // form, not the faq.
+  // form, not the faq. Exact ties keep list order ("contact form"
+  // is a form, not the contact section).
   let best: string | null = null;
   let bestPos = Infinity;
   for (const [type, re] of SECTION_SYNONYMS) {
@@ -100,6 +169,35 @@ function sectionTypeIn(text: string): string | null {
     }
   }
   return best;
+}
+
+interface SectionMention { type: string; index: number; end: number }
+/** Every section type named in the text, in order, overlaps removed
+ *  (longest span wins a tie: "contact form" is one form mention).
+ *  A bare trailing "form" after a functional modifier ("catering
+ *  form", "support ticket form") is part of that section's name,
+ *  not a second enquiry-form mention. */
+function sectionMentions(text: string): SectionMention[] {
+  const t = text.toLowerCase();
+  const raw: SectionMention[] = [];
+  for (const [type, re] of SECTION_SYNONYMS) {
+    const global = new RegExp(re.source, "gi");
+    for (const m of t.matchAll(global)) {
+      if (m.index !== undefined) {
+        raw.push({ type, index: m.index, end: m.index + m[0].length });
+      }
+    }
+  }
+  raw.sort((a, b) => a.index - b.index || (b.end - b.index) - (a.end - a.index));
+  const kept: SectionMention[] = [];
+  for (const mention of raw) {
+    if (kept.some((k) => mention.index < k.end && k.index < mention.end)) continue;
+    if (mention.type === "form" &&
+        /\b(catering|support|ticket|quote|request|booking|feedback|enquiry|inquiry|contact|lead)\s+$/
+          .test(t.slice(0, mention.index))) continue;
+    kept.push(mention);
+  }
+  return kept.sort((a, b) => a.index - b.index);
 }
 function findSection(
   blocks: PageBlock[], selectedId: string | undefined, type?: string | null,
@@ -143,7 +241,545 @@ const result: Result = (blocks, intent, summary, extra = {}) => ({
 });
 const clarify = (
   blocks: PageBlock[], intent: string, question: string,
-): EditIntentResult => result(blocks, intent, [], { needsClarification: question });
+  extra: Partial<EditIntentResult> = {},
+): EditIntentResult => result(blocks, intent, [],
+  { needsClarification: question, ...extra });
+
+/* ---------------- fuzzy section matching (did-you-mean) ----------------
+ * ram typed "delete the catering form" and got a dead reply because
+ * the section is titled "Catering & custom orders" and only an exact
+ * type/full-name lookup existed. Sections are now matched the way a
+ * person refers to them: partial heading words, the section type,
+ * synonyms (form/enquiry, menu/services…), prefixes and small typos.
+ * One strong match proposes the edit; several/weak matches return
+ * tappable choices; no match lists the real section names. */
+
+export function sectionDisplayName(block: PageBlock): string {
+  return str(block.heading) || EDIT_SECTION_LABELS[block.type] || block.type;
+}
+
+const MATCH_STOP = new Set([
+  "the", "a", "an", "section", "block", "part", "area", "please", "my",
+  "this", "that", "it", "one", "of", "on", "in",
+]);
+function matchTokens(text: string): string[] {
+  return text.toLowerCase().replace(/&/g, " and ")
+    .replace(/[^a-z0-9\s-]/g, " ").split(/[\s-]+/)
+    .map((w) => w.length > 4 && w.endsWith("ies") ? `${w.slice(0, -3)}y`
+      : w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w)
+    .filter((w) => w && !MATCH_STOP.has(w));
+}
+/** Words a user may use for a section they cannot name exactly. */
+const TOKEN_SYNONYMS: Record<string, string[]> = {
+  // Deliberately NOT catering/support/newsletter/appointment: those
+  // are distinctive section names, and letting the generic word
+  // "form" synonym-match them (or them match a plain form block)
+  // is what made "delete the catering form" delete the enquiry
+  // form instead. The modifier token must win on its own.
+  form: ["enquiry", "inquiry", "quote", "booking", "lead"],
+  ticket: ["support"],
+  signup: ["newsletter"],
+  subscribe: ["newsletter", "signup"],
+  ordering: ["order", "checkout"],
+  checkout: ["order", "ordering"],
+  catalogue: ["product"],
+  catalog: ["product"],
+  slider: ["carousel", "gallery"],
+  carousel: ["gallery", "slider"],
+  help: ["support"],
+  table: ["reservation"],
+  enquiry: ["form", "inquiry", "quote", "contact"],
+  inquiry: ["form", "enquiry"],
+  quote: ["form", "enquiry", "pricing"],
+  booking: ["form", "appointment", "reservation"],
+  menu: ["live", "product", "service", "offer", "offering", "food", "dish", "catering"],
+  offer: ["service", "menu", "offering", "product"],
+  offering: ["service", "offer", "menu"],
+  service: ["offer", "menu", "offering"],
+  product: ["menu", "catalogue", "catalog", "shop"],
+  photo: ["gallery", "image", "picture"],
+  picture: ["gallery", "photo", "image"],
+  review: ["testimonial", "rating"],
+  testimonial: ["review"],
+  price: ["pricing", "rate", "plan", "cost"],
+  pricing: ["price", "rate", "plan"],
+  question: ["faq"],
+  location: ["contact", "address", "hour", "visit", "map"],
+  contact: ["location", "visit", "address"],
+  address: ["contact", "location"],
+  hour: ["location", "contact"],
+  story: ["about"],
+  catering: ["food", "menu", "order", "custom"],
+  order: ["form", "menu", "product"],
+  top: ["hero", "banner", "header"],
+  banner: ["hero"],
+  bottom: ["footer"],
+};
+function editDistance(a: string, b: string): number {
+  if (Math.abs(a.length - b.length) > 2) return 3;
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cur = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1,
+        prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = cur;
+    }
+  }
+  return row[b.length];
+}
+function tokenScore(query: string, candidate: string): number {
+  if (query === candidate) return 3;
+  if (Math.min(query.length, candidate.length) >= 3 &&
+      (candidate.startsWith(query) || query.startsWith(candidate))) return 2.2;
+  const d = editDistance(query, candidate);
+  if (d === 1 && query.length >= 4) return 2;
+  if (d === 2 && query.length >= 7) return 1.2;
+  if ((TOKEN_SYNONYMS[query] ?? []).includes(candidate) ||
+      (TOKEN_SYNONYMS[candidate] ?? []).includes(query)) return 1.6;
+  return 0;
+}
+
+export interface SectionMatch { block: PageBlock; score: number }
+
+/** Rank sections against a free-text reference ("catering form",
+ *  "menu", "what we offer"). Heading words weigh most, then the
+ *  section type/label, then sub-copy and item names. */
+export function rankSectionMatches(
+  blocks: PageBlock[], query: string,
+): SectionMatch[] {
+  const qTokens = matchTokens(query);
+  if (!qTokens.length) return [];
+  const qPhrase = qTokens.join(" ");
+  const typeHint = sectionTypeIn(query.toLowerCase());
+  const matches: SectionMatch[] = [];
+  for (const block of blocks) {
+    const fields: [string[], number][] = [
+      [matchTokens(str(block.heading)), 1],
+      [matchTokens(`${block.type} ${EDIT_SECTION_LABELS[block.type] ?? ""}`), 1],
+      [matchTokens(str(block.sub)), 0.5],
+      [matchTokens(Array.isArray(block.items)
+        ? (block.items as Record<string, unknown>[])
+          .map((i) => str(i.name) || str(i.q)).join(" ") : ""), 0.4],
+    ];
+    let score = 0;
+    let covered = 0;
+    for (const q of qTokens) {
+      let best = 0;
+      for (const [tokens, weight] of fields) {
+        for (const c of tokens) best = Math.max(best, tokenScore(q, c) * weight);
+      }
+      score += best;
+      if (best >= 1.6) covered++;
+    }
+    const headingPhrase = matchTokens(str(block.heading)).join(" ");
+    if (headingPhrase && qPhrase.length > 2) {
+      if (headingPhrase.includes(qPhrase)) score += 3;
+      else if (qPhrase.includes(headingPhrase)) score += 2;
+    }
+    if (covered === qTokens.length && qTokens.length > 1) score += 1;
+    // "the form"/"photos" naming a known type is a real signal, but
+    // equal for every section of that type — ties stay ambiguous.
+    if (typeHint && block.type === typeHint) score += 1.5;
+    // The hero heading is usually the business name ("Sri Catering")
+    // and the footer a copyright line: "delete catering" means the
+    // catering section, not the hero — unless the user said
+    // hero/banner/footer or used the full heading.
+    if ((block.type === "hero" || block.type === "footer") &&
+        headingPhrase !== qPhrase &&
+        !qTokens.some((q) => ["hero", "banner", "header", "footer",
+          "top", "bottom"].includes(q))) {
+      score *= 0.55;
+    }
+    if (score > 0) matches.push({ block, score });
+  }
+  return matches.sort((a, b) => b.score - a.score);
+}
+
+type SectionResolution =
+  | { kind: "strong"; block: PageBlock; matches: SectionMatch[] }
+  | { kind: "choices"; matches: SectionMatch[] }
+  | { kind: "none"; matches: SectionMatch[] };
+
+function resolveSection(blocks: PageBlock[], query: string): SectionResolution {
+  const matches = rankSectionMatches(blocks, query)
+    .filter((m) => m.score >= 1.2);
+  if (!matches.length) return { kind: "none", matches };
+  const [top, second] = matches;
+  const strong = top.score >= 3 &&
+    (!second || top.score - second.score >= 1.2);
+  return strong
+    ? { kind: "strong", block: top.block, matches }
+    : { kind: "choices", matches };
+}
+
+const ACTION_VERB: Record<string, string> = {
+  delete: "Delete", hide: "Hide", show: "Show", duplicate: "Duplicate",
+  edit: "Edit", "rename-heading": "Rename",
+  "move-up": "Move up", "move-down": "Move down",
+  "move-top": "Move to top", "move-bottom": "Move to bottom",
+  "move-before": "Move before", "move-after": "Move after",
+};
+
+/** Did-you-mean result: tappable choices, blocks untouched. With no
+ *  plausible match the choices are the page's real section names. */
+function sectionChoices(
+  blocks: PageBlock[], intent: string, action: SectionAction,
+  query: string, matches: SectionMatch[],
+  extra: { value?: string; anchorId?: string } = {},
+): EditIntentResult {
+  // Only near-ties are real candidates; distant synonym hits would
+  // just clutter the chips.
+  const plausible = matches
+    .filter((m) => !matches.length || m.score >= matches[0].score - 2.5)
+    .slice(0, 5);
+  const pool = plausible.length ? plausible.map((m) => m.block) : blocks;
+  const choices: EditChoice[] = pool.slice(0, 10).map((block) => ({
+    label: `${ACTION_VERB[action]} “${sectionDisplayName(block)}”`,
+    hint: EDIT_SECTION_LABELS[block.type] ?? block.type,
+    sectionId: block.id, action,
+    value: extra.value, anchorId: extra.anchorId,
+  }));
+  const question = plausible.length
+    ? `Did you mean ${plausible.map((m) => `“${sectionDisplayName(m.block)}”`).join(" or ")}? Tap one and I'll ${ACTION_VERB[action].toLowerCase()} it.`
+    : `I couldn't find a “${query}” section. This page has: ${blocks.map(sectionDisplayName).join(", ")}. Tap the one you meant.`;
+  return clarify(blocks, intent, question, { choices });
+}
+
+/** Apply a pending section action chosen from a did-you-mean chip
+ *  (or resolved strongly from a prompt). Pure, like every edit. */
+export function applySectionAction(
+  blocks: PageBlock[], action: SectionAction, sectionId: string,
+  _opts: EditIntentOptions = {},
+  extra: { value?: string; anchorId?: string } = {},
+): EditIntentResult {
+  const next = clone(blocks);
+  const idx = next.findIndex((b) => b.id === sectionId);
+  if (idx < 0) {
+    return clarify(blocks, "section-action",
+      "That section is no longer on the page — tell me the change again.");
+  }
+  const target = next[idx];
+  const name = sectionDisplayName(target);
+  const label = EDIT_SECTION_LABELS[target.type] ?? target.type;
+  switch (action) {
+    case "delete": {
+      const kept = next.filter((b) => b.id !== sectionId);
+      const warn = target.type === "hero"
+        ? " The page now has no primary heading — add a hero before publishing." : "";
+      return result(kept, "remove-section",
+        [`Removed “${name}” (${label} section, undo available).${warn}`],
+        { changedSectionIds: [sectionId] });
+    }
+    case "hide":
+    case "show":
+      target.hidden = action === "hide";
+      return result(next, action === "hide" ? "hide-section" : "show-section",
+        [`${action === "hide" ? "Hid" : "Showed"} “${name}” (${label} section).`],
+        { changedSectionIds: [sectionId] });
+    case "duplicate": {
+      const copy = clone([target])[0];
+      copy.id = blockId();
+      if (Array.isArray(copy.buttons)) {
+        copy.buttons = (copy.buttons as EditButton[])
+          .map((b) => ({ ...b, id: blockId() }));
+      }
+      next.splice(idx + 1, 0, copy);
+      const note = target.type === "form"
+        ? " Both copies use the same form — rename one heading so visitors can tell them apart." : "";
+      return result(next, "duplicate-section",
+        [`Duplicated “${name}” (${label} section) right below it.${note}`],
+        { changedSectionIds: [copy.id] });
+    }
+    case "edit":
+      return result(next, "select-section",
+        [`Selected “${name}” (${label} section) — tell me what to change, e.g. “change its heading to …”, “centre it” or “hide it”.`],
+        { changedSectionIds: [sectionId],
+          suggestions: [
+            { label: `Hide “${name}”`, prompt: `hide the "${name}" section` },
+            { label: `Duplicate “${name}”`, prompt: `duplicate the "${name}" section` },
+            { label: "Improve its copy", prompt: "improve copy" },
+          ] });
+    case "rename-heading": {
+      const to = str(extra.value);
+      if (!to) return clarify(blocks, "change-heading",
+        `What should “${name}” be renamed to?`);
+      target.heading = to;
+      return result(next, "change-heading",
+        [`Heading “${name}” → “${to}”`], { changedSectionIds: [sectionId] });
+    }
+    default: {
+      // move-*
+      let to: number;
+      let where: string;
+      if (action === "move-up") { to = Math.max(0, idx - 1); where = "up"; }
+      else if (action === "move-down") {
+        to = Math.min(next.length - 1, idx + 1); where = "down";
+      } else if (action === "move-top") {
+        to = next[0]?.type === "hero" && target.type !== "hero" ? 1 : 0;
+        where = "to the top";
+      } else if (action === "move-bottom") {
+        const footerIdx = next.findIndex((b) => b.type === "footer");
+        to = footerIdx >= 0 && target.type !== "footer"
+          ? footerIdx - 1 : next.length - 1;
+        where = "to the bottom";
+      } else {
+        const anchorIdx = next.findIndex((b) => b.id === extra.anchorId);
+        if (anchorIdx < 0 || extra.anchorId === sectionId) {
+          return clarify(blocks, "reorder",
+            `Move “${name}” ${action === "move-before" ? "before" : "after"} which section?`,
+            { choices: next.filter((b) => b.id !== sectionId).slice(0, 10)
+              .map((b) => ({
+                label: `${action === "move-before" ? "Before" : "After"} “${sectionDisplayName(b)}”`,
+                hint: EDIT_SECTION_LABELS[b.type] ?? b.type,
+                sectionId, action, anchorId: b.id,
+              })) });
+        }
+        const anchor = next[anchorIdx];
+        to = action === "move-before" ? anchorIdx : anchorIdx + 1;
+        if (idx < to) to -= 1;
+        where = `${action === "move-before" ? "before" : "after"} “${sectionDisplayName(anchor)}”`;
+      }
+      if (to === idx) {
+        return result(next, "reorder",
+          [`“${name}” is already ${where} — no change.`]);
+      }
+      const [moved] = next.splice(idx, 1);
+      next.splice(to, 0, moved);
+      return result(next, "reorder",
+        [`Moved “${name}” (${label} section) ${where}.`],
+        { changedSectionIds: [sectionId] });
+    }
+  }
+}
+
+/** Did-you-mean choices that re-run as canonical prompts (for edits
+ *  applySectionAction does not cover: set text, carousel, align…). */
+function promptChoices(
+  blocks: PageBlock[], intent: string, query: string,
+  matches: SectionMatch[],
+  makePrompt: (block: PageBlock) => string,
+  verbLabel: string,
+): EditIntentResult {
+  const plausible = matches
+    .filter((m) => !matches.length || m.score >= matches[0].score - 2.5)
+    .slice(0, 5);
+  const pool = plausible.length ? plausible.map((m) => m.block) : blocks;
+  const question = plausible.length
+    ? `Did you mean ${plausible.map((m) => `“${sectionDisplayName(m.block)}”`).join(" or ")}? Tap one and I'll ${verbLabel} it.`
+    : `I couldn't find a “${query}” section. This page has: ${blocks.map(sectionDisplayName).join(", ")}. Tap the one you meant.`;
+  return clarify(blocks, intent, question, {
+    choices: pool.slice(0, 10).map((block) => ({
+      label: `${verbLabel[0].toUpperCase()}${verbLabel.slice(1)} “${sectionDisplayName(block)}”`,
+      hint: EDIT_SECTION_LABELS[block.type] ?? block.type,
+      sectionId: block.id, prompt: makePrompt(block),
+    })),
+  });
+}
+
+/**
+ * Explicit field edits naming their section: "rename the catering
+ * form heading to Party orders", "change the heading of the plans
+ * section to …", "change the catering section text to …". The
+ * named section is resolved fuzzily; duplicates/unknown names offer
+ * choices instead of silently editing the first/hero section, and
+ * a text edit sets the section's body/sub copy — never its heading.
+ * Returns null when the prompt is not one of these shapes.
+ */
+function sectionFieldIntent(
+  blocks: PageBlock[], prompt: string,
+): EditIntentResult | null {
+  const p = prompt.trim().replace(/[.]\s*$/, "");
+  const verb = "(?:please\\s+)?(?:rename|renmae|change|chnage|cahnge|edit|set|update)";
+  const field = "(heading|headline|sub-?heading|subtitle|subtext|body text|text|description|paragraph|copy)";
+  let ref = "";
+  let fieldName = "";
+  let value = "";
+  let m = p.match(new RegExp(
+    `^${verb}\\s+(?:the\\s+)?${field}\\s+of\\s+(?:the\\s+|my\\s+)?(.+?)\\s+(?:to|into)\\s+(.+)$`, "i"));
+  if (m) { fieldName = m[1]; ref = m[2]; value = m[3]; }
+  else {
+    m = p.match(new RegExp(
+      `^${verb}\\s+(?:the\\s+|my\\s+)?(.+?)\\s+${field}\\s+(?:to|into)\\s+(.+)$`, "i"));
+    if (!m) return null;
+    ref = m[1]; fieldName = m[2]; value = m[3];
+  }
+  ref = ref.replace(/^["“']|["”']$/g, "")
+    .replace(/\s+(section|block|part)$/i, "").trim();
+  value = cleanValue(value);
+  if (!ref || !value) return null;
+  // No named section ("change the heading/text to Y" — the optional
+  // "the" backtracks into the ref) or a button ("change button
+  // text to Y"): those belong to the selected-section/button paths.
+  if (/^(the|a|an|this|that|it|button|cta)$/i.test(ref)) return null;
+  // "change the page title to Y" / business-name renames belong to
+  // parseRename, which rewrites the name everywhere.
+  if (/^(page|business|shop|store|company|brand|name|title)$/i.test(ref) &&
+      !/^(heading|headline)$/i.test(fieldName)) return null;
+  const kind = /^(heading|headline)$/i.test(fieldName) ? "heading"
+    : /^(sub|subtitle)/i.test(fieldName) ? "subheading" : "text";
+  const intent = kind === "heading" ? "change-heading" : "change-text";
+  // "rename the business heading to Y" means the hero heading.
+  const resolved = /^(business|shop|store|company|brand)$/i.test(ref)
+    ? (() => {
+        const hero = blocks.find((b) => b.type === "hero");
+        return hero
+          ? { kind: "strong" as const, block: hero, matches: [] as SectionMatch[] }
+          : resolveSection(blocks, ref);
+      })()
+    : resolveSection(blocks, ref);
+  if (resolved.kind !== "strong") {
+    if (kind === "heading") {
+      return sectionChoices(blocks, intent, "rename-heading", ref,
+        resolved.matches, { value });
+    }
+    const fieldWord = kind === "subheading" ? "sub-heading" : "text";
+    return promptChoices(blocks, intent, ref, resolved.matches,
+      (b) => `change the "${sectionDisplayName(b)}" section ${fieldWord} to ${value}`,
+      `change the ${fieldWord} of`);
+  }
+  const target = resolved.block;
+  const name = sectionDisplayName(target);
+  if (kind === "heading") {
+    target.heading = value;
+    return result(blocks, intent,
+      [`Heading “${name}” → “${value}”`], { changedSectionIds: [target.id] });
+  }
+  if (kind === "subheading") {
+    target.sub = value;
+    return result(blocks, intent,
+      [`Sub-heading of “${name}” → “${value}”`],
+      { changedSectionIds: [target.id] });
+  }
+  // Body text lives in `text` for about/footer, `sub` elsewhere.
+  if ((target.type === "about" || target.type === "footer") &&
+      "text" in target) {
+    target.text = value;
+  } else {
+    target.sub = value;
+  }
+  return result(blocks, intent,
+    [`Text of “${name}” updated → “${value}”`],
+    { changedSectionIds: [target.id] });
+}
+
+/**
+ * "make the gallery a carousel", "turn the testimonials into a
+ * carousel", "show the photos as a slider" — set the named
+ * section's variant to carousel (a real rendered variant for
+ * gallery/testimonials/reviews/services/pricing/products/custom
+ * lists). Never hijacked by the show-section verb.
+ */
+function carouselIntent(
+  blocks: PageBlock[], prompt: string, selectedId?: string,
+): EditIntentResult | null {
+  const p = prompt.trim().replace(/[.]\s*$/, "");
+  const m = p.match(
+    /^(?:please\s+)?(?:make|turn|convert|change|show|display|set)\s+(?:the\s+|my\s+)?(.+?)\s+(?:into\s+|to\s+|as\s+)?(?:a\s+|an\s+)?(?:carousel|slider|slideshow)$/i);
+  if (!m) return null;
+  const ref = m[1].replace(/^["“']|["”']$/g, "")
+    .replace(/\s+(section|block|part)$/i, "").trim();
+  if (!ref) return null;
+  const selected = /^(it|this|that|section)$/i.test(ref) && selectedId
+    ? blocks.find((b) => b.id === selectedId) : undefined;
+  if (/^(it|this|that|section)$/i.test(ref) && !selected) return null;
+  const resolved = selected
+    ? { kind: "strong" as const, block: selected, matches: [] as SectionMatch[] }
+    : resolveSection(blocks, ref);
+  if (resolved.kind !== "strong") {
+    return promptChoices(blocks, "carousel", ref, resolved.matches,
+      (b) => `make the "${sectionDisplayName(b)}" section a carousel`,
+      "make a carousel of");
+  }
+  const target = resolved.block;
+  const name = sectionDisplayName(target);
+  if (!(BLOCK_VARIANTS[target.type] ?? []).includes("carousel")) {
+    const gallery = blocks.find((b) =>
+      (BLOCK_VARIANTS[b.type] ?? []).includes("carousel"));
+    return clarify(blocks, "carousel",
+      `“${name}” (${EDIT_SECTION_LABELS[target.type] ?? target.type}) can't slide as a carousel — galleries, reviews, services, pricing and products can. Tap one:`,
+      { suggestions: [
+        ...(gallery ? [{ label: `Make “${sectionDisplayName(gallery)}” a carousel`,
+          prompt: `make the "${sectionDisplayName(gallery)}" section a carousel` }] : []),
+        { label: "Add a carousel section", prompt: "add a carousel section" },
+      ] });
+  }
+  if (target.variant === "carousel") {
+    return result(blocks, "carousel",
+      [`“${name}” is already a carousel — no change.`],
+      { changedSectionIds: [target.id] });
+  }
+  target.variant = "carousel";
+  target.hidden = false;
+  return result(blocks, "carousel",
+    [`“${name}” is now a carousel (slider with arrows and dots).`],
+    { changedSectionIds: [target.id] });
+}
+
+/* ---------------- suggestion chips ---------------- */
+
+const FONT_PAIRINGS: { label: string; heading: string; body: string }[] = [
+  { label: "Elegant serif + clean body", heading: "display", body: "instrument" },
+  { label: "Modern geometric", heading: "geometric", body: "humanist" },
+  { label: "Friendly rounded", heading: "rounded", body: "open" },
+  { label: "Classic book serif", heading: "book", body: "lato" },
+  { label: "Bold condensed", heading: "condensed", body: "instrument" },
+];
+const fontPairingChips = (): EditSuggestion[] => FONT_PAIRINGS.map((p) => ({
+  label: p.label,
+  prompt: `use ${p.heading} heading font and ${p.body} body font`,
+}));
+const themeChips = (exclude?: string): EditSuggestion[] =>
+  (["dark", "ocean", "rose", "cream", "royal", "terracotta"] as PageTheme[])
+    .filter((t) => t !== exclude).slice(0, 4)
+    .map((t) => ({ label: `${PAGE_THEMES[t].label} theme`,
+      prompt: `change theme to ${t}` }));
+const alignChips = (): EditSuggestion[] => [
+  { label: "Align left", prompt: "align left" },
+  { label: "Centre it", prompt: "centre it" },
+  { label: "Align right", prompt: "align right" },
+];
+
+/** 2–3 relevant next steps after a successful edit. Every chip is a
+ *  prompt the editor can really run — no decorative suggestions. */
+export function nextStepSuggestions(
+  blocks: PageBlock[], intent: string,
+): EditSuggestion[] {
+  const out: EditSuggestion[] = [];
+  const has = (type: string) => blocks.some((b) => b.type === type);
+  if (intent === "theme") out.push(...themeChips().slice(0, 2),
+    fontPairingChips()[0]);
+  else if (intent === "align") out.push(...alignChips());
+  else if (intent === "font") out.push(...fontPairingChips().slice(0, 3));
+  else {
+    if (!has("form")) out.push({ label: "Add an enquiry form",
+      prompt: "add an enquiry form section" });
+    else if (!has("whatsapp") && !has("whatsapp-cta")) {
+      // Only offer the WhatsApp button when it can actually be
+      // added (a phone on the page, or a contact section to point
+      // at) — a chip that clarifies instead of applying is a dead
+      // chip. Without either, the contact section comes first.
+      const hasPhone = blocks.some((b) =>
+        digits(str(b.phone)).length >= 10);
+      if (hasPhone || has("contact")) {
+        out.push({ label: "Add a WhatsApp button",
+          prompt: "add a WhatsApp button" });
+      } else {
+        out.push({ label: "Add a contact section",
+          prompt: "add a contact section" });
+      }
+    }
+    if (!/improve|copy/.test(intent)) out.push({ label: "Improve copy",
+      prompt: "improve copy" });
+    if (out.length < 3 && !has("faq")) out.push({ label: "Add an FAQ section",
+      prompt: "add a faq section" });
+    if (out.length < 3) out.push({ label: "Improve layout",
+      prompt: "improve layout" });
+  }
+  return out.slice(0, 3);
+}
 
 /* ---------------- rename / replace text ---------------- */
 
@@ -155,7 +791,7 @@ const clarify = (
  * are masked while splitting for the same reason.
  */
 const CLAUSE_VERBS =
-  "add|make|change|chnage|cahnge|rename|renmae|replace|remove|hide|show|move|set|update|centre|center|improve|connect|put|insert|delete|switch|edit|fix|correct";
+  "add|embed|make|change|chnage|cahnge|rename|renmae|replace|remove|hide|show|move|set|update|centre|center|improve|connect|put|insert|delete|switch|edit|fix|correct|turn|convert|give";
 export function splitEditClauses(prompt: string): string[] {
   const quoted: string[] = [];
   const masked = prompt.replace(/["“][^"”]*["”]/g, (m) => {
@@ -202,6 +838,7 @@ const NOT_LITERAL = new Set([
   "hero", "banner", "faq", "gallery", "pricing", "form", "contact",
   "footer", "services", "service", "products", "about", "it", "this",
   "that", "page", "section", "layout", "design", "style", "font",
+  "business", "shop", "store", "company", "brand",
   "phone", "email", "number", "background", "phone number",
   "whatsapp number", "email address", "address", "text", "paragraph",
   "description", "sub heading", "sub-heading", "subtitle",
@@ -218,9 +855,12 @@ function parseRename(prompt: string): RenameParse | null {
   // Field form: change/rename/set/make [section] name|title|heading|
   // button text … [from X] to Y. "rename this page to Y" is a name.
   m = p.match(new RegExp(
-    `^(?:please\\s+)?(?:${RENAME_VERB}|set|make)\\s+(?:the\\s+|this\\s+|my\\s+)?` +
+    `^(?:please\\s+)?(?:${RENAME_VERB}|set|make)\\s+(?:the\\s+|this\\s+|my\\s+|our\\s+)?` +
     `(?:(hero|faq|gallery|pricing|services?|products?|about|contact|form|footer|testimonials?|cta)\\s+)?` +
-    `(business\\s+name|page\\s+name|page\\s+title|name|title|heading|headline|` +
+    // "rename the business from X to Y": bare business/shop/brand
+    // is the business name, renamed everywhere (hero, footer,
+    // title) — not just the hero heading.
+    `(business\\s+name|page\\s+name|page\\s+title|business|shop|store|company|brand|name|title|heading|headline|` +
     `sub-?heading|subtitle|subtext|button\\s+text|button\\s+label|cta\\s+text|button|cta|page)` +
     `(?:\\s+of\\s+(?:the\\s+)?(hero|faq|gallery|pricing|services?|products?|about|contact|form|footer|testimonials?|cta)(?:\\s+section)?)?` +
     `\\s+(?:from\\s+(.+?)\\s+${CONNECTOR}\\s+(.+)|${CONNECTOR}\\s+(.+)|(.+?)\\s+${CONNECTOR}\\s+(.+))$`, "i"));
@@ -338,6 +978,14 @@ function applyRename(
   const hero = blocks.find((b) => b.type === "hero");
 
   if (kind === "heading" || kind === "subheading") {
+    if (parsed.sectionType &&
+        !blocks.some((b) => b.type === parsed.sectionType)) {
+      // Named a section this page doesn't have: offer the real ones
+      // instead of silently renaming the hero.
+      return sectionChoices(blocks, "change-heading", "rename-heading",
+        EDIT_SECTION_LABELS[parsed.sectionType] ?? parsed.sectionType,
+        [], { value: to });
+    }
     const target = (parsed.sectionType
       ? blocks.find((b) => b.type === parsed.sectionType) : undefined) ??
       findSection(blocks, selectedId) ?? hero;
@@ -371,8 +1019,42 @@ function applyRename(
         if (hit) changed.push(b.id);
       }
       if (!changed.length) {
+        // Ambiguous/partial button reference ("rename the Book button
+        // to Reserve" with Book now + Book a table): suggest, don't
+        // dead-end.
+        const labels = [...new Set(blocks.flatMap((b) => [
+          str(b.cta), str(b.secondaryCta),
+          ...(Array.isArray(b.buttons)
+            ? (b.buttons as EditButton[]).map((x) => str(x.label)) : []),
+        ]).filter(Boolean))];
+        const qTokens = matchTokens(from);
+        const scored = labels.map((label) => ({
+          label,
+          score: qTokens.reduce((sum, q) => sum + Math.max(0,
+            ...matchTokens(label).map((c) => tokenScore(q, c))), 0),
+        })).filter((s) => s.score >= 1.6)
+          .sort((a, b) => b.score - a.score);
+        if (scored.length === 1 && scored[0].score >= 3) {
+          return applyRename(blocks,
+            `rename the "${scored[0].label}" button to ${to}`,
+            selectedId, opts);
+        }
+        if (scored.length) {
+          return clarify(blocks, "change-button-text",
+            `Did you mean the ${scored.map((s) => `“${s.label}”`).join(" or ")} button? Tap one and I'll rename it to “${to}”.`,
+            { choices: scored.slice(0, 5).map((s) => ({
+              label: `Rename “${s.label}” → “${to}”`,
+              prompt: `rename the "${s.label}" button to ${to}`,
+            })) });
+        }
         return clarify(blocks, "change-button-text",
-          `I couldn't find a “${from}” button on this page — check the button text and try again.`);
+          labels.length
+            ? `I couldn't find a “${from}” button. This page's buttons are: ${labels.join(", ")}. Tap one to rename it to “${to}”.`
+            : `I couldn't find a “${from}” button — this page has no buttons yet.`,
+          { choices: labels.slice(0, 5).map((label) => ({
+            label: `Rename “${label}” → “${to}”`,
+            prompt: `rename the "${label}" button to ${to}`,
+          })) });
       }
       return result(blocks, "change-button-text",
         [`Button “${from}” → “${to}”`], { changedSectionIds: changed });
@@ -402,8 +1084,46 @@ function applyRename(
     if (titleHit !== undefined) pageTitle = titleHit;
     else if (kind !== "global" && !opts.pageTitle) pageTitle = to;
     if (!replaced.count && pageTitle === undefined) {
+      // "change the what we offer name to what we" / "rename the
+      // catering section to …": the old text names a section by its
+      // heading (plus a trailing name/heading/section word), it is
+      // not literal copy. Fuzzy-match the heading and rename that.
+      const namedSection = /\s+(name|heading|title|section|block)$/i.test(from);
+      const query = from.replace(
+        /\s+(name|heading|title|section|block)$/i, "").trim();
+      const resolved = resolveSection(blocks, query);
+      const headingCovered = (b: PageBlock) => {
+        const h = matchTokens(str(b.heading));
+        const q = matchTokens(query);
+        // "rename the catering section to …" explicitly names a
+        // section, so one heading word is enough; a bare word swap
+        // must cover most of the heading before we rewrite it whole.
+        return h.length > 0 && q.length > 0 &&
+          h.filter((tok) => q.some((x) => tokenScore(x, tok) >= 1.6))
+            .length / h.length >= (namedSection ? 0.3 : 0.6);
+      };
+      if (resolved.kind === "strong" && headingCovered(resolved.block)) {
+        const old = sectionDisplayName(resolved.block);
+        resolved.block.heading = to;
+        return result(blocks, "change-heading",
+          [`Heading “${old}” → “${to}”`],
+          { changedSectionIds: [resolved.block.id] });
+      }
+      if (resolved.kind !== "none") {
+        const plausible = resolved.matches
+          .filter((m) => headingCovered(m.block));
+        if (plausible.length) {
+          return sectionChoices(blocks, "change-heading",
+            "rename-heading", query, plausible, { value: to });
+        }
+      }
       return clarify(blocks, "rename-text",
-        `I couldn't find “${from}” anywhere on this page, so nothing was changed. Check the spelling, or say “change the name to ${to}”.`);
+        `I couldn't find “${from}” anywhere on this page, so nothing was changed. Check the spelling, or say “change the name to ${to}”.`,
+        { suggestions: [
+          { label: `Change the name to “${to}”`,
+            prompt: `change the name to ${to}` },
+          { label: "Improve copy", prompt: "improve copy" },
+        ] });
     }
     summary.push(replaced.count
       ? `Renamed “${from}” → “${to}” everywhere on the page (${replaced.count} place${replaced.count > 1 ? "s" : ""}).`
@@ -484,9 +1204,18 @@ function addButton(
   } else if (/\b(gallery|photos|portfolio|work)\b/.test(t)) {
     label = "See our work";
     href = blocks.some((b) => b.type === "gallery") ? "#section-gallery" : "";
-  } else if (/\b(book|enquir|form|quote|appointment|register|sign ?up)\b/.test(t)) {
+  } else if (/\b(book(ing)?|enquir\w*|form|quote|appointments?|register|sign ?up)\b/.test(t)) {
+    // "add a booking button": point at the appointment section when
+    // there is one, else the enquiry form — never clarify while a
+    // booking target exists on the page.
     label = /book|appointment/.test(t) ? "Book now" : "Send an enquiry";
-    href = hasForm ? "#enquire" : "";
+    href = blocks.some((b) => b.type === "appointment")
+      ? "#section-appointment"
+      : blocks.some((b) => b.type === "reservation")
+        ? "#section-reservation"
+        : hasForm ? "#enquire"
+        : blocks.some((b) => b.type === "catering") ? "#section-catering"
+        : hasContact ? "#section-contact" : "";
   } else if (/\b(directions|map|visit us|find us|location)\b/.test(t)) {
     label = "Get directions";
     href = hasContact ? "#section-contact" : "";
@@ -538,6 +1267,7 @@ function addButton(
 
 function newSection(
   type: string, blocks: PageBlock[], opts: EditIntentOptions,
+  module?: { name: string; slug: string },
 ): { block: PageBlock; note?: string } {
   const services = blocks.find((b) => b.type === "services");
   const serviceItems = Array.isArray(services?.items)
@@ -632,8 +1362,37 @@ function newSection(
     case "footer":
       return { block: { id: blockId(), type,
         text: `© ${opts.businessName || "Your business"}` } };
-    default:
+    default: {
+      // Functional embeds (catering, newsletter, support,
+      // appointment, live menu, ordering, quote, reservation,
+      // reviews, location, carousel, custom module…) come from
+      // the palette factory, so the block the editor adds is the
+      // same real, wired block the palette adds — no duplicate
+      // template definitions here.
+      const palette = createPaletteBlock(type, {
+        businessName: opts.businessName ||
+          str(blocks.find((b) => b.type === "hero")?.heading) || undefined,
+        phone: opts.phone ?? opts.whatsappPhone,
+        email: opts.email,
+        formSlug: opts.formSlug,
+        moduleName: module?.name,
+        moduleSlug: module?.slug,
+      });
+      if (palette) {
+        const notes: Record<string, string> = {
+          "live-menu": "It reads live from Inventory — add products there and they appear here.",
+          order: "Cart and checkout are bound to Inventory and Orders; add products in Inventory to start taking orders.",
+          reviews: "Approved reviews appear automatically once you approve one in Reviews.",
+          "custom-list": module
+            ? `Pointed at your ${module.name} module — pick it in the section settings to show live records and accept submissions.`
+            : "Pick your custom module in the section settings to show its records.",
+          location: "Add your address and hours in the section settings; the map follows them.",
+          carousel: "Slides are samples to replace with your photos, quotes or offers.",
+        };
+        return { block: palette, note: notes[type] };
+      }
       return { block: { id: blockId(), type, heading: EDIT_SECTION_LABELS[type] ?? type } };
+    }
   }
 }
 
@@ -642,10 +1401,14 @@ function insertSection(blocks: PageBlock[], block: PageBlock, afterId?: string):
     const at = blocks.findIndex((b) => b.id === afterId);
     if (at >= 0) { blocks.splice(at + 1, 0, block); return; }
   }
-  if (block.type === "footer" || block.type === "whatsapp") { blocks.push(block); return; }
+  if (block.type === "footer") { blocks.push(block); return; }
   if (block.type === "hero") { blocks.unshift(block); return; }
-  // Canonical spots: form before contact, pricing after services.
-  const beforeType = block.type === "form" ? "contact" : null;
+  // Canonical spots: functional forms before contact (fewer lost
+  // leads), pricing after services, WhatsApp just above the footer
+  // (the footer always stays last).
+  const beforeType = ["form", "enquiry", "quote", "appointment",
+    "support", "newsletter", "catering", "reservation", "order",
+    "whatsapp", "whatsapp-cta"].includes(block.type) ? "contact" : null;
   const afterType = block.type === "pricing" ? "services"
     : block.type === "contact" ? "form" : null;
   if (afterType) {
@@ -661,37 +1424,160 @@ function insertSection(blocks: PageBlock[], block: PageBlock, afterId?: string):
   else blocks.push(block);
 }
 
+/** Add one section type unless the page already has it (no silent
+ *  duplicates). Returns the summary line + new block id, if any. */
+function addOneSection(
+  blocks: PageBlock[], type: string, selectedId: string | undefined,
+  opts: EditIntentOptions, wantsAnother: boolean,
+  module?: { name: string; slug: string },
+): { summary: string; id?: string } {
+  const label = EDIT_SECTION_LABELS[type] ?? type;
+  const equivalent = type === "whatsapp"
+    ? ["whatsapp", "whatsapp-cta"] : [type];
+  const existing = blocks.find((b) => equivalent.includes(b.type) &&
+    !b.hidden &&
+    (type !== "custom-list" || !module ||
+      str(b.moduleSlug) === module.slug ||
+      str(b.moduleName).toLowerCase() === module.name.toLowerCase()));
+  if (existing && !wantsAnother && type !== "cta") {
+    const article = /^[aeiou]/i.test(label) ? "an" : "a";
+    return { summary: `This page already has ${article} ${label} section — I did not add a duplicate. Tell me how to change the existing one, or say "add another ${label.toLowerCase()} section".` };
+  }
+  const { block, note } = newSection(type, blocks, opts, module);
+  insertSection(blocks, block, selectedId);
+  return { summary: `Added ${label} section.${note ? ` ${note}` : ""}`,
+    id: block.id };
+}
+
+const slugifyModule = (name: string): string =>
+  name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+/**
+ * "embed my Classes module in this page", "add the classes custom
+ * module", "put my Classes list on this page" — a named custom
+ * module lands as a custom-list block for that module. With the
+ * workspace's module list in opts, an unknown name offers the real
+ * modules; without it, the block is named for the module and the
+ * summary says to connect it in the section settings (live records
+ * are never switched on for a merely-named module).
+ */
+function customModuleIntent(
+  blocks: PageBlock[], prompt: string, selectedId: string | undefined,
+  opts: EditIntentOptions,
+): EditIntentResult | null {
+  const p = prompt.trim().replace(/[.]\s*$/, "");
+  const m = p.match(
+    /^(?:please\s+)?(?:add|embed|insert|put|include)\s+(?:my\s+|the\s+|a\s+|an\s+)?(.+?)\s+(custom\s+module|module|custom\s+list|list)(?:\s+(?:in|into|on|to)\s+(?:this|the|my)\s+(?:page|website|site))?(?:\s+section)?$/i);
+  if (!m) return null;
+  const rawName = m[1].replace(/^["“']|["”']$/g, "").trim();
+  const noun = m[2].toLowerCase();
+  // "add a price list" / "add a menu list" are not custom modules.
+  if (/^(price|menu|product|products|service|services|gallery|photo|faq|pricing)$/i
+      .test(rawName)) return null;
+  const wantsAnother = /\b(another|second|one more|additional)\b/i.test(prompt);
+  if (!rawName || /^(custom|a|an|the|my)$/i.test(rawName)) {
+    if (opts.customModules?.length) {
+      return clarify(blocks, "add-section",
+        `Which custom module should I embed — ${opts.customModules.map((x) => x.name).join(", ")}? Tap one:`,
+        { choices: opts.customModules.slice(0, 10).map((x) => ({
+          label: `Embed ${x.name} module`,
+          prompt: `embed my ${x.name} module in this page`,
+        })) });
+    }
+    return clarify(blocks, "add-section",
+      "Which custom module? Say its name, e.g. “embed my Classes module in this page”.");
+  }
+  // A bare "<name> list" only means a custom module when it is
+  // phrased as the user's own ("my Classes list"); "add a classes
+  // list" still reads that way in the editor, so both apply.
+  void noun;
+  const name = rawName.replace(/\bcustom$/i, "").trim()
+    .replace(/^[a-z]/, (c) => c.toUpperCase());
+  const known = opts.customModules?.find((x) =>
+    x.name.toLowerCase() === name.toLowerCase() ||
+    x.slug === slugifyModule(name));
+  if (opts.customModules?.length && !known) {
+    return clarify(blocks, "add-section",
+      `I couldn't find a “${name}” custom module. Yours are: ${opts.customModules.map((x) => x.name).join(", ")}. Tap one to embed it:`,
+      { choices: opts.customModules.slice(0, 10).map((x) => ({
+        label: `Embed ${x.name} module`,
+        prompt: `embed my ${x.name} module in this page`,
+      })) });
+  }
+  const module = known ?? { name, slug: slugifyModule(name) };
+  const added = addOneSection(blocks, "custom-list", selectedId, opts,
+    wantsAnother, module);
+  return result(blocks, "add-section", [added.summary],
+    { changedSectionIds: added.id ? [added.id] : [] });
+}
+
 function addSectionIntent(
   blocks: PageBlock[], prompt: string, selectedId: string | undefined,
   opts: EditIntentOptions,
 ): EditIntentResult {
+  const custom = customModuleIntent(blocks, prompt, selectedId, opts);
+  if (custom) return custom;
+  const wantsAnother = /\b(another|second|one more|additional)\b/i.test(prompt);
+  // Embed a pair: "embed live menu and table reservation into this
+  // page" adds both, in the order named, skipping ones already here.
+  if (/\b(embed|add|insert|put|include)\b/i.test(prompt) &&
+      /\band\b/i.test(prompt) &&
+      /\b(?:into|in|on|to)\s+(?:this|the|my)\s+(?:page|website|site)\b/i
+        .test(prompt)) {
+    const types = [...new Set(sectionMentions(prompt).map((x) => x.type))]
+      .filter((type) => type !== "custom-list");
+    if (types.length >= 2) {
+      const summary: string[] = [];
+      const changed: string[] = [];
+      let afterId: string | undefined;
+      for (const type of types) {
+        const added = addOneSection(blocks, type, afterId, opts,
+          wantsAnother);
+        summary.push(added.summary);
+        if (added.id) { changed.push(added.id); afterId = added.id; }
+      }
+      return result(blocks, "add-section", summary,
+        { changedSectionIds: changed });
+    }
+  }
   const type = sectionTypeIn(prompt.toLowerCase());
   if (!type) {
     return clarify(blocks, "add-section",
-      "Which section should I add — pricing, FAQ, gallery, enquiry form, testimonials, contact, or services?");
+      "Which section should I add — enquiry form, catering form, newsletter signup, appointment booking, support ticket form, live menu, online ordering, quote request, pricing, FAQ, gallery, testimonials, contact, or services? Tap one:",
+      { suggestions: [
+        { label: "Catering form", prompt: "add a catering form section" },
+        { label: "Newsletter signup", prompt: "add a newsletter signup" },
+        { label: "Appointment booking", prompt: "add an appointment booking section" },
+        { label: "Support ticket form", prompt: "add a support ticket form" },
+        { label: "Live menu", prompt: "add a live menu section" },
+        { label: "Online ordering", prompt: "add online ordering to this page" },
+        { label: "Enquiry form", prompt: "add an enquiry form section" },
+        { label: "Gallery", prompt: "add a gallery section" },
+      ] });
   }
-  const wantsAnother = /\b(another|second|one more|additional)\b/i.test(prompt);
-  const existing = blocks.find((b) => b.type === type && !b.hidden);
-  if (existing && !wantsAnother && type !== "cta") {
-    return result(blocks, "add-section",
-      [`This page already has a ${EDIT_SECTION_LABELS[type]} section — I did not add a duplicate. Tell me how to change the existing one, or say "add another ${EDIT_SECTION_LABELS[type].toLowerCase()} section".`],
-      { changedSectionIds: [] });
-  }
-  const { block, note } = newSection(type, blocks, opts);
-  insertSection(blocks, block, selectedId);
-  return result(blocks, "add-section",
-    [`Added ${EDIT_SECTION_LABELS[type] ?? type} section.${note ? ` ${note}` : ""}`],
-    { changedSectionIds: [block.id] });
+  const added = addOneSection(blocks, type, selectedId, opts, wantsAnother);
+  return result(blocks, "add-section", [added.summary],
+    { changedSectionIds: added.id ? [added.id] : [] });
 }
 
 /* ---------------- theme / premium hero ---------------- */
 
 const THEME_WORDS: [PageTheme, RegExp][] = [
-  ["dark", /\b(dark|black)\b/], ["minimal", /\b(minimal|minimalist|plain white|white)\b/],
-  ["rose", /\b(rose|blush|pink)\b/], ["ocean", /\b(ocean|blue)\b/],
-  ["lavender", /\b(lavender|purple|violet)\b/], ["royal", /\b(royal|indigo)\b/],
-  ["terracotta", /\b(terracotta|earthy|orange)\b/], ["sunshine", /\b(sunshine|yellow|bright)\b/],
-  ["slate", /\b(slate|grey|gray)\b/], ["cream", /\b(cream|green|warm)\b/],
+  ["charcoal", /\bcharcoal\b/], ["dark", /\b(dark|black)\b/],
+  ["minimal", /\b(minimal|minimalist|plain white|white)\b/],
+  ["rose", /\b(rose|blush|pink)\b/],
+  ["sky", /\bsky( blue)?\b/], ["navy", /\bnavy\b/],
+  ["ocean", /\b(ocean|blue)\b/],
+  ["lavender", /\b(lavender|purple|violet)\b/], ["plum", /\bplum\b/],
+  ["royal", /\b(royal|indigo)\b/],
+  ["terracotta", /\b(terracotta|earthy|orange)\b/],
+  ["coral", /\bcoral\b/], ["peach", /\bpeach\b/],
+  ["sunshine", /\b(sunshine|yellow|bright)\b/], ["amber", /\bamber\b/],
+  ["slate", /\b(slate|grey|gray)\b/],
+  ["forest", /\b(forest|green)\b/], ["mint", /\bmint\b/],
+  ["matcha", /\bmatcha\b/], ["teal", /\bteal\b/],
+  ["burgundy", /\b(burgundy|wine)\b/], ["sand", /\bsand\b/],
+  ["ink", /\bink\b/], ["cream", /\b(cream|warm)\b/],
 ];
 function themeIntent(blocks: PageBlock[], prompt: string): EditIntentResult {
   const t = prompt.toLowerCase();
@@ -704,14 +1590,16 @@ function themeIntent(blocks: PageBlock[], prompt: string): EditIntentResult {
   const theme = THEME_WORDS.find(([, re]) => re.test(t))?.[0];
   if (!theme) {
     return clarify(blocks, "theme",
-      `Which look — ${Object.values(PAGE_THEMES).map((p) => p.label).join(", ")}? Or give me a colour like #14532D.`);
+      "Which colour look do you want? Tap one and I'll apply it — or name a colour like blue, pink or #14532D.",
+      { suggestions: themeChips() });
   }
   const palette = PAGE_THEMES[theme];
   return result(blocks, "theme",
     [`Theme changed to ${palette.label}.`],
     { theme, design: { bg: palette.bg, text: palette.text,
         brand: palette.primary, button: palette.primary,
-        buttonText: palette.accent } });
+        buttonText: palette.accent },
+      suggestions: themeChips(theme) });
 }
 
 function premiumHero(blocks: PageBlock[], selectedId?: string): EditIntentResult {
@@ -736,6 +1624,295 @@ function premiumHero(blocks: PageBlock[], selectedId?: string): EditIntentResult
       design: { headingFont: "display", radius: 10 } });
 }
 
+/* ---------------- section actions by name (fuzzy) ---------------- */
+
+const SECTION_ACTION_VERBS: [SectionAction, RegExp][] = [
+  ["delete", /^(?:please\s+)?(?:delete|remove|drop|get rid of|take out)\s+(?:the\s+|this\s+|my\s+)?(.+)$/i],
+  ["hide", /^(?:please\s+)?hide\s+(?:the\s+|this\s+|my\s+)?(.+)$/i],
+  ["show", /^(?:please\s+)?(?:show|unhide|bring back)\s+(?:the\s+|this\s+|my\s+)?(.+)$/i],
+  ["duplicate", /^(?:please\s+)?(?:duplicate|copy|clone)\s+(?:the\s+|this\s+|my\s+)?(.+)$/i],
+  ["edit", /^(?:please\s+)?(?:edit|change|update)\s+(?:the\s+|this\s+|my\s+)?(.+)$/i],
+];
+
+/**
+ * "delete the catering form", "hide the menu section", "duplicate
+ * pricing", "move the form above the menu", "edit the catering
+ * form" — resolved fuzzily against headings/types (see
+ * rankSectionMatches). Returns null when the prompt is not a section
+ * action at all; ambiguous/unmatched references return did-you-mean
+ * choices, never a dead end.
+ */
+function sectionActionIntent(
+  blocks: PageBlock[], prompt: string, selectedId: string | undefined,
+  opts: EditIntentOptions,
+): EditIntentResult | null {
+  const p = prompt.trim().replace(/[.]\s*$/, "");
+  const t = p.toLowerCase();
+  // "remove background" / "delete the button text" are not sections.
+  if (/\b(background|button text|heading|sub-?heading|title|name)\b/.test(t) &&
+      !/\bsection\b/.test(t)) return null;
+  // Generic style/text asks belong to styleIntent, not section edit.
+  if (/^(?:please\s+)?(?:edit|change|update|delete|remove|hide|show)\s+(?:the\s+)?(text|words|copy|content|style|design|look|font|colou?r|alignment|spacing|theme|palette)$/.test(t)) {
+    return null;
+  }
+
+  // Move: direction or anchor may be named fuzzily too.
+  const moveMatch = p.match(
+    /^(?:please\s+)?(?:move|shift|reorder|put)\s+(?:the\s+|this\s+|my\s+)?(.+?)(?:\s+(up|down|to the top|to the bottom|first|last|before|above|after|below)(?:\s+(?:the\s+)?(.+))?)?$/i);
+  if (moveMatch && /\b(move|shift|reorder)\b/.test(t)) {
+    const [, queryRaw, dirRaw, anchorRaw] = moveMatch;
+    const dir = (dirRaw ?? "").toLowerCase();
+    const action: SectionAction =
+      dir === "up" ? "move-up" : dir === "down" ? "move-down"
+      : dir === "to the top" || dir === "first" ? "move-top"
+      : dir === "to the bottom" || dir === "last" ? "move-bottom"
+      : dir === "before" || dir === "above" ? "move-before"
+      : dir === "after" || dir === "below" ? "move-after" : "move-down";
+    const query = queryRaw.replace(/\s+section$/i, "").trim();
+    const selfRef = /^(it|this|that|section)$/i.test(query);
+    const resolved = selfRef && selectedId
+      ? { kind: "strong" as const,
+          block: blocks.find((b) => b.id === selectedId)!,
+          matches: [] as SectionMatch[] }
+      : resolveSection(blocks, query);
+    if (resolved.kind !== "strong") {
+      return sectionChoices(blocks, "reorder", action, query,
+        resolved.matches);
+    }
+    if ((action === "move-before" || action === "move-after")) {
+      if (!anchorRaw) {
+        return applySectionAction(blocks, action, resolved.block.id, opts);
+      }
+      const anchorQuery = anchorRaw.replace(/\s+section$/i, "").trim();
+      const anchor = resolveSection(
+        blocks.filter((b) => b.id !== resolved.block.id), anchorQuery);
+      if (anchor.kind !== "strong") {
+        return clarify(blocks, "reorder",
+          anchor.matches.length
+            ? `Move “${sectionDisplayName(resolved.block)}” ${action === "move-before" ? "before" : "after"} which one — ${anchor.matches.slice(0, 5).map((m) => `“${sectionDisplayName(m.block)}”`).join(" or ")}?`
+            : `I couldn't find a “${anchorQuery}” section to move it ${action === "move-before" ? "before" : "after"}. Tap the section you meant.`,
+          { choices: (anchor.matches.length
+              ? anchor.matches.map((m) => m.block)
+              : blocks.filter((b) => b.id !== resolved.block.id))
+              .slice(0, 10).map((b) => ({
+                label: `${action === "move-before" ? "Before" : "After"} “${sectionDisplayName(b)}”`,
+                hint: EDIT_SECTION_LABELS[b.type] ?? b.type,
+                sectionId: resolved.block.id, action, anchorId: b.id,
+              })) });
+      }
+      return applySectionAction(blocks, action, resolved.block.id, opts,
+        { anchorId: anchor.block.id });
+    }
+    if (!dir) {
+      return clarify(blocks, "reorder",
+        `Move “${sectionDisplayName(resolved.block)}” which way?`,
+        { suggestions: [
+          { label: "Move it up", prompt: `move the "${sectionDisplayName(resolved.block)}" section up` },
+          { label: "Move it down", prompt: `move the "${sectionDisplayName(resolved.block)}" section down` },
+          { label: "Move it to the top", prompt: `move the "${sectionDisplayName(resolved.block)}" section to the top` },
+        ] });
+    }
+    return applySectionAction(blocks, action, resolved.block.id, opts);
+  }
+
+  for (const [action, re] of SECTION_ACTION_VERBS) {
+    const m = p.match(re);
+    if (!m) continue;
+    let query = m[1].trim();
+    // Bare "edit/change X" only: "change X to Y" is a rename and was
+    // already handled; anything with a value falls through.
+    if (action === "edit" &&
+        (/\s+(to|into|with)\s+/i.test(query) || query.split(/\s+/).length > 6)) {
+      return null;
+    }
+    if (action === "delete" && /\bbutton\b/i.test(query)) {
+      return deleteButtonIntent(blocks, query.replace(/\s*button\s*$/i, ""));
+    }
+    query = query.replace(/^["“']|["”']$/g, "")
+      .replace(/\s+(section|block|part)$/i, "").trim();
+    const intent = action === "delete" ? "remove-section"
+      : action === "hide" ? "hide-section"
+      : action === "show" ? "show-section"
+      : action === "duplicate" ? "duplicate-section" : "select-section";
+    if (/^(it|this|that|section)$/i.test(query) || !query) {
+      const selected = selectedId
+        ? blocks.find((b) => b.id === selectedId) : undefined;
+      if (selected) return applySectionAction(blocks, action, selected.id, opts);
+      return sectionChoices(blocks, intent, action, "that section", []);
+    }
+    const resolved = resolveSection(blocks, query);
+    if (resolved.kind === "strong") {
+      return applySectionAction(blocks, action, resolved.block.id, opts);
+    }
+    return sectionChoices(blocks, intent, action, query, resolved.matches);
+  }
+  return null;
+}
+
+/** "delete the Book button" with Book now + Book a table present. */
+function deleteButtonIntent(
+  blocks: PageBlock[], query: string,
+): EditIntentResult {
+  const q = query.replace(/^the\s+/i, "").trim().toLowerCase();
+  const found: { block: PageBlock; label: string; score: number }[] = [];
+  for (const block of blocks) {
+    for (const btn of buttonsOf(block)) {
+      const score = matchTokens(q).reduce((sum, tok) => sum + Math.max(0,
+        ...matchTokens(btn.label).map((c) => tokenScore(tok, c))), 0);
+      if (score >= 1.6) found.push({ block, label: btn.label, score });
+    }
+  }
+  const unique = [...new Map(found.map((f) => [f.label, f])).values()]
+    .sort((a, b) => b.score - a.score);
+  if (!unique.length) {
+    return clarify(blocks, "remove-button",
+      `I couldn't find a “${query}” button on this page.`);
+  }
+  if (unique.length > 1 && unique[0].score - unique[1].score < 1.2) {
+    return clarify(blocks, "remove-button",
+      `Did you mean the ${unique.map((u) => `“${u.label}”`).join(" or ")} button? Tap one to delete it.`,
+      { choices: unique.slice(0, 5).map((u) => ({
+        label: `Delete “${u.label}” button`,
+        prompt: `delete the "${u.label}" button`,
+      })) });
+  }
+  const label = unique[0].label;
+  const next = clone(blocks);
+  const changed: string[] = [];
+  for (const block of next) {
+    const before = buttonsOf(block);
+    const kept = before.filter(
+      (b) => b.label.toLowerCase() !== label.toLowerCase());
+    if (kept.length !== before.length) {
+      block.buttons = kept;
+      if (str(block.cta).toLowerCase() === label.toLowerCase()) {
+        block.cta = kept[0]?.label ?? "";
+        block.ctaHref = kept[0]?.href ?? "";
+      }
+      if (str(block.secondaryCta).toLowerCase() === label.toLowerCase()) {
+        block.secondaryCta = "";
+        block.secondaryCtaHref = "";
+      }
+      changed.push(block.id);
+    }
+  }
+  return result(next, "remove-button",
+    [`Deleted the “${label}” button (undo available).`],
+    { changedSectionIds: changed });
+}
+
+/* ---------------- style asks + suggestion chips ---------------- */
+
+const FONT_WORDS: [string, RegExp][] = [
+  ["display", /\b(display|playfair|premium serif)\b/],
+  ["serif", /\b(serif|elegant|classic serif)\b/],
+  ["rounded", /\b(rounded|friendly|playful)\b/],
+  ["geometric", /\b(geometric|poppins|montserrat)\b/],
+  ["condensed", /\b(condensed|oswald|narrow|bold)\b/],
+  ["mono", /\b(mono|tech|typewriter)\b/],
+  ["book", /\b(book|editorial)\b/],
+  ["instrument", /\b(instrument|modern|minimal sans|clean)\b/],
+  ["classic", /\b(classic|arial|helvetica)\b/],
+];
+
+/**
+ * Vague or specific text/style/font/colour/alignment asks. Specific
+ * ones apply; vague ones answer with tappable suggestion chips
+ * (font pairings, theme colours, alignments) instead of a shrug.
+ * Returns null when the prompt is not a style ask.
+ */
+function styleIntent(
+  blocks: PageBlock[], prompt: string, selectedId: string | undefined,
+): EditIntentResult | null {
+  const t = prompt.toLowerCase();
+  // Canonical chip prompt: "use display heading font and instrument body font".
+  const pair = t.match(/use\s+(\w+)\s+heading font and\s+(\w+)\s+body font/);
+  if (pair) {
+    return result(blocks, "font",
+      [`Fonts changed — ${pair[1]} headings, ${pair[2]} body text.`],
+      { design: { headingFont: pair[1], bodyFont: pair[2] },
+        suggestions: fontPairingChips() });
+  }
+  if (/\b(font|typeface|typography|lettering)\b/.test(t)) {
+    const font = FONT_WORDS.find(([, re]) => re.test(t))?.[0];
+    if (font && /\b(change|set|use|make|switch|to)\b/.test(t)) {
+      const pairing = FONT_PAIRINGS.find((p) => p.heading === font);
+      return result(blocks, "font",
+        [`Heading font changed to ${font}${pairing ? `, body to ${pairing.body}` : ""}.`],
+        { design: { headingFont: font,
+            ...(pairing ? { bodyFont: pairing.body } : {}) },
+          suggestions: fontPairingChips() });
+    }
+    return clarify(blocks, "font",
+      "Which font feel do you want? Tap a pairing and I'll apply it:",
+      { suggestions: fontPairingChips() });
+  }
+  if (/\b(colou?rs?|palette|theme)\b/.test(t) &&
+      /\b(change|make|set|switch|different|new|other)\b/.test(t)) {
+    // A named colour/theme was already applied by themeIntent above;
+    // reaching here means the ask was vague ("change the colour").
+    return clarify(blocks, "theme",
+      "Which colour look do you want? Tap one and I'll apply it — or name a colour like blue, pink or #14532D.",
+      { suggestions: themeChips() });
+  }
+  if (/\balign(ment|ed)?\b/.test(t) &&
+      !/\b(left|right|cent(er|re))\b/.test(t)) {
+    return clarify(blocks, "align",
+      "How should it be aligned? Tap one:",
+      { suggestions: alignChips() });
+  }
+  if (/\b(bigger|smaller|larger|font size|text size|heading size)\b/.test(t)) {
+    // Honest: heading size is not a separate rendered setting, so
+    // offer the real levers instead of faking a size change.
+    return clarify(blocks, "style",
+      "Heading size follows the design, so I can't set it on its own — these give the same effect. Tap one:",
+      { suggestions: [
+        { label: "Display serif headings",
+          prompt: "use display heading font and instrument body font" },
+        { label: "More spacing around sections", prompt: "add more spacing" },
+        { label: "Make the hero premium", prompt: "make the hero premium" },
+      ] });
+  }
+  if (/\bspacing\b/.test(t) && /\b(more|less|increase|reduce|add|change)\b/.test(t)) {
+    const less = /\b(less|reduce|decrease|tighter)\b/.test(t);
+    const scope = selectedId
+      ? blocks.filter((b) => b.id === selectedId) : blocks;
+    for (const b of scope) {
+      const cur = typeof b.paddingY === "number" ? b.paddingY : 12;
+      b.paddingY = Math.min(96, Math.max(0, cur + (less ? -16 : 20)));
+    }
+    return result(blocks, "spacing",
+      [`${less ? "Reduced" : "Added"} spacing ${selectedId ? "on the selected section" : "around every section"}.`],
+      { changedSectionIds: scope.map((b) => b.id),
+        suggestions: [
+          { label: less ? "Add more spacing" : "Reduce spacing",
+            prompt: less ? "add more spacing" : "reduce spacing" },
+          { label: "Improve layout", prompt: "improve layout" },
+        ] });
+  }
+  if (/\b(style|design|look)\b/.test(t) &&
+      /\b(change|make|different|new|better|improve|update)\b/.test(t)) {
+    return clarify(blocks, "style",
+      "Here are looks that work well on this page — tap one, or tell me a colour/font:",
+      { suggestions: [
+        { label: "Make the hero premium", prompt: "make the hero premium" },
+        ...themeChips().slice(0, 2),
+        fontPairingChips()[0],
+      ] });
+  }
+  if (/\b(change|edit|update|rewrite)\b[^.]{0,20}\b(text|words|copy|content)\b/.test(t) &&
+      !/\bto\b/.test(t)) {
+    return clarify(blocks, "change-text",
+      "I can rewrite the words for you, or set exact text — say “change the heading to …”. Tap one:",
+      { suggestions: [
+        { label: "Improve copy", prompt: "improve copy" },
+        { label: "Centre the hero", prompt: "centre the hero" },
+        fontPairingChips()[1],
+      ] });
+  }
+  return null;
+}
+
 /* ---------------- main entry ---------------- */
 
 function applySingleEditIntent(
@@ -748,11 +1925,27 @@ function applySingleEditIntent(
   if (!t) return clarify(original, "unknown", "Tell me what to change — for example “add a WhatsApp button” or “make the hero premium”.");
 
   // Add button (before add-section: "add a whatsapp button" is a
-  // button, not a WhatsApp section).
-  if (/\b(add|insert|put|include)\b[^.]{0,40}\bbutton\b/.test(t) ||
-      /\bbutton\b[^.]{0,30}\b(that|which|to)\b/.test(t) && /\badd\b/.test(t)) {
+  // button, not a WhatsApp section) — unless it is an embed pair
+  // ("embed catering form and whatsapp button into this page"),
+  // which addSectionIntent handles as two sections.
+  const isEmbedPair = /\b(embed|add|insert|put|include)\b/.test(t) &&
+    /\band\b/.test(t) &&
+    /\b(?:into|in|on|to)\s+(?:this|the|my)\s+(?:page|website|site)\b/.test(t) &&
+    new Set(sectionMentions(prompt).map((x) => x.type)).size >= 2;
+  if (!isEmbedPair &&
+      (/\b(add|embed|insert|put|include)\b[^.]{0,40}\bbutton\b/.test(t) ||
+      /\bbutton\b[^.]{0,30}\b(that|which|to)\b/.test(t) && /\badd\b/.test(t))) {
     return addButton(next, prompt, selectedSectionId, opts);
   }
+
+  // Carousel/slider conversion and explicit named-section field
+  // edits, before rename/show verbs can hijack them ("show the
+  // photos as a slider" is not unhide; "change the catering
+  // section text to …" is not a heading rename).
+  const carousel = carouselIntent(next, prompt, selectedSectionId);
+  if (carousel) return carousel;
+  const fieldEdit = sectionFieldIntent(next, prompt);
+  if (fieldEdit) return fieldEdit;
 
   // Rename / replace text anywhere: "change the name from srii ro
   // sri", "replace X with Y", "change heading/button text to Y".
@@ -768,89 +1961,29 @@ function applySingleEditIntent(
     return premiumHero(next, selectedSectionId);
   }
 
-  // Theme / colours.
-  if (/\b(theme|colou?rs?|palette|dark mode|light mode|look and feel)\b/.test(t) &&
-      /\b(change|make|set|use|switch|apply|to|dark|light)\b/.test(t) ||
-      /^make (it|the page|this) (dark|light|minimal|pink|blue|green|purple|yellow|orange|grey|gray)\b/.test(t)) {
+  // Theme / colours — only when a colour/look is actually named;
+  // a vague "change the colour" falls to styleIntent's chips.
+  // "make the page rose/lavender/royal/…" is a theme change too.
+  if ((/\b(theme|colou?rs?|palette|dark mode|light mode|look and feel)\b/.test(t) &&
+      (/#[0-9a-f]{6}\b/.test(t) || THEME_WORDS.some(([, re]) => re.test(t)))) ||
+      (/^(?:please\s+)?(?:make|turn|switch|change|set)\s+(?:the\s+)?(?:page|site|website|it|this)\b/.test(t) &&
+        THEME_WORDS.some(([, re]) => re.test(t)))) {
     return themeIntent(next, prompt);
   }
 
-  // Add section / form.
-  if (/\b(add|insert|include|put|create)\b/.test(t) &&
-      (sectionTypeIn(t) || /\bsection\b/.test(t))) {
+  // Add / embed a section: "embed the enquiry form in this page",
+  // "put a catering form on this page", "insert the live menu…".
+  if (/\b(add|embed|insert|include|put|create)\b/.test(t) &&
+      (sectionTypeIn(t) || /\b(section|module|list)\b/.test(t))) {
     return addSectionIntent(next, prompt, selectedSectionId, opts);
   }
 
-  // Remove / hide / show section.
-  const removeMatch = /\b(remove|delete|drop|get rid of)\b/.test(t);
-  const hideMatch = /\b(hide)\b/.test(t);
-  const showMatch = /\b(show|unhide|bring back)\b/.test(t);
-  if (removeMatch || hideMatch || showMatch) {
-    const type = sectionTypeIn(t);
-    const target = findSection(next, selectedSectionId, type) ??
-      (type ? next.find((b) => b.type === type) : undefined);
-    if (!target) {
-      return clarify(original, "remove-section",
-        "Which section — select it, or name it (pricing, gallery, FAQ, …)?");
-    }
-    const label = EDIT_SECTION_LABELS[target.type] ?? target.type;
-    if (removeMatch) {
-      const kept = next.filter((b) => b.id !== target.id);
-      const warn = target.type === "hero"
-        ? " The page now has no primary heading — add a hero before publishing." : "";
-      return result(kept, "remove-section",
-        [`Removed the ${label} section (undo available).${warn}`],
-        { changedSectionIds: [target.id] });
-    }
-    target.hidden = hideMatch;
-    return result(next, hideMatch ? "hide-section" : "show-section",
-      [`${hideMatch ? "Hid" : "Showed"} the ${label} section.`],
-      { changedSectionIds: [target.id] });
-  }
-
-  // Reorder: move X before/after Y, up/down, to top/bottom.
-  if (/\b(move|put|shift|reorder)\b/.test(t)) {
-    const moveType = sectionTypeIn(t);
-    const moving = findSection(next, selectedSectionId, moveType) ??
-      (moveType ? next.find((b) => b.type === moveType) : undefined);
-    if (!moving) {
-      return clarify(original, "reorder", "Which section should move — select it, or name it?");
-    }
-    const from = next.findIndex((b) => b.id === moving.id);
-    const label = EDIT_SECTION_LABELS[moving.type] ?? moving.type;
-    let to: number | null = null;
-    let where = "";
-    const rel = t.match(/\b(before|above|after|below)\b\s+(?:the\s+)?(.+)$/);
-    if (/\b(to the top|first|at the top)\b/.test(t)) {
-      to = next[0]?.type === "hero" && moving.type !== "hero" ? 1 : 0; where = "to the top";
-    } else if (/\b(to the bottom|last|at the bottom|end)\b/.test(t)) {
-      const footerIdx = next.findIndex((b) => b.type === "footer");
-      to = footerIdx >= 0 && moving.type !== "footer" ? footerIdx - 1 : next.length - 1;
-      where = "to the bottom";
-    } else if (/\bup\b/.test(t)) { to = Math.max(0, from - 1); where = "up"; }
-    else if (/\bdown\b/.test(t)) { to = Math.min(next.length - 1, from + 1); where = "down"; }
-    else if (rel) {
-      const anchorType = sectionTypeIn(rel[2]);
-      const anchor = anchorType ? next.find((b) => b.type === anchorType) : undefined;
-      if (!anchor || anchor.id === moving.id) {
-        return clarify(original, "reorder",
-          `Move the ${label} section ${rel[1]} which section?`);
-      }
-      const anchorIdx = next.findIndex((b) => b.id === anchor.id);
-      to = rel[1] === "before" || rel[1] === "above" ? anchorIdx : anchorIdx + 1;
-      if (from < to) to -= 1;
-      where = `${rel[1]} the ${EDIT_SECTION_LABELS[anchor.type] ?? anchor.type} section`;
-    }
-    if (to === null || to === from) {
-      return result(next, "reorder",
-        [`The ${label} section is already ${where || "there"} — no change.`]);
-    }
-    const [moved] = next.splice(from, 1);
-    next.splice(to, 0, moved);
-    return result(next, "reorder",
-      [`Moved the ${label} section ${where}.`],
-      { changedSectionIds: [moving.id] });
-  }
+  // Delete / hide / show / duplicate / move / edit a section named
+  // the way a person names it ("delete the catering form" for the
+  // section titled "Catering & custom orders"): fuzzy heading/type
+  // match, did-you-mean choices when ambiguous or unmatched.
+  const sectionAction = sectionActionIntent(next, prompt, selectedSectionId, opts);
+  if (sectionAction) return sectionAction;
 
   // Change heading / text / button text.
   const quoted = prompt.match(/["“']([^"”']{2,160})["”']/)?.[1];
@@ -941,38 +2074,87 @@ function applySingleEditIntent(
       { changedSectionIds: [form.id] });
   }
 
-  // Alignment / section background (existing editor behaviours).
-  // "centred" as well as "centered"; a named section ("make the hero
-  // centered") scopes to that section, not the whole page.
+  // Alignment / section background, scoped to the NAMED section:
+  // "give the catering section an accent background" and "make the
+  // enquiry section right aligned" touch only that section. A
+  // named-but-unmatched section clarifies with choices — it never
+  // leaks onto every section. No name = selected section, else all.
   if (/\bcent(er|re)(d|ed)?\b/.test(t) || /\b(left|right)[- ]align/.test(t) ||
-      /\balign(ed)?\s+(to\s+the\s+)?(left|right|cent(er|re))\b/.test(t) ||
+      /\balign(ed|ment)?\b/.test(t) && /\b(left|right|cent(er|re))\b/.test(t) ||
       /\baccent background\b/.test(t) || /\b(remove|no) background\b/.test(t)) {
-    const namedType = sectionTypeIn(t);
+    const action = /accent background/.test(t) ? "accent"
+      : /(remove|no) background/.test(t) ? "no-bg"
+      : /cent(er|re)/.test(t) ? "center"
+      : /\bright\b/.test(t) ? "right" : "left";
+    const canonical = (name: string): string =>
+      action === "accent" ? `give the "${name}" section an accent background`
+      : action === "no-bg" ? `remove the background from the "${name}" section`
+      : action === "center" ? `centre the "${name}" section`
+      : `make the "${name}" section ${action} aligned`;
+    const verbLabel = action === "accent" ? "give an accent background to"
+      : action === "no-bg" ? "remove the background from"
+      : action === "center" ? "centre" : `align ${action}`;
+    // Pull the section reference out of the phrasing.
+    const refPatterns = [
+      /^(?:please\s+)?give\s+(?:the\s+|my\s+)?(.+?)\s+(?:an?\s+)?accent background$/i,
+      /^(?:please\s+)?(?:add|put)\s+(?:an?\s+)?accent background\s+(?:on|to)\s+(?:the\s+)?(.+)$/i,
+      /^(?:please\s+)?remove\s+(?:the\s+)?background\s+(?:from|on)\s+(?:the\s+)?(.+)$/i,
+      /^(?:please\s+)?make\s+(?:the\s+|my\s+)?(.+?)\s+(?:right[- ]aligned|left[- ]aligned|cent(?:ered|red|er|re)|aligned\s+(?:right|left))$/i,
+      /^(?:please\s+)?(?:centre|center|left[- ]align|right[- ]align|align)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:to\s+the\s+|to\s+)?(?:left|right|cent(?:er|re)))?$/i,
+      /^(?:please\s+)?change\s+(?:the\s+)?alignment\s+of\s+(?:the\s+)?(.+?)\s+to\s+(?:the\s+)?(?:left|right|cent(?:er|re))$/i,
+    ];
+    let ref = "";
+    for (const re of refPatterns) {
+      const m = prompt.trim().replace(/[.\s]+$/, "").match(re);
+      if (m) { ref = m[1]; break; }
+    }
+    ref = ref.replace(/^["\u201c']|["\u201d']$/g, "")
+      .replace(/\s+(section|block|part)$/i, "")
+      .replace(/\s+(left|right|cent(?:er|re))$/i, "")
+      .replace(/^(left|right|cent(?:er|re))$/i, "").trim();
     const selected = selectedSectionId
       ? next.find((b) => b.id === selectedSectionId) : undefined;
-    const scope = namedType && selected?.type !== namedType
-      ? next.filter((b) => b.type === namedType)
-      : selected ? [selected] : next;
+    let scope: PageBlock[];
+    if (!ref || /^(it|this|that|section)$/i.test(ref)) {
+      scope = selected ? [selected] : next;
+    } else if (/^(page|all( sections)?|everything|whole page)$/i.test(ref)) {
+      scope = next;
+    } else {
+      const resolved = resolveSection(next, ref);
+      if (resolved.kind !== "strong") {
+        return promptChoices(original, "align", ref, resolved.matches,
+          (b) => canonical(sectionDisplayName(b)), verbLabel);
+      }
+      scope = [resolved.block];
+    }
     if (!scope.length) {
-      return clarify(original, "align", namedType
-        ? `This page has no ${EDIT_SECTION_LABELS[namedType] ?? namedType} section to align.`
-        : "Select a section first.");
+      return clarify(original, "align", "Select a section first.");
     }
     const scopeLabel = scope.length === 1
-      ? `${EDIT_SECTION_LABELS[scope[0].type] ?? scope[0].type} section`
+      ? `\u201c${sectionDisplayName(scope[0])}\u201d section`
       : "All sections";
     let summary = "";
-    if (/cent(er|re)/.test(t)) { scope.forEach((b) => { b.align = "center"; }); summary = `${scopeLabel} centred`; }
-    else if (/left/.test(t)) { scope.forEach((b) => { b.align = "left"; }); summary = `${scopeLabel} left aligned`; }
-    else if (/right/.test(t)) { scope.forEach((b) => { b.align = "right"; }); summary = `${scopeLabel} right aligned`; }
-    else if (/accent background/.test(t)) { scope.forEach((b) => { b.bg = "accent"; }); summary = "Accent background applied"; }
-    else { scope.forEach((b) => { b.bg = "none"; }); summary = "Background removed"; }
+    if (action === "center") { scope.forEach((b) => { b.align = "center"; }); summary = `${scopeLabel} centred`; }
+    else if (action === "left") { scope.forEach((b) => { b.align = "left"; }); summary = `${scopeLabel} left aligned`; }
+    else if (action === "right") { scope.forEach((b) => { b.align = "right"; }); summary = `${scopeLabel} right aligned`; }
+    else if (action === "accent") { scope.forEach((b) => { b.bg = "accent"; }); summary = `Accent background applied to ${scopeLabel}`; }
+    else { scope.forEach((b) => { b.bg = "none"; }); summary = `Background removed from ${scopeLabel}`; }
     return result(next, "align", [summary],
       { changedSectionIds: scope.map((b) => b.id) });
   }
 
+  // Vague/specific style, font, colour, alignment, text asks:
+  // specific ones apply, vague ones answer with suggestion chips.
+  const styled = styleIntent(next, prompt, selectedSectionId);
+  if (styled) return styled;
+
   return clarify(original, "unknown",
-    "I could not tell exactly what to change. Try “add a WhatsApp button”, “add a pricing section”, “make the hero premium”, “change the heading to …”, “change the name from … to …”, or select a section and tell me the change.");
+    "I could not tell exactly what to change. Try “add a WhatsApp button”, “add a pricing section”, “make the hero premium”, “change the heading to …”, “change the name from … to …”, or select a section and tell me the change.",
+    { suggestions: [
+      { label: "Improve copy", prompt: "improve copy" },
+      { label: "Improve layout", prompt: "improve layout" },
+      { label: "Change the font", prompt: "change the font" },
+    ] });
 }
 
 /**
@@ -993,7 +2175,12 @@ export function applyEditIntent(
 ): EditIntentResult {
   const clauses = splitEditClauses(prompt);
   if (clauses.length <= 1) {
-    return applySingleEditIntent(blocks, prompt, selectedSectionId, opts);
+    const single = applySingleEditIntent(blocks, prompt, selectedSectionId, opts);
+    // After a successful edit, offer 2–3 relevant next steps.
+    if (!single.needsClarification && !single.suggestions?.length) {
+      single.suggestions = nextStepSuggestions(single.blocks, single.intent);
+    }
+    return single;
   }
   let current = blocks;
   let pageTitle = opts.pageTitle;
@@ -1004,12 +2191,18 @@ export function applyEditIntent(
   let design: PageDesign | undefined;
   const failed: string[] = [];
   let firstClarification = "";
+  let firstChoices: EditChoice[] | undefined;
+  let firstSuggestions: EditSuggestion[] | undefined;
   for (const clause of clauses) {
     const r = applySingleEditIntent(current, clause, selectedSectionId,
       { ...opts, pageTitle });
     if (r.needsClarification) {
       failed.push(clause);
-      if (!firstClarification) firstClarification = r.needsClarification;
+      if (!firstClarification) {
+        firstClarification = r.needsClarification;
+        firstChoices = r.choices;
+        firstSuggestions = r.suggestions;
+      }
       continue;
     }
     current = r.blocks;
@@ -1022,13 +2215,20 @@ export function applyEditIntent(
   }
   if (!intents.length) {
     return clarify(blocks, "unknown", firstClarification ||
-      "I could not tell exactly what to change.");
+      "I could not tell exactly what to change.",
+      { choices: firstChoices, suggestions: firstSuggestions });
   }
   for (const clause of failed) {
     summary.push(`I couldn't do “${clause}” — try that part on its own.`);
   }
-  return result(current, [...new Set(intents)].join("+"), summary, {
+  const intent = [...new Set(intents)].join("+");
+  return result(current, intent, summary, {
     changedSectionIds: [...changed], theme, design,
     pageTitle: pageTitle !== opts.pageTitle ? pageTitle : undefined,
+    // A clause that needs a did-you-mean pick still surfaces its
+    // choices alongside the edits that did apply.
+    choices: firstChoices,
+    suggestions: firstSuggestions?.length ? firstSuggestions
+      : nextStepSuggestions(current, intent),
   });
 }

@@ -8,8 +8,8 @@ export default function manifest(): MetadataRoute.Manifest {
     description: "CRM, Books, Desk & more for small companies",
     start_url: "/dashboard",
     display: "standalone",
-    background_color: "#f8fafc",
-    theme_color: "#4f46e5",
+    background_color: "#faf6ec",
+    theme_color: "#0b3820",
     icons: [
       { src: "/icon.svg", sizes: "any", type: "image/svg+xml" },
     ],

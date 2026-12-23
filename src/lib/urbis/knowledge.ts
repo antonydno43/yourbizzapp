@@ -78,9 +78,9 @@ const img = (id: string) => `https://images.unsplash.com/photo-${id}?auto=format
 export const unsplash = img;
 
 export const INDUSTRIES: IndustryKB[] = [
-{ key:"salon", label:"salon", match:/salon|spa|beauty parlou?r|hair ?cut|barber|nails? studio|makeup artist/i,
-  variants:[{value:"hair",label:"Hair salon",match:/hair|barber/i},{value:"beauty",label:"Beauty salon — multiple services",match:/beauty|parlou?r|bridal makeup/i},
-    {value:"spa",label:"Spa & wellness",match:/spa|massage|wellness/i},{value:"nails",label:"Nail studio",match:/nails?|manicure|pedicure/i}],
+{ key:"salon", label:"salon", match:/\b(?:hair salon|beauty salon|beauty parlou?r|bridal makeup|makeup studio|makeup artist|nails? studio|salon|spa|hair ?cut|barber)\b/i,
+  variants:[{value:"hair",label:"Hair salon",match:/\b(?:hair|barber)\b/i},{value:"beauty",label:"Beauty salon — multiple services",match:/\b(?:beauty|parlou?r|bridal makeup)\b/i},
+    {value:"spa",label:"Spa & wellness",match:/\b(?:spa|massage|wellness)\b/i},{value:"nails",label:"Nail studio",match:/\b(?:nails?|manicure|pedicure)\b/i}],
   services:[
     {name:"Haircut & styling",price:399,desc:"Consultation, precision cut, wash and finish by a senior stylist."},
     {name:"Beard trim & shape",price:199,desc:"Hot-towel shave and beard shaping with premium oils."},
@@ -105,9 +105,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Arun Kumar",quote:"Same stylist every time, remembers my cut. In and out in 25 minutes on a weekday.",role:"Haircut + beard"},
     {name:"Divya S.",quote:"Bridal makeup stayed perfect through tears and dancing. Worth every rupee.",role:"Bridal client"}],
   themes:["rose","cream","dark"], fonts:["display","serif","rounded"], layouts:["split","banner","left"], defaultGoal:"booking" },
-{ key:"clinic", label:"clinic", match:/clinic|doctor|dental|dentist|hospital|physio|ayurveda|homeopath|diagnostic|dermatolog|paediatric|pediatric|gynecolog|orthoped/i,
-  variants:[{value:"general",label:"General clinic",match:/general|family doctor|physician/i},{value:"dental",label:"Dental clinic",match:/dental|dentist|teeth|orthodont/i},
-    {value:"physio",label:"Physiotherapy",match:/physio/i},{value:"ayurveda",label:"Ayurveda / wellness",match:/ayurveda|homeopath|naturopath/i}],
+{ key:"clinic", label:"clinic", match:/\b(?:dental clinic|eye clinic|skin clinic|clinic|doctor|dental|dentist|hospital|physio(?:therapy)?|ayurveda|homeopath\w*|diagnostics?|dermatolog\w*|paediatric\w*|pediatric\w*|gynecolog\w*|orthoped\w*)\b/i,
+  variants:[{value:"general",label:"General clinic",match:/\b(?:general|family doctor|physician)\b/i},{value:"dental",label:"Dental clinic",match:/\b(?:dental|dentist|teeth|orthodont\w*)\b/i},
+    {value:"physio",label:"Physiotherapy",match:/\bphysio(?:therapy)?\b/i},{value:"ayurveda",label:"Ayurveda / wellness",match:/\b(?:ayurveda|homeopath\w*|naturopath\w*)\b/i}],
   services:[
     {name:"Doctor consultation",price:500,desc:"Unhurried consultation with clear explanation and prescription."},
     {name:"Full health checkup",price:1499,desc:"Blood panel, ECG, BP, sugar and doctor review in one visit."},
@@ -131,9 +131,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Kavitha M.",quote:"Got a same-day dental slot for severe pain. Painless root canal, clear pricing.",role:"Dental patient"},
     {name:"Mohammed Faiz",quote:"Physio after my knee injury got me back to football in six weeks.",role:"Physiotherapy"}],
   themes:["ocean","minimal","cream"], fonts:["humanist","instrument","classic"], layouts:["left","split","minimal"], defaultGoal:"booking" },
-{ key:"cafe", label:"café / bakery", match:/caf[eé]|bakery|coffee shop|coffee house|patisserie|cake shop|bakehouse|confection|\bcoffee\b/i,
-  variants:[{value:"cafe",label:"Café",match:/caf[eé]|coffee/i},{value:"bakery",label:"Bakery",match:/bakery|bakehouse/i},
-    {value:"cakes",label:"Cake studio",match:/cake|patisserie|confection/i},{value:"roastery",label:"Coffee roastery",match:/roaster/i}],
+{ key:"cafe", label:"café / bakery", match:/\b(?:coffee shop|coffee house|cake shop|caf[eé]|bakery|patisserie|bakehouse|confection\w*|coffee)\b/i,
+  variants:[{value:"cafe",label:"Café",match:/\b(?:caf[eé]|coffee)\b/i},{value:"bakery",label:"Bakery",match:/\b(?:bakery|bakehouse)\b/i},
+    {value:"cakes",label:"Cake studio",match:/\b(?:cakes?|patisserie|confection\w*)\b/i},{value:"roastery",label:"Coffee roastery",match:/\broaster\w*\b/i}],
   services:[
     {name:"Filter coffee / espresso",price:99,desc:"Freshly brewed, single-origin beans roasted in small batches.",dietary:["vegan","gluten-free"]},
     {name:"Cappuccino",price:179,desc:"Velvety steamed milk, house blend, latte art on request.",dietary:["vegetarian","gluten-free"]},
@@ -185,9 +185,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Vikram Shah",quote:"Ordered a 3-tier cake for my daughter — design exactly like the photo, tasted even better.",role:"Cake order"},
     {name:"Ananya P.",quote:"My work-from-café spot. Great coffee, kind staff, never rushed.",role:"Daily regular"}],
   themes:["cream","terracotta","sunshine"], fonts:["rounded","serif","instrument"], layouts:["banner","center","split"], defaultGoal:"visit", products:true },
-{ key:"restaurant", label:"restaurant", match:/restaurant|dine|dhaba|biryani|tiffin|cloud kitchen|catering|mess\b|eatery|food joint|kitchen/i,
-  variants:[{value:"dinein",label:"Dine-in restaurant",match:/dine|restaurant|dhaba/i},{value:"cloud",label:"Cloud kitchen / delivery",match:/cloud kitchen|delivery only/i},
-    {value:"catering",label:"Catering",match:/catering/i},{value:"tiffin",label:"Tiffin service",match:/tiffin|mess\b/i}],
+{ key:"restaurant", label:"restaurant", match:/\b(?:cloud kitchen|food joint|restaurant|dine-?in|dining|dhaba|biryani|tiffin|catering|mess|eatery)\b/i,
+  variants:[{value:"dinein",label:"Dine-in restaurant",match:/\b(?:dine-?in|restaurant|dhaba)\b/i},{value:"cloud",label:"Cloud kitchen / delivery",match:/\b(?:cloud kitchen|delivery only)\b/i},
+    {value:"catering",label:"Catering",match:/\bcatering\b/i},{value:"tiffin",label:"Tiffin service",match:/\b(?:tiffin|mess)\b/i}],
   services:[
     {name:"Breakfast combo",price:149,desc:"Idli/dosa or paratha with filter coffee, served hot till 11 AM.",dietary:["vegetarian"]},
     {name:"Lunch thali",price:199,desc:"Rice, dal, two sabzis, roti, curd and sweet — unlimited refills.",dietary:["vegetarian"]},
@@ -211,9 +211,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Farhana K.",quote:"Catered our office lunch for 80 people — hot, on time, everyone asked for the number.",role:"Catering client"},
     {name:"Suresh Babu",quote:"Biryani portion is generous and the salna is superb. Family pack is great value.",role:"Weekend customer"}],
   themes:["terracotta","dark","cream"], fonts:["display","serif","rounded"], layouts:["banner","center","grid"], defaultGoal:"booking" },
-{ key:"gym", label:"gym / fitness studio", match:/gym|fitness|yoga|zumba|crossfit|workout|personal trainer|pilates|dance studio/i,
-  variants:[{value:"gym",label:"Gym",match:/\bgym\b|weight training/i},{value:"yoga",label:"Yoga studio",match:/yoga|pilates/i},
-    {value:"crossfit",label:"CrossFit / functional",match:/crossfit|functional/i},{value:"dance",label:"Dance / Zumba",match:/dance|zumba/i}],
+{ key:"gym", label:"gym / fitness studio", match:/\b(?:fitness studio|dance studio|dance class(?:es)?|personal trainer|gym|fitness|yoga|zumba|crossfit|workout|pilates)\b/i,
+  variants:[{value:"gym",label:"Gym",match:/\b(?:gym|weight training)\b/i},{value:"yoga",label:"Yoga studio",match:/\b(?:yoga|pilates)\b/i},
+    {value:"crossfit",label:"CrossFit / functional",match:/\b(?:crossfit|functional training)\b/i},{value:"dance",label:"Dance / Zumba",match:/\b(?:dance|zumba)\b/i}],
   services:[
     {name:"Monthly membership",price:1499,desc:"Full floor access, locker, diet chart and monthly body analysis."},
     {name:"Quarterly plan",price:3999,desc:"Save 11% with freeze option for travel or illness."},
@@ -237,11 +237,11 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Meera Joshi",quote:"As a beginner I was nervous, but trainers correct your form without making it awkward.",role:"Member since 2024"},
     {name:"Imran S.",quote:"Equipment is always working and never overcrowded at 6 AM. Rare combination.",role:"Quarterly member"}],
   themes:["dark","slate","sunshine"], fonts:["condensed","geometric","instrument"], layouts:["banner","grid","center"], defaultGoal:"booking" },
-{ key:"coaching", label:"coaching / academy", match:/coaching|tuition|academy|classes|course|institute|spoken english|ielts|neet|jee|upsc|training cent/i,
-  variants:[{value:"school",label:"School subjects (6–12)",match:/school subjects|class (6|7|8|9|10|11|12)|boards?/i},
-    {value:"competitive",label:"Competitive exams",match:/neet|jee|upsc|ssc|bank exam|competitive/i},
-    {value:"spoken",label:"Spoken English / skills",match:/spoken|ielts|english speaking/i},
-    {value:"coding",label:"Coding for kids/adults",match:/coding|programming/i}],
+{ key:"coaching", label:"coaching / academy", match:/\b(?:spoken english|crash course|online courses?|coaching institute|training institute|coaching|tuition|academy|classes|courses|institute|ielts|neet|jee|upsc|training cent\w*)\b/i,
+  variants:[{value:"school",label:"School subjects (6–12)",match:/\b(?:school subjects|class (?:6|7|8|9|10|11|12)|board exams?)\b/i},
+    {value:"competitive",label:"Competitive exams",match:/\b(?:neet|jee|upsc|ssc|bank exam|competitive)\b/i},
+    {value:"spoken",label:"Spoken English / skills",match:/\b(?:spoken english|ielts|english speaking)\b/i},
+    {value:"coding",label:"Coding for kids/adults",match:/\b(?:coding|programming)\b/i}],
   services:[
     {name:"Foundation batch (monthly)",price:2999,desc:"Concept-first teaching for school subjects with weekly tests."},
     {name:"Board exam crash course",price:9999,desc:"Revision, previous papers and answer-writing practice."},
@@ -265,10 +265,10 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Aditya Verma",quote:"NEET mock analysis showed exactly which chapters were costing me marks.",role:"NEET student"},
     {name:"Revathi K.",quote:"Spoken English batch actually made me speak daily. Got through my interview.",role:"Spoken English"}],
   themes:["ocean","sunshine","cream"], fonts:["geometric","instrument","rounded"], layouts:["left","grid","split"], defaultGoal:"leads" },
-{ key:"school", label:"school", match:/school|kindergarten|playschool|pre-?school|vidyalaya|cbse|icse|matriculation|montessori/i,
-  variants:[{value:"preschool",label:"Preschool / kindergarten",match:/playschool|pre-?school|kindergarten|montessori/i},
-    {value:"primary",label:"Primary school",match:/primary/i},{value:"secondary",label:"Secondary / higher secondary",match:/secondary|higher secondary/i},
-    {value:"residential",label:"Residential school",match:/residential|boarding/i}],
+{ key:"school", label:"school", match:/\b(?:school|kindergarten|playschool|pre-?school|vidyalaya|cbse|icse|matriculation|montessori)\b/i,
+  variants:[{value:"preschool",label:"Preschool / kindergarten",match:/\b(?:playschool|pre-?school|kindergarten|montessori)\b/i},
+    {value:"primary",label:"Primary school",match:/\bprimary school\b/i},{value:"secondary",label:"Secondary / higher secondary",match:/\b(?:secondary|higher secondary)\b/i},
+    {value:"residential",label:"Residential school",match:/\b(?:residential|boarding)\b/i}],
   services:[
     {name:"Pre-KG to UKG program",price:35000,desc:"Play-based early learning, phonics and motor-skill development. Annual fee."},
     {name:"Primary (Classes 1–5)",price:48000,desc:"Strong foundations in language, maths and curiosity-driven science. Annual fee."},
@@ -292,9 +292,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"S. Balaji",quote:"Class 10 mentoring and revision plan took my son to 96%.",role:"Parent, Class 10"},
     {name:"Dr. Aisha Khan",quote:"As a doctor I checked safety first — transport, infirmary, supervision are all solid.",role:"Parent, Class 4"}],
   themes:["sunshine","ocean","cream"], fonts:["rounded","geometric","humanist"], layouts:["center","split","grid"], defaultGoal:"leads" },
-{ key:"agency", label:"agency", match:/agency|marketing|advertising|branding|digital marketing|seo|social media management|design studio|consulting firm/i,
-  variants:[{value:"marketing",label:"Marketing agency",match:/marketing|seo|ads/i},{value:"design",label:"Design studio",match:/design|branding/i},
-    {value:"social",label:"Social media studio",match:/social media|content/i},{value:"consulting",label:"Consulting",match:/consult/i}],
+{ key:"agency", label:"agency", match:/\b(?:marketing agency|digital marketing|social media management|design studio|consulting firm|advertising agency|branding agency|agency|advertising|branding|seo)\b/i,
+  variants:[{value:"marketing",label:"Marketing agency",match:/\b(?:marketing|seo|ads)\b/i},{value:"design",label:"Design studio",match:/\b(?:design|branding)\b/i},
+    {value:"social",label:"Social media studio",match:/\b(?:social media|content studio)\b/i},{value:"consulting",label:"Consulting",match:/\bconsult\w*\b/i}],
   services:[
     {name:"Starter growth package",price:14999,desc:"Social media, Google profile and monthly content plan. Per month."},
     {name:"Growth package",price:29999,desc:"Ads management, landing page and lead tracking dashboard. Per month."},
@@ -318,9 +318,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Sarah Thomas",quote:"They rebuilt our brand and website; enquiries doubled before ads even started.",role:"Boutique founder"},
     {name:"Naveen Gupta",quote:"First agency that tells us when NOT to spend. That honesty is rare.",role:"D2C brand"}],
   themes:["minimal","royal","dark"], fonts:["geometric","display","instrument"], layouts:["minimal","grid","left"], defaultGoal:"leads" },
-{ key:"software", label:"software / IT", match:/software|saas|app development|web development|it services|erp|crm software|tech startup|product studio/i,
-  variants:[{value:"product",label:"Software product (SaaS)",match:/saas|product/i},{value:"services",label:"IT services",match:/it services|outsourc/i},
-    {value:"apps",label:"App development",match:/app development|mobile app/i},{value:"erp",label:"ERP / business software",match:/erp|crm|billing software/i}],
+{ key:"software", label:"software / IT", match:/\b(?:accounting software|billing software|crm software|app development|web development|it services|tech startup|product studio|software|saas|erp|crm)\b/i,
+  variants:[{value:"product",label:"Software product (SaaS)",match:/\b(?:saas|software product)\b/i},{value:"services",label:"IT services",match:/\b(?:it services|outsourc\w*)\b/i},
+    {value:"apps",label:"App development",match:/\b(?:app development|mobile app)\b/i},{value:"erp",label:"ERP / business software",match:/\b(?:erp|crm|billing software)\b/i}],
   services:[
     {name:"Starter plan",price:499,desc:"Core features for small teams, email support. Per month."},
     {name:"Growth plan",price:999,desc:"Automations, reports and priority support. Per month."},
@@ -344,9 +344,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Jasmine D'Souza",quote:"Support replies in minutes, and features we request actually ship.",role:"Clinic admin"},
     {name:"Prakash Yadav",quote:"The reports alone are worth it — month-end closing is no longer a nightmare.",role:"Distributor"}],
   themes:["slate","royal","minimal"], fonts:["mono","geometric","instrument"], layouts:["grid","minimal","split"], defaultGoal:"leads" },
-{ key:"trader", label:"shop / trading", match:/trader|wholesale|retail|textile|distributor|general store|\bshop\b|\bstore\b|dealers?\b/i,
-  variants:[{value:"retail",label:"Retail shop",match:/retail|shop|store/i},{value:"wholesale",label:"Wholesale / distribution",match:/wholesale|distributor/i},
-    {value:"textile",label:"Textiles / garments",match:/textile|garment|fabric/i},{value:"hardware",label:"Hardware / building materials",match:/hardware|building material|plywood|sanitary/i}],
+{ key:"trader", label:"shop / trading", match:/\b(?:general store|wholesale|retail|textile|distributor|trader|shop|store|dealers?)\b/i,
+  variants:[{value:"retail",label:"Retail shop",match:/\b(?:retail|shop|store)\b/i},{value:"wholesale",label:"Wholesale / distribution",match:/\b(?:wholesale|distributor)\b/i},
+    {value:"textile",label:"Textiles / garments",match:/\b(?:textile|garments?|fabric)\b/i},{value:"hardware",label:"Hardware / building materials",match:/\b(?:hardware|building materials?|plywood|sanitary)\b/i}],
   services:[
     {name:"Bulk / wholesale orders",price:0,desc:"Trade pricing for resellers with GST invoice and credit terms."},
     {name:"Home delivery",price:0,desc:"Free delivery nearby on orders above ₹500, same day."},
@@ -370,9 +370,9 @@ export const INDUSTRIES: IndustryKB[] = [
     {name:"Seema Agarwal",quote:"WhatsApp order delivered in two hours, exactly as listed. Very reliable.",role:"Home delivery"},
     {name:"Joseph Mathew",quote:"Wholesale slabs are transparent — no bargaining games.",role:"Trade buyer"}],
   themes:["cream","sunshine","ocean"], fonts:["classic","instrument","humanist"], layouts:["grid","left","center"], defaultGoal:"sales", products:true },
-{ key:"grocery", label:"grocery", match:/grocery|kirana|provision|supermarket|vegetables? (shop|store)|organic store|daily needs/i,
-  variants:[{value:"kirana",label:"Kirana / provision store",match:/kirana|provision/i},{value:"supermarket",label:"Supermarket",match:/supermarket/i},
-    {value:"organic",label:"Organic store",match:/organic/i},{value:"vegetables",label:"Vegetables & fruits",match:/vegetable|fruit/i}],
+{ key:"grocery", label:"grocery", match:/\b(?:vegetables? (?:shop|store)|organic store|provision store|daily needs|grocery|kirana|provisions?|supermarket)\b/i,
+  variants:[{value:"kirana",label:"Kirana / provision store",match:/\b(?:kirana|provisions?)\b/i},{value:"supermarket",label:"Supermarket",match:/\bsupermarket\b/i},
+    {value:"organic",label:"Organic store",match:/\borganic\b/i},{value:"vegetables",label:"Vegetables & fruits",match:/\b(?:vegetables?|fruits?)\b/i}],
   services:[
     {name:"Fresh vegetables (daily)",price:0,desc:"Sourced every morning from the local market — no cold-storage week-olds."},
     {name:"Monthly provisions pack",price:2999,desc:"Rice, atta, dal, oil and essentials for a family of four, delivered monthly."},
@@ -398,9 +398,9 @@ export const INDUSTRIES: IndustryKB[] = [
   themes:["cream","sunshine","ocean"], fonts:["rounded","instrument","classic"], layouts:["grid","center","left"], defaultGoal:"sales", products:true },
 ];
 INDUSTRIES.push(
-{ key:"realestate", label:"real estate", match:/real ?estate|propert|plots?\b|flats?\b|apartments?\b|realtor|villas?\b|housing project/i,
-  variants:[{value:"plots",label:"Plots & land",match:/plots?|land/i},{value:"flats",label:"Flats & apartments",match:/flats?|apartments?/i},
-    {value:"rentals",label:"Rentals",match:/rent/i},{value:"commercial",label:"Commercial spaces",match:/commercial|office space|shops? for/i}],
+{ key:"realestate", label:"real estate", match:/\b(?:real ?estate|housing project|propert\w*|plots?|flats?|apartments?|realtor|villas?)\b/i,
+  variants:[{value:"plots",label:"Plots & land",match:/\b(?:plots?|land)\b/i},{value:"flats",label:"Flats & apartments",match:/\b(?:flats?|apartments?)\b/i},
+    {value:"rentals",label:"Rentals",match:/\b(?:rentals?|rent)\b/i},{value:"commercial",label:"Commercial spaces",match:/\b(?:commercial|office space|shops? for (?:rent|sale))\b/i}],
   services:[
     {name:"Guided site visit",price:0,desc:"Free site visits with pickup from nearby landmarks on weekends."},
     {name:"Home loan assistance",price:0,desc:"We coordinate with banks and track your loan to disbursal."},
@@ -424,9 +424,9 @@ INDUSTRIES.push(
     {name:"Shalini Dubey",quote:"Loan, registration, even interior contacts — handled. We just showed up to sign.",role:"Flat buyer"},
     {name:"George Thomas",quote:"Bought from Dubai over video calls. Paperwork was exactly as promised.",role:"NRI buyer"}],
   themes:["royal","minimal","dark"], fonts:["display","geometric","serif"], layouts:["split","banner","minimal"], defaultGoal:"booking" },
-{ key:"wedding", label:"wedding / events", match:/wedding|marriage|banquet|bridal|event planner|mehendi|sangeet/i,
-  variants:[{value:"planning",label:"Wedding planning",match:/planning|planner/i},{value:"decor",label:"Décor & flowers",match:/d[eé]cor|flower/i},
-    {value:"venue",label:"Venue / banquet hall",match:/venue|banquet|hall/i},{value:"full",label:"Full-service weddings",match:/full|complete|end to end/i}],
+{ key:"wedding", label:"wedding / events", match:/\b(?:wedding planner|event planner|wedding|marriage|banquet|bridal|mehendi|sangeet)\b/i,
+  variants:[{value:"planning",label:"Wedding planning",match:/\b(?:wedding planning|planner)\b/i},{value:"decor",label:"Décor & flowers",match:/\b(?:d[eé]cor|flowers?)\b/i},
+    {value:"venue",label:"Venue / banquet hall",match:/\b(?:venue|banquet|hall)\b/i},{value:"full",label:"Full-service weddings",match:/\b(?:full-service|complete wedding|end to end)\b/i}],
   services:[
     {name:"Silver package",price:49999,desc:"Décor, stage, lighting and guest management for up to 300 guests."},
     {name:"Gold package",price:99999,desc:"Premium décor, catering coordination, photography and hospitality desk."},
@@ -450,9 +450,9 @@ INDUSTRIES.push(
     {name:"Mr. Subramani",quote:"As the bride's father, I was a guest for the first time. Worth every rupee.",role:"Father of the bride"},
     {name:"Ritu Malhotra",quote:"Décor looked like the mood board, catering got compliments all night.",role:"Gold package"}],
   themes:["rose","cream","dark"], fonts:["display","serif","rounded"], layouts:["banner","center","split"], defaultGoal:"booking" },
-{ key:"photography", label:"photography", match:/photograph|photo studio|videograph|cinematograph|photo ?shoot|portrait studio/i,
-  variants:[{value:"portrait",label:"Portraits & family",match:/portrait|family|baby|newborn/i},{value:"commercial",label:"Commercial / product",match:/commercial|product|brand/i},
-    {value:"events",label:"Events & celebrations",match:/event|birthday|corporate/i},{value:"studio",label:"Studio shoots",match:/studio/i}],
+{ key:"photography", label:"photography", match:/\b(?:photo studio|portrait studio|photograph\w*|videograph\w*|cinematograph\w*|photo ?shoot)\b/i,
+  variants:[{value:"portrait",label:"Portraits & family",match:/\b(?:portraits?|family|baby|newborn)\b/i},{value:"commercial",label:"Commercial / product",match:/\b(?:commercial|product photography|brand shoot)\b/i},
+    {value:"events",label:"Events & celebrations",match:/\b(?:events?|birthday|corporate)\b/i},{value:"studio",label:"Studio shoots",match:/\bstudio shoots?\b/i}],
   services:[
     {name:"Portrait session",price:4999,desc:"1-hour studio session, 15 edited photos, same-week delivery."},
     {name:"Family / baby shoot",price:7999,desc:"Relaxed 2-hour session at studio or home, props included."},
@@ -476,10 +476,10 @@ INDUSTRIES.push(
     {name:"CloudNine Apparel",quote:"Product photos lifted our marketplace conversion noticeably.",role:"E-commerce client"},
     {name:"Rahul & Sneha",quote:"Candid shots caught moments we didn't even see happening.",role:"Event coverage"}],
   themes:["dark","minimal","slate"], fonts:["display","instrument","mono"], layouts:["banner","minimal","grid"], defaultGoal:"booking" },
-{ key:"repair", label:"repair / home services", match:/repair|plumb|electrician|appliance|service cent|mechanic|ac service|pest control|carpenter|home service|handyman/i,
-  variants:[{value:"appliance",label:"Appliance repair",match:/appliance|fridge|washing machine|ac\b|air condition/i},
-    {value:"home",label:"Plumbing / electrical",match:/plumb|electric/i},{value:"electronics",label:"Mobile / electronics",match:/mobile|electronics|laptop/i},
-    {value:"general",label:"General home services",match:/home service|handyman|pest|carpenter/i}],
+{ key:"repair", label:"repair / home services", match:/\b(?:appliance repair|service cent\w*|ac service|pest control|home services?|repair\w*|plumb\w*|electrician|appliance|mechanic|carpenter|handyman)\b/i,
+  variants:[{value:"appliance",label:"Appliance repair",match:/\b(?:appliance|fridge|washing machine|ac|air condition\w*)\b/i},
+    {value:"home",label:"Plumbing / electrical",match:/\b(?:plumb\w*|electric\w*)\b/i},{value:"electronics",label:"Mobile / electronics",match:/\b(?:mobile|electronics|laptop)\b/i},
+    {value:"general",label:"General home services",match:/\b(?:home services?|handyman|pest control|carpenter)\b/i}],
   services:[
     {name:"Inspection visit",price:299,desc:"Diagnosis at your door; adjusted in the repair bill if you proceed."},
     {name:"AC general service",price:599,desc:"Foam-jet cleaning, gas check and cooling test."},
@@ -503,9 +503,9 @@ INDUSTRIES.push(
     {name:"Ashok Patil",quote:"Washing machine PCB repaired with warranty card. Still running a year later.",role:"Appliance repair"},
     {name:"Fathima S.",quote:"Technician photo and ID shared before arrival — felt safe as a woman living alone.",role:"Plumbing"}],
   themes:["ocean","sunshine","slate"], fonts:["instrument","condensed","classic"], layouts:["left","grid","center"], defaultGoal:"booking" },
-{ key:"automobile", label:"automobile", match:/automobile|car service|bike service|car wash|auto parts|tyre|car dealer|vehicle service|two wheeler|four wheeler/i,
-  variants:[{value:"service",label:"Vehicle service & repair",match:/service|repair/i},{value:"wash",label:"Car wash & detailing",match:/wash|detailing|polish/i},
-    {value:"parts",label:"Auto parts & accessories",match:/parts|accessories|tyre/i},{value:"sales",label:"Vehicle sales",match:/dealer|sales|used cars?/i}],
+{ key:"automobile", label:"automobile", match:/\b(?:car service|bike service|car wash|auto parts|car dealer|vehicle service|car repair|bike repair|vehicle repair|two wheeler|four wheeler|automobile|tyres?)\b/i,
+  variants:[{value:"service",label:"Vehicle service & repair",match:/\b(?:vehicle|car|bike) (?:service|repair)\b/i},{value:"wash",label:"Car wash & detailing",match:/\b(?:car wash|wash|detailing|polish)\b/i},
+    {value:"parts",label:"Auto parts & accessories",match:/\b(?:auto parts|accessories|tyres?)\b/i},{value:"sales",label:"Vehicle sales",match:/\b(?:dealer|vehicle sales|used cars?)\b/i}],
   services:[
     {name:"General service (car)",price:3499,desc:"Oil, filters, 40-point check, wash and vacuum included."},
     {name:"Bike general service",price:999,desc:"Oil change, chain, brakes and full inspection."},
@@ -529,9 +529,9 @@ INDUSTRIES.push(
     {name:"Aravind M.",quote:"Pickup from office, WhatsApp updates, drop by evening. Effortless.",role:"General service"},
     {name:"Nisha Verma",quote:"Ceramic coating still beads water after a year. Proper job.",role:"Detailing"}],
   themes:["dark","slate","terracotta"], fonts:["condensed","geometric","mono"], layouts:["banner","grid","left"], defaultGoal:"booking" },
-{ key:"hotel", label:"hotel / travel", match:/hotel|resort|homestay|guest house|travel agency|tour package|holiday package|travels\b/i,
-  variants:[{value:"hotel",label:"Hotel",match:/hotel/i},{value:"resort",label:"Resort",match:/resort/i},
-    {value:"homestay",label:"Homestay",match:/homestay|guest house/i},{value:"travel",label:"Travel / tour packages",match:/travel|tour|holiday/i}],
+{ key:"hotel", label:"hotel / travel", match:/\b(?:guest house|travel agency|tour package|holiday package|hotel|resort|homestay|travels)\b/i,
+  variants:[{value:"hotel",label:"Hotel",match:/\bhotel\b/i},{value:"resort",label:"Resort",match:/\bresort\b/i},
+    {value:"homestay",label:"Homestay",match:/\b(?:homestay|guest house)\b/i},{value:"travel",label:"Travel / tour packages",match:/\b(?:travel|tour|holiday)\b/i}],
   services:[
     {name:"Deluxe room (per night)",price:2499,desc:"King bed, breakfast, fast Wi-Fi and late checkout on request."},
     {name:"Family suite (per night)",price:4499,desc:"Two rooms, living area and kids stay free under 10."},
@@ -555,9 +555,9 @@ INDUSTRIES.push(
     {name:"Col. R. Singh (Retd.)",quote:"Spotless rooms, disciplined service, breakfast worth waking for.",role:"Family stay"},
     {name:"Team Offsite, FinEdge",quote:"40 people, conference + stay handled end to end. Zero hiccups.",role:"Corporate booking"}],
   themes:["ocean","cream","royal"], fonts:["serif","display","humanist"], layouts:["banner","split","center"], defaultGoal:"booking" },
-{ key:"jewellery", label:"jewellery", match:/jewellery|jewelry|gold shop|diamond|silver articles|ornaments/i,
-  variants:[{value:"gold",label:"Gold jewellery",match:/gold/i},{value:"diamond",label:"Diamond jewellery",match:/diamond/i},
-    {value:"bridal",label:"Bridal sets",match:/bridal|wedding/i},{value:"silver",label:"Silver & fashion jewellery",match:/silver|fashion/i}],
+{ key:"jewellery", label:"jewellery", match:/\b(?:gold shop|silver articles|jewellery|jewelry|diamond|ornaments)\b/i,
+  variants:[{value:"gold",label:"Gold jewellery",match:/\bgold\b/i},{value:"diamond",label:"Diamond jewellery",match:/\bdiamond\b/i},
+    {value:"bridal",label:"Bridal sets",match:/\b(?:bridal|wedding)\b/i},{value:"silver",label:"Silver & fashion jewellery",match:/\b(?:silver|fashion jewellery)\b/i}],
   services:[
     {name:"22K gold chains",price:0,desc:"BIS-hallmarked, daily-wear and occasion designs. Making charges from 8%."},
     {name:"Bridal sets",price:0,desc:"Complete muhurtham sets with exchange and buy-back assurance."},
@@ -581,9 +581,9 @@ INDUSTRIES.push(
     {name:"Akhil Reddy",quote:"Making charges explained line by line. Exchange value was the best of three shops.",role:"Gold exchange"},
     {name:"Pooja Sharma",quote:"Custom ring from a Pinterest photo — identical, delivered in 12 days.",role:"Custom design"}],
   themes:["dark","royal","rose"], fonts:["display","serif","instrument"], layouts:["minimal","split","center"], defaultGoal:"visit", products:true },
-{ key:"boutique", label:"boutique / fashion", match:/boutique|fashion|clothing|saree|garments|apparel|tailor|ethnic wear/i,
-  variants:[{value:"women",label:"Women's boutique",match:/women|ladies|saree|kurti/i},{value:"men",label:"Men's fashion",match:/men|menswear/i},
-    {value:"kids",label:"Kids wear",match:/kids|children/i},{value:"bridal",label:"Bridal / ethnic wear",match:/bridal|ethnic|lehenga/i}],
+{ key:"boutique", label:"boutique / fashion", match:/\b(?:ethnic wear|bridal boutique|boutique|fashion|clothing|sarees?|garments|apparel|tailors?)\b/i,
+  variants:[{value:"women",label:"Women's boutique",match:/\b(?:women|ladies|sarees?|kurtis?)\b/i},{value:"men",label:"Men's fashion",match:/\b(?:men|menswear)\b/i},
+    {value:"kids",label:"Kids wear",match:/\b(?:kids|children)\b/i},{value:"bridal",label:"Bridal / ethnic wear",match:/\b(?:bridal|ethnic|lehenga)\b/i}],
   services:[
     {name:"New festive collection",price:1499,desc:"Season's kurtis, sarees and co-ords from ₹1,499."},
     {name:"Bridal & occasion wear",price:9999,desc:"Lehengas and silk sarees with in-house alteration."},
@@ -607,9 +607,9 @@ INDUSTRIES.push(
     {name:"Maria George",quote:"Video shopping from Kochi, delivered in 3 days, exactly as shown.",role:"Online order"},
     {name:"Tanvi Desai",quote:"Cotton kurtis that still look new after a year of washes.",role:"Regular customer"}],
   themes:["rose","minimal","cream"], fonts:["display","serif","geometric"], layouts:["grid","split","banner"], defaultGoal:"sales", products:true },
-{ key:"construction", label:"construction / interiors", match:/construction|interior design|architect|renovation|contractor|civil work|home interiors|modular kitchen/i,
-  variants:[{value:"construction",label:"Construction",match:/construction|civil/i},{value:"interior",label:"Interior design",match:/interior|modular/i},
-    {value:"architecture",label:"Architecture",match:/architect/i},{value:"renovation",label:"Renovation",match:/renovation|remodel/i}],
+{ key:"construction", label:"construction / interiors", match:/\b(?:interior design|home interiors|modular kitchen|kitchen renovation|bathroom renovation|civil work|construction|architect\w*|renovation|contractor)\b/i,
+  variants:[{value:"construction",label:"Construction",match:/\b(?:construction|civil)\b/i},{value:"interior",label:"Interior design",match:/\b(?:interiors?|modular)\b/i},
+    {value:"architecture",label:"Architecture",match:/\barchitect\w*\b/i},{value:"renovation",label:"Renovation",match:/\b(?:renovation|remodel\w*)\b/i}],
   services:[
     {name:"Home construction (per sq ft)",price:1899,desc:"Structure to finish with branded materials and stage-wise billing."},
     {name:"Full home interiors",price:499999,desc:"Modular kitchen, wardrobes, TV unit and lighting for 2/3 BHK."},
@@ -633,9 +633,9 @@ INDUSTRIES.push(
     {name:"Dr. Neha Pillai",quote:"3 BHK interiors in 52 days, weekly photos, zero follow-up needed from me.",role:"Home interiors"},
     {name:"Mohd. Salim",quote:"Estimate had every material brand named. Final bill matched it.",role:"Renovation"}],
   themes:["slate","terracotta","minimal"], fonts:["condensed","geometric","instrument"], layouts:["split","grid","left"], defaultGoal:"leads" },
-{ key:"finance", label:"finance / CA", match:/chartered accountant|\bca firm\b|tax consultant|accounting|gst filing|insurance advisor|mutual fund|financial advisor|loan consultant|audit firm/i,
-  variants:[{value:"ca",label:"CA / audit firm",match:/chartered|audit/i},{value:"tax",label:"Tax & GST filing",match:/tax|gst/i},
-    {value:"insurance",label:"Insurance advisory",match:/insurance/i},{value:"investment",label:"Investment advisory",match:/mutual fund|investment/i}],
+{ key:"finance", label:"finance / CA", match:/\b(?:chartered accountant|ca firm|tax consultant|gst filing|insurance advisor|mutual funds?|financial advisor|loan consultant|audit firm|accounting)\b/i,
+  variants:[{value:"ca",label:"CA / audit firm",match:/\b(?:chartered|audit)\b/i},{value:"tax",label:"Tax & GST filing",match:/\b(?:tax|gst)\b/i},
+    {value:"insurance",label:"Insurance advisory",match:/\binsurance\b/i},{value:"investment",label:"Investment advisory",match:/\b(?:mutual funds?|investment)\b/i}],
   services:[
     {name:"GST filing (monthly)",price:1499,desc:"Returns, reconciliation and notices handled end to end."},
     {name:"Income tax filing",price:999,desc:"Salaried and business ITR with deduction review."},
@@ -660,8 +660,8 @@ INDUSTRIES.push(
     {name:"Startup Founder, Bengaluru",quote:"Incorporation to first audit — one team, zero chasing.",role:"Pvt Ltd client"}],
   themes:["royal","ocean","minimal"], fonts:["classic","serif","instrument"], layouts:["minimal","left","split"], defaultGoal:"leads" },
 { key:"generic", label:"business", match:/./,
-  variants:[{value:"services",label:"Services business",match:/service/i},{value:"products",label:"Products / shop",match:/product|shop|store/i},
-    {value:"professional",label:"Professional practice",match:/consult|practice|professional/i},{value:"local",label:"Local business",match:/local|nearby/i}],
+  variants:[{value:"services",label:"Services business",match:/\bservices?\b/i},{value:"products",label:"Products / shop",match:/\b(?:products?|shop|store)\b/i},
+    {value:"professional",label:"Professional practice",match:/\b(?:consult\w*|practice|professional)\b/i},{value:"local",label:"Local business",match:/\b(?:local|nearby)\b/i}],
   services:[
     {name:"Basic service",price:999,desc:"Essential package with clear deliverables and timelines."},
     {name:"Standard service",price:1999,desc:"Our most chosen option — full service with support."},
@@ -742,20 +742,254 @@ export function industryKeywords(key: string): string[] {
   for (const s of ind.services) add(s.name);
   return [...out];
 }
-/** Industry = earliest industry word in the prompt ("kirana grocery store"
- *  is grocery, "wedding photography" is wedding, "cake shop" is café). */
+/**
+ * Industry detection, scored — NOT pure earliest-keyword. The old
+ * earliest-match rule let a stray word hijack the whole catalogue:
+ * "spacious" contains "spa", so a coffee-shop brief generated salon
+ * services ("Haircut & styling"), a salon CTA ("Book my chair") and
+ * a "Spa & wellness" eyebrow under coffee copy. Match regexes are
+ * now word-bounded, and matches score:
+ *   multi-word business phrase ("coffee shop", "beauty parlour",
+ *   "dental clinic", "modular kitchen")  = 4
+ *   single industry word ("salon", "spa") = 1
+ *   either inside the subject segment ("website for my X …") = +3
+ * Highest score wins; ties break to the earliest match, then KB
+ * order ("kirana grocery store" grocery, "wedding photography"
+ * wedding, "cake shop" café, "spa-like ambience coffee shop" café —
+ * the phrase outranks the adjective).
+ */
+function subjectSpan(prompt: string): [number, number] {
+  const forMatch = prompt.match(
+    /\bfor\s+(?:my\s+|our\s+|a\s+|an\s+|the\s+)?([^.;,]+)/i);
+  if (forMatch && forMatch.index !== undefined) {
+    const start = forMatch.index + forMatch[0].length - forMatch[1].length;
+    return [start, start + forMatch[1].length];
+  }
+  // No "for …" segment: the opening clause carries the subject
+  // ("coffee shop website with …", "salon page for bookings" has a
+  // for-segment of "bookings", which matches no industry anyway).
+  const clause = prompt.split(/[.;,]/)[0] ?? prompt;
+  return [0, clause.length];
+}
 export function detectIndustryKey(prompt: string): string {
-  let best = "generic"; let bestPos = Infinity;
+  const [spanStart, spanEnd] = subjectSpan(prompt);
+  let best = "generic"; let bestScore = 0; let bestPos = Infinity;
+  let bestPhrase = false;
   for (const ind of INDUSTRIES) {
     if (ind.key === "generic") continue;
-    const m = prompt.match(ind.match);
-    if (m && m.index !== undefined && m.index < bestPos) { bestPos = m.index; best = ind.key; }
+    const global = new RegExp(ind.match.source, "gi");
+    for (const m of prompt.matchAll(global)) {
+      if (m.index === undefined) continue;
+      const phrase = m[0].trim().split(/\s+/).length >= 2;
+      const inSubject = m.index >= spanStart && m.index < spanEnd;
+      const score = (phrase ? 4 : 1) + (inSubject ? 3 : 0);
+      // Ties: a business phrase beats a lone adjective in the
+      // opening clause ("spa-like ambience, coffee shop website"),
+      // then earliest wins.
+      if (score > bestScore ||
+          (score === bestScore && phrase && !bestPhrase) ||
+          (score === bestScore && phrase === bestPhrase &&
+            m.index < bestPos)) {
+        bestScore = score; bestPos = m.index; bestPhrase = phrase;
+        best = ind.key;
+      }
+    }
   }
   return best;
 }
+/** Variant = earliest variant word in the prompt (list order only
+ *  breaks ties), so "spa with hair services" is a spa and a stray
+ *  later mention cannot relabel the business. */
 export function detectVariant(ind: IndustryKB, prompt: string): string | null {
-  for (const v of ind.variants) if (v.match?.test(prompt)) return v.value;
-  return null;
+  let best: string | null = null; let bestPos = Infinity;
+  for (const v of ind.variants) {
+    const m = v.match ? prompt.match(v.match) : null;
+    if (m && m.index !== undefined && m.index < bestPos) {
+      bestPos = m.index; best = v.value;
+    }
+  }
+  return best;
+}
+
+/* ---------------- industry coherence (foreign catalogue gate) ------- */
+
+/**
+ * Signature terms per industry: words/phrases that only make sense
+ * for that trade. A generated page for industry X whose services,
+ * CTA, eyebrow, FAQs or testimonials carry another industry's
+ * signature term (or its exact catalogue service/CTA/variant label)
+ * is cross-industry leakage — the salon-services-on-a-coffee-shop
+ * bug. Terms are deliberately distinctive, never shared vocabulary
+ * ("consultation", "membership", "package" belong to many trades).
+ */
+export const INDUSTRY_SIGNATURE_TERMS: Record<string, string[]> = {
+  salon: ["haircut", "beard trim", "beard shaping", "facial", "keratin",
+    "manicure", "pedicure", "bridal makeup", "hair colour", "hair color",
+    "hair spa", "stylist", "book my chair", "beauty parlour",
+    "beauty parlor", "nail studio", "hot-towel shave"],
+  clinic: ["doctor consultation", "dental cleaning", "root canal",
+    "physiotherapy", "vaccination", "health checkup", "prescription",
+    "paediatrics", "pediatrics", "dermatologist", "gynaecologist",
+    "gynecologist"],
+  cafe: ["cappuccino", "espresso", "croissant", "sourdough",
+    "filter coffee", "masala chai", "cold brew", "latte", "barista",
+    "patisserie"],
+  restaurant: ["biryani", "thali", "tandoor", "cloud kitchen", "salna",
+    "raita", "dine-in"],
+  gym: ["personal training", "weight-loss program", "crossfit", "zumba",
+    "pilates", "dumbbell", "workout", "yoga batch"],
+  coaching: ["demo class", "neet", "jee", "spoken english", "crash course",
+    "board exam", "tuition", "test series"],
+  school: ["campus tour", "admissions open", "pre-kg", "kindergarten",
+    "playschool", "montessori", "student-teacher"],
+  agency: ["growth audit", "cost per lead", "seo", "brand identity",
+    "social media management", "marketing agency"],
+  software: ["saas", "api access", "erp", "crm software",
+    "14 days free trial", "free trial (14 days)"],
+  trader: ["wholesale", "trade pricing", "rate card", "reseller",
+    "resellers"],
+  grocery: ["kirana", "monthly provisions",
+    "provision store", "daily needs"],
+  realestate: ["site visit", "home loan", "legal verification",
+    "nri desk", "bhk", "plots"],
+  wedding: ["sangeet", "mehendi", "banquet", "wedding planner", "mandap"],
+  photography: ["photo shoot", "photoshoot", "portrait session",
+    "cinematography", "wedding album", "edited gallery"],
+  repair: ["plumber", "electrician", "appliance repair", "pest control",
+    "carpenter", "handyman"],
+  automobile: ["car wash", "tyre", "tyres", "wheel alignment",
+    "bike service", "car service", "auto parts"],
+  hotel: ["homestay", "guest house", "tour package", "holiday package",
+    "resort"],
+  jewellery: ["hallmarked", "gold jewellery", "diamond jewellery",
+    "silver articles", "ornaments", "karat"],
+  boutique: ["saree", "sarees", "lehenga", "ethnic wear", "kurti",
+    "kurtis", "tailoring", "garments"],
+  construction: ["modular kitchen", "interior design", "renovation",
+    "architect", "civil work", "false ceiling"],
+  finance: ["gst filing", "income tax", "chartered accountant",
+    "mutual fund", "mutual funds", "tax consultant"],
+  generic: [],
+};
+/**
+ * Industries whose vocabulary legitimately appears on each other's
+ * pages (a wedding page sells bridal makeup, sarees and photography;
+ * a café and a restaurant share a menu). Signature terms from a
+ * related industry are not leakage. Everything else is.
+ */
+export const RELATED_INDUSTRIES: Record<string, string[]> = {
+  cafe: ["restaurant"], restaurant: ["cafe", "hotel"],
+  wedding: ["salon", "photography", "hotel", "boutique", "jewellery",
+    "restaurant"],
+  photography: ["wedding"], hotel: ["wedding", "restaurant"],
+  coaching: ["school"], school: ["coaching"],
+  trader: ["grocery", "boutique"], grocery: ["trader"],
+  boutique: ["trader", "wedding"], jewellery: ["wedding"],
+  salon: ["wedding"], construction: ["realestate"],
+  realestate: ["construction"],
+};
+export interface ForeignTerm { term: string; industry: string }
+const normPhrase = (s: string): string =>
+  s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+/** Exact catalogue phrases (services/menu items, CTAs, variant
+ *  labels) owned by each industry, minus phrases shared with another
+ *  industry ("Home delivery", "Book an appointment", "Visit us" are
+ *  nobody's signature). */
+/** Cross-trade facilities, not signatures: any business may bill
+ *  GST, take WhatsApp orders or offer a free consultation. */
+const CATALOGUE_PHRASE_EXCLUSIONS = new Set([
+  "gst billing", "order on whatsapp", "home delivery",
+  "free consultation", "custom quote", "call us", "visit us",
+  "see pricing",
+]);
+const CATALOGUE_PHRASES: Map<string,
+  { industry: string; prefixOnly: boolean; firstWord: string }> =
+  (() => {
+    const owners = new Map<string, Set<string>>();
+    const variantLabels = new Set<string>();
+    const add = (key: string, phrase: string, variant = false) => {
+      const n = normPhrase(phrase);
+      if (n.split(" ").length < 2 || CATALOGUE_PHRASE_EXCLUSIONS.has(n))
+        return;
+      if (!owners.has(n)) owners.set(n, new Set());
+      owners.get(n)!.add(key);
+      if (variant) variantLabels.add(n);
+    };
+    for (const ind of INDUSTRIES) {
+      // "generic" is the fallback, not a trade — its phrases are
+      // nobody's foreign catalogue.
+      if (ind.key === "generic") continue;
+      for (const s of ind.services) add(ind.key, s.name);
+      for (const cat of ind.menuCategories ?? [])
+        for (const s of cat.items) add(ind.key, s.name);
+      for (const list of Object.values(ind.ctas))
+        for (const c of list ?? []) add(ind.key, c);
+      for (const v of ind.variants) add(ind.key, v.label, true);
+    }
+    const out = new Map<string,
+      { industry: string; prefixOnly: boolean; firstWord: string }>();
+    for (const [phrase, keys] of owners)
+      if (keys.size === 1)
+        out.set(phrase, { industry: [...keys][0],
+          firstWord: phrase.split(" ")[0],
+          // Variant labels ("Spa & wellness") are eyebrows: they
+          // leak as a prefix ("Spa & wellness in Mannai"), not as a
+          // substring of an honest service ("Custom design studio").
+          prefixOnly: variantLabels.has(phrase) });
+    return out;
+  })();
+/**
+ * Foreign-industry terms in `text` for a page of `industryKey`
+ * ("generic" = unknown subject: every known catalogue is foreign).
+ * `subject` exempts terms the user's own subject names ("tiffin
+ * subscription" may say tiffin); `allowed` exempts exact phrases the
+ * user/workspace supplied (prompt-named services, brief buttons,
+ * real products) — user intent is not leakage.
+ */
+export function findForeignIndustryTerms(
+  text: string, industryKey: string,
+  opts: { subject?: string | null; allowed?: Iterable<string> } = {},
+): ForeignTerm[] {
+  if (!text) return [];
+  const own = getIndustry(industryKey).key;
+  const related = new Set(RELATED_INDUSTRIES[own] ?? []);
+  const subjectNorm = ` ${normPhrase(opts.subject ?? "")} `;
+  const allowed = new Set([...(opts.allowed ?? [])].map(normPhrase));
+  const textNorm = ` ${normPhrase(text)} `;
+  if (allowed.has(normPhrase(text))) return [];
+  const found: ForeignTerm[] = [];
+  const seen = new Set<string>();
+  const consider = (term: string, industry: string, prefixOnly = false) => {
+    const n = normPhrase(term);
+    if (!n || seen.has(n) || industry === own || related.has(industry))
+      return;
+    if (allowed.has(n) || subjectNorm.includes(` ${n} `)) return;
+    const hit = prefixOnly
+      ? normPhrase(text) === n || normPhrase(text).startsWith(`${n} `)
+      : textNorm.includes(` ${n} `) || textNorm.includes(` ${n}s `);
+    if (hit) {
+      seen.add(n);
+      found.push({ term, industry });
+    }
+  };
+  // First-word index keeps this cheap enough to run per generated
+  // item: only phrases whose first word appears in the text (or its
+  // plural) are ever considered.
+  const textWords = new Set(normPhrase(text).split(" ").filter(Boolean));
+  const candidates = (firstWord: string) =>
+    textWords.has(firstWord) || textWords.has(`${firstWord}s`);
+  for (const ind of INDUSTRIES) {
+    if (ind.key === own || related.has(ind.key)) continue;
+    for (const term of INDUSTRY_SIGNATURE_TERMS[ind.key] ?? [])
+      if (candidates(normPhrase(term).split(" ")[0]))
+        consider(term, ind.key);
+  }
+  for (const [phrase, { industry, prefixOnly, firstWord }]
+      of CATALOGUE_PHRASES)
+    if (candidates(firstWord)) consider(phrase, industry, prefixOnly);
+  // Longest first: "Haircut & styling" explains the leak better
+  // than the bare "haircut" inside it.
+  return found.sort((a, b) => b.term.length - a.term.length);
 }
 
 /** Indian cities/areas recognised for location interpolation. */

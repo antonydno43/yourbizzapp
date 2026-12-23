@@ -43,6 +43,33 @@
   --color-cyan-500: #2f8a4c;
   --color-cyan-600: #176b3a;
   --color-cyan-700: #12572f;
+  /* violet/purple were NOT remapped: the old logo gradient
+     (indigo->violet->cyan) rendered green-PURPLE-green, and every
+     violet accent stayed purple against the green/yellow/cream
+     theme. Map them to the sunshine/olive family — distinct from
+     the deep-green primary, still on-theme. */
+  --color-violet-50: #fdf6d8;
+  --color-violet-100: #faedbb;
+  --color-violet-200: #f5dd8a;
+  --color-violet-300: #eec95c;
+  --color-violet-400: #dfae2e;
+  --color-violet-500: #c48f14;
+  --color-violet-600: #97700a;
+  --color-violet-700: #7c5a08;
+  --color-violet-800: #5f450a;
+  --color-violet-900: #42300a;
+  --color-violet-950: #2a1e05;
+  --color-purple-50: #fdf6d8;
+  --color-purple-100: #faedbb;
+  --color-purple-200: #f5dd8a;
+  --color-purple-300: #eec95c;
+  --color-purple-400: #dfae2e;
+  --color-purple-500: #c48f14;
+  --color-purple-600: #97700a;
+  --color-purple-700: #7c5a08;
+  --color-purple-800: #5f450a;
+  --color-purple-900: #42300a;
+  --color-purple-950: #2a1e05;
   --color-brand-yellow: #ffd964;
   --color-brand-cream: #faf6ec;
 }
@@ -69,9 +96,9 @@ body {
   50% { transform: translateY(-10px); }
 }
 @keyframes pulse-ring {
-  0% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.35); }
-  70% { box-shadow: 0 0 0 14px rgba(99, 102, 241, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0); }
+  0% { box-shadow: 0 0 0 0 rgba(23, 107, 58, 0.35); }
+  70% { box-shadow: 0 0 0 14px rgba(23, 107, 58, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(23, 107, 58, 0); }
 }
 @keyframes shimmer {
   from { background-position: 200% 0; }
@@ -99,7 +126,7 @@ body {
 .anim-pop { animation: pop 0.25s ease-out both; }
 
 .shimmer-text {
-  background: linear-gradient(110deg, #4f46e5 20%, #06b6d4 40%, #4f46e5 60%);
+  background: linear-gradient(110deg, #176b3a 20%, #c48f14 40%, #176b3a 60%);
   background-size: 200% 100%;
   -webkit-background-clip: text;
   background-clip: text;
@@ -112,7 +139,7 @@ body {
 
 /* Kanban drag feedback */
 .kanban-dragging { opacity: 0.5; transform: rotate(1deg) scale(0.98); }
-.kanban-over { outline: 2px dashed #6366f1; outline-offset: -2px; background: #eef2ff; }
+.kanban-over { outline: 2px dashed #176b3a; outline-offset: -2px; background: #eef6ee; }
 
 /* Scrollbar polish */
 ::-webkit-scrollbar { width: 8px; height: 8px; }

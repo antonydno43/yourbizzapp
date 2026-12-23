@@ -18,7 +18,7 @@ import { HoneypotFields } from "@/components/honeypot";
 import { DynamicFormFields } from "@/components/dynamic-form-fields";
 import type { FormField } from "@/lib/form-fields";
 import { submitWebForm } from "@/app/f/actions";
-import { subscribeNewsletter, submitPageEnquiry } from "@/app/p/actions";
+import { subscribeNewsletter, submitCustomModuleFlow, submitPageEnquiry } from "@/app/p/actions";
 import { DietaryBadges, FieldControl, inputCls } from "@/components/page-flows/fields";
 import { CartProvider, LiveMenuBlock, OrderBlock } from "@/components/page-flows/MenuOrder";
 import {
@@ -30,8 +30,11 @@ import { LocationBlock, WhatsAppCtaBlock } from "@/components/page-flows/StaticB
 import { UtmCapture } from "@/components/page-flows/Analytics";
 import { QaPanel } from "@/components/page-flows/QaPanel";
 import {
-  loadFlow, loadQaData, resolveMenuCategories, workspaceOwner,
+  loadCustomModuleBlocks, loadFlow, loadQaData, resolveMenuCategories,
+  workspaceOwner,
 } from "@/components/page-flows/server";
+import { AppScreenBlock } from "@/components/page-flows/AppScreens";
+import { CustomModuleBlock } from "@/components/page-flows/CustomModuleBlock";
 import type {
   FlowBlockContext, MenuCategoryData, QaData,
 } from "@/components/page-flows/types";
@@ -204,8 +207,14 @@ async function loadPage(orgSlug: string, pageSlug: string) {
       .eq("org_id", org.id).eq("is_active", true).limit(100)
       .then((r) => r, () => ({ data: [] })),
   ]);
+  // Live custom-module blocks (owner-bound custom-list only): records
+  // read permission-safely by the flow; unbound blocks stay static.
+  const customModuleBlocks = await loadCustomModuleBlocks(
+    supabase, org.id, allBlocks as unknown as Record<string, unknown>[])
+    .catch(() => new Map());
   return { org, page, testimonials: testimonials ?? [], products: products ?? [],
     embeddedForms, connectedFormSlug, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews,
+    customModuleBlocks,
     siblingPages: (siblingPages ?? []) as { slug: string; title: string }[],
     formSlugs: ((activeForms ?? []) as { slug: string }[]).map((f) => f.slug) };
 }
@@ -349,7 +358,7 @@ export default async function PublicPage({ params, searchParams }: {
     }
     notFound();
   }
-  const { org, page, testimonials, products, embeddedForms, connectedFormSlug, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews, siblingPages, formSlugs } = data;
+  const { org, page, testimonials, products, embeddedForms, connectedFormSlug, liveMenu, liveMenuEmptyMessage, kbFaqs, approvedReviews, siblingPages, formSlugs, customModuleBlocks } = data;
   const theme = resolveDesign(page.theme, (page as Record<string, unknown>).design as PageDesign | null);
   const blocks = ((page.blocks ?? []) as PageBlock[]).filter((b) => !b.hidden);
   // View count — PUBLIC visits only, and never silently broken.
@@ -1318,8 +1327,26 @@ export default async function PublicPage({ params, searchParams }: {
                 </footer>); }
               case "carousel": return (
                 <CarouselBlock block={b} theme={theme} brand={brand} />);
-              case "custom-list": return (
-                <CustomListBlock block={b} theme={theme} brand={brand} />);
+              case "custom-list": {
+                const live = customModuleBlocks.get(String(b.id));
+                // Bound + module resolved: live records/screens/form.
+                // Otherwise the static block items, exactly as before.
+                if (live?.module) return (
+                  <CustomModuleBlock ctx={flowCtx}
+                    heading={str(b.heading) || live.module.name}
+                    sub={str(b.sub) || undefined}
+                    data={live}
+                    submitLabel={str(b.submitLabel) || undefined}
+                    action={b.allowSubmit === true
+                      ? (fd) => submitCustomModuleFlow(
+                          flowCtx.orgId, flowCtx.pageId,
+                          String(b.moduleSlug ?? ""), fd)
+                      : undefined} />);
+                return (
+                  <CustomListBlock block={b} theme={theme} brand={brand} />);
+              }
+              case "app-screen": return (
+                <AppScreenBlock ctx={flowCtx} block={b} />);
               case "quote": return (
                 <QuoteBlock ctx={flowCtx}
                   heading={str(b.heading) || "Request a quote"}

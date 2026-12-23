@@ -382,6 +382,8 @@ export async function submitSupportFlow(
     phone: get(fd, "phone") || undefined,
     issue: get(fd, "subject"),
     category: get(fd, "category") || undefined,
+    priority: ["low", "medium", "high", "urgent"].includes(get(fd, "priority"))
+      ? get(fd, "priority") : undefined,
     orderNo: get(fd, "order_number") || undefined,
     message: get(fd, "message"),
   };
@@ -740,6 +742,36 @@ export async function submitNewsletterFlow(
     confirmUrlBase: base ? `${base}/newsletter/confirm` : undefined,
   }, "Almost there — please check your email and click the confirmation link to finish subscribing.",
   validate);
+}
+
+/* ---------------- custom module (live records + submit) ---------------- */
+
+/**
+ * Visitor submission into a bound custom module. The module slug and
+ * field values arrive from the browser and are never trusted: the
+ * flow re-resolves the module inside this org, drops unknown/system
+ * fields, validates against the module schema and holds the record
+ * pending approval. Page verification + honeypot + rate limit are
+ * runFlow's, same as every other public flow.
+ */
+export async function submitCustomModuleFlow(
+  orgId: string, pageId: string, moduleSlug: string, fd: FormData
+): Promise<FlowResult> {
+  const values: Record<string, unknown> = {};
+  for (const key of new Set(fd.keys())) {
+    if (!key.startsWith("cm_")) continue;
+    const all = fd.getAll(key).filter((v) => typeof v === "string") as string[];
+    values[key.slice(3)] = all.length > 1 ? all : (all[0] ?? "");
+  }
+  return runFlow("custom-module", orgId, pageId, fd,
+    { moduleSlug: cleanText(moduleSlug, 60), values },
+    "Thanks! Your entry was received and will appear once approved.",
+    () => (!cleanText(moduleSlug, 60)
+      ? "This section is not connected to a module right now." : null) ??
+      (!Object.keys(values).length
+        ? "Please fill in the form first." : null) ??
+      (fd.get("consent") !== "on"
+        ? "Please tick the consent box so we can review your entry." : null));
 }
 
 /* ---------------- analytics beacons ---------------- */
