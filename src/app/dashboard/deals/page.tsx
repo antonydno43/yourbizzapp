@@ -10,11 +10,16 @@ import { inrShort } from "@/lib/utils";
 import { FORECAST_CATEGORIES, forecastMeta, pipelineColor, type PipelineRow, type StageRow } from "@/lib/crm";
 import { ListToolbar, NoResults } from "@/components/list-toolbar";
 import { filterByQuery, dueState } from "@/lib/list-enhance";
+import { SavedViewsBar } from "@/components/saved-views-bar";
+import { SubmitButton } from "@/components/submit-button";
+import { hiddenFields, visibleColumns } from "@/lib/crm-depth";
+import { loadFieldAccess, loadMembers } from "@/lib/crm-permissions";
+import { bulkDealAction } from "../crm-depth-actions";
 
 export default async function DealsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ pipeline?: string; done?: string; error?: string; q?: string; closing?: string }>;
+  searchParams: Promise<{ pipeline?: string; done?: string; error?: string; q?: string; closing?: string; view?: string }>;
 }) {
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
@@ -40,15 +45,29 @@ export default async function DealsPage({
     .select("name, is_closed_won, is_closed_lost")
     .eq("org_id", org.orgId).order("position")).data ?? []) as StageRow[];
 
+  // Field-level permissions: hidden deal columns never leave the DB.
+  const hidden = hiddenFields(await loadFieldAccess(supabase, org.orgId, "deals", org.role));
+  const dealColumns = visibleColumns(
+    ["id", "title", "amount_paise", "probability", "stage", "expected_close_date",
+     "updated_at", "pipeline_id", "next_step", "territory", "forecast_category"],
+    hidden
+  ).join(", ") + ", accounts(name), contacts(first_name, last_name)";
   let dealQuery = supabase.from("deals")
-    .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, pipeline_id, next_step, territory, forecast_category, accounts(name), contacts(first_name, last_name)")
+    .select(dealColumns)
     .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(500);
   if (activePipeline) dealQuery = dealQuery.or(`pipeline_id.eq.${activePipeline.id},pipeline_id.is.null`);
   const { data: dealsRaw } = await dealQuery.then((r) => r, () => ({ data: null }));
-  const deals = (dealsRaw ?? (await supabase.from("deals")
-    .select("id, title, amount_paise, probability, stage, expected_close_date, updated_at, accounts(name), contacts(first_name, last_name)")
+  const fallbackColumns = visibleColumns(
+    ["id", "title", "amount_paise", "probability", "stage", "expected_close_date", "updated_at"],
+    hidden
+  ).join(", ") + ", accounts(name), contacts(first_name, last_name)";
+  const deals = ((dealsRaw ?? (await supabase.from("deals")
+    .select(fallbackColumns)
     .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(500)).data ?? []) as unknown as
-    Parameters<typeof DealsBoard>[0]["deals"];
+    Record<string, unknown>[]).map((d) => ({
+      amount_paise: 0, probability: 0, stage: "", expected_close_date: null,
+      ...d,
+    })) as unknown as Parameters<typeof DealsBoard>[0]["deals"];
 
   const wonStage = stages.find((s) => s.is_closed_won)?.name;
   const lostStage = stages.find((s) => s.is_closed_lost)?.name;
@@ -70,6 +89,8 @@ export default async function DealsPage({
   const otherPipelineDeals = Math.max(0, (totalDealCount ?? deals.length) - deals.length);
   const wonTotal = deals.filter((d) => d.stage === wonStage)
     .reduce((sum, d) => sum + d.amount_paise, 0);
+  const members = await loadMembers(supabase, org.orgId);
+  const listView = query.view === "list";
   const filteredDeals = filterByQuery(deals, query.q ?? "", (d) => [
     d.title, d.stage,
     (d.accounts as unknown as { name: string } | null)?.name,
@@ -109,10 +130,10 @@ export default async function DealsPage({
         </div>
         <div className="relative mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
           {[
-            { label: "Open pipeline", value: inrShort(forecast.total), sub: `${openDeals.length} open deals` },
-            { label: "Weighted forecast", value: inrShort(forecast.weighted), sub: "probability-adjusted" },
-            { label: "Commit", value: inrShort(rollup.find((r) => r.key === "commit")?.total ?? 0), sub: "rep-committed to close" },
-            { label: "Closed won", value: inrShort(wonTotal), sub: "in this pipeline" },
+            { label: "Open pipeline", value: hidden.has("amount_paise") ? "Hidden" : inrShort(forecast.total), sub: `${openDeals.length} open deals` },
+            { label: "Weighted forecast", value: hidden.has("amount_paise") ? "Hidden" : inrShort(forecast.weighted), sub: "probability-adjusted" },
+            { label: "Commit", value: hidden.has("amount_paise") ? "Hidden" : inrShort(rollup.find((r) => r.key === "commit")?.total ?? 0), sub: "rep-committed to close" },
+            { label: "Closed won", value: hidden.has("amount_paise") ? "Hidden" : inrShort(wonTotal), sub: "in this pipeline" },
           ].map((stat) => (
             <div key={stat.label} className="rounded-2xl bg-white/10 p-4 ring-1 ring-white/20 backdrop-blur">
               <p className="text-[11px] font-bold uppercase tracking-widest text-indigo-200">{stat.label}</p>
@@ -147,6 +168,16 @@ export default async function DealsPage({
           {otherPipelineDeals} deal{otherPipelineDeals === 1 ? "" : "s"} in your other pipeline{pipelineList.length > 2 ? "s" : ""} — switch pipeline above to see {otherPipelineDeals === 1 ? "it" : "them"}.
         </p>
       )}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SavedViewsBar orgId={org.orgId} userId={org.userId} entity="deals"
+          currentQuery={[activePipeline && `pipeline=${activePipeline.id}`, query.q && `q=${encodeURIComponent(query.q)}`, query.closing && `closing=${encodeURIComponent(query.closing)}`, listView && "view=list"].filter(Boolean).join("&")} />
+        <span className="flex gap-1 rounded-full border border-slate-300 bg-white p-1 text-xs font-semibold">
+          <Link href={`/dashboard/deals${activePipeline ? `?pipeline=${activePipeline.id}` : ""}`}
+            className={`rounded-full px-3 py-1 ${listView ? "text-slate-600" : "bg-indigo-600 text-white"}`}>Board</Link>
+          <Link href={`/dashboard/deals?view=list${activePipeline ? `&pipeline=${activePipeline.id}` : ""}`}
+            className={`rounded-full px-3 py-1 ${listView ? "bg-indigo-600 text-white" : "text-slate-600"}`}>List</Link>
+        </span>
+      </div>
       <Card className="p-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-semibold text-slate-900">Forecast by category</h2>
@@ -159,7 +190,7 @@ export default async function DealsPage({
                 <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${r.tone}`}>{r.label}</span>
                 <span className="text-xs text-slate-400">{r.count} deals</span>
               </div>
-              <p className="mt-1.5 text-lg font-extrabold text-slate-900">{inrShort(r.total)}</p>
+              <p className="mt-1.5 text-lg font-extrabold text-slate-900">{hidden.has("amount_paise") ? "Hidden" : inrShort(r.total)}</p>
               <div className="mt-1 h-2 overflow-hidden rounded-full bg-slate-100">
                 <div className={`h-full rounded-full bg-gradient-to-r ${r.bar} transition-all`}
                   style={{ width: `${Math.round((r.total / maxRollup) * 100)}%` }} />
@@ -190,6 +221,62 @@ export default async function DealsPage({
         </Card>
       ) : deals.length > 0 && filteredDeals.length === 0 ? (
         <NoResults noun="deals" clearHref={activePipeline ? `/dashboard/deals?pipeline=${activePipeline.id}` : "/dashboard/deals"} />
+      ) : listView ? (
+        <form action={bulkDealAction}>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Bulk</span>
+            <select name="bulk_action" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" defaultValue="assign_me">
+              <option value="assign_me">Assign to me</option>
+              <option value="assign_to">Assign to teammate…</option>
+              <option value="set_forecast">Set forecast category…</option>
+              <option value="delete">Delete selected</option>
+            </select>
+            <select name="bulk_value" aria-label="Forecast category" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium">
+              <option value="commit">Commit</option>
+              <option value="best_case">Best case</option>
+              <option value="pipeline">Pipeline</option>
+              <option value="omitted">Omitted</option>
+            </select>
+            <select name="assignee_id" aria-label="Assign to teammate" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium">
+              {members.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+            <SubmitButton pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
+              Apply to selected
+            </SubmitButton>
+          </div>
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[720px] text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                    <th className="px-4 py-3"><span className="sr-only">Select</span></th>
+                    <th className="px-4 py-3">Deal</th>
+                    <th className="px-4 py-3">Account</th>
+                    <th className="px-4 py-3">Stage</th>
+                    <th className="px-4 py-3">Amount</th>
+                    <th className="px-4 py-3">Expected close</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredDeals.map((d) => (
+                    <tr key={d.id} className="border-b border-slate-100 last:border-0 hover:bg-indigo-50/40">
+                      <td className="px-4 py-3">
+                        <input type="checkbox" name="deal_ids" value={d.id} aria-label={`Select ${d.title}`} className="h-4 w-4 rounded" />
+                      </td>
+                      <td className="px-4 py-3">
+                        <Link href={`/dashboard/deals/${d.id}`} className="font-medium text-slate-900 hover:text-indigo-700">{d.title}</Link>
+                      </td>
+                      <td className="px-4 py-3 text-slate-600">{(d.accounts as unknown as { name: string } | null)?.name ?? "—"}</td>
+                      <td className="px-4 py-3 text-slate-600">{hidden.has("stage") ? "Hidden" : d.stage}</td>
+                      <td className="px-4 py-3 font-semibold text-slate-900">{hidden.has("amount_paise") ? "Hidden" : inrShort(d.amount_paise)}</td>
+                      <td className="px-4 py-3 text-slate-500">{hidden.has("expected_close_date") ? "Hidden" : (d.expected_close_date ?? "—")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </form>
       ) : (
         <DealsBoard stages={stages} deals={filteredDeals} />
       )}

@@ -1,5 +1,8 @@
 import crypto from "crypto";
-import { annualPricePaise, isPaidPlanId, planById, type PlanId } from "./plans.ts";
+import {
+  annualChargePaise, isPaidPlanId, monthlyChargePaise, planById,
+  type PlanId,
+} from "./plans.ts";
 
 /**
  * Pure billing decisions + the activation orchestration, split from
@@ -9,7 +12,8 @@ import { annualPricePaise, isPaidPlanId, planById, type PlanId } from "./plans.t
  *
  * Money rules enforced here (never trust the browser):
  *  - amount must EXACTLY equal the server-side monthly or annual
- *    price for the plan named in Razorpay's own notes — paying
+ *    charge (plan price + 18% GST, as advertised "+ GST") for the
+ *    plan named in Razorpay's own notes — paying
  *    Starter can never activate Scale, an over/under-payment or a
  *    foreign-currency amount can never activate anything;
  *  - payment entity must be `captured`, INR, and bound to the order /
@@ -60,8 +64,10 @@ export function activationTerms(
   if (currency !== "INR") return null;
   if (!Number.isInteger(amountPaise) || amountPaise <= 0) return null;
   const p = planById(plan);
-  if (amountPaise === p.pricePaise) return { interval: "monthly", periodDays: 30 };
-  if (amountPaise === annualPricePaise(p)) return { interval: "annual", periodDays: 365 };
+  // GST-inclusive charges only: the bare ex-GST price no longer
+  // activates (it was the "+GST advertised, GST never charged" bug).
+  if (amountPaise === monthlyChargePaise(p)) return { interval: "monthly", periodDays: 30 };
+  if (amountPaise === annualChargePaise(p)) return { interval: "annual", periodDays: 365 };
   return null;
 }
 

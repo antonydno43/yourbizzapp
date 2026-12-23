@@ -1,11 +1,11 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
+import { emailShell, isEmailConfigured } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { escapeHtml } from "@/lib/security";
-import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
 import { logAudit } from "@/lib/audit";
-import { isDoNotContact } from "@/lib/do-not-contact";
-import { unsubscribeUrl } from "@/lib/unsubscribe";
+import {
+  checkSendConsent, dispatchEmail, dispatchWhatsApp, unsubscribeFooter,
+} from "@/lib/send-core";
 import { isPublicHttpsUrl } from "@/lib/hardening";
 
 /**
@@ -67,7 +67,9 @@ export type WorkflowEvent =
   | "form.submitted"
   | "pos.order_created"
   | "booking.created"
-  | "subscriber.subscribed";
+  | "subscriber.subscribed"
+  | "schedule.daily"
+  | "schedule.weekly";
 
 export interface WorkflowAction { type: string; [k: string]: unknown }
 
@@ -78,6 +80,8 @@ export const WORKFLOW_ACTION_TYPES = [
   // Phase 3
   "assign_owner", "create_deal", "create_invoice_draft", "create_project",
   "update_field", "approval",
+  // Phase 3-C branching markers (flat list, builder-friendly)
+  "branch", "else", "end_branch",
 ] as const;
 
 interface WorkflowRow {
@@ -281,6 +285,93 @@ export function matchesConditions(
   conditions: Record<string, unknown>, record: Rec,
 ): boolean {
   return evaluateConditions(conditions, record).matched;
+}
+
+
+/* ================= branching + delay timing (pure) ================= */
+
+/**
+ * Expand flat branch markers into one nested branch action:
+ *   branch{field,operator,value} …then steps… else …else steps… end_branch
+ * Nested branches are supported. Unmatched else/end_branch markers
+ * are dropped (validation warns in the builder); an unclosed branch
+ * runs to the end of the list. Already-nested branch actions
+ * ({type:"branch", then:[], else:[]}) pass through.
+ */
+export function expandBranches(actions: WorkflowAction[]): WorkflowAction[] {
+  const out: WorkflowAction[] = [];
+  let i = 0;
+  while (i < (actions ?? []).length) {
+    const a = actions[i];
+    if (a.type === "else" || a.type === "end_branch") { i++; continue; }
+    if (a.type !== "branch" || Array.isArray(a.then)) { out.push(a); i++; continue; }
+    let depth = 1; let elseAt = -1; let j = i + 1;
+    for (; j < actions.length; j++) {
+      if (actions[j].type === "branch" && !Array.isArray(actions[j].then)) depth++;
+      else if (actions[j].type === "end_branch") { depth--; if (!depth) break; }
+      else if (actions[j].type === "else" && depth === 1 && elseAt < 0) elseAt = j;
+    }
+    const thenPart = actions.slice(i + 1, elseAt >= 0 ? elseAt : j);
+    const elsePart = elseAt >= 0 ? actions.slice(elseAt + 1, j) : [];
+    out.push({ ...a, then: expandBranches(thenPart),
+               else: expandBranches(elsePart) });
+    i = j + 1;
+  }
+  return out;
+}
+
+/** Which side of a branch a record takes, with a human detail. */
+export function branchDecision(
+  action: WorkflowAction, record: Rec,
+): { take: "then" | "else"; detail: string } {
+  const conditions = action.conditions ?? (action.field
+    ? { op: "and", conditions: [{
+        field: action.field,
+        operator: action.operator ?? "eq",
+        value: action.value ?? "",
+      }] }
+    : {});
+  const ev = evaluateConditions(conditions, record ?? {});
+  return {
+    take: ev.matched ? "then" : "else",
+    detail: `branch ${ev.matched ? "matched" : "did not match"} ` +
+      `(${ev.detail.join("; ")}) — running the ${ev.matched ? "then" : "else"} steps`,
+  };
+}
+
+/**
+ * When a delay step resumes. Granularity: minutes (min 1), hours,
+ * days, or an explicit `until` ISO timestamp / `until_time` "HH:MM"
+ * (next occurrence, IST — the workspace timezone convention used by
+ * the cron producers). Capped at 30 days. Actual firing cadence is
+ * the cron/tick interval; the stored run_at is exact.
+ */
+export function delayRunAt(action: WorkflowAction, now = new Date()): Date {
+  const cap = now.getTime() + 30 * 86400000;
+  const until = str(action.until);
+  if (until) {
+    const t = Date.parse(until);
+    if (Number.isFinite(t) && t > now.getTime())
+      return new Date(Math.min(t, cap));
+  }
+  const untilTime = str(action.until_time);
+  const m = untilTime.match(/^(\d{1,2}):(\d{2})$/);
+  if (m) {
+    // Next HH:MM in Asia/Kolkata (UTC+5:30, no DST).
+    const ist = new Date(now.getTime() + 330 * 60000);
+    const target = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(),
+      ist.getUTCDate(), Number(m[1]), Number(m[2])) - 330 * 60000;
+    return new Date(target > now.getTime() ? target : target + 86400000);
+  }
+  const minutes = Number(action.minutes);
+  const hours = Number(action.hours);
+  const days = Number(action.days);
+  const totalMinutes =
+    (Number.isFinite(minutes) && minutes > 0 ? minutes : 0) +
+    (Number.isFinite(hours) && hours > 0 ? hours * 60 : 0) +
+    (Number.isFinite(days) && days > 0 ? days * 1440 : 0);
+  const mins = Math.min(30 * 1440, Math.max(1, totalMinutes || 60));
+  return new Date(now.getTime() + mins * 60000);
 }
 
 /** Every field referenced by a condition tree (loop-guard input). */
@@ -649,49 +740,42 @@ export function workflowRecipient(record: Rec): { email: string; phone: string }
   };
 }
 
-/** Email consent gate: suppression list (unsubscribed) + do-not-contact.
- *  Returns the skip reason, or null when sending is allowed. */
+/**
+ * Consent gates — thin wrappers over the shared send core
+ * (src/lib/send-core.ts, Phase 8 dedupe). The core loads the
+ * email_suppressions / do-not-contact / whatsapp_opt_in facts and
+ * decides; these wrappers only translate its decision code into
+ * the workflow step-result wording users already see. Returns the
+ * skip reason, or null when sending is allowed.
+ */
 async function emailConsentBlock(
   svc: SupabaseClient, orgId: string, to: string, record: Rec,
 ): Promise<string | null> {
-  const { data: suppressed } = await svc.from("email_suppressions")
-    .select("id").eq("org_id", orgId).eq("email", to.toLowerCase())
-    .maybeSingle().then((r) => r, () => ({ data: null }));
-  if (suppressed) return "skipped: recipient unsubscribed (suppression list)";
-  if (await isDoNotContact(svc as never, orgId, {
-    email: to, relatedId: (record.id as string) ?? null,
-  })) return "skipped: recipient is do-not-contact";
-  return null;
+  const consent = await checkSendConsent(svc, {
+    orgId, channel: "email", email: to,
+    relatedId: (record.id as string) ?? null,
+    recordDoNotContact: record.do_not_contact === true,
+  });
+  if (consent.allowed) return null;
+  return consent.code === "suppressed"
+    ? "skipped: recipient unsubscribed (suppression list)"
+    : "skipped: recipient is do-not-contact";
 }
 
-/** WhatsApp consent gate: do-not-contact + recorded opt-in. The
- *  record itself may carry whatsapp_opt_in (lead/contact triggers);
- *  otherwise a lead/contact in this workspace matching the phone
- *  (last 10 digits) must have opted in — same rule as broadcasts. */
 async function whatsAppConsentBlock(
   svc: SupabaseClient, orgId: string, phone: string, record: Rec,
 ): Promise<string | null> {
-  if (record.do_not_contact === true)
-    return "skipped: recipient is do-not-contact";
-  if (await isDoNotContact(svc as never, orgId, {
-    phone, relatedId: (record.id as string) ?? null,
-  })) return "skipped: recipient is do-not-contact";
-  if (record.whatsapp_opt_in === true) return null;
-  if (record.whatsapp_opt_in === false)
-    return "skipped: recipient has not opted in to WhatsApp";
-  const tail = phone.replace(/\D/g, "").slice(-10);
-  if (tail.length === 10) {
-    for (const table of ["leads", "contacts"]) {
-      const { data } = await svc.from(table).select("phone")
-        .eq("org_id", orgId).eq("whatsapp_opt_in", true)
-        .not("phone", "is", null).limit(2000)
-        .then((r) => r, () => ({ data: null }));
-      const hit = ((data ?? []) as { phone: string | null }[]).some(
-        (r) => (r.phone ?? "").replace(/\D/g, "").slice(-10) === tail);
-      if (hit) return null;
-    }
-  }
-  return "skipped: recipient has not opted in to WhatsApp";
+  const consent = await checkSendConsent(svc, {
+    orgId, channel: "whatsapp", phone,
+    relatedId: (record.id as string) ?? null,
+    recordOptIn: typeof record.whatsapp_opt_in === "boolean"
+      ? record.whatsapp_opt_in : null,
+    recordDoNotContact: record.do_not_contact === true,
+  });
+  if (consent.allowed) return null;
+  return consent.code === "do_not_contact"
+    ? "skipped: recipient is do-not-contact"
+    : "skipped: recipient has not opted in to WhatsApp";
 }
 
 /* ================= action execution ================= */
@@ -786,25 +870,19 @@ async function runAction(
         `Update from ${sender.businessName}`);
       const body = render(action.body ?? action.message,
         "Hello! Here's an update on your enquiry.");
-      const res = await sendEmail({
+      const res = await dispatchEmail(svc, {
+        orgId,
         to,
         subject: subject.text,
         html: emailShell(
           subject.text,
           escapeHtml(body.text).replace(/\n/g, "<br/>") +
-            `<p style="margin-top:24px;font-size:12px;color:#94a3b8">` +
-            `<a href="${escapeHtml(unsubscribeUrl(orgId, to))}">Unsubscribe</a></p>`,
+            unsubscribeFooter(orgId, to),
           sender
         ),
         sender,
-      });
-      await svc.from("email_logs").insert({
-        org_id: orgId,
-        to_email: to,
-        subject: subject.text,
-        status: res.ok ? "sent" : "failed",
-        provider_id: res.providerId ?? null,
-        related_id: uuidOrNull(record.id),
+        relatedType: "workflow",
+        relatedId: uuidOrNull(record.id),
       });
       return (res.ok ? "email sent" : `email failed: ${res.error}`) +
         missingNote([...subject.missing, ...body.missing]);
@@ -818,20 +896,12 @@ async function runAction(
       if (blocked) return blocked;
       const body = render(action.body ?? action.message,
         "Hello! Thanks for reaching out.");
-      const res = await sendWhatsApp({
-        to: normalizePhone(phone),
+      const res = await dispatchWhatsApp(svc, {
+        orgId,
+        to: phone,
         body: body.text,
         templateName: (action.template as string) || undefined,
-      });
-      await svc.from("whatsapp_messages").insert({
-        org_id: orgId,
-        direction: "outbound",
-        to_phone: normalizePhone(phone),
-        body: body.text,
-        template_name: (action.template as string) || null,
-        status: res.ok ? "sent" : "failed",
-        provider_message_id: res.providerId ?? null,
-        related_id: uuidOrNull(record.id),
+        relatedId: uuidOrNull(record.id),
       });
       return (res.ok ? "whatsapp sent" : `whatsapp failed: ${res.error}`) +
         missingNote(body.missing);
@@ -1168,12 +1238,22 @@ export function dryRunWorkflow(input: {
       step.detail = "runs after the delay above";
     } else switch (type) {
       case "delay": {
-        const hours = Math.min(24 * 30, Math.max(0.01, Number(action.hours) || 1));
         step.status = "would_delay";
-        step.detail = `would wait ${hours}h, then continue`;
+        step.detail = `would wait until ${delayRunAt(action).toISOString()}, then continue`;
         gate = "delay";
         break;
       }
+      case "branch": {
+        const d = branchDecision(action, record);
+        step.detail = d.detail;
+        break;
+      }
+      case "else":
+        step.detail = "else branch starts (steps run only when the branch above did not match)";
+        break;
+      case "end_branch":
+        step.detail = "branch ends";
+        break;
       case "approval": case "request_approval": case "approval_gate": {
         step.status = "would_pause";
         step.detail = "would create an approval request + task and pause " +
@@ -1391,22 +1471,35 @@ async function executeActions(
   actions: WorkflowAction[], record: Rec, ctx: RunContext,
 ): Promise<ExecuteOutcome> {
   const results: string[] = [];
-  for (let i = 0; i < actions.length; i++) {
-    const action = actions[i];
+  const expanded = expandBranches(actions ?? []);
+  for (let i = 0; i < expanded.length; i++) {
+    const action = expanded[i];
+    if (action.type === "branch") {
+      const decision = branchDecision(action, record);
+      results.push(decision.detail);
+      const chosen = (decision.take === "then" ? action.then : action.else) as
+        WorkflowAction[] | undefined;
+      // Chosen steps + everything after the branch run as one list,
+      // so delay/approval inside a branch parks the true remainder.
+      const rest = await executeActions(svc, orgId,
+        [...(chosen ?? []), ...expanded.slice(i + 1)], record, ctx);
+      results.push(...rest.results);
+      return { results, waitingApprovalId: rest.waitingApprovalId };
+    }
     if (action.type === "delay") {
-      const remaining = actions.slice(i + 1);
+      const remaining = expanded.slice(i + 1);
       if (!remaining.length) { results.push("delay with no steps after it"); break; }
       if (!ctx.workflowId) { results.push("delay skipped in direct run"); continue; }
-      const hours = Math.min(24 * 30, Math.max(0.01, Number(action.hours) || 1));
+      const runAt = delayRunAt(action);
       const parked = await parkActions(svc, orgId, ctx.workflowId, remaining,
-        record, new Date(Date.now() + hours * 3600000).toISOString());
+        record, runAt.toISOString());
       results.push(parked
-        ? `delayed ${remaining.length} step(s) by ${hours}h`
+        ? `delayed ${remaining.length} step(s) until ${runAt.toISOString()}`
         : `failed: could not schedule the ${remaining.length} delayed step(s) — they were not run`);
       break;
     }
     if (action.type === "approval" || action.type === "request_approval") {
-      const remaining = actions.slice(i + 1);
+      const remaining = expanded.slice(i + 1);
       const approval = await createApprovalRequest(
         svc, orgId, action, record, ctx, remaining.length);
       if (!approval) {
@@ -1777,4 +1870,82 @@ export async function runWorkflowActions(
     recordTable: opts.triggerEvent ? tableForEvent(opts.triggerEvent) : null,
   });
   return results;
+}
+
+/**
+ * Process due delayed workflow runs — the ONE implementation behind
+ * the daily cron and the frequent /api/cron/tick pinger, so delay
+ * granularity is the tick interval, not a day. Each run is claimed
+ * atomically (pending→processing with a fresh claim stamp; stale
+ * processing rows reclaimed after 10 min) so overlapping ticks
+ * cannot double-execute. Approval-parked rows sit behind a
+ * far-future run_at and are never due here.
+ */
+export async function processDueDelayedRuns(
+  svc: SupabaseClient, limit = 100, now = new Date(),
+): Promise<{ due: number; ran: number; failed: number }> {
+  const summary = { due: 0, ran: 0, failed: 0 };
+  const staleBefore = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
+  let { data: delayed } = await svc.from("workflow_delayed_runs")
+    .select("*")
+    .or(`and(status.eq.pending,run_at.lte.${now.toISOString()}),` +
+        `and(status.eq.processing,claimed_at.lt.${staleBefore})`)
+    .order("run_at", { ascending: true }).limit(limit)
+    .then((r) => r, () => ({ data: null }));
+  if (!delayed) {
+    ({ data: delayed } = await svc.from("workflow_delayed_runs")
+      .select("*").eq("status", "pending")
+      .lte("run_at", now.toISOString()).limit(limit)
+      .then((r) => r, () => ({ data: null })));
+  }
+  summary.due = delayed?.length ?? 0;
+  for (const run of delayed ?? []) {
+    const claimStamp = new Date().toISOString();
+    let claimQuery = svc.from("workflow_delayed_runs")
+      .update({ status: "processing", claimed_at: claimStamp })
+      .eq("id", run.id).eq("status", run.status);
+    claimQuery = run.claimed_at
+      ? claimQuery.eq("claimed_at", run.claimed_at)
+      : claimQuery.is("claimed_at", null);
+    const { data: claimed, error: claimError } = await claimQuery
+      .select("id").maybeSingle()
+      .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
+    if (!claimed && !claimError) continue;
+    let fallbackClaim = false;
+    if (!claimed && claimError) {
+      const { data: fallback } = await svc.from("workflow_delayed_runs")
+        .update({ status: "done" })
+        .eq("id", run.id).eq("status", "pending")
+        .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+      if (!fallback) continue;
+      fallbackClaim = true;
+    }
+    let results: string[];
+    try {
+      results = await runWorkflowActions(
+        svc, run.org_id,
+        (Array.isArray(run.actions) ? run.actions : []) as WorkflowAction[],
+        (run.record ?? {}) as Rec,
+        { workflowId: run.workflow_id });
+    } catch (e) {
+      results = [`failed: ${e instanceof Error ? e.message : "workflow actions failed"}`];
+    }
+    const failed = results.some((r) => r.startsWith("failed"));
+    let finishQuery = svc.from("workflow_delayed_runs")
+      .update({ status: failed ? "failed" : "done" }).eq("id", run.id);
+    finishQuery = fallbackClaim
+      ? finishQuery.eq("status", "done")
+      : finishQuery.eq("status", "processing").eq("claimed_at", claimStamp);
+    const { data: finished } = await finishQuery
+      .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+    if (!finished) continue;
+    summary.ran++;
+    if (failed) summary.failed++;
+    await svc.from("workflow_runs").insert({
+      workflow_id: run.workflow_id,
+      status: failed ? "failed" : "done",
+      detail: { delayed: true, results },
+    }).then(() => undefined, () => undefined);
+  }
+  return summary;
 }

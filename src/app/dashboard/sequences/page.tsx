@@ -1,7 +1,9 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, EmptyState, Field, inputCls } from "@/components/ui";
+import { enrollmentStatusLabel } from "@/lib/crm-lifecycle";
 import { createSequence, enrollInSequence, toggleSequence, updateSequence } from "../growth-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { JustCreatedBadge } from "@/components/urbis";
@@ -30,7 +32,7 @@ export default async function SequencesPage({
         .order("created_at", { ascending: false }),
       supabase
         .from("sequence_enrollments")
-        .select("id, email, status, current_step, next_send_at, sequences(name)")
+        .select("*, sequences(name)")
         .eq("org_id", org.orgId)
         .order("created_at", { ascending: false })
         .limit(20),
@@ -141,13 +143,22 @@ export default async function SequencesPage({
                 {(enrollments ?? []).map((e) => (
                   <li key={e.id} className="flex items-center justify-between gap-3">
                     <span className="min-w-0 truncate text-slate-700">
-                      {e.email}
+                      {e.lead_id || e.contact_id ? (
+                        <Link
+                          href={e.lead_id
+                            ? `/dashboard/leads/${e.lead_id}`
+                            : `/dashboard/contacts/${e.contact_id}`}
+                          className="font-medium text-indigo-700 hover:underline"
+                        >
+                          {e.email}
+                        </Link>
+                      ) : e.email}
                       <span className="text-slate-400">
                         {" "}· {(e.sequences as unknown as { name: string } | null)?.name ?? ""}
                       </span>
                     </span>
-                    <Badge tone={e.status === "active" ? "green" : "slate"}>
-                      {e.status} · step {e.current_step + 1}
+                    <Badge tone={e.status === "active" ? "green" : e.status === "stopped" ? "amber" : "slate"}>
+                      {enrollmentStatusLabel(e)} · step {e.current_step + 1}
                     </Badge>
                   </li>
                 ))}
@@ -225,16 +236,19 @@ export default async function SequencesPage({
         <h2 className="font-semibold text-slate-900">Sequence performance</h2>
         <ul className="mt-3 divide-y divide-slate-100 text-sm">
           {(sequences ?? []).map((seq) => {
-            const enrolled = (enrollments ?? []).filter(
-              (e) => (e.sequences as unknown as { name: string } | null)?.name === seq.name);
+            // Counts from the sequence's own enrollments (embedded),
+            // not the latest-20 recent list matched by name (audit S5).
+            const enrolled = (seq.sequence_enrollments as unknown as
+              { status: string }[] | null) ?? [];
             const active = enrolled.filter((e) => e.status === "active").length;
             const done = enrolled.filter((e) => e.status === "completed").length;
             const unsub = enrolled.filter((e) => e.status === "unsubscribed").length;
+            const replied = enrolled.filter((e) => e.status === "stopped").length;
             return (
               <li key={seq.id} className="flex flex-wrap justify-between gap-2 py-2.5">
                 <span className="font-medium text-slate-800">{seq.name}</span>
                 <span className="text-slate-500">
-                  {enrolled.length} enrolled · {active} active · {done} completed · {unsub} unsubscribed
+                  {enrolled.length} enrolled · {active} active · {done} completed · {replied} stopped on reply · {unsub} unsubscribed
                   {suppressed ? ` · ${suppressed} suppressed overall` : ""}
                 </span>
               </li>

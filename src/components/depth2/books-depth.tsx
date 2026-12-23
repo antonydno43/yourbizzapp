@@ -3,37 +3,51 @@ import { Card, Badge, Field, inputCls } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { inr } from "@/lib/utils";
 import { createVendorBill, payVendorBill, deleteVendorBill } from "@/app/dashboard/depth2-actions";
+import { TDS_SECTIONS, tdsForBill, gstr3bSummary } from "@/lib/finance-ops";
 
 /** Books depth: vendor bills/payables with TDS, balance-sheet snapshot,
  *  GSTR-3B-style summary (output − input GST). */
-export async function BooksDepth({ orgId }: { orgId: string }) {
+export async function BooksDepth({ orgId, gstPeriod }: { orgId: string; gstPeriod?: string }) {
   const supabase = await createClient();
   const [{ data: bills }, { data: invoices }, { data: expenses }] = await Promise.all([
     supabase.from("vendor_bills").select("*").eq("org_id", orgId)
-      .order("due_date", { ascending: true }).limit(100)
+      .order("due_date", { ascending: true }).limit(10000)
       .then((r) => r, () => ({ data: null })),
     supabase.from("invoices")
-      .select("total_paise, tax_paise, amount_paid_paise, status, issue_date")
-      .eq("org_id", orgId).limit(2000),
+      .select("number, customer_name, customer_gstin, customer_state, total_paise, subtotal_paise, tax_percent, tax_paise, amount_paid_paise, status, issue_date")
+      .eq("org_id", orgId).limit(10000)
+      .then((r) => r, () => ({ data: null })),
     supabase.from("expenses").select("amount_paise, spent_on")
-      .eq("org_id", orgId).limit(2000),
+      .eq("org_id", orgId).limit(10000),
   ]);
-  const month = new Date().toISOString().slice(0, 7);
-  const monthInvoices = (invoices ?? []).filter((i) =>
+  let invoiceRows = invoices;
+  if (!invoiceRows) {
+    const retry = await supabase.from("invoices")
+      .select("number, customer_name, total_paise, subtotal_paise, tax_percent, tax_paise, amount_paid_paise, status, issue_date")
+      .eq("org_id", orgId).limit(10000).then((r) => r, () => ({ data: null }));
+    invoiceRows = retry.data as typeof invoices;
+  }
+  const month = /^\d{4}-\d{2}$/.test(gstPeriod ?? "") ? gstPeriod! : new Date().toISOString().slice(0, 7);
+  const monthInvoices = (invoiceRows ?? []).filter((i) =>
     i.issue_date?.startsWith(month) && i.status !== "cancelled");
   const outputGst = monthInvoices.reduce((s, i) => s + i.tax_paise, 0);
   const inputGst = (bills ?? []).filter((b) => b.bill_date?.startsWith(month))
     .reduce((s, b) => s + b.tax_paise, 0);
-  const receivables = (invoices ?? []).filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
+  const receivables = (invoiceRows ?? []).filter((i) => ["sent", "overdue", "partially_paid"].includes(i.status))
     .reduce((s, i) => s + Math.max(0, i.total_paise - i.amount_paid_paise), 0);
-  const collected = (invoices ?? []).reduce((s, i) => s + i.amount_paid_paise, 0);
+  const collected = (invoiceRows ?? []).reduce((s, i) => s + i.amount_paid_paise, 0);
   const spent = (expenses ?? []).reduce((s, e) => s + e.amount_paise, 0);
   const payableOf = (b: NonNullable<typeof bills>[number]) =>
-    b.amount_paise - Math.round(b.amount_paise * Number(b.tds_percent) / 100);
+    tdsForBill({ amountPaise: b.amount_paise, taxPaise: b.tax_paise ?? 0, tdsPercent: Number(b.tds_percent) }).payablePaise;
+  const tdsOf = (b: NonNullable<typeof bills>[number]) =>
+    (b as { tds_amount_paise?: number }).tds_amount_paise
+    || tdsForBill({ amountPaise: b.amount_paise, taxPaise: b.tax_paise ?? 0, tdsPercent: Number(b.tds_percent) }).tdsPaise;
   const payables = (bills ?? []).reduce((s, b) =>
     s + Math.max(0, payableOf(b) - b.amount_paid_paise), 0);
-  const tdsDeducted = (bills ?? []).reduce((s, b) =>
-    s + Math.round(b.amount_paise * Number(b.tds_percent) / 100), 0);
+  const tdsDeducted = (bills ?? []).reduce((s, b) => s + tdsOf(b), 0);
+  const gst3b = gstr3bSummary(
+    (invoiceRows ?? []) as Parameters<typeof gstr3bSummary>[0],
+    bills ?? [], { period: month });
   const today = new Date().toISOString().slice(0, 10);
 
   return (
@@ -65,8 +79,17 @@ export async function BooksDepth({ orgId }: { orgId: string }) {
           <Field label="Amount incl. GST (₹)"><input name="amount_rupees" type="number" min="1" step="0.01" required className={inputCls} /></Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="GST %"><input name="tax_percent" type="number" min="0" max="28" defaultValue="18" className={inputCls} /></Field>
-            <Field label="TDS %"><input name="tds_percent" type="number" min="0" max="30" step="0.1" defaultValue="0" className={inputCls} /></Field>
+            <Field label="TDS % (blank = section rate)"><input name="tds_percent" type="number" min="0" max="30" step="0.1" placeholder="auto" className={inputCls} /></Field>
           </div>
+          <Field label="TDS section">
+            <select name="tds_section" className={inputCls} defaultValue="">
+              <option value="">No TDS</option>
+              {Object.entries(TDS_SECTIONS).map(([code, v]) => (
+                <option key={code} value={code}>{v.label} — {v.defaultPercent}%</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Vendor PAN (for TDS)"><input name="vendor_pan" maxLength={10} placeholder="ABCDE1234F" className={inputCls} /></Field>
           <Field label="Bill date"><input name="bill_date" type="date" defaultValue={today} className={inputCls} /></Field>
           <Field label="Due date"><input name="due_date" type="date" className={inputCls} /></Field>
           <Field label="Category"><input name="category" placeholder="inventory / rent / services" className={inputCls} /></Field>
@@ -92,7 +115,7 @@ export async function BooksDepth({ orgId }: { orgId: string }) {
                     </p>
                     <p className="text-xs text-slate-500">
                       {inr(b.amount_paise)} incl. GST {inr(b.tax_paise)}
-                      {Number(b.tds_percent) > 0 && ` · TDS ${b.tds_percent}%`}
+                      {Number(b.tds_percent) > 0 && ` · TDS ${(b as { tds_section?: string | null }).tds_section ?? ""} ${b.tds_percent}% = ${inr(tdsOf(b))}${(b as { vendor_pan?: string | null }).vendor_pan ? ` · PAN ${(b as { vendor_pan?: string }).vendor_pan}` : ""}`}
                       {b.due_date && ` · due ${b.due_date}`}
                     </p>
                   </div>
@@ -145,10 +168,21 @@ export async function BooksDepth({ orgId }: { orgId: string }) {
             </ul>
           </div>
         </div>
+        <form method="get" action="/dashboard/books" className="mt-4 flex flex-wrap items-end gap-2">
+          <Field label="GST period">
+            <input name="gst_period" type="month" defaultValue={month} className={inputCls} />
+          </Field>
+          <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Show period</button>
+          <a href={`/api/export?entity=gstr1&period=${month}`} className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700">↓ GSTR-1 {month} (B2B/B2C)</a>
+          <a href={`/api/export?entity=gstr3b&period=${month}`} className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700">↓ GSTR-3B {month}</a>
+          <a href="/api/export?entity=hsn" className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700">↓ HSN summary</a>
+        </form>
         <p className="mt-3 text-xs text-slate-400">
-          GSTR-3B style summary for {month}: outward supplies {inr(monthInvoices.reduce((s, i) => s + i.total_paise - i.tax_paise, 0))} taxable ·
-          output tax {inr(outputGst)} · ITC {inr(inputGst)} · net {inr(Math.max(0, outputGst - inputGst))}.
-          File on the GST portal; this is your working summary.
+          GSTR-3B working summary for {month}: {gst3b.invoiceCount} invoices ({gst3b.b2bCount} B2B / {gst3b.b2cCount} B2C) ·
+          outward taxable {inr(gst3b.outwardTaxablePaise)} · CGST {inr(gst3b.cgstPaise)} + SGST {inr(gst3b.sgstPaise)} + IGST {inr(gst3b.igstPaise)} ·
+          ITC {inr(gst3b.itcPaise)} · net payable {inr(gst3b.netPayablePaise)}
+          {gst3b.itcCarriedForwardPaise > 0 ? ` · ITC carried forward ${inr(gst3b.itcCarriedForwardPaise)}` : ""}.
+          Working summary only — file on the GST portal (RCM/exempt/2B matching not included).
         </p>
       </Card>
     </>

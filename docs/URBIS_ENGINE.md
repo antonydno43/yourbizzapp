@@ -39,6 +39,8 @@ prompt (any surface)
   │                              goal, tone, location, audience, services/prices)
   │                              knowledge.ts: industry KB, variants, cities
   ├─ 4 GUIDED / PLAN             generate.ts: guidedQuestions (variant/goal/style)
+  │                              project-spec.ts: prompt → structured project
+  │                                spec (Phase 5, below)
   │                              site-plan.ts: buildSitePlan → review → build
   ├─ 5 COMPOSITIONAL GENERATION  generate.ts: generatePageDraft/generateGuidedPage,
   │                              generateFormDraft, inferModuleFields/inferWorkflow
@@ -182,6 +184,57 @@ event/outbox with retries + dead-letter. 20+ apps are reachable this way
 People, Automation, Analytics, POS, Pages, Calendar, Quotes, custom
 modules…), but coverage is uneven — registry breadth ≠ depth per app, and
 unavailable capabilities must keep answering honestly instead of faking.
+
+### Phase 5 project spec (`project-spec.ts`)
+
+Functional prompts now go prompt → **structured project spec** →
+sitemap/data model/components before anything is built.
+`classifyProjectPrompt()` scores the prompt against nine types —
+restaurant ordering/reservations, real-estate searchable listings,
+school portal, SaaS landing+dashboard, e-commerce, booking
+platform, CRM-style app, portfolio/membership, internal portal —
+requiring a *functional* signal (a plain "website for a coffee
+shop" stays a business website on the existing engine).
+`buildProjectSpec()` composes, per type: a sitemap (pages with
+audience public/customers/members/staff), components that are
+existing Pages block types only, a data model whose entities map to
+real app tables (Inventory products, orders/invoices, CRM
+leads/deals/contacts, Desk cases, appointments, form submissions)
+or to a custom module (`custom_records`) that must still be
+created/published through the existing custom-app flow, wiring
+copied from the `APP_INTEGRATIONS` registry (never invented),
+essential clarifying questions only (max 3, suppressed when the
+prompt or answers already cover them, each with the assumption
+used meanwhile), assumptions, and per-type honest limits.
+Prompt-stated features toggle components (ordering vs
+reservations-only, rent-only listings, admissions on/off, paid vs
+free membership, leave requests). `validateProjectSpec()` gates
+sitemap integrity, allowlisted blocks, registry-true wiring,
+entity/field/facet integrity and type must-haves.
+`materializeSpecPageBlocks()` turns a spec page into the existing
+`pages.blocks` shape with the bindings/fields each flow requires
+and no invented records (live menu/products/listings render real
+records or an honest empty state).
+
+Integration: `buildSitePlan()` attaches `plan.projectSpec`; for
+functional types the spec sitemap drives the plan and
+`generateSiteFromPlan()` materialises spec components — unless the
+brief itself dictated structure (long/structured brief, explicit
+sections/nav, explicit page list), which always wins. Lifecycle is
+the existing flow: plan review (preview) → approve & build draft →
+edit in Pages → publish; nothing auto-publishes. Proof:
+`tests/phase5-pages-spec.test.ts` (24 prompts across all nine
+types + generic fallback).
+
+Honest limits of this layer: blueprints are finite — an unseen
+project type falls back to business-website; copy is composed, not
+invented; custom-module entities show nothing until created and
+published; booking is a request/lead flow, not real-time calendar
+locking; paid checkout/membership/fee collection needs Razorpay
+setup; portal audience is a spec/role gate, not a new auth system;
+no map search, courier rates, attendance/marks, SSO or payouts.
+It is own-engine composition, **not an LLM**, and must never be
+described as one.
 
 ## 2. Variety / the temperature analogue
 

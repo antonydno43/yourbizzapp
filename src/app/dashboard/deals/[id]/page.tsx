@@ -12,6 +12,8 @@ import { togglePlaybookItem, updateDealCrmFields } from "../../crm-actions";
 import { forecastMeta } from "@/lib/crm";
 import { SubmitButton } from "@/components/submit-button";
 import { CustomFieldsCard } from "@/components/custom-fields-card";
+import { LifecycleTraceCard } from "@/components/lifecycle-trace";
+import { RecordTimeline } from "@/components/record-timeline";
 
 export default async function DealDetailPage({
   params, searchParams,
@@ -35,7 +37,7 @@ export default async function DealDetailPage({
     .from("deal_items").select("*").eq("deal_id", id).eq("org_id", org.orgId)
     .order("created_at");
   if (!deal) notFound();
-  const [{ data: stages }, { data: notes }, { data: activities }] = await Promise.all([
+  const [{ data: stages }, { data: _notes }, { data: activities }] = await Promise.all([
     (deal.pipeline_id
       ? supabase.from("deal_stages").select("name, probability_default, required_fields, requires_note, forecast_category, playbook").eq("org_id", org.orgId).eq("pipeline_id", deal.pipeline_id).order("position")
       : supabase.from("deal_stages").select("name, probability_default, required_fields, requires_note, forecast_category, playbook").eq("org_id", org.orgId).order("position"))
@@ -231,20 +233,9 @@ export default async function DealDetailPage({
             </form>
           </Card>
 
+          <RecordTimeline orgId={org.orgId} relatedType="deal" relatedId={deal.id} />
           <Card className="p-5">
-            <h2 className="font-semibold text-slate-900">Timeline</h2>
-            {(notes ?? []).length === 0 && (activities ?? []).length === 0 ? (
-              <p className="mt-3 text-sm text-slate-500">No activity yet.</p>
-            ) : (
-              <ul className="mt-3 space-y-2">
-                {(notes ?? []).map((n) => (
-                  <li key={n.id} className="rounded-xl bg-amber-50 px-4 py-3 text-sm">📝 {n.body}<span className="block text-xs text-slate-400">{fmtDateTime(n.created_at)}</span></li>
-                ))}
-                {(activities ?? []).map((a) => (
-                  <li key={a.id} className="rounded-xl bg-slate-50 px-4 py-3 text-sm"><Badge tone="slate">{a.kind}</Badge> <span className="ml-1 font-medium">{a.subject}</span><span className="block text-xs text-slate-400">{fmtDateTime(a.created_at)}</span></li>
-                ))}
-              </ul>
-            )}
+            <h2 className="font-semibold text-slate-900">Add a note</h2>
             <form action={addNote} className="mt-4 flex gap-2">
               <input type="hidden" name="related_type" value="deal" />
               <input type="hidden" name="related_id" value={deal.id} />
@@ -277,6 +268,7 @@ export default async function DealDetailPage({
           </Card>
         </div>
       </div>
+      <LifecycleTraceCard orgId={org.orgId} dealId={deal.id} contactId={deal.contact_id} />
       <CustomFieldsCard orgId={org.orgId} entity="deal" recordId={deal.id} values={deal.custom_values as Record<string, unknown> | null} />
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Line items</h2>

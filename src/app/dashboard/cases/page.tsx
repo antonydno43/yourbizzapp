@@ -13,6 +13,7 @@ import { SubmitButton } from "@/components/submit-button";
 import { createCannedReply, deleteCannedReply } from "../phase-actions";
 import { fmtDateTime } from "@/lib/utils";
 import { createCase, updateCaseStatus } from "../actions";
+import { bulkUpdateTickets } from "../service-work-actions";
 import { TICKET_TYPES, CHANNELS, typeMeta, channelMeta, statusMeta, slaLabel } from "@/lib/desk";
 import { EmbeddedOnPages } from "@/components/embedded-on-pages";
 import { EMBED_SOURCES } from "@/lib/cross-app-embeds";
@@ -28,7 +29,7 @@ export default async function CasesPage({
   const supabase = await createClient();
   const [
     { data: cases }, { data: accounts }, { data: contacts }, { data: canned },
-    { data: departments }, { data: views },
+    { data: departments }, { data: views }, { data: members },
   ] = await Promise.all([
     supabase.from("cases").select("*, accounts(name), contacts(first_name, last_name)").eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(300),
     supabase.from("accounts").select("id, name").eq("org_id", org.orgId).order("name"),
@@ -38,7 +39,16 @@ export default async function CasesPage({
       .then((r) => r, () => ({ data: null })),
     supabase.from("case_views").select("id, name, filter").eq("org_id", org.orgId).order("name")
       .then((r) => r, () => ({ data: null })),
+    supabase.from("organization_members")
+      .select("profile_id, role, profiles(full_name, email)")
+      .eq("org_id", org.orgId)
+      .then((r) => r, () => ({ data: null })),
   ]);
+  const memberName = new Map((members ?? []).map((m) => {
+    const profile = m.profiles as unknown as
+      { full_name?: string | null; email?: string | null } | null;
+    return [m.profile_id, profile?.full_name || profile?.email || "Team member"];
+  }));
   const allCases = cases ?? [];
   const archivedCount = allCases.filter((c) => c.archived_at).length;
   const all = query.view === "archived"
@@ -269,6 +279,38 @@ export default async function CasesPage({
         </form>
       </Card>
 
+      {list.length > 0 && (
+        <form id="bulk-tickets" action={bulkUpdateTickets}
+          className="flex flex-wrap items-end gap-2 rounded-2xl border border-slate-200 bg-white p-3">
+          <span className="w-full text-xs font-bold uppercase tracking-wide text-slate-400">
+            Bulk actions — tick tickets below, pick one action, apply
+          </span>
+          <select name="bulk_action" aria-label="Bulk action" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" defaultValue="status">
+            <option value="status">Set status</option>
+            <option value="priority">Set priority</option>
+            <option value="assign">Assign to</option>
+            <option value="tag">Add tag</option>
+          </select>
+          <select name="status" aria-label="Bulk status" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+            {["open", "in_progress", "waiting", "resolved", "closed"].map((x) => (
+              <option key={x} value={x}>{x.replace("_", " ")}</option>))}
+          </select>
+          <select name="priority" aria-label="Bulk priority" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+            {["low", "medium", "high", "urgent"].map((x) => <option key={x} value={x}>{x}</option>)}
+          </select>
+          <select name="assignee_id" aria-label="Bulk assignee" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+            <option value="">Unassign</option>
+            {[...memberName.entries()].map(([id, name]) => (
+              <option key={id} value={id}>{name}</option>))}
+          </select>
+          <input name="tag" placeholder="Tag" aria-label="Bulk tag"
+            className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
+          <SubmitButton pendingText="Applying…"
+            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-700">
+            Apply to ticked
+          </SubmitButton>
+        </form>
+      )}
       {list.length === 0 ? (
         <Card><EmptyState icon="cases" title="No tickets in this view" sub="Great — nothing broken here. Try another view." /></Card>
       ) : (
@@ -278,6 +320,8 @@ export default async function CasesPage({
             const isOpen = !["resolved", "closed"].includes(c.status);
             return (
               <div key={c.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 transition hover:bg-indigo-50/40">
+                <input type="checkbox" name="case_id" value={c.id} form="bulk-tickets"
+                  aria-label={`Select ticket ${c.subject}`} className="h-4 w-4 shrink-0 rounded" />
                 <div className="min-w-0 flex-1">
                   <Link href={`/dashboard/cases/${c.id}`}
                     className="text-sm font-semibold text-slate-900 hover:text-indigo-700">
@@ -448,7 +492,7 @@ export default async function CasesPage({
                   .map(([agent, v]) => (
                     <li key={agent} className="flex justify-between py-2.5">
                       <span className="truncate text-slate-600">
-                        {agent === "unassigned" ? "Unassigned" : `Agent ${agent.slice(0, 8)}…`}
+                        {agent === "unassigned" ? "Unassigned" : memberName.get(agent) ?? "Former member"}
                       </span>
                       <span className="text-slate-700">
                         {v.resolved} resolved

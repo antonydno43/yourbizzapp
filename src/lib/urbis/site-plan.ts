@@ -39,6 +39,10 @@ import {
   extractBriefSpec, stripBracketPlaceholders, FLOW_RANK, type BriefSpec,
 } from "./brief-spec.ts";
 export type { BriefSpec };
+import {
+  buildProjectSpec, materializeSpecPageBlocks, type ProjectSpec,
+} from "./project-spec.ts";
+export type { ProjectSpec };
 
 export interface SiteBrief {
   prompt: string;
@@ -90,6 +94,10 @@ export interface SitePlan {
   imageQuery: string;
   /** Extracted brief spec (palette/fonts/sections/menu/buttons). */
   briefSpec?: BriefSpec;
+  /** Phase 5 structured project spec (type/sitemap/data model/
+   *  components/wiring). For functional types it drives the sitemap;
+   *  explicit briefs/page lists keep their own structure. */
+  projectSpec?: ProjectSpec;
   tagline?: string | null;
   /** Sensible defaults taken where the brief was silent (§31). */
   assumptions: string[];
@@ -360,15 +368,40 @@ export function buildSitePlan(
   const sectionNav = spec.navItems.length >= 3 &&
     spec.navItems.filter((n) => FLOW_TARGETS.has(n.target)).length >=
       Math.ceil(spec.navItems.length / 2);
+  const projectSpec = buildProjectSpec(b.prompt,
+    { businessName, seed, answers: answers.answers });
+  // Functional project types (ordering, listings, portal, store,
+  // booking platform, CRM, membership, internal, SaaS) get the
+  // spec sitemap — unless the brief itself dictated structure
+  // (explicit sections/nav or an explicit page list), which always wins.
+  // A brief dictates structure only when it is long/structured
+  // (ram's coffee/storefront briefs) or lists sections/nav itself;
+  // a short functional prompt ("restaurant with ordering and
+  // reservations") also trips brief-spec's explicit flag via
+  // inferred sections, and must still get the spec sitemap.
+  const briefDictated = spec.nav.length >= 3 ||
+    /\bsections?\s*[:\-]/i.test(b.prompt) ||
+    (b.prompt.length > 160 && spec.explicit);
+  const useSpecSitemap = projectSpec.type !== "business-website" &&
+    !briefDictated && !sectionNav && !requestedPages(b);
   const slugs = requestedPages(b) ??
-    (sectionNav ? ["home"] : ["home", "about", "services", "contact"]);
+    (useSpecSitemap ? projectSpec.sitemap.map((p) => p.slug)
+      : sectionNav ? ["home"] : ["home", "about", "services", "contact"]);
   const ordered = [...new Set([
     ...(slugs.includes("home") ? ["home"] : []),
     ...slugs.filter((s) => s !== "home" && s !== "contact"),
     ...(slugs.includes("contact") ? ["contact"] : []),
   ])];
   const subjectLabel = a.subject ?? ind.label;
-  const pages: PlannedPage[] = ordered.map((slug) => {
+  const specPages: PlannedPage[] | null = useSpecSitemap
+    ? projectSpec.sitemap.map((p) => ({
+        slug: p.slug, title: p.title, purpose: p.purpose,
+        sections: p.components.map((c) => ({
+          type: c.blockType, heading: c.heading, purpose: c.purpose })),
+        seoTitle: p.seoTitle, seoDescription: p.seoDescription,
+      }))
+    : null;
+  const pages: PlannedPage[] = specPages ?? ordered.map((slug) => {
     const def = PAGE_DEFS[slug] ?? { title: slug.replace(/\b\w/g, (c) => c.toUpperCase()), purpose: "Custom page" };
     return {
       slug, title: def.title, purpose: def.purpose,
@@ -451,6 +484,14 @@ export function buildSitePlan(
       "workspace address if set, otherwise a clearly editable address " +
       "placeholder to replace before publishing.");
   }
+  if (useSpecSitemap) {
+    for (const line of projectSpec.assumptions) {
+      if (!assumptions.includes(line)) assumptions.push(line);
+    }
+    for (const limit of projectSpec.limits.slice(0, 2)) {
+      assumptions.push(`Honest limit: ${limit}`);
+    }
+  }
   const basePalette = PAGE_THEMES[draft.theme];
   const palette = spec.palette.length ? {
     ...basePalette,
@@ -478,9 +519,21 @@ export function buildSitePlan(
           .map((n) => ({ ...n,
             href: pages.length > 1 && n.href.startsWith("#")
               ? `/home${n.href}` : n.href }))
-      : pages.map((p) => ({ label: p.title, href: `/${p.slug}`, slug: p.slug })),
+      : useSpecSitemap
+        ? projectSpec.sitemap.filter((p) => p.nav)
+            .map((p) => ({ label: p.title, href: `/${p.slug}`, slug: p.slug }))
+        : pages.map((p) => ({ label: p.title, href: `/${p.slug}`, slug: p.slug })),
     imageQuery: a.imageQuery, assumptions,
-    questions: guidedQuestions(b.prompt), answers,
+    // Functional types ask only their essential missing slots;
+    // generic sites keep the guided variant/goal/style questions.
+    questions: useSpecSitemap
+      ? projectSpec.clarifyingQuestions.map((q) => ({
+          id: q.id, question: q.question,
+          options: q.options.map((label, i) => ({
+            value: label, label, ...(i === 0 ? { recommended: true } : {}) })),
+        }))
+      : guidedQuestions(b.prompt),
+    answers, projectSpec,
     ...(spec.explicit ? { briefSpec: spec, tagline: spec.tagline } : {}),
   };
 }
@@ -681,6 +734,32 @@ export function generateSiteFromPlan(
   const buildPage = (planned: PlannedPage): GeneratedSitePage => {
     const blocks: PageBlock[] = [];
     const add = (b: PageBlock | null) => { if (b) blocks.push(b); };
+    // Phase 5: functional spec pages materialise their components
+    // (live menu/order/listings/portal screens…) instead of the
+    // generic page skeleton. Explicit briefs never reach here
+    // because their plan carries no spec sitemap.
+    if (plan.projectSpec && plan.projectSpec.type !== "business-website" &&
+        !(spec.nav.length >= 3 || /\bsections?\s*[:\-]/i.test(plan.prompt) ||
+          (plan.prompt.length > 160 && spec.explicit)) &&
+        plan.pages.length === plan.projectSpec.sitemap.length &&
+        plan.pages.every((p, i) => p.slug === plan.projectSpec!.sitemap[i].slug) &&
+        plan.projectSpec.sitemap.some((p) => p.slug === planned.slug)) {
+      for (const b of materializeSpecPageBlocks(
+          plan.projectSpec, planned.slug,
+          { phone, email: ctx.email, address: ctx.address,
+            formSlug: ctx.formSlug, navLinks: plan.navLinks,
+            includeFooter: false })) {
+        blocks.push(b as PageBlock);
+      }
+      add(footerBlock());
+      for (const b of blocks) {
+        for (const k of Object.keys(b)) if (b[k] === undefined) delete b[k];
+      }
+      return { slug: planned.slug, title: planned.title, blocks,
+        theme: plan.theme, design: plan.design,
+        seoTitle: planned.seoTitle, seoDescription: planned.seoDescription,
+        navLinks: plan.navLinks };
+    }
     switch (planned.slug) {
       case "home": {
         if (spec.integration) {

@@ -12,6 +12,8 @@ import { isEmailConfigured, sendEmail, emailShell } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { inr } from "@/lib/utils";
 import { writeFailure } from "@/lib/write-check";
+import { computeQuoteTotals } from "@/lib/integration/quote-totals";
+import { createInvoiceFromQuote } from "@/lib/integration/quote-invoice";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -68,24 +70,50 @@ export async function createSupplier(formData: FormData) {
   redirect("/dashboard/inventory?done=" + encodeURIComponent(`Supplier ${name} added.`));
 }
 
-/* G14: sales order from accepted quote, then invoice it */
+/* G14: sales order from accepted quote, then invoice it.
+ * P0: the order total is computed from the quote's line items +
+ * discount + GST — copying quotes.total_paise made every normal
+ * quote (no acceptance link) a ₹0 order. Only accepted quotes
+ * become sales orders. */
 export async function createSalesOrder(formData: FormData) {
   const org = await ctx();
   const quoteId = cleanText(formData.get("quote_id"), 60);
   const supabase = await createClient();
   const { data: quote } = await supabase.from("quotes")
-    .select("id, status, customer_name, customer_email, total_paise")
-    .eq("id", quoteId).eq("org_id", org.orgId).maybeSingle();
-  if (!quote) throw new Error("Quote not found.");
+    .select("id, status, customer_name, customer_email, discount_percent, accounts(name), contacts(first_name, last_name, email), quote_items(qty, unit_price_paise)")
+    .eq("id", quoteId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!quote)
+    redirect("/dashboard/quotes?error=" + encodeURIComponent(
+      "Quote not found in this workspace — no sales order was created."));
+  const q = quote as unknown as {
+    id: string; status: string;
+    customer_name: string | null; customer_email: string | null;
+    discount_percent?: number;
+    accounts: { name: string } | null;
+    contacts: { first_name: string; last_name: string; email: string | null } | null;
+    quote_items: { qty: number; unit_price_paise: number }[] | null;
+  };
+  if (q.status !== "accepted")
+    redirect("/dashboard/quotes?error=" + encodeURIComponent(
+      `This quote is "${q.status}" — only an accepted quote becomes a sales order. Nothing was created.`));
+  const items = q.quote_items ?? [];
+  if (items.length === 0)
+    redirect("/dashboard/quotes?error=" + encodeURIComponent(
+      "This quote has no line items, so its order total would be ₹0. Add line items first — no sales order was created."));
+  const totals = computeQuoteTotals(items, q.discount_percent);
   const { error } = await supabase.from("sales_orders").insert({
-    org_id: org.orgId, quote_id: quote.id,
-    customer_name: quote.customer_name ?? "Customer",
-    customer_email: quote.customer_email,
-    total_paise: quote.total_paise ?? 0,
+    org_id: org.orgId, quote_id: q.id,
+    customer_name: q.accounts?.name ??
+      (q.contacts ? `${q.contacts.first_name} ${q.contacts.last_name}`.trim() : null) ??
+      q.customer_name ?? "Customer",
+    customer_email: q.contacts?.email ?? q.customer_email,
+    total_paise: totals.totalPaise,
   });
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/quotes");
-  redirect("/dashboard/quotes");
+  redirect("/dashboard/quotes?done=" + encodeURIComponent(
+    `Sales order created for ${inr(totals.totalPaise)} (incl. GST, from the quote line items).`));
 }
 
 export async function invoiceSalesOrder(orderId: string) {
@@ -103,6 +131,34 @@ export async function invoiceSalesOrder(orderId: string) {
   const claimFailure = writeFailure(claimed, "Could not invoice the sales order");
   if (claimFailure)
     redirect("/dashboard/inventory?error=" + encodeURIComponent(`${claimFailure} No invoice was created.`));
+  // Quote-linked order: delegate to THE quote→invoice path (items,
+  // discount, GST, links, idempotent per quote — if acceptance already
+  // invoiced it, that invoice is reused, never duplicated).
+  if (order.quote_id) {
+    try {
+      const result = await createInvoiceFromQuote(supabase, {
+        orgId: org.orgId, userId: org.userId,
+        quoteId: order.quote_id, status: "sent",
+      });
+      revalidatePath("/dashboard/inventory");
+      redirect("/dashboard/books?done=" + encodeURIComponent(
+        result.alreadyExisted
+          ? `Sales order linked to existing invoice ${result.number} — no duplicate was created.`
+          : `Sales order invoiced as ${result.number}.`));
+    } catch (e) {
+      // redirect() above throws NEXT_REDIRECT — never treat as failure.
+      if ((e as { digest?: string })?.digest?.startsWith("NEXT_REDIRECT")) throw e;
+      const rolledBack = await supabase.from("sales_orders")
+        .update({ status: order.status })
+        .eq("id", orderId).eq("org_id", org.orgId).select("id");
+      throw new Error(writeFailure(rolledBack, "rollback")
+        ? `Invoice was NOT created (${e instanceof Error ? e.message : "error"}), and the sales order still shows "invoiced" — fix its status before retrying or the retry will be blocked.`
+        : `Invoice was NOT created: ${e instanceof Error ? e.message : "error"} The sales order was restored; you can safely retry.`);
+    }
+  }
+  // Legacy order with no quote: invoice its stored total (GST backed
+  // out). New orders always carry quote_id, so this cannot diverge
+  // from a quote again.
   const { count } = await supabase.from("invoices")
     .select("id", { count: "exact", head: true }).eq("org_id", org.orgId);
   const tax = Math.round(order.total_paise * 18 / 118);
@@ -450,13 +506,13 @@ export async function sendWhatsAppCatalogue() {
   const body = `Hello from ${org.orgName}! Our latest catalogue:\n\n` +
     (products ?? []).map((p) => `• ${p.name} — ${inr(p.price_paise)}`).join("\n") +
     `\n\nReply to order.`;
-  let { data: people, error: peopleError } = await supabase.from("contacts")
+  // Fail closed: unverifiable opt-in means send to nobody.
+  const { data: people, error: peopleError } = await supabase.from("contacts")
     .select("id, phone").eq("org_id", org.orgId).eq("whatsapp_opt_in", true)
     .not("phone", "is", null).limit(100);
   if (peopleError) {
-    ({ data: people } = await supabase.from("contacts")
-      .select("id, phone").eq("org_id", org.orgId)
-      .not("phone", "is", null).limit(100));
+    redirect("/dashboard/whatsapp?error=" + encodeURIComponent(
+      "Catalogue not sent: WhatsApp opt-in could not be verified, so nobody was messaged."));
   }
   const { sendWhatsApp, normalizePhone } = await import("@/lib/whatsapp");
   const { data: dncRows } = await supabase.from("contacts")

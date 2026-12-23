@@ -23,7 +23,8 @@ const read = (p: string) =>
 test("migration trigger check covers every UI trigger + booking/subscriber", () => {
   const sql = read("supabase/migrations/20261222100000_workflow_triggers_widen.sql")
     + read("supabase/migrations/20261222110000_custom_record_deleted_trigger.sql")
-    + read("supabase/migrations/20261222130000_overdue_triggers.sql");
+    + read("supabase/migrations/20261222130000_overdue_triggers.sql")
+    + read("supabase/migrations/20261223250000_phase3_growth_integration.sql");
   const checks = [...sql.matchAll(
     /add constraint workflows_trigger_event_check\s+check \(trigger_event in \(([\s\S]*?)\)\)/g)];
   const check = checks[checks.length - 1];
@@ -65,12 +66,18 @@ test("workflow sends are consent-gated with customer_* recipient fallback", () =
   const src = read("src/lib/workflows.ts");
   assert.match(src, /record\.customer_email/);
   assert.match(src, /record\.customer_phone/);
-  assert.match(src, /email_suppressions/);
-  assert.match(src, /isDoNotContact/);
-  assert.match(src, /unsubscribeUrl\(orgId, to\)/);
+  // Phase 8: consent facts/decision live in the shared send core;
+  // workflows only translate the decision into step wording.
+  assert.match(src, /checkSendConsent/);
+  assert.match(src, /dispatchEmail/);
+  assert.match(src, /dispatchWhatsApp/);
+  assert.match(src, /unsubscribeFooter\(orgId, to\)/);
   assert.match(src, /whatsapp_opt_in/);
   assert.match(src, /skipped: recipient has not opted in to WhatsApp/);
   assert.match(src, /skipped: recipient unsubscribed/);
+  const core = read("src/lib/send-core.ts");
+  assert.match(core, /email_suppressions/);
+  assert.match(core, /isDoNotContact/);
 });
 
 test("set_lead_status is org-scoped and webhook_post is SSRF-guarded", () => {
@@ -115,7 +122,14 @@ test("workflow consumer dedupes on (event_id, workflow_id) claim-first", () => {
 });
 
 test("delayed workflow runs are claimed atomically in cron", () => {
-  const cron = read("src/app/api/cron/daily/route.ts");
+  // Phase 3-C: the claim logic lives in the shared
+  // processDueDelayedRuns (workflows.ts) used by daily cron + tick;
+  // the daily route delegates to it.
+  const cron = read("src/lib/workflows.ts");
+  assert.match(read("src/app/api/cron/daily/route.ts"),
+    /processDueDelayedRuns\(svc, 100, now\)/);
+  assert.match(read("src/app/api/cron/tick/route.ts"),
+    /processDueDelayedRuns/);
   // Fresh per-run claim stamp (not the shared cron `now`): it is
   // this holder's token, and the guarded finish must match it, so a
   // run reclaimed after the stale window cannot be regressed or
@@ -133,7 +147,7 @@ test("delayed workflow runs are claimed atomically in cron", () => {
     /finishQuery\.eq\("status", "processing"\)\.eq\("claimed_at", claimStamp\)/);
   assert.match(cron, /if \(!finished\) continue;/);
   assert.match(cron, /claimed_at\.lt\./); // stale reclaim
-  assert.match(cron, /another cron won it/);
+  assert.match(cron, /processDueDelayedRuns/);
 });
 
 test("inferWorkflow uses body/title keys the runner actually reads", () => {

@@ -1,12 +1,14 @@
 import { NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase/server";
-import { sendEmail, emailShell, isEmailConfigured, type SenderIdentity } from "@/lib/email";
+import { emailShell, isEmailConfigured, type SenderIdentity } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { escapeHtml } from "@/lib/security";
-import { unsubscribeUrl } from "@/lib/unsubscribe";
-import { isDoNotContact } from "@/lib/do-not-contact";
 import { inr, istToday } from "@/lib/utils";
-import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
+import { cronAuthDecision } from "@/lib/engagement";
+import {
+  checkSendConsent, dispatchEmail, dispatchWhatsApp, nextSendAt,
+  unsubscribeFooter,
+} from "@/lib/send-core";
 
 /**
  * Daily engine (Vercel Cron, see vercel.json):
@@ -17,16 +19,22 @@ import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
  *  3. notifies workspace owners/admins about SLA-breached Desk
  *     tickets,
  *  4. downgrades workspaces whose paid period has ended to Free.
- * Protected by CRON_SECRET when set (Vercel sends it as a Bearer
- * token automatically). Bounded work per run; safe to run twice.
+ * Protected by CRON_SECRET (Vercel sends it as a Bearer token
+ * automatically) and FAIL-CLOSED in production: if the secret is
+ * unset there, the endpoint refuses everyone rather than being
+ * world-triggerable. Local dev without the secret still works.
+ * Bounded work per run; safe to run twice.
  */
 export async function GET(request: Request) {
-  const secret = process.env.CRON_SECRET;
-  if (secret) {
-    const auth = request.headers.get("authorization") ?? "";
-    if (auth !== `Bearer ${secret}`) {
-      return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-    }
+  const auth = cronAuthDecision({
+    secret: process.env.CRON_SECRET,
+    authorization: request.headers.get("authorization"),
+    nodeEnv: process.env.NODE_ENV,
+    vercelEnv: process.env.VERCEL_ENV,
+  });
+  if (!auth.allowed) {
+    console.error(`Cron refused: ${auth.reason}`);
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
   const svc = await createServiceClient();
   const now = new Date();
@@ -66,7 +74,7 @@ export async function GET(request: Request) {
     if (input.relatedId) query = query.eq("related_id", input.relatedId);
     else if (input.matchSubject !== false) query = query.eq("subject", input.subject);
     const { data: prior } = await query
-      .in("status", ["sent", "queued"])
+      .in("status", ["sent", "queued", "delivered", "opened", "clicked"])
       .order("created_at", { ascending: false }).limit(1).maybeSingle()
       .then((r) => r, () => ({ data: null }));
     if (prior) return false;
@@ -81,14 +89,16 @@ export async function GET(request: Request) {
       related_id: input.relatedId ?? null,
     }).select("id").maybeSingle().then((r) => r, () => ({ data: null, error: true }));
     if (claimError || !claim) return false;
-    const res = await sendEmail({ to: input.to, subject: input.subject, html: input.html, sender: input.sender });
-    await svc.from("email_logs")
-      .update({ status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null })
-      .eq("id", claim.id).then(() => undefined, () => undefined);
+    const res = await dispatchEmail(svc, {
+      orgId: input.orgId, to: input.to, subject: input.subject,
+      html: input.html, sender: input.sender,
+      relatedType: input.relatedType, relatedId: input.relatedId ?? null,
+      existingLogId: claim.id,
+    });
     return res.ok;
   }
 
-  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0, recurringExpenses: 0, outboxDone: 0, outboxDead: 0, taskOverdue: 0, invoiceOverdue: 0, leaveRequested: 0 };
+  const summary = { sequenceEmails: 0, invoiceReminders: 0, slaAlerts: 0, downgraded: 0, recurringInvoices: 0, dunning: 0, trialReminders: 0, weeklyReports: 0, greetings: 0, duplicateAlerts: 0, quoteReminders: 0, onboardingEmails: 0, reviewRequests: 0, scheduledSent: 0, scheduledBlocked: 0, recurringExpenses: 0, outboxDone: 0, outboxDead: 0, taskOverdue: 0, invoiceOverdue: 0, leaveRequested: 0, scheduleEmitted: 0 };
 
   /* 0a) Cross-app event outbox: retry/dead-letter sweep (Phase 4).
      Inline delivery handles the happy path; this bounded sweep is
@@ -102,85 +112,11 @@ export async function GET(request: Request) {
     summary.outboxDead = swept.dead;
   }
 
-  /* 0) Delayed workflow steps that are due. Each run is claimed
-     atomically (pending -> processing, migration 20261222100000)
-     before executing, so overlapping cron runs cannot double-send;
-     a 'processing' run stranded by a crash for >10 minutes is
-     reclaimed. Pre-migration the claim falls back to an atomic
-     pending -> done flip (still no double-execute). */
+  /* 0) Delayed workflow steps that are due — shared processor with
+     /api/cron/tick (atomic claim, stale reclaim; see workflows.ts). */
   {
-    const staleBefore = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
-    let { data: delayed } = await svc.from("workflow_delayed_runs")
-      .select("*")
-      .or(`and(status.eq.pending,run_at.lte.${now.toISOString()}),` +
-          `and(status.eq.processing,claimed_at.lt.${staleBefore})`)
-      .limit(100)
-      .then((r) => r, () => ({ data: null }));
-    if (!delayed) {
-      // Pre-migration: no claimed_at column yet.
-      ({ data: delayed } = await svc.from("workflow_delayed_runs")
-        .select("*").eq("status", "pending")
-        .lte("run_at", now.toISOString()).limit(100)
-        .then((r) => r, () => ({ data: null })));
-    }
-    if (delayed?.length) {
-      const { runWorkflowActions } = await import("@/lib/workflows");
-      for (const run of delayed) {
-        // Fresh claim stamp per run (like the outbox sweep): it is
-        // this holder's token, and the finish below must match it.
-        const claimStamp = new Date().toISOString();
-        let claimQuery = svc.from("workflow_delayed_runs")
-          .update({ status: "processing", claimed_at: claimStamp })
-          .eq("id", run.id).eq("status", run.status);
-        // Match the exact prior claim stamp (or its absence) so two
-        // reclaimers of a stale/unstamped row cannot both win.
-        claimQuery = run.claimed_at
-          ? claimQuery.eq("claimed_at", run.claimed_at)
-          : claimQuery.is("claimed_at", null);
-        const { data: claimed, error: claimError } = await claimQuery
-          .select("id").maybeSingle()
-          .then((r) => r, () => ({ data: null, error: { message: "unavailable" } }));
-        if (!claimed && !claimError) continue; // another cron won it
-        let fallbackClaim = false;
-        if (!claimed && claimError) {
-          // Pre-migration fallback claim: atomic pending -> done.
-          const { data: fallback } = await svc.from("workflow_delayed_runs")
-            .update({ status: "done" })
-            .eq("id", run.id).eq("status", "pending")
-            .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
-          if (!fallback) continue;
-          fallbackClaim = true;
-        }
-        let results: string[];
-        try {
-          results = await runWorkflowActions(
-            svc, run.org_id,
-            (Array.isArray(run.actions) ? run.actions : []) as { type: string }[],
-            (run.record ?? {}) as Record<string, unknown>,
-            { workflowId: run.workflow_id });
-        } catch (e) {
-          results = [`failed: ${e instanceof Error ? e.message : "workflow actions failed"}`];
-        }
-        // Guarded finish (outbox pattern): only the holder of THIS
-        // claim writes the outcome. If execution ran past the stale
-        // window and another cron reclaimed the row, this late write
-        // must not regress its status or double-log the run.
-        let finishQuery = svc.from("workflow_delayed_runs")
-          .update({ status: results.some((r) => r.startsWith("failed")) ? "failed" : "done" })
-          .eq("id", run.id);
-        finishQuery = fallbackClaim
-          ? finishQuery.eq("status", "done")
-          : finishQuery.eq("status", "processing").eq("claimed_at", claimStamp);
-        const { data: finished } = await finishQuery
-          .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
-        if (!finished) continue; // reclaimed — the new holder owns it
-        await svc.from("workflow_runs").insert({
-          workflow_id: run.workflow_id,
-          status: results.some((r) => r.startsWith("failed")) ? "failed" : "done",
-          detail: { delayed: true, results },
-        }).then(() => undefined, () => undefined);
-      }
-    }
+    const { processDueDelayedRuns } = await import("@/lib/workflows");
+    await processDueDelayedRuns(svc, 100, now).catch(() => undefined);
   }
 
   /* 1) Cadences: email steps auto-send; call/WhatsApp/task steps create tasks */
@@ -196,13 +132,12 @@ export async function GET(request: Request) {
         { name: string; status: string; org_id: string } | null;
       if (!sequence || sequence.status !== "active") continue;
 
-      const { data: suppressed } = await svc
-        .from("email_suppressions")
-        .select("id")
-        .eq("org_id", enrollment.org_id)
-        .eq("email", enrollment.email)
-        .maybeSingle();
-      if (suppressed || await isDoNotContact(svc as never, enrollment.org_id, { email: enrollment.email })) {
+      const consent = await checkSendConsent(svc, {
+        orgId: enrollment.org_id, channel: "email",
+        email: enrollment.email,
+        relatedId: enrollment.lead_id ?? enrollment.contact_id ?? null,
+      });
+      if (!consent.allowed) {
         await svc.from("sequence_enrollments")
           .update({ status: "unsubscribed" }).eq("id", enrollment.id);
         continue;
@@ -227,7 +162,10 @@ export async function GET(request: Request) {
           .eq("role", "owner").maybeSingle();
         await svc.from("tasks").insert({
           org_id: enrollment.org_id,
-          owner_id: owner?.profile_id ?? null,
+          // Cadence tasks belong to the enrolling rep (Phase 2-A);
+          // workspace owner only for legacy enrollments.
+          owner_id: (enrollment as { enrolled_by?: string }).enrolled_by ??
+            owner?.profile_id ?? null,
           title: `${stepKind === "call" ? "📞 Call" : stepKind === "whatsapp" ? "💬 WhatsApp" : "✅"} ${enrollment.name ?? enrollment.email}: ${step.subject}`,
           description: step.body,
           due_at: now.toISOString(),
@@ -240,7 +178,7 @@ export async function GET(request: Request) {
         await svc.from("sequence_enrollments").update(
           nextTask
             ? { current_step: enrollment.current_step + 1,
-                next_send_at: new Date(now.getTime() + nextTask.delay_days * 86400000).toISOString() }
+                next_send_at: nextSendAt(now, nextTask.delay_days) }
             : { current_step: enrollment.current_step + 1, status: "completed" }
         ).eq("id", enrollment.id);
         continue;
@@ -254,29 +192,36 @@ export async function GET(request: Request) {
       const subject = fill(step.subject);
       const bodyHtml =
         escapeHtml(fill(step.body)).replace(/\n/g, "<br/>") +
-        `<p style="margin-top:24px;font-size:12px;color:#94a3b8">` +
-        `<a href="${escapeHtml(unsubscribeUrl(enrollment.org_id, enrollment.email))}">Unsubscribe</a></p>`;
-      const res = await sendEmail({
+        unsubscribeFooter(enrollment.org_id, enrollment.email);
+      const res = await dispatchEmail(svc, {
+        orgId: enrollment.org_id,
         to: enrollment.email,
         subject,
         html: emailShell(subject, bodyHtml, sender),
         sender,
-      });
-      await svc.from("email_logs").insert({
-        org_id: enrollment.org_id, to_email: enrollment.email, subject,
-        status: res.ok ? "sent" : "failed", provider_id: res.providerId ?? null,
-        related_type: "sequence", related_id: enrollment.sequence_id,
+        // Cadence mail lands on the person's timeline, not only
+        // under the sequence (audit S3/T4).
+        relatedType: enrollment.lead_id ? "lead"
+          : enrollment.contact_id ? "contact" : "sequence",
+        relatedId: enrollment.lead_id ?? enrollment.contact_id ??
+          enrollment.sequence_id,
       });
       if (res.ok) summary.sequenceEmails++;
+      if (!res.ok) {
+        // A failed send must not advance the enrollee (audit R4):
+        // keep the step, retry on the next daily run.
+        await svc.from("sequence_enrollments").update({
+          next_send_at: nextSendAt(now, 1),
+        }).eq("id", enrollment.id);
+        continue;
+      }
 
       const next = (steps ?? [])[enrollment.current_step + 1];
       await svc.from("sequence_enrollments").update(
         next
           ? {
               current_step: enrollment.current_step + 1,
-              next_send_at: new Date(
-                now.getTime() + next.delay_days * 86400000
-              ).toISOString(),
+              next_send_at: nextSendAt(now, next.delay_days),
             }
           : { current_step: enrollment.current_step + 1, status: "completed" }
       ).eq("id", enrollment.id);
@@ -767,7 +712,14 @@ export async function GET(request: Request) {
   }
 
   /* 11) Scheduled messages due now (email + WhatsApp channels;
-         SMS has no provider wired, so it is never offered/sent) */
+         SMS has no provider wired, so it is never offered/sent).
+         Consent is re-checked at send time with the same rules as
+         every other send engine: email suppression + do-not-contact,
+         WhatsApp recorded opt-in + do-not-contact. A blocked message
+         is claimed (never retried into a later consent bypass) and
+         the reason recorded in blocked_reason when that column
+         exists. Sends are logged (email_logs / whatsapp_messages
+         with provider ids) so engagement webhooks can match them. */
   {
     try {
       const { data: due } = await svc.from("scheduled_messages")
@@ -782,19 +734,36 @@ export async function GET(request: Request) {
           .eq("id", msg.id).is("sent_at", null)
           .select("id").maybeSingle().then((r) => r, () => ({ data: null }));
         if (!claimed) continue;
+        const recipient = String(msg.recipient ?? "").trim();
+        const consent = await checkSendConsent(svc, {
+          orgId: msg.org_id, channel: msg.channel,
+          email: msg.channel === "email" ? recipient : null,
+          phone: msg.channel === "whatsapp" ? recipient : null,
+        });
+        if (!consent.allowed) {
+          summary.scheduledBlocked++;
+          console.error(
+            `Scheduled message ${msg.id} blocked: ${consent.reason}.`);
+          await svc.from("scheduled_messages")
+            .update({ blocked_reason: consent.reason }).eq("id", msg.id)
+            .then(() => undefined, () => undefined);
+          continue; // claim kept: blocked is final, never resent
+        }
         const sender = msg.org_id ? await identityFor(msg.org_id) : null;
+        const subject = sender
+          ? `Message from ${sender.businessName}` : "Message from your team";
         const res = msg.channel === "whatsapp"
-          ? await sendWhatsApp({ to: normalizePhone(msg.recipient), body: msg.body })
+          ? await dispatchWhatsApp(svc, {
+              orgId: msg.org_id, to: recipient, body: msg.body,
+            })
           : isEmailConfigured()
-            ? await sendEmail({
-                to: msg.recipient,
-                subject: sender
-                  ? `Message from ${sender.businessName}`
-                  : "Message from your team",
+            ? await dispatchEmail(svc, {
+                orgId: msg.org_id, to: recipient, subject,
                 html: emailShell("Hello", `<p>${escapeHtml(msg.body)}</p>`, sender),
                 sender,
+                relatedType: "scheduled_message", relatedId: msg.id,
               })
-            : { ok: false };
+            : { ok: false as const, providerId: undefined };
         if (res.ok) {
           summary.scheduledSent++;
         } else {
@@ -816,6 +785,9 @@ export async function GET(request: Request) {
     const { scheduleIdempotencyKey } = await import(
       "@/lib/integration/events-core");
     const istDay = istToday(now);
+    const { emitScheduleTriggers } = await import("@/lib/integration/events");
+    summary.scheduleEmitted =
+      (await emitScheduleTriggers(svc, now).catch(() => ({ emitted: 0 }))).emitted;
 
     const { data: overdueTasks } = await svc.from("tasks")
       .select("id, org_id, title, due_at, priority, owner_id, status")

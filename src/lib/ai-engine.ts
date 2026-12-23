@@ -20,14 +20,34 @@ export interface LeadSignals {
   lastActivityDaysAgo: number | null;
 }
 
-/** Lead score 0–100. */
-export function scoreLead(s: LeadSignals): { score: number; band: "hot" | "warm" | "cold"; reasons: string[] } {
+export interface ScoreWeights {
+  sourcePoints: Record<string, number>;
+  qualifiedPoints: number;
+  contactedPoints: number;
+  hotThreshold: number;
+  warmThreshold: number;
+}
+
+export const DEFAULT_SCORE_WEIGHTS: ScoreWeights = {
+  sourcePoints: {
+    referral: 25, event: 20, website: 15, social: 12, advertisement: 10, cold_call: 5, other: 8,
+  },
+  qualifiedPoints: 20,
+  contactedPoints: 10,
+  hotThreshold: 70,
+  warmThreshold: 40,
+};
+
+/** Lead score 0–100. Weights default to the built-in model; a
+ *  workspace may override them in Settings (lead_scoring_settings). */
+export function scoreLead(
+  s: LeadSignals,
+  weights: ScoreWeights = DEFAULT_SCORE_WEIGHTS
+): { score: number; band: "hot" | "warm" | "cold"; reasons: string[] } {
   let score = 0;
   const reasons: string[] = [];
 
-  const sourcePoints: Record<string, number> = {
-    referral: 25, event: 20, website: 15, social: 12, advertisement: 10, cold_call: 5, other: 8,
-  };
+  const sourcePoints = weights.sourcePoints;
   score += sourcePoints[s.source] ?? 8;
   if (s.source === "referral") reasons.push("Referred lead");
 
@@ -36,8 +56,8 @@ export function scoreLead(s: LeadSignals): { score: number; band: "hot" | "warm"
   if (s.hasCompany) score += 10;
   if (s.hasEmail && s.hasPhone && s.hasCompany) reasons.push("Complete contact profile");
 
-  if (s.status === "qualified") { score += 20; reasons.push("Marked qualified"); }
-  else if (s.status === "contacted") { score += 10; }
+  if (s.status === "qualified") { score += weights.qualifiedPoints; reasons.push("Marked qualified"); }
+  else if (s.status === "contacted") { score += weights.contactedPoints; }
   else if (s.status === "unqualified") { score -= 20; }
 
   // Engagement: recent activity is the strongest live signal.
@@ -55,7 +75,7 @@ export function scoreLead(s: LeadSignals): { score: number; band: "hot" | "warm"
   }
 
   score = Math.max(0, Math.min(100, Math.round(score)));
-  const band = score >= 70 ? "hot" : score >= 40 ? "warm" : "cold";
+  const band = score >= weights.hotThreshold ? "hot" : score >= weights.warmThreshold ? "warm" : "cold";
   return { score, band, reasons };
 }
 

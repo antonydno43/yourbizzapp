@@ -119,6 +119,12 @@ export interface ContinuationContext {
   /** Current blocks of the linked page, when page_id is set. */
   pageBlocks: unknown[] | null;
   pageTitle: string | null;
+  /** Linked page draft identity for concurrency-guarded edits. */
+  pageSlug?: string | null;
+  pageTheme?: string | null;
+  pageUpdatedAt?: string | null;
+  /** pages.draft_version (Phase 6 migration); null pre-migration. */
+  pageDraftVersion?: number | null;
 }
 
 // ---------------------------------------------------------------------------

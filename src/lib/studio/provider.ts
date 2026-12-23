@@ -1,35 +1,32 @@
 /**
- * Studio provider adapter (spec §4D, §15, detail §22 cost transparency).
+ * Urbis provider status — OWN ENGINE ONLY (ram's ruling, P0 §2.10).
  *
- * Two providers behind one interface:
- *  - local: the existing deterministic Urbis engine. No external API call,
- *    so no per-use API charge. This is the default and always available.
- *  - external: env-gated OFF by default. It only reports "configured" when
- *    URBIS_LLM_PROVIDER and URBIS_LLM_API_KEY are both set server-side, and
- *    in Phase 1 it still refuses to generate rather than fake a result —
- *    live calls land with the Phase 2 slice. External providers charge per
- *    use; this module never claims otherwise.
- *
- * Keys are read from server env only and never returned to the client:
- * providerState() exposes names/status, never values.
+ * There is no external LLM provider in YourBizz and none can be
+ * switched on by environment variables. The previous stub flipped
+ * the AI-page label to "External LLM: <name>" when URBIS_LLM_PROVIDER
+ * + URBIS_LLM_API_KEY were set, while generate() threw and the local
+ * engine did all the work — a trust trap. That stub is removed:
+ * providerState() ignores the environment entirely and always
+ * reports the built-in deterministic Urbis engine, honestly labelled
+ * as not an LLM. externalProvider() remains only as a hard refusal
+ * for any stale caller; it can never generate.
  */
 import { generatePageDraft } from "../urbis/generate.ts";
 import { validateStructuredOutput } from "./validate-output.ts";
 import type { ContinuationContext } from "./types.ts";
 
-export type ProviderId = "local" | "external";
+export type ProviderId = "local";
 
 export interface ProviderState {
   active: ProviderId;
   local: { available: true; label: string; costNote: string };
   external: {
-    /** True only when both env vars are set. */
-    configured: boolean;
-    /** Provider name from URBIS_LLM_PROVIDER (not a secret), if set. */
-    providerName: string | null;
+    /** Always false: no external provider exists to configure. */
+    configured: false;
+    providerName: null;
     label: string;
     costNote: string;
-    setupHint: string | null;
+    setupHint: string;
   };
 }
 
@@ -47,7 +44,7 @@ export interface GenerateResult {
 }
 
 export interface StudioProvider {
-  id: ProviderId;
+  id: ProviderId | "external";
   model: string;
   generate(req: GenerateRequest): Promise<GenerateResult>;
 }
@@ -61,29 +58,29 @@ export class ProviderNotConfiguredError extends Error {
 
 type Env = Record<string, string | undefined>;
 
-export function providerState(env: Env = process.env): ProviderState {
-  const providerName = env.URBIS_LLM_PROVIDER?.trim() || null;
-  const hasKey = Boolean(env.URBIS_LLM_API_KEY?.trim());
-  const configured = Boolean(providerName && hasKey);
+/**
+ * Own-engine status. The env argument is accepted for call-site
+ * compatibility and deliberately IGNORED: setting URBIS_LLM_* vars
+ * changes nothing and must never change the label.
+ */
+export function providerState(_env: Env = process.env): ProviderState {
+  void _env;
   return {
-    // External stays off until fully configured; local is the truthful default.
-    active: configured ? "external" : "local",
+    active: "local",
     local: {
       available: true,
-      label: "Urbis local engine (built in)",
-      costNote: "Runs on your own server — no external AI API charge.",
+      label: "Urbis own engine (built in, not an LLM)",
+      costNote:
+        "Runs on your own server — no external AI API, no per-use AI charge, and no customer data leaves YourBizz.",
     },
     external: {
-      configured,
-      providerName,
-      label: configured
-        ? `External LLM: ${providerName}`
-        : "External LLM: not configured",
+      configured: false,
+      providerName: null,
+      label: "External LLM: not used — own engine only",
       costNote:
-        "External AI providers charge per use. YourBizz does not claim this is free.",
-      setupHint: configured
-        ? null
-        : "Set URBIS_LLM_PROVIDER and URBIS_LLM_API_KEY in Vercel env vars to enable an external model. Until then Studio uses the built-in Urbis engine.",
+        "YourBizz does not call any external AI provider. There is no external model to enable.",
+      setupHint:
+        "Urbis is YourBizz's own deterministic engine. It is not an LLM and no environment variable switches it to one.",
     },
   };
 }
@@ -111,30 +108,23 @@ export const localProvider: StudioProvider = {
 };
 
 /**
- * External provider stub. Truthful by construction: unconfigured → clear
- * setup error; configured → still no fake generation in Phase 1.
+ * Hard refusal kept for stale callers: there is no external provider,
+ * configured or otherwise, and this must never fake a generation.
  */
-export function externalProvider(env: Env = process.env): StudioProvider {
-  const state = providerState(env);
+export function externalProvider(_env: Env = process.env): StudioProvider {
+  void _env;
   return {
     id: "external",
-    model: state.external.providerName ?? "unconfigured",
+    model: "none",
     async generate() {
-      if (!state.external.configured) {
-        throw new ProviderNotConfiguredError(
-          state.external.setupHint ??
-            "External AI provider is not configured."
-        );
-      }
       throw new ProviderNotConfiguredError(
-        `External provider "${state.external.providerName}" is configured, but live external generation is not enabled in Studio Phase 1. Use the built-in Urbis engine for now — nothing was generated or charged.`
+        "YourBizz uses its own Urbis engine only — no external LLM provider exists or can be enabled. Nothing was generated or charged."
       );
     },
   };
 }
 
-export function getProvider(env: Env = process.env): StudioProvider {
-  return providerState(env).active === "external"
-    ? externalProvider(env)
-    : localProvider;
+export function getProvider(_env: Env = process.env): StudioProvider {
+  void _env;
+  return localProvider;
 }

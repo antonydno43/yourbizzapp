@@ -18,6 +18,7 @@ import { ListToolbar, NoResults } from "@/components/list-toolbar";
 import { stockState, sortBy } from "@/lib/list-enhance";
 import { EmbeddedOnPages } from "@/components/embedded-on-pages";
 import { EMBED_SOURCES } from "@/lib/cross-app-embeds";
+import { stockValuation } from "@/lib/finance-ops";
 
 export default async function InventoryPage({ searchParams }: { searchParams: Promise<{ done?: string; q?: string; error?: string; highlight?: string; created?: string; updated?: string; stock?: string; sort?: string }> }) {
   const params = await searchParams;
@@ -81,6 +82,7 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
   const lowStock = allProducts.filter((p) => stockState(p.stock_quantity, p.reorder_level) !== "ok");
   const outOfStock = allProducts.filter((p) => stockState(p.stock_quantity, p.reorder_level) === "out");
   const stockValue = allProducts.reduce((s, p) => s + p.price_paise * (p.stock_quantity ?? 0), 0);
+  const valuation = stockValuation(allProducts as Parameters<typeof stockValuation>[0]);
   const manager = canManage(org.role);
 
   return (
@@ -107,7 +109,7 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
 
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <Stat label="Items" value={String(allProducts.length)} icon="products" tone="indigo" sub="In your catalogue" />
-        <Stat label="Stock value" value={inr(stockValue)} icon="billing" tone="emerald" sub="At selling price" />
+        <Stat label="Stock value (at cost)" value={inr(valuation.atCostPaise)} icon="billing" tone="emerald" sub={`Selling value ${inr(valuation.atSellingPaise)}${valuation.missingCostCount ? ` · ${valuation.missingCostCount} item(s) missing cost price` : ""}`} />
         <Stat label="Low / out of stock" value={String(lowStock.length)} icon="alert" tone="amber" sub={`${outOfStock.length} out of stock · at or below reorder level`} />
       </section>
 
@@ -118,6 +120,9 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
             <Field label="Name"><input name="name" required placeholder="Cotton T-shirt — M" maxLength={120} className={inputCls} /></Field>
             <Field label="SKU"><input name="sku" placeholder="TS-M-BLK" maxLength={60} className={inputCls} /></Field>
             <Field label="Selling price (₹)"><input name="price_rupees" type="number" min={0} step="0.01" placeholder="499" className={inputCls} /></Field>
+            <Field label="Cost price (₹)"><input name="cost_rupees" type="number" min={0} step="0.01" placeholder="320" className={inputCls} /></Field>
+            <Field label="GST % (POS/Books)"><input name="gst_percent" type="number" min={0} max={100} step="0.01" placeholder="18" className={inputCls} /></Field>
+            <Field label="HSN code"><input name="hsn_code" maxLength={12} placeholder="6109" className={inputCls} /></Field>
             <Field label="Opening stock"><input name="stock_quantity" type="number" min={0} defaultValue={0} className={inputCls} /></Field>
             <Field label="Reorder level"><input name="reorder_level" type="number" min={0} defaultValue={5} className={inputCls} /></Field>
             <Field label="Unit"><input name="unit" defaultValue="pcs" maxLength={20} className={inputCls} /></Field>
@@ -146,6 +151,8 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
                     <p className="truncate text-sm font-semibold text-slate-900">{p.name}</p>
                     <p className="truncate text-xs text-slate-500">
                       {p.sku ?? "No SKU"} · {inr(p.price_paise)} / {p.unit ?? "pcs"}
+                      {(p as { cost_price_paise?: number }).cost_price_paise ? ` · cost ${inr((p as { cost_price_paise?: number }).cost_price_paise!)}` : " · no cost price"}
+                      {(p as { gst_rate?: number | null }).gst_rate != null ? ` · GST ${(p as { gst_rate?: number }).gst_rate}%` : ""}
                       {` · reorder at ${p.reorder_level ?? 5}`}
                     </p>
                   </div>
@@ -162,6 +169,9 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
                         <input name="sku" defaultValue={p.sku ?? ""} placeholder="SKU" aria-label="SKU" className={inputCls} />
                         <input name="price_rupees" type="number" min={0} step="0.01" required defaultValue={p.price_paise / 100} aria-label="Price (₹)" className={inputCls} />
                         <input name="description" defaultValue={p.description ?? ""} placeholder="Description" aria-label="Description" className={inputCls} />
+                        <input name="cost_rupees" type="number" min={0} step="0.01" defaultValue={((p as { cost_price_paise?: number }).cost_price_paise ?? 0) / 100} placeholder="Cost ₹" aria-label="Cost price (₹)" className={inputCls} />
+                        <input name="gst_percent" type="number" min={0} max={100} step="0.01" defaultValue={(p as { gst_rate?: number | null }).gst_rate ?? ""} placeholder="GST %" aria-label="GST percent" className={inputCls} />
+                        <input name="hsn_code" maxLength={12} defaultValue={(p as { hsn_code?: string | null }).hsn_code ?? ""} placeholder="HSN" aria-label="HSN code" className={inputCls} />
                         <button className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 sm:col-span-2">Save product</button>
                       </form>
                     </details>
@@ -387,7 +397,12 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
                   </p>
                 )}
                 <p className="text-slate-500">
-                  Stock valuation at selling price: <b>{inr(stockValue)}</b>
+                  Stock valuation at cost: <b>{inr(valuation.atCostPaise)}</b>
+                  {" "}· at selling price: <b>{inr(valuation.atSellingPaise)}</b>
+                  {" "}· potential margin {inr(valuation.potentialMarginPaise)}
+                  {valuation.missingCostCount > 0
+                    ? ` · ${valuation.missingCostCount} item(s) have no cost price, so cost valuation/COGS understates them`
+                    : ""}
                 </p>
               </div>
             );

@@ -149,7 +149,7 @@ export default async function WhatsAppPage({
               </Field>
             </div>
             <Field label="Body">
-              <textarea name="body" required rows={3} placeholder="Hi! Your order is confirmed and will be delivered tomorrow." className={inputCls} />
+              <textarea name="body" required rows={3} placeholder="Hi {{1}}! Your order {{2}} is confirmed." className={inputCls} />
             </Field>
             <SubmitButton pendingText="Saving…" className="w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
               Save template
@@ -188,6 +188,9 @@ export default async function WhatsAppPage({
                         <option value="leads">All leads with phone</option>
                         <option value="contacts">All contacts with phone</option>
                       </select>
+                      <input name="template_params" placeholder="Values for {{1}}, {{2}}… separated by | (empty = first name for {{1}})"
+                        title="Separate parameter values with | ; {{first_name}} merges per recipient"
+                        className="min-w-56 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs" />
                       <SubmitButton pendingText="Broadcasting…" className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700">
                         Broadcast now
                       </SubmitButton>

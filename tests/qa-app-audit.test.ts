@@ -54,9 +54,12 @@ test("CRM: inline status cannot fake-convert a lead", () => {
 });
 
 test("CRM: merge duplicates ignores blank emails, checks removed count", () => {
+  // Phase 2: merge delegated to shared crm-merge core (repoint-then-checked-delete);
+  // blank-email grouping guard lives in crm-depth findDuplicateGroups.
   const b = body(read("src/app/dashboard/phase-actions.ts"), "mergeDuplicateLeads");
-  assert.match(b, /if \(!email\) continue/);
-  assert.match(b, /expected: dupes\.length/);
+  assert.match(b, /mergeCrmRecords/);
+  assert.match(read("src/lib/crm-depth.ts"), /normalizeEmail/);
+  assert.match(read("src/lib/crm-merge.ts"), /zero rows is a failure/);
 });
 
 test("Desk: ticket fields validate status/priority/department/assignee in-org", () => {

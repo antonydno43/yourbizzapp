@@ -18,7 +18,7 @@ export function CampaignBuilder({
   campaignId: string;
   initialBlocks: CampaignBlock[];
   subject: string; subjectB: string; split: number;
-  segment: { source?: string; status?: string; min_score?: number };
+  segment: { source?: string; status?: string; min_score?: number; audience?: string };
   orgName: string;
 }) {
   const [blocks, setBlocks] = useState<CampaignBlock[]>(
@@ -107,8 +107,18 @@ export function CampaignBuilder({
 
         <fieldset className="rounded-2xl bg-slate-50 p-4">
           <legend className="px-1 text-xs font-bold uppercase tracking-wide text-slate-500">
-            Audience segment (leads)
+            Audience segment
           </legend>
+          <label className="mb-3 block">
+            <span className="mb-1 block text-xs font-semibold text-slate-500">Send to</span>
+            <select name="segment_audience" defaultValue={segment.audience ?? "leads"}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm">
+              <option value="leads">Leads</option>
+              <option value="contacts">Contacts</option>
+              <option value="subscribers">Subscribers (recorded email opt-in)</option>
+              <option value="all">Leads + contacts (deduped by email)</option>
+            </select>
+          </label>
           <div className="grid gap-3 sm:grid-cols-3">
             <label className="block">
               <span className="mb-1 block text-xs font-semibold text-slate-500">Source</span>
@@ -172,7 +182,7 @@ export function CampaignBuilder({
             🚀 Send to segment now
           </button>
           <p className="mt-2 text-center text-xs text-slate-400">
-            Save first. Suppressed/unsubscribed emails are skipped automatically.
+            Save first. Suppressed/unsubscribed emails are skipped. Large sends go in chunks — press Send again to resume the queue.
           </p>
         </form>
       </div>

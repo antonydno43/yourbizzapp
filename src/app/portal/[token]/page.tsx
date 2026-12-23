@@ -11,6 +11,13 @@ export const metadata = { title: "Customer portal — YourBizz" };
  * to the customer's own invoices, tickets and projects. No password,
  * no account — and only rows matching the token's email + workspace.
  */
+/** Escape LIKE wildcards so an email containing % or _ matches only
+ *  itself — ilike is used for case-insensitive email matching, and an
+ *  unescaped pattern could match other customers' rows. */
+function emailPattern(email: string): string {
+  return email.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
 async function portalRow(token: string) {
   const svc = await createServiceClient();
   const hash = crypto.createHash("sha256").update(token).digest("hex");
@@ -46,7 +53,7 @@ async function acceptPortalQuote(token: string, quoteId: string) {
   const { data: quote } = await ctx.svc.from("quotes")
     .select("id, status, customer_name, customer_email, total_paise")
     .eq("id", quoteId).eq("org_id", ctx.row.org_id)
-    .ilike("customer_email", ctx.row.email).maybeSingle();
+    .ilike("customer_email", emailPattern(ctx.row.email)).maybeSingle();
   if (quote && quote.status !== "accepted") {
     await ctx.svc.from("quotes")
       .update({ status: "accepted", accepted_at: new Date().toISOString() })
@@ -119,22 +126,28 @@ export default async function PortalPage({
         svc.from("invoices")
           .select("number, status, total_paise, due_date, payment_link_url")
           .eq("org_id", row.org_id)
-          .ilike("customer_email", row.email)
+          .ilike("customer_email", emailPattern(row.email))
           .order("created_at", { ascending: false }).limit(50),
+        // P0 privacy: tickets are scoped to THIS customer's email,
+        // like invoices/quotes above. Filtering by org alone leaked
+        // the workspace's 20 latest ticket subjects to any portal
+        // customer (MASTER_AUDIT §2.1). Tickets with no customer
+        // email stay staff-only rather than leaking.
         svc.from("cases")
           .select("subject, status, priority, created_at")
           .eq("org_id", row.org_id)
+          .ilike("customer_email", emailPattern(row.email))
           .order("created_at", { ascending: false }).limit(20),
       ]);
       const { data: paymentHistory } = await svc.from("invoices")
         .select("number, total_paise, amount_paid_paise, paid_at, status")
-        .eq("org_id", row.org_id).ilike("customer_email", row.email)
+        .eq("org_id", row.org_id).ilike("customer_email", emailPattern(row.email))
         .gt("amount_paid_paise", 0)
         .order("paid_at", { ascending: false }).limit(20)
         .then((r) => r, () => ({ data: null }));
       const { data: portalQuotes } = await svc.from("quotes")
         .select("id, status, total_paise, valid_until")
-        .eq("org_id", row.org_id).ilike("customer_email", row.email)
+        .eq("org_id", row.org_id).ilike("customer_email", emailPattern(row.email))
         .in("status", ["sent", "accepted"])
         .order("created_at", { ascending: false }).limit(10)
         .then((r) => r, () => ({ data: null }));

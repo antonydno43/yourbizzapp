@@ -6,6 +6,7 @@ import { Card, Badge, Field, inputCls } from "@/components/ui";
 import { SubmitButton } from "@/components/submit-button";
 import { fmtDateTime } from "@/lib/utils";
 import { ratingUrl } from "@/lib/rating";
+import { RecordFiles } from "@/components/record-files";
 import {
   TICKET_TYPES, CHANNELS, STATUSES, typeMeta, channelMeta, statusMeta, slaLabel,
 } from "@/lib/desk";
@@ -396,6 +397,7 @@ export default async function TicketPage({
           )}
         </div>
       </div>
+      <RecordFiles orgId={org.orgId} relatedType="case" relatedId={ticket.id} back={`/dashboard/cases/${ticket.id}`} />
     </div>
   );
 }

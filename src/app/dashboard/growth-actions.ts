@@ -17,13 +17,18 @@ import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { writeFailure as writeError } from "@/lib/write-check";
 import { planById } from "@/lib/plans";
 import { cleanText, escapeHtml, isValidEmail } from "@/lib/security";
-import { parseCsv, normalizeHeader } from "@/lib/csv";
+import { parseCsv } from "@/lib/csv";
+import {
+  importErrorCsv, mappedRow, parseMapping, unmappedHeaders,
+  type ImportEntity, type ImportRowError,
+} from "@/lib/import-mapping";
 import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
-import { sendWhatsApp, normalizePhone } from "@/lib/whatsapp";
+import { sendWhatsApp, normalizePhone, resolveTemplateParams, templatePlaceholderCount } from "@/lib/whatsapp";
 import { logAudit } from "@/lib/audit";
 import { inr } from "@/lib/utils";
 import { isDoNotContact } from "@/lib/do-not-contact";
+import { resolveCustomerLink } from "@/lib/crm-lifecycle";
 import { emitSafe } from "@/lib/integration/emit";
 import {
   IMPORT_EVENT_CAP, createdIdempotencyKey, planImportEvents,
@@ -51,31 +56,6 @@ async function auditSafe(orgId: string, actorId: string, action: string, targetT
 }
 
 /* ================= BATCH 1: CSV IMPORT ================= */
-
-type ImportEntity = "leads" | "contacts" | "accounts" | "products";
-
-const ALIASES: Record<string, string[]> = {
-  first_name: ["firstname", "first", "givenname"],
-  last_name: ["lastname", "last", "surname", "familyname"],
-  name: ["name", "fullname", "company", "companyname", "accountname", "product", "productname", "item", "itemname"],
-  email: ["email", "emailaddress", "mail"],
-  phone: ["phone", "mobile", "phonenumber", "contactnumber", "whatsapp"],
-  company: ["company", "companyname", "organisation", "organization", "business"],
-  title: ["title", "jobtitle", "designation", "role"],
-  industry: ["industry", "sector"],
-  website: ["website", "url", "site"],
-  city: ["city", "billingcity", "location"],
-  sku: ["sku", "code", "itemcode"],
-  price: ["price", "rate", "amount", "unitprice"],
-  stock: ["stock", "quantity", "qty", "stockquantity", "inventory"],
-};
-
-function pick(row: Record<string, string>, field: string): string {
-  for (const alias of ALIASES[field] ?? [field]) {
-    if (row[alias]?.trim()) return row[alias].trim();
-  }
-  return "";
-}
 
 function splitName(full: string): { first: string; last: string } {
   const parts = full.trim().split(/\s+/).filter(Boolean);
@@ -140,12 +120,16 @@ export async function importRecords(formData: FormData) {
   if (rows.length < 2) {
     redirect(`/dashboard/import?error=${encodeURIComponent("That file has no data rows. Include a header row plus at least one record.")}`);
   }
-  const headers = rows[0].map(normalizeHeader);
-  const dataRows = rows.slice(1, 2001).map((cells) => {
-    const obj: Record<string, string> = {};
-    headers.forEach((h, i) => { obj[h] = cells[i] ?? ""; });
-    return obj;
-  });
+  const headers = rows[0];
+  const mapping = parseMapping((n) => formData.get(n), entity, headers.length);
+  const rawRows = rows.slice(1, 2001);
+  const dataRows = rawRows.map((cells) => mappedRow(cells, headers, entity, mapping));
+  const ignoredColumns = mapping
+    ? unmappedHeaders(headers, mapping) : [];
+  const rowErrors: ImportRowError[] = [];
+  const skip = (index: number, reason: string) => {
+    rowErrors.push({ row: index + 1, reason, cells: rawRows[index] ?? [] });
+  };
 
   const supabase = await createClient();
 
@@ -171,22 +155,23 @@ export async function importRecords(formData: FormData) {
       .from(entity).select("email").eq("org_id", org.orgId).not("email", "is", null).limit(5000);
     const seen = new Set((existing ?? []).map((r) => (r.email ?? "").toLowerCase()));
     const batch: Record<string, unknown>[] = [];
-    for (const row of dataRows) {
-      let first = pick(row, "first_name");
-      let last = pick(row, "last_name");
-      if (!first) ({ first, last } = splitName(pick(row, "name")));
-      const email = pick(row, "email").toLowerCase();
-      if (!first || (email && !isValidEmail(email))) { skipped++; continue; }
-      if (email && seen.has(email)) { skipped++; continue; }
+    for (const [rowIndex, row] of dataRows.entries()) {
+      let first = (row.first_name ?? "");
+      let last = (row.last_name ?? "");
+      if (!first) ({ first, last } = splitName((row.name ?? "")));
+      const email = (row.email ?? "").toLowerCase();
+      if (!first) { skipped++; skip(rowIndex, "missing name"); continue; }
+      if (email && !isValidEmail(email)) { skipped++; skip(rowIndex, `invalid email: ${email}`); continue; }
+      if (email && seen.has(email)) { skipped++; skip(rowIndex, `duplicate email: ${email}`); continue; }
       if (email) seen.add(email);
       const base = {
         org_id: org.orgId, owner_id: org.userId,
         first_name: cleanText(first, 80), last_name: cleanText(last || "-", 80),
-        email: email || null, phone: cleanText(pick(row, "phone"), 30) || null,
+        email: email || null, phone: cleanText((row.phone ?? ""), 30) || null,
       };
       batch.push(entity === "leads"
-        ? { ...base, company: cleanText(pick(row, "company"), 120) || null, source: "other" }
-        : { ...base, title: cleanText(pick(row, "title"), 80) || null });
+        ? { ...base, company: cleanText((row.company ?? ""), 120) || null, source: "other" }
+        : { ...base, title: cleanText((row.title ?? ""), 80) || null });
     }
     for (let i = 0; i < batch.length; i += 200) {
       const { data: created, error } = await supabase.from(entity)
@@ -202,16 +187,17 @@ export async function importRecords(formData: FormData) {
       .from("accounts").select("name").eq("org_id", org.orgId).limit(5000);
     const seen = new Set((existing ?? []).map((r) => r.name.trim().toLowerCase()));
     const batch: Record<string, unknown>[] = [];
-    for (const row of dataRows) {
-      const name = cleanText(pick(row, "name"), 120);
-      if (!name || seen.has(name.toLowerCase())) { skipped++; continue; }
+    for (const [rowIndex, row] of dataRows.entries()) {
+      const name = cleanText((row.name ?? ""), 120);
+      if (!name) { skipped++; skip(rowIndex, "missing company name"); continue; }
+      if (seen.has(name.toLowerCase())) { skipped++; skip(rowIndex, `duplicate company: ${name}`); continue; }
       seen.add(name.toLowerCase());
       batch.push({
         org_id: org.orgId, owner_id: org.userId, name,
-        industry: cleanText(pick(row, "industry"), 80) || null,
-        website: cleanText(pick(row, "website"), 200) || null,
-        phone: cleanText(pick(row, "phone"), 30) || null,
-        billing_city: cleanText(pick(row, "city"), 80) || null,
+        industry: cleanText((row.industry ?? ""), 80) || null,
+        website: cleanText((row.website ?? ""), 200) || null,
+        phone: cleanText((row.phone ?? ""), 30) || null,
+        billing_city: cleanText((row.city ?? ""), 80) || null,
       });
     }
     for (let i = 0; i < batch.length; i += 200) {
@@ -225,14 +211,14 @@ export async function importRecords(formData: FormData) {
     }
   } else {
     const batch: Record<string, unknown>[] = [];
-    for (const row of dataRows) {
-      const name = cleanText(pick(row, "name"), 120);
-      if (!name) { skipped++; continue; }
-      const price = Number(pick(row, "price").replace(/[^0-9.]/g, ""));
-      const stock = Math.trunc(Number(pick(row, "stock").replace(/[^0-9-]/g, "")));
+    for (const [rowIndex, row] of dataRows.entries()) {
+      const name = cleanText((row.name ?? ""), 120);
+      if (!name) { skipped++; skip(rowIndex, "missing product name"); continue; }
+      const price = Number((row.price ?? "").replace(/[^0-9.]/g, ""));
+      const stock = Math.trunc(Number((row.stock ?? "").replace(/[^0-9-]/g, "")));
       batch.push({
         org_id: org.orgId, name,
-        sku: cleanText(pick(row, "sku"), 60) || null,
+        sku: cleanText((row.sku ?? ""), 60) || null,
         price_paise: Number.isFinite(price) ? Math.round(Math.min(price, 100_000_000) * 100) : 0,
         stock_quantity: Number.isFinite(stock) ? Math.max(0, Math.min(stock, 1_000_000)) : 0,
       });
@@ -248,6 +234,23 @@ export async function importRecords(formData: FormData) {
     }
   }
 
+  // Error file: every skipped row with its reason, downloadable
+  // from the Import page (import_jobs; pre-migration it degrades to
+  // the count in the banner, honestly labelled).
+  let errorFileNote = "";
+  if (rowErrors.length) {
+    const { data: job } = await supabase.from("import_jobs").insert({
+      org_id: org.orgId, entity, inserted_count: inserted,
+      skipped_count: skipped,
+      error_csv: importErrorCsv(headers, rowErrors).slice(0, 900000),
+      created_by: org.userId,
+    }).select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+    errorFileNote = job?.id
+      ? ` Download the error file below to see why each skipped row failed.`
+      : ` (Error file needs the latest migration — skipped rows are counted above.)`;
+  }
+  if (ignoredColumns.length)
+    errorFileNote += ` Columns not mapped and ignored: ${ignoredColumns.join(", ")}.`;
   await auditSafe(org.orgId, org.userId, `${entity}.imported`, entity);
   const events = await emitImportEvents(supabase, org, entity, createdRows);
   const eventNote = events.capped
@@ -259,7 +262,7 @@ export async function importRecords(formData: FormData) {
         : "";
   revalidatePath(`/dashboard/${entity}`);
   redirect(`/dashboard/import?done=${encodeURIComponent(
-    `Imported ${inserted} ${entity}${skipped ? ` · skipped ${skipped} duplicate/invalid rows` : ""}.${eventNote}`)}`);
+    `Imported ${inserted} ${entity}${skipped ? ` · skipped ${skipped} duplicate/invalid rows` : ""}.${errorFileNote}${eventNote}`)}`);
 }
 
 /* ================= BATCH 1: SAMPLE DATA ================= */
@@ -412,24 +415,59 @@ export async function saveView(formData: FormData) {
   const entity = cleanText(formData.get("entity"), 20);
   const name = cleanText(formData.get("name"), 60);
   const query = cleanText(formData.get("query"), 300);
+  const isShared = formData.get("is_shared") === "on";
   if (!["leads", "contacts", "accounts", "deals"].includes(entity) || !name) {
     throw new Error("View name is required.");
   }
+  // Only plain filter params may persist — a saved view must never
+  // smuggle done/error banners or foreign params into the list URL.
+  const allowed = new Set(["q", "status", "stage", "type", "sort", "pipeline", "closing", "view"]);
+  const safeQuery = [...new URLSearchParams(query).entries()]
+    .filter(([k]) => allowed.has(k))
+    .map(([k, v]) => `${k}=${encodeURIComponent(v.slice(0, 120))}`)
+    .join("&");
   const supabase = await createClient();
-  const { error } = await supabase.from("saved_views").insert({
-    org_id: org.orgId, profile_id: org.userId, entity, name, query,
+  let { error } = await supabase.from("saved_views").insert({
+    org_id: org.orgId, profile_id: org.userId, entity, name,
+    query: safeQuery, is_shared: isShared,
   });
+  if (error && isShared) {
+    // is_shared arrives with 20261223230000; pre-migration save
+    // privately and say so instead of failing the whole save.
+    ({ error } = await supabase.from("saved_views").insert({
+      org_id: org.orgId, profile_id: org.userId, entity, name, query: safeQuery,
+    }));
+    if (!error) {
+      revalidatePath(`/dashboard/${entity}`);
+      redirect(`/dashboard/${entity}?error=${encodeURIComponent(
+        "View saved privately — sharing needs migration 20261223230000_crm_depth_phase2.sql."
+      )}${safeQuery ? `&${safeQuery}` : ""}`);
+    }
+  }
   if (error) throw new Error(error.message);
   revalidatePath(`/dashboard/${entity}`);
-  redirect(`/dashboard/${entity}${query ? `?${query}` : ""}`);
+  redirect(`/dashboard/${entity}${safeQuery ? `?${safeQuery}` : ""}`);
 }
 
 export async function deleteView(id: string, entity: string) {
   const org = await ctx();
   const supabase = await createClient();
-  const result = await supabase.from("saved_views").delete()
-    .eq("id", id).eq("org_id", org.orgId).eq("profile_id", org.userId)
-    .select("id");
+  // Owners delete their own views; managers+ may also remove a
+  // shared team view. Anyone else's private view is untouchable.
+  let result = canManage(org.role)
+    ? await supabase.from("saved_views").delete()
+        .eq("id", id).eq("org_id", org.orgId)
+        .or(`profile_id.eq.${org.userId},is_shared.eq.true`)
+        .select("id")
+    : await supabase.from("saved_views").delete()
+        .eq("id", id).eq("org_id", org.orgId).eq("profile_id", org.userId)
+        .select("id");
+  if (result.error && canManage(org.role)) {
+    // is_shared not migrated yet — fall back to own views only.
+    result = await supabase.from("saved_views").delete()
+      .eq("id", id).eq("org_id", org.orgId).eq("profile_id", org.userId)
+      .select("id");
+  }
   const failure = writeError(result, "Could not delete the saved view");
   if (failure) throw new Error(`${failure} The view was NOT deleted.`);
   // entity is caller-supplied; only plain dashboard segments may be
@@ -595,27 +633,45 @@ export async function broadcastWhatsAppTemplate(formData: FormData) {
       "Only approved templates can be broadcast. Mark it approved once Meta approves it."));
   }
   const table = audience === "contacts" ? "contacts" : "leads";
-  // WhatsApp opt-in respected; falls back gracefully before migration 8.
-  let { data: people, error: peopleError } = await supabase.from(table)
+  // WhatsApp opt-in respected — fail closed: if opt-in cannot be
+  // read, broadcast to nobody rather than to everyone.
+  const { data: people, error: peopleError } = await supabase.from(table)
     .select("id, first_name, phone").eq("org_id", org.orgId)
     .eq("whatsapp_opt_in", true)
     .not("phone", "is", null).limit(200);
   if (peopleError) {
-    ({ data: people } = await supabase.from(table)
-      .select("id, first_name, phone").eq("org_id", org.orgId)
-      .not("phone", "is", null).limit(200));
+    redirect("/dashboard/whatsapp?error=" + encodeURIComponent(
+      "Broadcast not sent: WhatsApp opt-in could not be verified, so nobody was messaged."));
   }
   const { data: dncRows } = await supabase.from(table)
     .select("id").eq("org_id", org.orgId).eq("do_not_contact", true).limit(2000)
     .then((r) => r, () => ({ data: null }));
   const dncIds = new Set((dncRows ?? []).map((r) => r.id));
+  // Template {{n}} parameters: values separated by | from the form,
+  // {{first_name}} merges per recipient; {{1}} defaults to first name.
+  const paramValues = String(formData.get("template_params") ?? "")
+    .split(/\r?\n|\|/).map((v) => v.trim()).slice(0, 10);
+  if (templatePlaceholderCount(template.body) > paramValues.filter(Boolean).length + 1) {
+    redirect("/dashboard/whatsapp?error=" + encodeURIComponent(
+      `Template "${template.name}" needs ${templatePlaceholderCount(template.body)} parameter(s) ({{1}}…); ` +
+      `fill the parameter values (separated by |) before broadcasting — Meta rejects empty parameters.`));
+  }
   let sent = 0;
   let queued = 0;
   for (const person of people ?? []) {
     if (dncIds.has(person.id)) continue;
     const to = normalizePhone(person.phone ?? "");
     if (to.length < 10) continue;
-    const res = await sendWhatsApp({ to, body: template.body, templateName: template.name });
+    const params = resolveTemplateParams({
+      body: template.body, values: paramValues,
+      record: { first_name: person.first_name, phone: to },
+    });
+    if (!params) continue;
+    const res = await sendWhatsApp({
+      to, body: template.body, templateName: template.name,
+      templateParams: params,
+      templateLanguage: template.language ?? undefined,
+    });
     await supabase.from("whatsapp_messages").insert({
       org_id: org.orgId, direction: "outbound", to_phone: to,
       body: template.body, template_name: template.name,
@@ -687,30 +743,61 @@ export async function enrollInSequence(formData: FormData) {
   const sequenceId = cleanText(formData.get("sequence_id"), 60);
   const email = cleanText(formData.get("email"), 254).toLowerCase();
   const name = cleanText(formData.get("name"), 120) || null;
+  // Enroll-from-record (lead/contact page) returns to that record;
+  // only same-app dashboard paths are honoured.
+  const returnToRaw = cleanText(formData.get("return_to"), 200);
+  const returnTo = /^\/dashboard\/(leads|contacts)\/[0-9a-fA-F-]{36}$/.test(returnToRaw)
+    ? returnToRaw : "/dashboard/sequences";
   if (!isValidEmail(email)) throw new Error("A valid email is required.");
   const supabase = await createClient();
+  // The sequence must belong to this workspace — a foreign
+  // sequence id must never enroll someone into another org's cadence.
+  const { data: sequence } = await supabase.from("sequences")
+    .select("id").eq("id", sequenceId).eq("org_id", org.orgId).maybeSingle();
+  if (!sequence) {
+    redirect(`${returnTo}?error=` + encodeURIComponent(
+      "That sequence is not in this workspace. Nobody was enrolled."));
+  }
   const { data: suppressed } = await supabase.from("email_suppressions")
     .select("id").eq("org_id", org.orgId).eq("email", email).maybeSingle();
   if (suppressed) {
-    redirect("/dashboard/sequences?error=" + encodeURIComponent(
+    redirect(`${returnTo}?error=` + encodeURIComponent(
       `${email} has unsubscribed and cannot be enrolled.`));
   }
   if (await isDoNotContact(supabase, org.orgId, { email })) {
-    redirect("/dashboard/sequences?error=" + encodeURIComponent(
+    redirect(`${returnTo}?error=` + encodeURIComponent(
       `${email} is marked Do not contact and cannot be enrolled in a sequence.`));
   }
+  // Canonical enrollment FK (audit S3): explicit lead/contact from
+  // the record page, else resolved by email in this org — so a
+  // reply can stop the cadence and its mail hits the timeline.
+  const link = await resolveCustomerLink(supabase, org.orgId, {
+    email,
+    leadId: cleanText(formData.get("lead_id"), 60) || null,
+    contactId: cleanText(formData.get("contact_id"), 60) || null,
+  });
   const { data: firstStep } = await supabase.from("sequence_steps")
     .select("delay_days").eq("sequence_id", sequenceId).eq("position", 0).maybeSingle();
-  const { error } = await supabase.from("sequence_enrollments").insert({
+  const enrollmentRow = {
     org_id: org.orgId, sequence_id: sequenceId, email, name,
+    lead_id: link.leadId, contact_id: link.contactId,
     next_send_at: new Date(Date.now() + (firstStep?.delay_days ?? 0) * 86400000).toISOString(),
-  });
+  };
+  let { error } = await supabase.from("sequence_enrollments")
+    .insert({ ...enrollmentRow, enrolled_by: org.userId });
+  if (error && !/duplicate|unique/i.test(error.message)) {
+    // Pre-migration fallback: enrolled_by arrives with Phase 2-A.
+    ({ error } = await supabase.from("sequence_enrollments")
+      .insert(enrollmentRow));
+  }
   if (error) {
-    redirect("/dashboard/sequences?error=" + encodeURIComponent(
+    redirect(`${returnTo}?error=` + encodeURIComponent(
       /duplicate|unique/i.test(error.message) ? "That email is already enrolled in this sequence." : error.message));
   }
   revalidatePath("/dashboard/sequences");
-  redirect("/dashboard/sequences?done=" + encodeURIComponent(`${email} enrolled.`));
+  revalidatePath(returnTo);
+  redirect(`${returnTo}?done=` + encodeURIComponent(
+    `${email} enrolled — a reply will stop the cadence automatically.`));
 }
 
 export async function toggleSequence(id: string, status: string) {
@@ -782,67 +869,6 @@ export async function updateSequence(id: string, formData: FormData) {
   await auditSafe(org.orgId, org.userId, "sequence.updated", "sequence", id);
   revalidatePath("/dashboard/sequences");
   back("/dashboard/sequences", "done", `Sequence “${name}” updated.`);
-}
-
-/* ================= BATCH 3: AUTOMATION PRESETS ================= */
-
-const PRESETS: Record<string, { name: string; trigger_event: string; actions: unknown[] }> = {
-  welcome_lead: {
-    name: "Welcome new leads",
-    trigger_event: "lead.created",
-    actions: [
-      { type: "send_email", subject: "Thanks for reaching out!", body: "Hi there,\n\nThanks for your enquiry. Our team will get back to you within one business day.\n\n— Team" },
-      { type: "create_task", title: "Follow up with new lead", due_days: 1, priority: "high" },
-    ],
-  },
-  deal_won_thanks: {
-    name: "Thank customer on deal won",
-    trigger_event: "deal.won",
-    actions: [
-      { type: "create_task", title: "Send invoice + onboarding mail", due_days: 0, priority: "high" },
-    ],
-  },
-  ticket_ack: {
-    name: "Acknowledge new tickets",
-    trigger_event: "case.created",
-    actions: [
-      { type: "create_task", title: "Respond to new ticket within SLA", due_days: 0, priority: "high" },
-    ],
-  },
-  invoice_paid_thanks: {
-    name: "Thank customer on invoice paid",
-    trigger_event: "invoice.paid",
-    actions: [
-      { type: "create_task", title: "Send thank-you + ask for referral", due_days: 1, priority: "medium" },
-    ],
-  },
-  lead_nurture: {
-    name: "Nurture cold leads",
-    trigger_event: "lead.created",
-    actions: [
-      { type: "create_task", title: "Send brochure / case study", due_days: 3, priority: "medium" },
-    ],
-  },
-};
-
-export async function installAutomationPreset(formData: FormData) {
-  const org = await ctx();
-  const key = cleanText(formData.get("preset"), 40);
-  const preset = PRESETS[key];
-  if (!preset) throw new Error("Unknown preset.");
-  const supabase = await createClient();
-  const { data: existing } = await supabase.from("workflows")
-    .select("id").eq("org_id", org.orgId).eq("name", preset.name).maybeSingle();
-  if (existing) {
-    redirect("/dashboard/automation?done=" + encodeURIComponent(`"${preset.name}" is already installed.`));
-  }
-  const { error } = await supabase.from("workflows").insert({
-    org_id: org.orgId, name: preset.name,
-    trigger_event: preset.trigger_event, actions: preset.actions,
-  });
-  if (error) throw new Error(error.message);
-  revalidatePath("/dashboard/automation");
-  redirect("/dashboard/automation?done=" + encodeURIComponent(`"${preset.name}" installed and active.`));
 }
 
 /* ================= BATCH 2: CANCEL SUBSCRIPTION ================= */

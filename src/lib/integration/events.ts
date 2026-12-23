@@ -19,10 +19,12 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   EVENT_DEFS, OUTBOX_LOCK_STALE_MS, buildEventRow, buildOutboxRows,
-  isClaimable, nextOutboxState, workflowRecordFor, type DomainEventInput,
+  isClaimable, istCalendar, nextOutboxState, scheduleTriggerDue,
+  scheduleTriggerKey, workflowRecordFor, type DomainEventInput,
 } from "./events-core";
 import { fireWorkflows, type WorkflowEvent } from "@/lib/workflows";
 import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
+import { closeDealForPaidInvoice } from "./paid-deal-won";
 
 export interface EmittedEvent {
   eventId: string;
@@ -89,6 +91,29 @@ export async function emitAndProcess(
     // re-processing a delivered event a no-op.
     await processOutbox(svc, { limit: 20, eventId: emitted.eventId })
       .catch(() => undefined);
+    // Paid → deal won (P0 §2.9): every invoice.paid path emits through
+    // here, so the linked deal closes exactly once (idempotent under
+    // duplicate emission) and deal.won fires for automations.
+    if (input.eventType === "invoice.paid" && input.aggregateId) {
+      const closed = await closeDealForPaidInvoice(
+        svc, input.orgId, input.aggregateId
+      ).catch(() => null);
+      if (closed?.changed) {
+        await emitAndProcess(svc, {
+          orgId: input.orgId,
+          eventType: "deal.won",
+          aggregateType: "deal",
+          aggregateId: closed.dealId,
+          actorId: input.actorId ?? null,
+          idempotencyKey: `deal-won:invoice-paid:${input.aggregateId}`,
+          payload: {
+            stage: closed.stage,
+            invoice_id: input.aggregateId,
+            via: "invoice_paid",
+          },
+        }).catch(() => undefined);
+      }
+    }
   }
   return emitted;
 }
@@ -339,4 +364,40 @@ function timelineSubject(event: EventRow): string {
     case "deal.updated": return "Deal updated";
     default: return event.event_type;
   }
+}
+
+/**
+ * Schedule-trigger producer (Phase 3-C): one schedule.daily /
+ * schedule.weekly event per workspace that has an active workflow
+ * on that trigger, per IST day (weekly = Monday). Idempotency keys
+ * make frequent tick calls safe — Automation fires once a day.
+ */
+export async function emitScheduleTriggers(
+  svc: SupabaseClient, now = new Date(),
+): Promise<{ emitted: number; duplicates: number }> {
+  const summary = { emitted: 0, duplicates: 0 };
+  const { day, weekday } = istCalendar(now);
+  const due = ["schedule.daily", "schedule.weekly"]
+    .filter((t) => scheduleTriggerDue(t, now));
+  for (const trigger of due) {
+    const { data: workflows } = await svc.from("workflows")
+      .select("org_id").eq("trigger_event", trigger).eq("is_active", true)
+      .limit(2000).then((r) => r, () => ({ data: null }));
+    const orgIds = [...new Set(
+      ((workflows ?? []) as { org_id: string }[]).map((w) => w.org_id))];
+    for (const orgId of orgIds) {
+      const emitted = await emitAndProcess(svc, {
+        orgId, eventType: trigger,
+        aggregateType: "organization", aggregateId: orgId,
+        idempotencyKey: scheduleTriggerKey(trigger, orgId, day),
+        payload: {
+          scheduled_day: day, weekday,
+          name: trigger === "schedule.weekly" ? "Weekly schedule" : "Daily schedule",
+        },
+      }).catch(() => null);
+      if (emitted?.duplicate) summary.duplicates++;
+      else if (emitted) summary.emitted++;
+    }
+  }
+  return summary;
 }

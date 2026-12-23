@@ -12,6 +12,12 @@ import { validateFormSchema, formErrors } from "@/lib/forms/validate";
 import { draftSettingsOf, type WebFormRow } from "@/lib/forms/publish";
 import { emitSafe } from "@/lib/integration/emit";
 import { writeFailure } from "@/lib/write-check";
+import { resolveCustomerLink } from "@/lib/crm-lifecycle";
+import {
+  appointmentEnd, expandRecurrence, findAppointmentConflicts,
+  type Recurrence,
+} from "@/lib/service-work";
+import { validateJournal, posTax, planPosReturn } from "@/lib/finance-ops";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -27,16 +33,109 @@ function rupees(formData: FormData, key: string): number {
 export async function createAppointment(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("appointments").insert({
-    org_id: org.orgId,
-    customer_name: cleanText(formData.get("customer_name"), 120),
-    phone: cleanText(formData.get("phone"), 20) || null,
-    service: cleanText(formData.get("service"), 80) || null,
-    starts_at: cleanText(formData.get("starts_at"), 40) || new Date().toISOString(),
+  const email = cleanText(formData.get("email"), 254) || null;
+  const phone = cleanText(formData.get("phone"), 20) || null;
+  const customerName = cleanText(formData.get("customer_name"), 120);
+  if (!customerName)
+    redirect("/dashboard/calendar?error=" + encodeURIComponent(
+      "Customer name is required. Appointment was NOT booked."));
+  const startsRaw = cleanText(formData.get("starts_at"), 40);
+  const startsAt = startsRaw ? new Date(startsRaw) : null;
+  if (!startsAt || Number.isNaN(startsAt.getTime()))
+    redirect("/dashboard/calendar?error=" + encodeURIComponent(
+      "Pick a valid appointment date/time. Appointment was NOT booked."));
+  const duration = Math.min(1440, Math.max(5,
+    Number(formData.get("duration_minutes")) || 30));
+  const assigneeId = cleanText(formData.get("assignee_id"), 60) || null;
+  if (assigneeId) {
+    const { data: member } = await supabase.from("organization_members")
+      .select("profile_id").eq("org_id", org.orgId)
+      .eq("profile_id", assigneeId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!member)
+      redirect("/dashboard/calendar?error=" + encodeURIComponent(
+        "That assignee is not in this workspace. Appointment was NOT booked."));
+  }
+  const recurrenceRaw = cleanText(formData.get("recurrence"), 10);
+  const recurrence: Recurrence | null =
+    ["daily", "weekly", "monthly"].includes(recurrenceRaw)
+      ? recurrenceRaw as Recurrence : null;
+  const occurrences = expandRecurrence(
+    startsAt!.toISOString(), recurrence,
+    Number(formData.get("recurrence_count")) || (recurrence ? 4 : 1));
+  // Conflict check (Phase 3-B): same assignee (or the shared
+  // unassigned calendar) cannot double-book; explicit override wins.
+  if (formData.get("allow_conflict") !== "on") {
+    const windowStart = occurrences[0];
+    const windowEnd = appointmentEnd(occurrences[occurrences.length - 1], duration);
+    const { data: existing } = await supabase.from("appointments")
+      .select("id, customer_name, starts_at, ends_at, status, assignee_id")
+      .eq("org_id", org.orgId)
+      .gte("starts_at", new Date(new Date(windowStart).getTime() - 86400000).toISOString())
+      .lte("starts_at", windowEnd).limit(500)
+      .then((r) => r, () => ({ data: null }));
+    for (const occ of occurrences) {
+      const conflicts = findAppointmentConflicts(existing ?? [], {
+        startsAt: occ, endsAt: appointmentEnd(occ, duration),
+        assigneeId,
+      });
+      if (conflicts.length)
+        redirect("/dashboard/calendar?error=" + encodeURIComponent(
+          `Clashes with ${conflicts[0].customer_name ?? "another appointment"} at ${conflicts[0].starts_at}. ` +
+          "Pick another time/assignee, or tick 'book anyway'. Appointment was NOT booked."));
+    }
+  }
+  // Canonical customer link (audit T5): appointments land on the
+  // contact/account/lead.
+  const link = await resolveCustomerLink(supabase, org.orgId, {
+    email, phone,
+    contactId: cleanText(formData.get("contact_id"), 60) || null,
+    accountId: cleanText(formData.get("account_id"), 60) || null,
+    leadId: cleanText(formData.get("lead_id"), 60) || null,
   });
-  if (error) throw new Error(error.message);
+  let parentId: string | null = null;
+  let booked = 0;
+  for (const occ of occurrences) {
+    const appointmentRow = {
+      org_id: org.orgId, customer_name: customerName, phone, email,
+      service: cleanText(formData.get("service"), 80) || null,
+      starts_at: occ, ends_at: appointmentEnd(occ, duration),
+    };
+    let inserted: { data: { id: string } | null; error: { message: string } | null } =
+      await supabase.from("appointments").insert({
+      ...appointmentRow,
+      contact_id: link.contactId, account_id: link.accountId,
+      lead_id: link.leadId, duration_minutes: duration,
+      assignee_id: assigneeId, recurrence,
+      recurrence_parent_id: parentId,
+    }).select("id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+    if (inserted.error) {
+      // Pre-migration fallbacks: ends_at+contact (page-flows), then core.
+      inserted = await supabase.from("appointments").insert({
+        ...appointmentRow, contact_id: link.contactId,
+      }).select("id").single()
+        .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+      if (inserted.error) {
+        const { email: _email, ends_at: _ends, ...coreRow } = appointmentRow;
+        inserted = await supabase.from("appointments").insert(coreRow)
+          .select("id").single();
+      }
+    }
+    if (inserted.error || !inserted.data) {
+      if (booked === 0) throw new Error(inserted.error?.message ?? "Could not book appointment.");
+      break; // partial series: report honestly below
+    }
+    if (!parentId) parentId = inserted.data.id;
+    booked++;
+  }
   revalidatePath("/dashboard/calendar");
-  redirect("/dashboard/calendar?done=" + encodeURIComponent("Appointment booked."));
+  redirect("/dashboard/calendar?done=" + encodeURIComponent(
+    booked === occurrences.length
+      ? recurrence
+        ? `Booked ${booked} ${recurrence} appointments (${duration} min each).`
+        : `Appointment booked (${duration} min).`
+      : `Booked ${booked} of ${occurrences.length} appointments — the rest failed, check the calendar.`));
 }
 
 
@@ -60,6 +159,8 @@ async function posStockAndBooks(
     items: PosLine[]; subtotalPaise: number; taxPaise: number;
     totalPaise: number; taxPercent: number; paymentMode: string;
     discountPaise?: number;
+    customerEmail?: string | null; contactId?: string | null;
+    accountId?: string | null; leadId?: string | null;
   }
 ): Promise<string[]> {
   const notes: string[] = [];
@@ -128,8 +229,11 @@ async function posStockAndBooks(
     return notes;
   }
   const paid = input.paymentMode !== "khata";
-  const { data: invoice, error: invError } = await supabase.from("invoices").insert({
+  const invoiceRow = {
     org_id: org.orgId, owner_id: org.userId,
+    contact_id: input.contactId ?? null,
+    account_id: input.accountId ?? null,
+    customer_email: input.customerEmail ?? null,
     number: `POS-${input.sourceId.replace(/-/g, "").slice(0, 12).toUpperCase()}`,
     customer_name: input.customerName || "Walk-in",
     status: paid ? "paid" : "sent",
@@ -140,8 +244,17 @@ async function posStockAndBooks(
     due_date: paid ? null
       : new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
     notes: marker,
-  }).select("id, number").single()
+  };
+  let invoiceResult = await supabase.from("invoices")
+    .insert({ ...invoiceRow, lead_id: input.leadId ?? null })
+    .select("id, number").single()
     .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  if (invoiceResult.error) {
+    invoiceResult = await supabase.from("invoices").insert(invoiceRow)
+      .select("id, number").single()
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  }
+  const { data: invoice, error: invError } = invoiceResult;
   if (invError || !invoice) {
     notes.push("Books invoice could not be posted — add it in Books");
     return notes;
@@ -180,33 +293,143 @@ export async function createPosSale(formData: FormData) {
   const paymentMode = ["cash", "upi", "card", "khata"].includes(
     String(formData.get("payment_mode")))
     ? String(formData.get("payment_mode")) : "cash";
-  const { data: sale, error } = await supabase.from("pos_sales").insert({
+  const customerEmail = cleanText(formData.get("customer_email"), 254) || null;
+  const customerPhone = cleanText(formData.get("customer_phone"), 20) || null;
+  const saleLink = await resolveCustomerLink(supabase, org.orgId, {
+    email: customerEmail, phone: customerPhone,
+    contactId: cleanText(formData.get("contact_id"), 60) || null,
+    accountId: cleanText(formData.get("account_id"), 60) || null,
+    leadId: cleanText(formData.get("lead_id"), 60) || null,
+  });
+  // GST from the catalogue product when linked/matched by exact name,
+  // else the rate picked on the form — never silently 0% (audit D4).
+  let gstRate: number | null = null;
+  {
+    let q = supabase.from("products").select("id, gst_rate").eq("org_id", org.orgId);
+    q = productId ? q.eq("id", productId) : q.eq("name", itemName);
+    const { data: matches } = await q.limit(2)
+      .then((r) => r, () => ({ data: null }));
+    if (matches && matches.length === 1 && matches[0].gst_rate != null)
+      gstRate = Number(matches[0].gst_rate);
+  }
+  if (gstRate === null) {
+    const picked = Number(formData.get("gst_percent"));
+    gstRate = Number.isFinite(picked) && formData.get("gst_percent") !== null
+      ? Math.min(100, Math.max(0, picked)) : null;
+  }
+  const taxCalc = posTax([{ name: itemName, qty, price_paise: pricePaise, gst_rate: gstRate, product_id: productId }]);
+  const saleRow = {
     org_id: org.orgId,
     customer_name: cleanText(formData.get("customer_name"), 120) || null,
-    items_json: [{ name: itemName, qty, price_paise: pricePaise, product_id: productId }],
-    total_paise: qty * pricePaise,
+    items_json: [{ name: itemName, qty, price_paise: pricePaise, product_id: productId, gst_rate: gstRate }],
+    total_paise: taxCalc.totalPaise,
     payment_mode: paymentMode,
+  };
+  let saleResult = await supabase.from("pos_sales").insert({
+    ...saleRow, tax_paise: taxCalc.taxPaise,
+    bill_number: `BILL-${Date.now().toString().slice(-6)}`,
+    contact_id: saleLink.contactId, account_id: saleLink.accountId,
+    lead_id: saleLink.leadId,
+    customer_email: customerEmail, customer_phone: customerPhone,
   }).select("id").single()
     .then((r) => r, () => ({ data: null, error: { message: "sale failed" } }));
+  if (saleResult.error) {
+    // Pre-migration: pos_sales has no customer FK columns yet.
+    saleResult = await supabase.from("pos_sales").insert(saleRow)
+      .select("id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "sale failed" } }));
+  }
+  const { data: sale, error } = saleResult;
   if (error || !sale) throw new Error(error?.message ?? "Sale not recorded.");
   await emitSafe(supabase, {
     orgId: org.orgId, eventType: "pos.order_settled",
     aggregateType: "pos_sale", aggregateId: String(sale.id),
     actorId: org.userId, idempotencyKey: `pos-sale:${sale.id}`,
-    payload: { total_paise: qty * pricePaise, payment_mode: paymentMode },
+    payload: { total_paise: taxCalc.totalPaise, tax_paise: taxCalc.taxPaise, payment_mode: paymentMode },
   });
   const notes = await posStockAndBooks(supabase, org, {
     source: "pos_sale", sourceId: String(sale.id),
     customerName: cleanText(formData.get("customer_name"), 120) || null,
     items: [{ name: itemName, qty, price_paise: pricePaise, product_id: productId }],
-    subtotalPaise: qty * pricePaise, taxPaise: 0,
-    totalPaise: qty * pricePaise, taxPercent: 0, paymentMode,
+    subtotalPaise: taxCalc.subtotalPaise, taxPaise: taxCalc.taxPaise,
+    totalPaise: taxCalc.totalPaise, taxPercent: taxCalc.blendedRatePercent, paymentMode,
+    customerEmail, contactId: saleLink.contactId,
+    accountId: saleLink.accountId, leadId: saleLink.leadId,
   });
   revalidatePath("/dashboard/pos");
   revalidatePath("/dashboard/books");
   revalidatePath("/dashboard/inventory");
   redirect("/dashboard/pos?done=" + encodeURIComponent(
     "Sale recorded." + (notes.length ? ` ${notes.join("; ")}.` : "")));
+}
+
+/** POS return/refund (Phase 3-A): validate against the original bill
+ *  minus prior returns, record pos_returns, restock catalogue items. */
+export async function createPosReturn(formData: FormData) {
+  const org = await ctx();
+  if (!canManage(org.role))
+    redirect("/dashboard/pos?error=" + encodeURIComponent(
+      "Only owners, admins and managers can process POS returns."));
+  const saleId = cleanText(formData.get("pos_sale_id"), 60);
+  const itemName = cleanText(formData.get("item_name"), 120);
+  const qty = Math.max(0, Math.trunc(Number(formData.get("qty")) || 0));
+  const mode = ["cash", "upi", "card", "khata"].includes(String(formData.get("payment_mode")))
+    ? String(formData.get("payment_mode")) : "cash";
+  const supabase = await createClient();
+  const { data: sale } = await supabase.from("pos_sales")
+    .select("id, customer_name, items_json, total_paise, payment_mode")
+    .eq("id", saleId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!sale)
+    redirect("/dashboard/pos?error=" + encodeURIComponent("Original bill not found — nothing was returned."));
+  const soldLines = (Array.isArray(sale.items_json) ? sale.items_json : []) as
+    { name: string; qty: number; price_paise: number; product_id?: string | null; gst_rate?: number | null }[];
+  const { data: prior } = await supabase.from("pos_returns")
+    .select("items_json").eq("org_id", org.orgId).eq("pos_sale_id", saleId)
+    .then((r) => r, () => ({ data: null }));
+  const alreadyReturned = (prior ?? []).flatMap((r) =>
+    (Array.isArray(r.items_json) ? r.items_json : []) as { name: string; qty: number; product_id?: string | null }[]);
+  const target = soldLines.find((l) => l.name.toLowerCase() === itemName.toLowerCase());
+  const plan = planPosReturn({
+    soldLines, alreadyReturned,
+    returnLines: [{ name: target?.name ?? itemName, qty, product_id: target?.product_id ?? null }],
+  });
+  if (!plan.ok)
+    redirect("/dashboard/pos?error=" + encodeURIComponent(
+      `Return not processed: ${plan.errors.join(" ")}`));
+  const { error } = await supabase.from("pos_returns").insert({
+    org_id: org.orgId, pos_sale_id: saleId,
+    customer_name: sale.customer_name, items_json: plan.lines,
+    refund_paise: plan.refundPaise, tax_paise: plan.taxPaise,
+    payment_mode: mode,
+    reason: cleanText(formData.get("reason"), 300) || null,
+  });
+  if (error)
+    redirect("/dashboard/pos?error=" + encodeURIComponent(
+      "Return not recorded — run migration 20261223235000_phase3_finance_ops.sql in Supabase first."));
+  // Restock catalogue items (exact product link, else unique name).
+  const notes: string[] = [];
+  for (const line of plan.lines) {
+    let q = supabase.from("products").select("id, stock_quantity").eq("org_id", org.orgId);
+    q = line.product_id ? q.eq("id", line.product_id) : q.eq("name", line.name);
+    const { data: matches } = await q.limit(2).then((r) => r, () => ({ data: null }));
+    if (matches && matches.length === 1) {
+      const prod = matches[0];
+      const res = await supabase.from("products")
+        .update({ stock_quantity: (prod.stock_quantity ?? 0) + line.qty })
+        .eq("id", prod.id).eq("org_id", org.orgId)
+        .eq("stock_quantity", prod.stock_quantity).select("id");
+      notes.push(writeFailure(res, "restock")
+        ? `stock for ${line.name} could not be restored — adjust in Inventory`
+        : `${line.qty} × ${line.name} back in stock`);
+    } else {
+      notes.push(`${line.name} not matched to catalogue — stock unchanged`);
+    }
+  }
+  revalidatePath("/dashboard/pos");
+  revalidatePath("/dashboard/inventory");
+  redirect("/dashboard/pos?done=" + encodeURIComponent(
+    `Return recorded: refund ₹${(plan.refundPaise / 100).toLocaleString("en-IN")} via ${mode} (incl. GST ₹${(plan.taxPaise / 100).toLocaleString("en-IN")}). ${notes.join("; ")}.`));
 }
 
 export async function addVerticalRecord(formData: FormData) {
@@ -231,17 +454,34 @@ export async function addVerticalRecord(formData: FormData) {
 export async function addJournalEntry(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("Only owners, admins and managers can post journals.");
+  // GL-lite (Phase 3-A): a journal is 2-4 lines that must balance.
+  // Legacy single-line fields are line 1; account_2..4 complete it.
+  const lines = [1, 2, 3, 4].map((n) => ({
+    account: cleanText(formData.get(n === 1 ? "account" : `account_${n}`), 80),
+    debitPaise: rupees(formData, n === 1 ? "debit_rupees" : `debit_rupees_${n}`),
+    creditPaise: rupees(formData, n === 1 ? "credit_rupees" : `credit_rupees_${n}`),
+  })).filter((l) => l.account || l.debitPaise || l.creditPaise);
+  const check = validateJournal(lines);
+  if (!check.ok)
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      `Journal not posted: ${check.errors.join(" ")}`));
   const supabase = await createClient();
-  const { error } = await supabase.from("journal_entries").insert({
-    org_id: org.orgId,
-    account: cleanText(formData.get("account"), 80),
-    debit_paise: rupees(formData, "debit_rupees"),
-    credit_paise: rupees(formData, "credit_rupees"),
-    note: cleanText(formData.get("note"), 200) || null,
-  });
+  const note = cleanText(formData.get("note"), 200) || null;
+  const journalId = crypto.randomUUID();
+  const rows = lines.map((l) => ({
+    org_id: org.orgId, account: l.account,
+    debit_paise: l.debitPaise, credit_paise: l.creditPaise, note,
+  }));
+  let { error } = await supabase.from("journal_entries")
+    .insert(rows.map((r) => ({ ...r, journal_id: journalId })));
+  if (error) {
+    // Pre-Phase-3 migration: journal_id column absent; lines still post.
+    ({ error } = await supabase.from("journal_entries").insert(rows));
+  }
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/books");
-  redirect("/dashboard/books?done=" + encodeURIComponent("Journal entry posted."));
+  redirect("/dashboard/books?done=" + encodeURIComponent(
+    `Balanced journal posted (${lines.length} lines, Dr = Cr ₹${(check.debitPaise / 100).toLocaleString("en-IN")}).`));
 }
 
 export async function addFixedAsset(formData: FormData) {
@@ -296,13 +536,41 @@ export async function addOkr(formData: FormData) {
 
 export async function addWikiPage(formData: FormData) {
   const org = await ctx();
+  const title = cleanText(formData.get("title"), 160);
+  if (!title)
+    redirect("/dashboard/help-internal?error=" + encodeURIComponent(
+      "Wiki page title is required. Nothing was saved."));
   const supabase = await createClient();
-  const { error } = await supabase.from("wiki_pages").insert({
-    org_id: org.orgId,
-    title: cleanText(formData.get("title"), 160),
-    body: cleanText(formData.get("body"), 8000) || null,
-  });
-  if (error) throw new Error(error.message);
+  const parentId = cleanText(formData.get("parent_id"), 60) || null;
+  if (parentId) {
+    const { data: parent } = await supabase.from("wiki_pages").select("id")
+      .eq("id", parentId).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!parent)
+      redirect("/dashboard/help-internal?error=" + encodeURIComponent(
+        "Parent page not found in this workspace. Nothing was saved."));
+  }
+  const { data: me } = await supabase.from("profiles")
+    .select("full_name, email").eq("id", org.userId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  const basePage = {
+    org_id: org.orgId, title,
+    body: cleanText(formData.get("body"), 20000) || null,
+  };
+  let inserted = await supabase.from("wiki_pages").insert({
+    ...basePage, parent_id: parentId,
+    tags: cleanText(formData.get("tags"), 200) || null,
+    author_id: org.userId,
+    author_name: (me as { full_name?: string } | null)?.full_name
+      ?? (me as { email?: string } | null)?.email ?? null,
+    updated_at: new Date().toISOString(),
+  }).select("id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (inserted.error)
+    inserted = await supabase.from("wiki_pages").insert(basePage)
+      .select("id").single();
+  if (inserted.error || !inserted.data)
+    throw new Error(inserted.error?.message ?? "Could not save wiki page.");
   revalidatePath("/dashboard/help-internal");
   redirect("/dashboard/help-internal?done=" + encodeURIComponent("Wiki page saved."));
 }

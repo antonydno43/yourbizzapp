@@ -9,6 +9,8 @@ import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { istToday } from "@/lib/utils";
 import { writeFailure } from "@/lib/write-check";
+import { parseBankCsv, planBankReconciliation } from "@/lib/finance-ops";
+import { mirrorApproval, closeApprovalMirror } from "@/lib/approvals-core";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -325,15 +327,31 @@ export async function addHoliday(formData: FormData) {
 export async function submitExpenseClaim(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("expense_claims").insert({
+  const claim = {
     org_id: org.orgId,
     employee_id: cleanText(formData.get("employee_id"), 60) || null,
     description: cleanText(formData.get("description"), 200),
     amount_paise: rupees(formData, "amount_rupees"),
+  };
+  // requested_by (20261223210000) is what lets decideExpenseClaim
+  // block self-approval; degrade pre-migration instead of failing.
+  let inserted = await supabase.from("expense_claims")
+    .insert({ ...claim, requested_by: org.userId }).select("id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (inserted.error)
+    inserted = await supabase.from("expense_claims").insert(claim)
+      .select("id").single();
+  if (inserted.error || !inserted.data)
+    throw new Error(inserted.error?.message ?? "Could not submit claim.");
+  await mirrorApproval(supabase, {
+    orgId: org.orgId, sourceType: "expense_claim", sourceId: inserted.data.id,
+    title: claim.description || "Expense claim",
+    amountPaise: claim.amount_paise, requestedBy: org.userId,
   });
-  if (error) throw new Error(error.message);
   revalidatePath("/dashboard/people");
-  redirect("/dashboard/people");
+  revalidatePath("/dashboard/approvals");
+  redirect("/dashboard/people?done=" + encodeURIComponent(
+    "Expense claim submitted — pending in Approvals."));
 }
 
 export async function decideExpenseClaim(claimId: string, status: string) {
@@ -342,13 +360,58 @@ export async function decideExpenseClaim(claimId: string, status: string) {
   if (!["approved", "rejected", "paid"].includes(status))
     throw new Error(`Unknown claim decision "${status}". Nothing was changed.`);
   const supabase = await createClient();
+  // Segregation of duties (MASTER_AUDIT §2.6): nobody approves or
+  // pays their own claim; rejecting your own claim is withdrawing it.
+  if (status !== "rejected") {
+    type ClaimRow = { requested_by?: string | null; employee_id: string | null };
+    let claim: ClaimRow | null = null;
+    const loaded = await supabase.from("expense_claims")
+      .select("requested_by, employee_id")
+      .eq("id", claimId).eq("org_id", org.orgId).maybeSingle();
+    if (!loaded.error) claim = loaded.data as ClaimRow | null;
+    else {
+      // requested_by pre-dates 20261223210000 on unmigrated workspaces.
+      const legacy = await supabase.from("expense_claims")
+        .select("employee_id")
+        .eq("id", claimId).eq("org_id", org.orgId).maybeSingle();
+      claim = legacy.data as ClaimRow | null;
+    }
+    if (!claim)
+      redirect("/dashboard/people?error=" + encodeURIComponent(
+        "Expense claim not found in this workspace. Nothing was changed."));
+    let isOwn = claim!.requested_by != null && claim!.requested_by === org.userId;
+    if (!isOwn && claim!.requested_by == null && claim!.employee_id) {
+      // Legacy claim with no recorded submitter: fall back to the
+      // employee's email vs the decider's profile email.
+      const [{ data: emp }, { data: me }] = await Promise.all([
+        supabase.from("employees").select("email")
+          .eq("id", claim!.employee_id).eq("org_id", org.orgId).maybeSingle()
+          .then((r) => r, () => ({ data: null })),
+        supabase.from("profiles").select("email")
+          .eq("id", org.userId).maybeSingle()
+          .then((r) => r, () => ({ data: null })),
+      ]);
+      const empEmail = (emp as { email?: string | null } | null)?.email?.trim().toLowerCase();
+      const myEmail = (me as { email?: string | null } | null)?.email?.trim().toLowerCase();
+      isOwn = !!empEmail && !!myEmail && empEmail === myEmail;
+    }
+    if (isOwn)
+      redirect("/dashboard/people?error=" + encodeURIComponent(
+        "You cannot approve or pay your own expense claim — another owner, admin or manager must decide it. Nothing was changed."));
+  }
   const result = await supabase.from("expense_claims")
     .update({ status })
     .eq("id", claimId).eq("org_id", org.orgId).select("id");
   const failure = writeFailure(result, "Could not decide the expense claim");
   if (failure)
     redirect("/dashboard/people?error=" + encodeURIComponent(`${failure} The claim was NOT changed.`));
+  if (status === "approved" || status === "rejected")
+    await closeApprovalMirror(supabase, {
+      orgId: org.orgId, sourceType: "expense_claim", sourceId: claimId,
+      decision: status, decidedBy: org.userId,
+    });
   revalidatePath("/dashboard/people");
+  revalidatePath("/dashboard/approvals");
   redirect("/dashboard/people?done=" + encodeURIComponent(`Expense claim ${status}.`));
 }
 
@@ -491,44 +554,62 @@ export async function submitExitSurvey(formData: FormData) {
 
 void isValidEmail;
 
-/* G3b: bank CSV reconciliation (paste statement, match amounts) */
+/* Bank CSV reconciliation (Phase 3-A): one statement line pays at
+ * most one invoice; ambiguous same-amount lines are left for a human;
+ * every match writes invoice_payments + a dedupe fingerprint row. */
 export async function reconcileBankCsv(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role))
     redirect("/dashboard/books?error=" + encodeURIComponent(
       "Only owners, admins and managers can reconcile bank payments. Nothing was changed."));
-  const csv = cleanText(formData.get("csv"), 20000);
-  const amounts = new Set<number>();
-  for (const line of csv.split("\n")) {
-    for (const cell of line.split(",")) {
-      const n = Number(cell.replace(/[^0-9.]/g, ""));
-      if (Number.isFinite(n) && n > 0) amounts.add(Math.round(n * 100));
-    }
-  }
+  const csv = cleanText(formData.get("csv"), 60000);
+  const lines = parseBankCsv(csv);
+  if (lines.length === 0)
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      "No money-in lines found in that statement. Paste CSV with Date, Narration/Reference and Credit/Amount columns."));
   const supabase = await createClient();
   const { data: invoices } = await supabase.from("invoices")
-    .select("id, number, total_paise, amount_paid_paise, status")
-    .eq("org_id", org.orgId).in("status", ["sent", "overdue", "partially_paid"]).limit(200);
-  let matched = 0;
-  let failed = 0;
-  for (const inv of invoices ?? []) {
-    const due = inv.total_paise - (inv.amount_paid_paise ?? 0);
-    if (amounts.has(due) || amounts.has(inv.total_paise)) {
-      const result = await supabase.from("invoices").update({
-        status: "paid", amount_paid_paise: inv.total_paise,
-        paid_at: new Date().toISOString(),
-      }).eq("id", inv.id).eq("org_id", org.orgId)
-        .in("status", ["sent", "overdue", "partially_paid"]).select("id");
-      if (writeFailure(result, "reconcile")) failed++;
-      else matched++;
-    }
+    .select("id, number, total_paise, amount_paid_paise, status, issue_date")
+    .eq("org_id", org.orgId).in("status", ["sent", "overdue", "partially_paid"]).limit(2000);
+  const plan = planBankReconciliation(lines, invoices ?? []);
+  let matched = 0, failed = 0, alreadyDone = 0;
+  for (const m of plan.matches) {
+    const lineKey = `${m.line.date ?? ""}|${m.line.amountPaise}|${m.line.reference.trim().toLowerCase().slice(0, 120)}`;
+    // Dedupe first: the same statement line can never pay twice.
+    const { error: dedupeError } = await supabase
+      .from("bank_reconciliation_matches").insert({
+        org_id: org.orgId, invoice_id: m.invoiceId,
+        statement_date: m.line.date, amount_paise: m.amountPaise,
+        reference: m.line.reference.slice(0, 200) || null, line_key: lineKey,
+      }).then((r) => r, () => ({ error: { message: "unavailable" } }));
+    if (dedupeError && /duplicate|unique/i.test(dedupeError.message)) { alreadyDone++; continue; }
+    const inv = (invoices ?? []).find((i) => i.id === m.invoiceId);
+    if (!inv) { failed++; continue; }
+    const newPaid = Math.min(inv.total_paise, (inv.amount_paid_paise ?? 0) + m.amountPaise);
+    const result = await supabase.from("invoices").update({
+      status: newPaid >= inv.total_paise ? "paid" : "partially_paid",
+      amount_paid_paise: newPaid,
+      paid_at: newPaid >= inv.total_paise ? new Date().toISOString() : null,
+    }).eq("id", inv.id).eq("org_id", org.orgId)
+      .eq("amount_paid_paise", inv.amount_paid_paise ?? 0)
+      .in("status", ["sent", "overdue", "partially_paid"]).select("id");
+    if (writeFailure(result, "reconcile")) { failed++; continue; }
+    // One payments ledger: bank matches record like manual payments.
+    await supabase.from("invoice_payments").insert({
+      org_id: org.orgId, invoice_id: inv.id, amount_paise: m.amountPaise,
+      method: "bank", reference: m.line.reference.slice(0, 200) || "bank statement",
+      paid_on: m.line.date ?? new Date().toISOString().slice(0, 10),
+    }).then((r) => r, () => ({ data: null }));
+    matched++;
   }
   revalidatePath("/dashboard/books");
-  redirect(failed > 0
-    ? "/dashboard/books?error=" + encodeURIComponent(
-        `Bank reconciliation: ${matched} invoice(s) marked paid, but ${failed} matched invoice(s) could NOT be updated — check them manually.`)
-    : "/dashboard/books?done=" + encodeURIComponent(
-        matched > 0
-          ? `Bank reconciliation: ${matched} invoice(s) matched and marked paid.`
-          : "Bank reconciliation: no amounts matched open invoices."));
+  const parts = [
+    `${matched} invoice(s) matched and marked paid (one statement line each)`,
+    plan.ambiguous.length ? `${plan.ambiguous.length} line(s) left unmatched — same amount on ${plan.ambiguous.map((a) => a.candidateNumbers.join("/")).join(", ")}; add the invoice number to the narration or record payment manually` : "",
+    plan.unmatchedLines.length ? `${plan.unmatchedLines.length} line(s) matched no open invoice` : "",
+    alreadyDone ? `${alreadyDone} line(s) already reconciled earlier — skipped` : "",
+    failed ? `${failed} matched invoice(s) could NOT be updated — check them manually` : "",
+  ].filter(Boolean);
+  redirect((failed > 0 ? "/dashboard/books?error=" : "/dashboard/books?done=")
+    + encodeURIComponent(`Bank reconciliation: ${parts.join("; ")}.`));
 }

@@ -1,0 +1,1790 @@
+/**
+ * Phase 5 Pages own-engine: prompt -> structured project spec ->
+ * sitemap / data model / components pipeline.
+ *
+ * This is NOT an LLM and never claims to be one. It is the same
+ * deterministic Urbis own-engine family as the rest of src/lib/urbis:
+ * a hand-built classifier scores the prompt against nine functional
+ * project types, a blueprint per type composes a reviewable spec
+ * (pages, allowlisted blocks, entities, app wiring), prompt-stated
+ * features add/remove components, and a seed rotates only the choices
+ * the prompt left open (block variants, hero layout, non-functional
+ * section order). Same prompt + same seed = same spec; a fresh seed
+ * varies the design without changing what was asked for.
+ *
+ * No duplicates: components are existing Pages block types only
+ * (BLOCK_TYPES / FUNCTIONAL_BLOCK_TYPES / app-screen), wiring truth
+ * comes from the existing APP_INTEGRATIONS registry
+ * (src/lib/page-flows/app-blocks.ts), entities either map to an
+ * existing app's real tables or to a custom module (custom_records)
+ * that still has to be created/published through the existing
+ * custom-app flow — the spec says so instead of faking records.
+ * The lifecycle reuses the existing Studio/Pages flow: plan review
+ * (preview) -> approve & build draft -> edit in Pages -> publish.
+ * Nothing here publishes, writes to a DB, or calls an external model.
+ */
+import { APP_INTEGRATIONS } from "../page-flows/app-blocks.ts";
+import { BLOCK_TYPES, BLOCK_VARIANTS, FUNCTIONAL_BLOCK_TYPES } from "./generate.ts";
+import type { FieldType } from "../custom-apps/plan.ts";
+
+export const PROJECT_SPEC_TYPES = [
+  "restaurant-ordering",
+  "real-estate-listings",
+  "school-portal",
+  "saas-landing-dashboard",
+  "ecommerce-store",
+  "booking-platform",
+  "crm-app",
+  "portfolio-membership",
+  "internal-portal",
+  "business-website",
+] as const;
+export type ProjectSpecType = (typeof PROJECT_SPEC_TYPES)[number];
+
+export type SpecAudience = "public" | "customers" | "members" | "staff";
+
+export interface SpecField {
+  key: string;
+  label: string;
+  type: FieldType;
+  required?: boolean;
+  options?: string[];
+  /** Shown in list/search UI for this entity. */
+  searchable?: boolean;
+  /** Offered as a filter facet (listings, catalogue, pipeline). */
+  filterable?: boolean;
+  /** Slug of the entity this field points at (lookup only). */
+  lookupEntity?: string;
+}
+
+export interface SpecEntity {
+  name: string;
+  slug: string;
+  /** existing-app = real tables today; custom-module = draft module
+   *  the owner creates/publishes via the existing custom-app flow. */
+  owner: "existing-app" | "custom-module";
+  app: string;
+  /** Real table(s) when owner is existing-app; ["custom_records"] otherwise. */
+  tables: string[];
+  fields: SpecField[];
+  relations: { field: string; toEntity: string; kind: "lookup" }[];
+  setupRequired?: string;
+}
+
+export interface SpecComponentWiring {
+  app: string;
+  mode: "live-data" | "submit" | "link" | "content";
+  /** Flow module under src/lib/page-flows ("" for pure content). */
+  flow: string;
+  records: string[];
+  entity?: string;
+  setupRequired?: string;
+}
+
+export interface SpecInputField {
+  key: string; label: string; type: string; required?: boolean;
+  options?: string[];
+}
+
+export interface SpecComponent {
+  id: string;
+  /** Existing Pages block type — never an invented renderer type. */
+  blockType: string;
+  heading: string;
+  purpose: string;
+  /** Seeded layout variant (from BLOCK_VARIANTS when the block has any). */
+  variant?: string;
+  wiring: SpecComponentWiring;
+  /** Visible inputs for functional/form blocks. */
+  fields?: SpecInputField[];
+  /** Starting-point copy items for services/pricing/faq blocks. */
+  items?: Record<string, unknown>[];
+  /** Search/filter facets for listing/catalogue components. */
+  search?: { fields: string[]; filters: string[] };
+  /** custom-list only: visitors may submit a record (held for approval). */
+  allowSubmit?: boolean;
+  screens?: { id: string; label: string; heading: string; body: string;
+    target: string; cta: string }[];
+  cta?: string;
+  ctaHref?: string;
+  sub?: string;
+}
+
+export interface SpecPage {
+  slug: string;
+  title: string;
+  purpose: string;
+  audience: SpecAudience;
+  nav: boolean;
+  seoTitle: string;
+  seoDescription: string;
+  components: SpecComponent[];
+}
+
+export interface SpecQuestion {
+  id: string;
+  question: string;
+  /** Why this one matters — it changes structure, not decoration. */
+  why: string;
+  options: string[];
+  /** What the spec already assumed so building is never blocked. */
+  defaultAssumption: string;
+}
+
+export interface SpecIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+}
+
+export interface ProjectSpec {
+  version: "1.0";
+  engine: "urbis-own-engine";
+  /** Honest one-liner for UI/docs; never "AI-generated by an LLM". */
+  engineNote: string;
+  prompt: string;
+  type: ProjectSpecType;
+  typeLabel: string;
+  confidence: number;
+  matchedSignals: string[];
+  businessName: string;
+  audience: string;
+  primaryAction: string;
+  seed: string;
+  /** Structure fingerprint: same seed reproduces, fresh seed varies. */
+  fingerprint: string;
+  sitemap: SpecPage[];
+  dataModel: SpecEntity[];
+  /** Deduped wiring summary across all components. */
+  wiring: SpecComponentWiring[];
+  /** Essential missing slots only (max 3); never generic filler. */
+  clarifyingQuestions: SpecQuestion[];
+  assumptions: string[];
+  /** Honest capability limits for this type, shown before building. */
+  limits: string[];
+  lifecycle: { stage: string; surface: string; gate: string }[];
+  validation: SpecIssue[];
+}
+
+export interface ProjectSpecOptions {
+  businessName?: string;
+  seed?: number | string;
+  /** Answers to clarifying questions, keyed by question id. */
+  answers?: Record<string, string>;
+}
+
+const ENGINE_NOTE =
+  "Built by the Urbis own-engine (deterministic rules + blueprints, " +
+  "no external LLM): review the spec, edit anything, then approve.";
+
+const LIFECYCLE: ProjectSpec["lifecycle"] = [
+  { stage: "preview", surface: "Urbis plan review (sitemap, data model, wiring, assumptions)",
+    gate: "Nothing is built until the user approves the spec" },
+  { stage: "approve", surface: "Approve & build draft (existing Studio build action)",
+    gate: "Validation errors block the build; warnings are shown" },
+  { stage: "edit", surface: "Pages canvas + left-chat edits on the draft",
+    gate: "Draft only — the live page is untouched" },
+  { stage: "publish", surface: "Pages publish (existing flow)",
+    gate: "Re-validation before draft becomes live; never auto-published" },
+];
+
+/* ---------------- classifier ---------------- */
+
+interface TypeSignal { type: ProjectSpecType; label: string;
+  patterns: [RegExp, number, string][] }
+
+const SIGNALS: TypeSignal[] = [
+  { type: "internal-portal", label: "Internal / staff portal", patterns: [
+    [/\b(internal|staff|employee|team|company) (portal|intranet|hub|dashboard)\b/, 6, "internal portal"],
+    [/\bintranet\b/, 6, "intranet"],
+    [/\b(leave requests?|announcements?|policies|documents?) for (staff|employees|team)\b/, 4, "staff workflows"],
+  ]},
+  { type: "crm-app", label: "CRM-style app", patterns: [
+    [/\bcrm\b/, 6, "CRM"],
+    [/\b(sales pipeline|pipeline stages?|deals? (board|pipeline)|lead tracking)\b/, 5, "pipeline"],
+    [/\b(track|manage) (leads|deals|customers|clients)\b/, 4, "track customers"],
+  ]},
+  { type: "school-portal", label: "School portal", patterns: [
+    [/\b(school|college|academy|institute) (portal|website|site|app)\b/, 5, "school site/portal"],
+    [/\b(parent|student|teacher) (portal|login|dashboard)\b/, 6, "parent/student portal"],
+    [/\b(admissions?|enrolments?|enrollments?) (form|open|page|portal)\b/, 3, "admissions"],
+    [/\b(timetable|attendance|report cards?|fee payment)\b/, 3, "school operations"],
+  ]},
+  { type: "real-estate-listings", label: "Real-estate listings", patterns: [
+    [/\b(real ?estate|property|properties|flats?|plots?|villas?|apartments?)\b/, 3, "property"],
+    [/\b(listings?|searchable|search (and|&) filter|filter by (budget|location|bhk))\b/, 5, "searchable listings"],
+    [/\b(for sale|for rent|buy|rent) (homes?|flats?|properties|houses?)\b/, 4, "buy/rent"],
+    [/\b(bhk|sq ?ft|carpet area)\b/, 3, "BHK/area facets"],
+  ]},
+  { type: "restaurant-ordering", label: "Restaurant ordering & reservations", patterns: [
+    [/\b(restaurant|cafe|café|dhaba|biryani|cloud kitchen|bakery|hotel restaurant)\b/, 3, "restaurant"],
+    [/\b(online ordering|order online|food ordering|takeaway|home delivery)\b/, 5, "online ordering"],
+    [/\b(table reservation|reserve a table|book a table)\b/, 5, "table reservation"],
+    [/\b(live menu|menu with (prices|ordering))\b/, 3, "live menu"],
+  ]},
+  { type: "ecommerce-store", label: "E-commerce store", patterns: [
+    [/\b(e-?commerce|online store|online shop|web ?store)\b/, 6, "online store"],
+    [/\b(sell|selling) .{0,40}\bonline\b/, 5, "sell online"],
+    [/\b(cart|checkout|add to cart)\b/, 4, "cart/checkout"],
+    [/\b(product catalogue|product catalog|shop page)\b/, 3, "catalogue"],
+  ]},
+  { type: "saas-landing-dashboard", label: "SaaS landing + dashboard", patterns: [
+    [/\bsaas\b/, 6, "SaaS"],
+    [/\b(software|app|platform) (landing page|website) with (pricing|dashboard|free trial)\b/, 5, "software landing"],
+    [/\b(free trial|sign ?up|pricing plans?|subscription plans?)\b/, 3, "trial/pricing"],
+    [/\b(product dashboard|customer dashboard|user dashboard)\b/, 4, "dashboard"],
+    [/\b(software|app) product\b/, 3, "software product"],
+    [/\bpricing\b/, 2, "pricing"],
+  ]},
+  { type: "booking-platform", label: "Booking platform", patterns: [
+    [/\bbooking (platform|marketplace|system|app|portal)\b/, 6, "booking platform"],
+    [/\b(book|booking) (appointments?|slots?|sessions?) (with|across|from) (multiple|different|many|various)\b/, 5, "multi-provider booking"],
+    [/\b(providers?|vendors?|practitioners?|instructors?) (list|profiles?|availability)\b/, 4, "provider availability"],
+    [/\b(marketplace|platform) for (booking|appointments|classes|services)\b/, 5, "booking marketplace"],
+  ]},
+  { type: "portfolio-membership", label: "Portfolio / membership site", patterns: [
+    [/\bportfolio\b/, 4, "portfolio"],
+    [/\b(membership|members[- ]only|member (area|login|content)|paid community|subscription content)\b/, 6, "membership"],
+    [/\b(creator|artist|photographer|designer|coach) (site|website|page)\b/, 2, "creator site"],
+  ]},
+];
+
+export interface Classification {
+  type: ProjectSpecType;
+  typeLabel: string;
+  confidence: number;
+  matchedSignals: string[];
+  scores: Partial<Record<ProjectSpecType, number>>;
+}
+
+/**
+ * Score the prompt against the nine functional types. A type needs a
+ * functional signal, not just an industry word: "website for a coffee
+ * shop" stays a business website (the existing engine handles it),
+ * while "coffee shop with online ordering and table reservations"
+ * becomes restaurant-ordering. Below threshold -> business-website.
+ */
+export function classifyProjectPrompt(prompt: string): Classification {
+  const t = ` ${prompt.toLowerCase()} `;
+  const scores: Partial<Record<ProjectSpecType, number>> = {};
+  const matched = new Map<ProjectSpecType, string[]>();
+  for (const sig of SIGNALS) {
+    let score = 0;
+    const hits: string[] = [];
+    for (const [re, weight, label] of sig.patterns) {
+      if (re.test(t)) { score += weight; hits.push(label); }
+    }
+    if (score > 0) { scores[sig.type] = score; matched.set(sig.type, hits); }
+  }
+  const ranked = Object.entries(scores)
+    .sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0)) as [ProjectSpecType, number][];
+  const [topType, topScore] = ranked[0] ?? ["business-website", 0];
+  const second = ranked[1]?.[1] ?? 0;
+  if (!topScore || topScore < 6) {
+    return { type: "business-website", typeLabel: "Business website",
+      confidence: topScore ? 0.4 : 0.6, matchedSignals: [], scores };
+  }
+  const label = SIGNALS.find((s) => s.type === topType)?.label ?? topType;
+  return {
+    type: topType, typeLabel: label,
+    confidence: Math.min(0.97, 0.55 + topScore * 0.04 +
+      Math.max(0, topScore - second) * 0.03),
+    matchedSignals: matched.get(topType) ?? [], scores,
+  };
+}
+
+/* ---------------- blueprint helpers ---------------- */
+
+const slug = (s: string) =>
+  s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
+const key = (s: string) =>
+  s.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 50);
+
+function wiringFor(blockType: string, entity?: SpecEntity): SpecComponentWiring {
+  const reg = APP_INTEGRATIONS.find((a) => a.blockType === blockType);
+  if (reg) {
+    return { app: reg.app, mode: reg.wiring, flow: reg.flow,
+      records: [...reg.records],
+      ...(entity ? { entity: entity.slug } : {}),
+      ...(entity?.setupRequired ? { setupRequired: entity.setupRequired } : {}) };
+  }
+  // Content blocks claim no destination; custom-list/app-screen are in
+  // the registry, everything else here is page copy by design.
+  return { app: "Pages", mode: "content", flow: "", records: [] };
+}
+
+type CompExtra = Partial<Omit<SpecComponent, "id" | "blockType" | "heading" | "purpose" | "wiring">>
+  & { entity?: SpecEntity };
+function C(blockType: string, heading: string, purpose: string,
+  extra: CompExtra = {}): SpecComponent {
+  const { entity, ...rest } = extra;
+  return { id: `${blockType}-${key(heading)}`, blockType, heading, purpose,
+    wiring: wiringFor(blockType, entity), ...rest };
+}
+
+const F = (label: string, type: FieldType = "text",
+  extra: Partial<SpecField> = {}): SpecField =>
+  ({ key: key(label), label, type, ...extra });
+const SEL = (label: string, options: string[], extra: Partial<SpecField> = {}) =>
+  F(label, "select", { options, ...extra });
+
+function entity(name: string, owner: SpecEntity["owner"], app: string,
+  tables: string[], fields: SpecField[]): SpecEntity {
+  const e: SpecEntity = { name, slug: slug(name), owner, app, tables, fields,
+    relations: fields.filter((f) => f.type === "lookup" && f.lookupEntity)
+      .map((f) => ({ field: f.key, toEntity: f.lookupEntity!, kind: "lookup" as const })) };
+  if (owner === "custom-module") {
+    e.setupRequired =
+      `Create and publish the "${name}" custom module (existing custom-app flow) ` +
+      "before live records appear; until then the block shows an honest empty state.";
+  }
+  return e;
+}
+
+const IN = (k: string, label: string, type = "text", required = false,
+  options?: string[]): SpecInputField =>
+  ({ key: k, label, type, required, ...(options ? { options } : {}) });
+
+const enquiryFields = (subject = "What do you need?"): SpecInputField[] => [
+  IN("name", "Your name", "name", true),
+  IN("phone", "Phone / WhatsApp", "phone", true),
+  IN("email", "Email", "email"),
+  IN("message", subject, "textarea", true),
+];
+const supportFields = (categories: string[]): SpecInputField[] => [
+  IN("name", "Your name", "name", true),
+  IN("phone", "Phone / WhatsApp", "phone", true),
+  IN("issue", "Subject", "text", true),
+  IN("category", "Category", "dropdown", false, categories),
+  IN("message", "Describe the issue", "textarea", true),
+];
+
+interface Blueprint {
+  audience: string;
+  primaryAction: string;
+  pages: Omit<SpecPage, "seoTitle" | "seoDescription">[];
+  entities: SpecEntity[];
+  questions: (SpecQuestion & { answeredBy: RegExp })[];
+  assumptions: string[];
+  limits: string[];
+}
+
+const page = (pSlug: string, title: string, purpose: string,
+  components: SpecComponent[],
+  opts: { audience?: SpecAudience; nav?: boolean } = {}):
+  Omit<SpecPage, "seoTitle" | "seoDescription"> => ({
+  slug: pSlug, title, purpose, components,
+  audience: opts.audience ?? "public", nav: opts.nav ?? true,
+});
+const hero = (name: string, sub: string, cta: string, ctaHref: string) =>
+  C("hero", name, "Primary headline, who it is for, primary action",
+    { sub, cta, ctaHref });
+const footer = (name: string) =>
+  C("footer", "Footer", `Nav, credits and contact for ${name}`);
+const contactPage = (name: string, enquiryHeading = "Send an enquiry") =>
+  page("contact", "Contact", `Talk to ${name}`, [
+    hero(`Contact — ${name}`, "Call, WhatsApp or send the form — we reply within working hours.",
+      enquiryHeading, "#section-enquiry"),
+    C("location", "Location & hours", "Address, hours, phone and map"),
+    C("enquiry", enquiryHeading, "Lead capture into CRM", { fields: enquiryFields() }),
+    footer(name),
+  ]);
+
+function blueprint(type: ProjectSpecType, name: string, t: string): Blueprint {
+  const has = (re: RegExp) => re.test(t);
+  switch (type) {
+    case "restaurant-ordering": {
+      const ordering = !has(/\b(no|without|not) (online )?ordering\b/) &&
+        has(/\b(order|ordering|delivery|takeaway|takeout)\b/);
+      const reserve = has(/\b(reserv\w*|book a table|table booking)\b/) || !ordering;
+      const catering = has(/\b(catering|bulk order|party order)\b/);
+      const menu = entity("Menu items", "existing-app", "Inventory", ["products"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Category", "text", { filterable: true }),
+        F("Price", "currency", { required: true }),
+        F("Available", "checkbox", { filterable: true }),
+        F("Description", "textarea"),
+      ]);
+      const orders = entity("Orders", "existing-app", "Orders/POS/Books",
+        ["pos_orders", "invoices"], [
+          F("Customer", "text", { required: true, searchable: true }),
+          F("Phone", "phone", { required: true }),
+          SEL("Fulfilment", ["Pickup", "Delivery"], { filterable: true }),
+          SEL("Status", ["New", "Preparing", "Ready", "Completed", "Cancelled"],
+            { filterable: true }),
+          F("Total", "currency"),
+        ]);
+      const reservations = entity("Reservations", "existing-app", "Reservations",
+        ["appointments"], [
+          F("Guest", "text", { required: true, searchable: true }),
+          F("Phone", "phone", { required: true }),
+          F("Date", "date", { required: true, filterable: true }),
+          F("Time", "text", { required: true }),
+          F("Guests", "number", { required: true }),
+          SEL("Status", ["Requested", "Confirmed", "Seated", "Cancelled"],
+            { filterable: true }),
+        ]);
+      const orderBlock = C("order", "Order online",
+        "Cart + checkout against live inventory; creates a real order/invoice",
+        { entity: orders, sub: `Pick from the live menu at ${name}, add to cart and check out.`,
+          cta: "Place order", fields: [
+            IN("name", "Your name", "name", true),
+            IN("phone", "Phone / WhatsApp", "phone", true),
+            IN("orderType", "Pickup or delivery?", "dropdown", true, ["Pickup", "Delivery"]),
+            IN("deliveryAddress", "Delivery address (if delivery)", "textarea"),
+            IN("notes", "Notes for the kitchen", "textarea"),
+          ] });
+      const reserveBlock = C("reservation", "Reserve a table",
+        "Table request stored as an appointment; confirmed by the restaurant",
+        { entity: reservations, sub: `Book your table at ${name} — we confirm shortly.`,
+          cta: "Reserve a table", fields: [
+            IN("name", "Your name", "name", true),
+            IN("phone", "Phone / WhatsApp", "phone", true),
+            IN("date", "Date", "date", true),
+            IN("time", "Time", "appointment", true,
+              ["9:00 AM", "11:00 AM", "1:00 PM", "4:00 PM", "6:00 PM", "8:00 PM"]),
+            IN("partySize", "Guests", "number", true),
+            IN("notes", "Occasion / seating preference", "textarea"),
+          ] });
+      return {
+        audience: "Diners ordering or booking a table",
+        primaryAction: ordering ? "Order online" : "Reserve a table",
+        entities: [menu, ...(ordering ? [orders] : []),
+          ...(reserve ? [reservations] : [])],
+        pages: [
+          page("home", "Home", `Introduce ${name} and the primary action`, [
+            hero(name, ordering
+              ? `Fresh from ${name}'s kitchen — order online or reserve a table in a minute.`
+              : `Reserve a table at ${name} and skip the wait.`,
+              ordering ? "Order online" : "Reserve a table",
+              ordering ? "#section-order" : "#section-reservation"),
+            C("live-menu", "Our menu",
+              "Live menu from Inventory — prices/availability never hard-coded",
+              { entity: menu, search: { fields: ["name"], filters: ["category", "available"] } }),
+            ...(ordering ? [orderBlock] : []),
+            ...(reserve ? [reserveBlock] : []),
+            ...(catering ? [C("catering", "Catering & bulk orders",
+              "Event enquiry becomes a CRM contact/deal/quote", { fields: [
+                IN("name", "Your name", "name", true),
+                IN("phone", "Phone / WhatsApp", "phone", true),
+                IN("eventDate", "Event date", "date", true),
+                IN("guests", "Expected guests", "number"),
+                IN("message", "Tell us about the event", "textarea", true),
+              ] })] : []),
+            C("reviews-submit", "Leave a review",
+              "Review held for approval before it shows", { fields: [
+                IN("name", "Your name", "name", true),
+                IN("stars", "Your rating", "rating", true, ["5", "4", "3", "2", "1"]),
+                IN("text", "Your review", "textarea", true),
+              ] }),
+            footer(name),
+          ]),
+          page("menu", "Menu", "Full live menu", [
+            hero(`Menu — ${name}`, "Today's menu, straight from inventory — sold-out items are badged.",
+              ordering ? "Order online" : "Reserve a table",
+              ordering ? "/home#section-order" : "/home#section-reservation"),
+            C("live-menu", "Our menu", "Live menu from Inventory",
+              { entity: menu, search: { fields: ["name"], filters: ["category", "available"] } }),
+            footer(name),
+          ]),
+          contactPage(name),
+        ],
+        questions: [
+          { id: "fulfilment", question: "Pickup, home delivery, or both?",
+            why: "It changes the order form and delivery fields.",
+            options: ["Both", "Pickup only", "Delivery only"],
+            defaultAssumption: "Both pickup and delivery are offered.",
+            answeredBy: /\b(pickup|delivery|takeaway|takeout) only\b|\bboth pickup and delivery\b/ },
+          { id: "payment", question: "Should guests pay online, or pay at the counter?",
+            why: "Online payment needs Razorpay configured before checkout can charge.",
+            options: ["Pay at counter / UPI on pickup", "Online payment"],
+            defaultAssumption: "Pay at counter/UPI; online payment stays off until Razorpay is configured.",
+            answeredBy: /\b(pay online|online payment|razorpay|pay at (the )?counter|cash on delivery)\b/ },
+        ],
+        assumptions: [
+          "Menu items and prices come from Inventory — add products there; nothing is hard-coded.",
+          ...(ordering ? [] : ["Ordering was not asked for, so only reservations are wired."]),
+        ],
+        limits: [
+          "No live table-map or kitchen display: reservations are requests the restaurant confirms.",
+          "Delivery radius/fees and online payment need workspace setup (Razorpay) before they can charge.",
+        ],
+      };
+    }
+
+    case "real-estate-listings": {
+      const rentOnly = has(/\bfor rent\b/) && !has(/\bfor sale|buy\b/);
+      const saleOnly = has(/\bfor sale\b/) && !has(/\brent\b/);
+      const listingTypes = rentOnly ? ["Rent"] : saleOnly ? ["Sale"] : ["Sale", "Rent"];
+      const listings = entity("Property listings", "custom-module", "Custom modules",
+        ["custom_records"], [
+          F("Title", "text", { required: true, searchable: true }),
+          SEL("Listing type", listingTypes, { required: true, filterable: true }),
+          SEL("Property type", ["Apartment", "Villa", "Plot", "House", "Commercial"],
+            { filterable: true }),
+          F("Location", "text", { required: true, searchable: true, filterable: true }),
+          F("Price", "currency", { required: true, filterable: true }),
+          SEL("BHK", ["1 BHK", "2 BHK", "3 BHK", "4+ BHK"], { filterable: true }),
+          F("Area sq ft", "number", { filterable: true }),
+          SEL("Status", ["Available", "Under offer", "Sold", "Rented"],
+            { filterable: true }),
+          F("Description", "textarea"),
+        ]);
+      const leads = entity("Property enquiries", "existing-app", "CRM", ["leads"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Phone", "phone", { required: true }),
+        F("Interested in", "text", { searchable: true }),
+        SEL("Budget", ["Under ₹50L", "₹50L–₹1Cr", "₹1Cr–₹2Cr", "Above ₹2Cr"],
+          { filterable: true }),
+      ]);
+      const searchBlock = (heading: string) => C("custom-list", heading,
+        "Searchable live listings with budget/location/BHK filters",
+        { entity: listings, allowSubmit: false,
+          sub: "Search live listings — new properties appear once approved.",
+          search: { fields: ["title", "location"],
+            filters: ["listing_type", "property_type", "location", "price", "bhk", "status"] } });
+      return {
+        audience: "Buyers and renters searching properties",
+        primaryAction: "Search listings",
+        entities: [listings, leads],
+        pages: [
+          page("home", "Home", `Introduce ${name} and start a property search`, [
+            hero(name, `Homes ${rentOnly ? "for rent" : saleOnly ? "for sale" : "for sale and rent"} — search by location, budget and BHK, then enquire in one tap.`,
+              "Search listings", "/listings"),
+            searchBlock("Featured listings"),
+            C("services", "How we help", "Buyer/renter services", { items: [
+              { name: "Guided shortlists", desc: "Tell us budget and area; we shortlist matching homes." },
+              { name: "Site visits", desc: "Book visits at times that suit you." },
+              { name: "Paperwork support", desc: "Agreement, registration and loan guidance." },
+            ] }),
+            C("enquiry", "Tell us what you are looking for",
+              "Requirement capture into CRM leads", { entity: leads,
+                fields: [...enquiryFields("Area, budget, BHK — what are you looking for?")] }),
+            footer(name),
+          ]),
+          page("listings", "Listings", "Full searchable property catalogue", [
+            hero(`Listings — ${name}`, "Filter by location, budget, BHK and status.",
+              "Enquire", "/contact"),
+            searchBlock("All listings"),
+            footer(name),
+          ]),
+          page("sell-or-rent", "Sell / rent with us", "Owner lead capture", [
+            hero(`Sell or rent with ${name}`, "List your property with us — we bring verified enquiries.",
+              "List my property", "#section-enquiry"),
+            C("enquiry", "List my property", "Owner enquiry into CRM",
+              { entity: leads, fields: enquiryFields("Property type, location, expected price") }),
+            footer(name),
+          ]),
+          contactPage(name),
+        ],
+        questions: [
+          { id: "listing-kind", question: "Sale listings, rentals, or both?",
+            why: "It sets the listing-type filter buyers see first.",
+            options: ["Both", "Sale only", "Rent only"],
+            defaultAssumption: "Both sale and rent listings are shown.",
+            answeredBy: /\b(for sale|for rent|sale only|rent only|rentals? only)\b/ },
+          { id: "areas", question: "Which areas/cities do you cover?",
+            why: "Location filters are only useful with your real areas.",
+            options: ["One city", "Multiple cities"],
+            defaultAssumption: "Location is a free-text filter until areas are added to listings.",
+            answeredBy: /\b(in|at|near) [A-Z][a-z]+\b/ },
+        ],
+        assumptions: [
+          "Listings live in a custom module; sample properties are never invented.",
+          "Enquiries land in CRM as leads with the property of interest noted.",
+        ],
+        limits: [
+          "No map search, saved-search alerts or EMI calculator in this slice.",
+          "Listing photos come from the module records you add; none are generated.",
+        ],
+      };
+    }
+
+    case "school-portal": {
+      const admissions = has(/\b(admissions?|enrolments?|enrollments?|apply|applying)\b/);
+      const fees = has(/\b(fee|fees|payment)\b/);
+      const students = entity("Students", "custom-module", "Custom modules",
+        ["custom_records"], [
+          F("Student name", "text", { required: true, searchable: true }),
+          SEL("Class", ["Pre-KG", "KG", "Class 1", "Class 2", "Class 3", "Class 4",
+            "Class 5", "Class 6", "Class 7", "Class 8", "Class 9", "Class 10",
+            "Class 11", "Class 12"], { filterable: true }),
+          F("Parent name", "text", { searchable: true }),
+          F("Parent phone", "phone"),
+          SEL("Status", ["Enquiry", "Applied", "Enrolled", "Alumni"],
+            { filterable: true }),
+        ]);
+      const notices = entity("Notices & events", "custom-module", "Custom modules",
+        ["custom_records"], [
+          F("Title", "text", { required: true, searchable: true }),
+          SEL("Kind", ["Notice", "Event", "Holiday", "Exam"], { filterable: true }),
+          F("Date", "date", { filterable: true }),
+          F("Details", "textarea"),
+        ]);
+      const admissionForm = C("form", "Admission enquiry",
+        "Admission enquiry form; submissions are stored and followed up in CRM",
+        { sub: `Admissions at ${name} — tell us about your child and we will call you back.`,
+          cta: "Submit enquiry", fields: [
+            IN("parentName", "Parent name", "name", true),
+            IN("phone", "Phone / WhatsApp", "phone", true),
+            IN("email", "Email", "email"),
+            IN("childName", "Child's name", "text", true),
+            IN("classApplying", "Class applying for", "dropdown", true,
+              ["Pre-KG", "KG", "Class 1", "Class 2", "Class 3", "Class 4", "Class 5",
+               "Class 6", "Class 7", "Class 8", "Class 9", "Class 10"]),
+            IN("message", "Anything we should know?", "textarea"),
+          ] });
+      return {
+        audience: "Parents, students and teachers",
+        primaryAction: admissions ? "Apply for admission" : "Enquire",
+        entities: [students, notices],
+        pages: [
+          page("home", "Home", `Introduce ${name} to parents`, [
+            hero(name, `Learning, care and character at ${name} — admissions, notices and parent updates in one place.`,
+              admissions ? "Apply for admission" : "Send an enquiry",
+              admissions ? "/admissions" : "/contact"),
+            C("services", "Programmes", "Stages of schooling offered", { items: [
+              { name: "Early years", desc: "Play-based foundation for ages 3–6." },
+              { name: "Primary", desc: "Literacy, numeracy and curiosity, class by class." },
+              { name: "Secondary", desc: "Board preparation with mentoring and labs." },
+            ] }),
+            C("custom-list", "Notices & events", "Live notices from the school module",
+              { entity: notices, allowSubmit: false,
+                search: { fields: ["title"], filters: ["kind", "date"] } }),
+            C("faq", "Parent questions", "Admissions, transport, timings", { items: [
+              { q: "How do admissions work?", a: "Submit the enquiry form; we call you to schedule a campus visit and interaction." },
+              { q: "Is transport available?", a: "Routes cover nearby areas — ask us about your stop when you enquire." },
+              { q: "What are school timings?", a: "Timings are confirmed on the contact page and in the admission call." },
+            ] }),
+            footer(name),
+          ]),
+          ...(admissions ? [page("admissions", "Admissions", "Admission enquiry and process", [
+            hero(`Admissions — ${name}`, "A simple three-step process: enquire, visit, enrol.",
+              "Start enquiry", "#section-form"),
+            admissionForm,
+            footer(name),
+          ])] : []),
+          page("portal", "Parent portal", "Notices and school updates for parents", [
+            hero(`Parent portal — ${name}`, "Notices, events and updates for enrolled families.",
+              "See notices", "#section-custom-list"),
+            C("app-screen", "Portal screens", "In-page screens for parents",
+              { screens: [
+                { id: "notices", label: "Notices", heading: "Notices",
+                  body: "Latest circulars and holiday notices.", target: "#section-custom-list", cta: "View notices" },
+                { id: "support", label: "Ask the office", heading: "Ask the office",
+                  body: "Raise a request and track the reply.", target: "#section-support", cta: "Raise a request" },
+              ] }),
+            C("custom-list", "Notices & events", "Live notices from the school module",
+              { entity: notices, allowSubmit: false,
+                search: { fields: ["title"], filters: ["kind"] } }),
+            C("support", "Ask the school office",
+              "Parent request becomes a trackable Desk ticket",
+              { fields: supportFields(["Admissions", "Fees", "Transport", "Academics", "Other"]) }),
+            footer(name),
+          ], { audience: "members" }),
+          contactPage(name, "Ask about admissions"),
+        ],
+        questions: [
+          { id: "admissions-open", question: "Are admissions open now, and for which classes?",
+            why: "It decides whether the admissions page leads with apply or waitlist.",
+            options: ["Open now", "Waitlist / next year"],
+            defaultAssumption: "Admissions enquiry is open for all classes.",
+            answeredBy: /\b(admissions? (open|closed)|waitlist|next (year|academic))\b/ },
+          ...(fees ? [{ id: "fee-payment", question: "Should parents pay fees online here?",
+            why: "Online fee payment needs Razorpay configured first.",
+            options: ["Enquire first, pay at office", "Pay fees online"],
+            defaultAssumption: "Fees are handled at the office until online payment is configured.",
+            answeredBy: /\b(pay fees online|online fee|razorpay)\b/ }] : []),
+        ],
+        assumptions: [
+          "Student records stay in a staff-only custom module; the public site never lists children.",
+          "Parent portal pages are member-audience in the spec; login gating uses workspace roles.",
+        ],
+        limits: [
+          "No attendance, marks/report-card or timetable engine in this slice — notices and enquiries only.",
+          "Fee collection online needs Razorpay setup; until then it is an enquiry, not a payment.",
+        ],
+      };
+    }
+
+    case "saas-landing-dashboard": {
+      const trial = has(/\b(free trial|trial|sign ?up|get started)\b/);
+      const accounts = entity("Trial signups", "existing-app", "CRM", ["leads", "contacts"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Work email", "email", { required: true, searchable: true }),
+        F("Company", "text", { searchable: true }),
+        SEL("Plan interest", ["Free", "Starter", "Growth", "Scale"], { filterable: true }),
+        SEL("Status", ["Trial", "Active", "Churned"], { filterable: true }),
+      ]);
+      const tickets = entity("Support tickets", "existing-app", "Desk", ["cases"], [
+        F("Subject", "text", { required: true, searchable: true }),
+        SEL("Priority", ["low", "medium", "high", "urgent"], { filterable: true }),
+        SEL("Status", ["Open", "In progress", "Resolved"], { filterable: true }),
+      ]);
+      return {
+        audience: "Teams evaluating the product",
+        primaryAction: trial ? "Start free trial" : "Book a demo",
+        entities: [accounts, tickets],
+        pages: [
+          page("home", "Home", `Landing page for ${name}`, [
+            hero(name, `${name} helps your team get more done with less busywork — start in minutes, no card required.`,
+              trial ? "Start free trial" : "Book a demo", trial ? "/signup" : "/contact"),
+            C("services", "What it does", "Core product capabilities", { items: [
+              { name: "One workspace", desc: "Your team's work, customers and numbers in one place." },
+              { name: "Automations", desc: "Follow-ups and reminders happen on their own." },
+              { name: "Reports", desc: "See what is working without spreadsheet exports." },
+            ] }),
+            C("pricing", "Pricing", "Transparent plans", { items: [
+              { name: "Free", price: 0, desc: "For trying things out." },
+              { name: "Starter", price: 499, desc: "For small teams getting organised." },
+              { name: "Growth", price: 999, desc: "For teams that live in the product." },
+            ] }),
+            C("faq", "Questions", "Trial, billing, support", { items: [
+              { q: "Do I need a card for the trial?", a: "No — start free and upgrade only when it earns its place." },
+              { q: "Can I cancel anytime?", a: "Yes, from billing settings; your data stays exportable." },
+            ] }),
+            C("newsletter", "Product updates", "Release notes by email (double opt-in)",
+              { fields: [IN("email", "Work email", "email", true)] }),
+            footer(name),
+          ]),
+          page("pricing", "Pricing", "Plans and comparison", [
+            hero(`Pricing — ${name}`, "Start free, upgrade when the team grows.",
+              trial ? "Start free trial" : "Book a demo", trial ? "/signup" : "/contact"),
+            C("pricing", "Plans", "Plan comparison", { items: [
+              { name: "Free", price: 0, desc: "Core features for one workspace." },
+              { name: "Starter", price: 499, desc: "More seats, automations and support." },
+              { name: "Growth", price: 999, desc: "Advanced reports and priority support." },
+              { name: "Scale", price: 2499, desc: "For larger teams and controls." },
+            ] }),
+            footer(name),
+          ]),
+          page("signup", trial ? "Start free trial" : "Book a demo",
+            "Trial/demo capture into CRM", [
+              hero(`${trial ? "Start your trial" : "Book a demo"} — ${name}`,
+                "Tell us about your team and we will set you up.",
+                trial ? "Start free trial" : "Book a demo", "#section-form"),
+              C("form", trial ? "Start free trial" : "Book a demo",
+                "Signup form; submissions become CRM leads",
+                { entity: accounts, cta: trial ? "Start free trial" : "Book a demo",
+                  fields: [
+                    IN("name", "Your name", "name", true),
+                    IN("email", "Work email", "email", true),
+                    IN("company", "Company", "text"),
+                    IN("plan", "Plan interest", "dropdown", false,
+                      ["Free", "Starter", "Growth", "Scale"]),
+                  ] }),
+              footer(name),
+            ], { nav: false }),
+          page("dashboard", "Dashboard", "Customer dashboard shell (app screens)", [
+            hero(`Dashboard — ${name}`, "Your workspace at a glance: activity, reports and support.",
+              "Get support", "#section-support"),
+            C("app-screen", "Dashboard screens", "In-page app screens",
+              { screens: [
+                { id: "overview", label: "Overview", heading: "Overview",
+                  body: "Key numbers for your workspace.", target: "", cta: "" },
+                { id: "reports", label: "Reports", heading: "Reports",
+                  body: "Trends and exports for your team.", target: "", cta: "" },
+                { id: "support", label: "Support", heading: "Support",
+                  body: "Raise a ticket and track it.", target: "#section-support", cta: "Raise a ticket" },
+              ] }),
+            C("support", "Support", "Ticket into Desk with tracking",
+              { entity: tickets,
+                fields: supportFields(["Account", "Billing", "Bug", "How-to", "Other"]) }),
+            footer(name),
+          ], { audience: "customers" }),
+          contactPage(name, "Talk to sales"),
+        ],
+        questions: [
+          { id: "trial-model", question: "Free trial, free plan, or demo-first?",
+            why: "It changes the primary call-to-action everywhere.",
+            options: ["14-day free trial", "Free plan", "Demo first"],
+            defaultAssumption: trial ? "Free trial is the primary action."
+              : "Demo booking is the primary action.",
+            answeredBy: /\b(free trial|free plan|demo[- ]first|book a demo)\b/ },
+          { id: "pricing-currency", question: "Prices in ₹ per month, or another model?",
+            why: "Pricing copy must match how you actually charge.",
+            options: ["₹ / month", "₹ / year", "Custom quotes"],
+            defaultAssumption: "₹ per workspace/month starting points — confirm real prices.",
+            answeredBy: /(₹|\brs\.?\b|\binr\b|\bper month\b|\bper year\b|\bper user\b)/ },
+        ],
+        assumptions: [
+          "Plan prices are starting points from the brief/workspace — confirm before publishing.",
+          "Trial signups land in CRM; account provisioning stays in the product signup flow.",
+        ],
+        limits: [
+          "The dashboard page is an app-screen shell wired to support; live product metrics need the product's own data.",
+          "No self-serve billing/checkout is generated — that needs Razorpay subscription setup.",
+        ],
+      };
+    }
+
+    case "ecommerce-store": {
+      const delivery = has(/\b(delivery|shipping|ship)\b/);
+      const products = entity("Products", "existing-app", "Inventory", ["products"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Category", "text", { filterable: true }),
+        F("Price", "currency", { required: true, filterable: true }),
+        F("Stock", "number", { filterable: true }),
+        F("Description", "textarea"),
+      ]);
+      const orders = entity("Orders", "existing-app", "Orders/POS/Books",
+        ["pos_orders", "invoices"], [
+          F("Customer", "text", { required: true, searchable: true }),
+          F("Phone", "phone", { required: true }),
+          SEL("Status", ["New", "Packed", "Shipped", "Delivered", "Cancelled"],
+            { filterable: true }),
+          F("Total", "currency"),
+        ]);
+      const shopBlock = (heading: string) => C("products", heading,
+        "Live catalogue from Inventory with search/filter facets",
+        { entity: products, sub: "Real stock and prices, straight from inventory.",
+          search: { fields: ["name"], filters: ["category", "price", "stock"] } });
+      const orderBlock = C("order", "Checkout",
+        "Cart + checkout; creates a real order/invoice",
+        { entity: orders, sub: `Order from ${name} in a minute — we confirm right away.`,
+          cta: "Place order", fields: [
+            IN("name", "Your name", "name", true),
+            IN("phone", "Phone / WhatsApp", "phone", true),
+            IN("orderType", delivery ? "Delivery or pickup?" : "Pickup or delivery?",
+              "dropdown", true, ["Delivery", "Pickup"]),
+            IN("deliveryAddress", "Delivery address", "textarea"),
+            IN("notes", "Order notes", "textarea"),
+          ] });
+      return {
+        audience: "Online shoppers",
+        primaryAction: "Shop now",
+        entities: [products, orders],
+        pages: [
+          page("home", "Home", `Storefront for ${name}`, [
+            hero(name, `Shop ${name} online — real stock, clear prices, easy checkout.`,
+              "Shop now", "/shop"),
+            shopBlock("Featured products"),
+            orderBlock,
+            C("newsletter", "Offers by email", "Subscriber capture into Campaigns",
+              { fields: [IN("email", "Email for offers", "email", true)] }),
+            footer(name),
+          ]),
+          page("shop", "Shop", "Full catalogue with filters", [
+            hero(`Shop — ${name}`, "Browse the full catalogue and filter by category and price.",
+              "Checkout", "#section-order"),
+            shopBlock("All products"),
+            orderBlock,
+            footer(name),
+          ]),
+          page("support", "Order help", "Order support tickets", [
+            hero(`Order help — ${name}`, "Delivery, returns or a wrong item — raise a ticket and track it.",
+              "Raise a ticket", "#section-support"),
+            C("support", "Order support", "Ticket into Desk with tracking",
+              { fields: supportFields(["Delivery", "Returns", "Payment", "Product", "Other"]) }),
+            footer(name),
+          ]),
+          contactPage(name),
+        ],
+        questions: [
+          { id: "fulfilment", question: "Delivery, pickup, or both — and where do you deliver?",
+            why: "Checkout fields and delivery promises depend on it.",
+            options: ["Delivery + pickup", "Delivery only", "Pickup only"],
+            defaultAssumption: delivery ? "Delivery and pickup are both offered."
+              : "Pickup and delivery are both offered until you narrow it.",
+            answeredBy: /\b(delivery|shipping|pickup) only\b|\bdeliver(s|y)? (in|to|across)\b/ },
+          { id: "payment", question: "Online payment at checkout, or pay on delivery/pickup?",
+            why: "Charging online needs Razorpay configured before checkout can take money.",
+            options: ["Pay on delivery/pickup", "Online payment"],
+            defaultAssumption: "Pay on delivery/pickup; online payment stays off until Razorpay is configured.",
+            answeredBy: /\b(online payment|pay online|razorpay|cash on delivery|cod)\b/ },
+        ],
+        assumptions: [
+          "Products, prices and stock come from Inventory; no sample products are invented.",
+          "Checkout creates a real order/invoice record the store confirms.",
+        ],
+        limits: [
+          "No courier/shipping-rate integration, discount engine or abandoned-cart recovery in this slice.",
+          "Online payment needs Razorpay setup; until then checkout is pay-on-delivery/pickup.",
+        ],
+      };
+    }
+
+    case "booking-platform": {
+      const providers = entity("Providers", "custom-module", "Custom modules",
+        ["custom_records"], [
+          F("Name", "text", { required: true, searchable: true }),
+          SEL("Service", ["Consultation", "Session", "Class", "Treatment"],
+            { filterable: true }),
+          F("Location", "text", { searchable: true, filterable: true }),
+          F("Price from", "currency", { filterable: true }),
+          SEL("Status", ["Active", "Paused"], { filterable: true }),
+        ]);
+      // The appointment block is a CRM-lead submit (see
+      // APP_INTEGRATIONS): a booking request, not a calendar lock.
+      const bookings = entity("Booking requests", "existing-app", "CRM",
+        ["leads"], [
+          F("Customer", "text", { required: true, searchable: true }),
+          F("Phone", "phone", { required: true }),
+          F("Provider", "text", { searchable: true, filterable: true }),
+          F("Date", "date", { required: true, filterable: true }),
+          F("Time", "text", { required: true }),
+          SEL("Status", ["Requested", "Confirmed", "Completed", "Cancelled", "No-show"],
+            { filterable: true }),
+        ]);
+      const bookBlock = C("appointment", "Book an appointment",
+        "Booking request stored as a CRM lead; provider confirms the slot",
+        { entity: bookings, sub: `Pick a provider on ${name}, choose a slot, and we confirm shortly.`,
+          cta: "Request booking", fields: [
+            IN("name", "Your name", "name", true),
+            IN("phone", "Phone / WhatsApp", "phone", true),
+            IN("provider", "Provider", "text", true),
+            IN("date", "Preferred date", "date", true),
+            IN("time", "Preferred time", "appointment", true,
+              ["9:00 AM", "11:00 AM", "1:00 PM", "4:00 PM", "6:00 PM"]),
+            IN("notes", "Notes for the provider", "textarea"),
+          ] });
+      return {
+        audience: "Customers booking providers, and providers joining",
+        primaryAction: "Book now",
+        entities: [providers, bookings],
+        pages: [
+          page("home", "Home", `Booking marketplace for ${name}`, [
+            hero(name, `Find a provider on ${name}, compare services and book a slot in a minute.`,
+              "Book now", "/providers"),
+            C("custom-list", "Featured providers",
+              "Searchable provider directory with service/location filters",
+              { entity: providers, allowSubmit: false,
+                search: { fields: ["name", "location"],
+                  filters: ["service", "location", "price_from", "status"] } }),
+            bookBlock,
+            footer(name),
+          ]),
+          page("providers", "Providers", "Full searchable provider directory", [
+            hero(`Providers — ${name}`, "Search by name, service or location.",
+              "Book now", "#section-appointment"),
+            C("custom-list", "All providers", "Live provider directory",
+              { entity: providers, allowSubmit: false,
+                search: { fields: ["name", "location"], filters: ["service", "location"] } }),
+            bookBlock,
+            footer(name),
+          ]),
+          page("join", "Join as a provider", "Provider signup into CRM", [
+            hero(`Join ${name} as a provider`, "List your services and receive booking requests.",
+              "Apply to join", "#section-enquiry"),
+            C("enquiry", "Provider application", "Application becomes a CRM lead",
+              { fields: enquiryFields("Your service, location and experience") }),
+            footer(name),
+          ]),
+          contactPage(name),
+        ],
+        questions: [
+          { id: "confirmation", question: "Instant confirmation, or provider confirms each booking?",
+            why: "It sets customer expectations and the booking status flow.",
+            options: ["Provider confirms", "Instant confirmation"],
+            defaultAssumption: "Bookings are requests the provider confirms.",
+            answeredBy: /\b(instant(ly)? confirm|auto[- ]confirm|provider confirms?)\b/ },
+          { id: "deposit", question: "Should customers pay a deposit when booking?",
+            why: "Deposits need Razorpay configured before money can be taken.",
+            options: ["No deposit", "Deposit at booking"],
+            defaultAssumption: "No deposit; payment happens with the provider.",
+            answeredBy: /\b(deposit|advance payment|pay (a )?booking fee|razorpay)\b/ },
+        ],
+        assumptions: [
+          "Providers live in a custom module; no sample providers are invented.",
+          "Bookings are appointment requests with a confirm step, not instant calendar locks.",
+        ],
+        limits: [
+          "No real-time calendar sync, double-booking lock, reminders engine or commission payouts in this slice.",
+          "Provider availability is a directory field, not a live slot grid.",
+        ],
+      };
+    }
+
+    case "crm-app": {
+      const whatsapp = has(/\bwhatsapp\b/);
+      const leads = entity("Leads", "existing-app", "CRM", ["leads"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Phone", "phone", { searchable: true }),
+        F("Email", "email", { searchable: true }),
+        SEL("Source", ["Website", "WhatsApp", "Referral", "Walk-in", "Campaign"],
+          { filterable: true }),
+        SEL("Stage", ["New", "Contacted", "Qualified", "Converted", "Lost"],
+          { filterable: true }),
+      ]);
+      const deals = entity("Deals", "existing-app", "CRM", ["deals"], [
+        F("Deal name", "text", { required: true, searchable: true }),
+        F("Value", "currency", { filterable: true }),
+        SEL("Stage", ["New", "Qualified", "Proposal", "Negotiation", "Won", "Lost"],
+          { filterable: true }),
+        F("Close date", "date", { filterable: true }),
+        F("Owner", "user", { filterable: true }),
+      ]);
+      const contacts = entity("Contacts", "existing-app", "CRM", ["contacts"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Phone", "phone", { searchable: true }),
+        F("Email", "email", { searchable: true }),
+        F("Company", "text", { searchable: true, filterable: true }),
+      ]);
+      return {
+        audience: "Sales team (staff)",
+        primaryAction: "Capture a lead",
+        entities: [leads, deals, contacts],
+        pages: [
+          page("home", "Home", `CRM workspace for ${name}`, [
+            hero(name, `Every lead, deal and follow-up for ${name} in one pipeline — nothing falls through.`,
+              "Capture a lead", "/pipeline"),
+            C("app-screen", "CRM screens", "Pipeline, contacts and follow-up screens",
+              { screens: [
+                { id: "pipeline", label: "Pipeline", heading: "Pipeline",
+                  body: "Deals by stage, from new to won.", target: "/pipeline", cta: "Open pipeline" },
+                { id: "contacts", label: "Contacts", heading: "Contacts",
+                  body: "Customers and companies you work with.", target: "/contacts", cta: "Open contacts" },
+                { id: "capture", label: "Capture lead", heading: "Capture lead",
+                  body: "Add a lead from the website, WhatsApp or a walk-in.",
+                  target: "#section-form", cta: "Add lead" },
+              ] }),
+            C("form", "Capture a lead", "Lead form; submissions become CRM leads",
+              { entity: leads, cta: "Save lead", fields: [
+                IN("name", "Lead name", "name", true),
+                IN("phone", "Phone / WhatsApp", "phone", true),
+                IN("email", "Email", "email"),
+                IN("source", "Source", "dropdown", false,
+                  ["Website", "WhatsApp", "Referral", "Walk-in", "Campaign"]),
+                IN("message", "What do they need?", "textarea"),
+              ] }),
+            footer(name),
+          ], { audience: "staff" }),
+          page("pipeline", "Pipeline", "Deal pipeline by stage", [
+            hero(`Pipeline — ${name}`, "Deals by stage with value and close dates.",
+              "Capture a lead", "/home#section-form"),
+            C("services", "Pipeline stages", "Stage board definition", { items: [
+              { name: "New", desc: "Fresh leads waiting for first contact." },
+              { name: "Qualified", desc: "Budget, need and timeline confirmed." },
+              { name: "Proposal", desc: "Quote sent, awaiting decision." },
+              { name: "Negotiation", desc: "Terms being finalised." },
+              { name: "Won / Lost", desc: "Closed, with a reason recorded." },
+            ] }),
+            C("enquiry", "Add a deal note", "Quick note capture into CRM",
+              { entity: deals, fields: enquiryFields("Deal, value, next step") }),
+            footer(name),
+          ], { audience: "staff" }),
+          page("contacts", "Contacts", "Customer and company directory", [
+            hero(`Contacts — ${name}`, "Search customers by name, phone or company.",
+              "Capture a lead", "/home#section-form"),
+            C("form", "Add a contact", "Contact form; submissions are stored for follow-up",
+              { entity: contacts, cta: "Save contact", fields: [
+                IN("name", "Contact name", "name", true),
+                IN("phone", "Phone / WhatsApp", "phone"),
+                IN("email", "Email", "email"),
+                IN("company", "Company", "text"),
+              ] }),
+            ...(whatsapp ? [C("whatsapp-cta", "Chat on WhatsApp",
+              "WhatsApp click-to-chat for follow-ups")] : []),
+            footer(name),
+          ], { audience: "staff" }),
+          contactPage(name),
+        ],
+        questions: [
+          { id: "stages", question: "Are these pipeline stages right for your sales process?",
+            why: "Stages drive the board, reports and follow-up automations.",
+            options: ["Use these stages", "I will customise stages"],
+            defaultAssumption: "New → Qualified → Proposal → Negotiation → Won/Lost.",
+            answeredBy: /\b(stages? (are|:)|\bnew, qualified\b|custom stages?)\b/ },
+          { id: "lead-sources", question: "Where do leads mostly come from?",
+            why: "Source tracking is only useful if it matches your real channels.",
+            options: ["Website + WhatsApp", "Referrals", "Campaigns / ads"],
+            defaultAssumption: "Website, WhatsApp, referral, walk-in and campaign sources are tracked.",
+            answeredBy: /\b(leads? (from|come from)|source[s]? (are|:))\b/ },
+        ],
+        assumptions: [
+          "Leads, deals and contacts use the existing CRM tables — no duplicate CRM store.",
+          "Staff pages are staff-audience in the spec; access uses workspace roles.",
+        ],
+        limits: [
+          "The pipeline page defines stages and capture; drag-and-drop board work happens in the CRM app itself.",
+          "No email/WhatsApp sequence automation is generated unless set up in Automation.",
+        ],
+      };
+    }
+
+    case "portfolio-membership": {
+      const paid = has(/\b(paid|subscription|₹|\brs\.?\b|price|pricing)\b/);
+      const works = entity("Portfolio works", "custom-module", "Custom modules",
+        ["custom_records"], [
+          F("Title", "text", { required: true, searchable: true }),
+          SEL("Category", ["Featured", "Recent", "Archive"], { filterable: true }),
+          F("Year", "number", { filterable: true }),
+          F("Description", "textarea"),
+          SEL("Visibility", ["Public", "Members only"], { filterable: true }),
+        ]);
+      const members = entity("Members", "existing-app", "CRM", ["contacts"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Email", "email", { required: true, searchable: true }),
+        SEL("Tier", paid ? ["Free", "Member", "Pro"] : ["Free", "Member"],
+          { filterable: true }),
+        SEL("Status", ["Active", "Paused", "Cancelled"], { filterable: true }),
+      ]);
+      return {
+        audience: "Visitors, clients and members",
+        primaryAction: paid ? "Become a member" : "Join free",
+        entities: [works, members],
+        pages: [
+          page("home", "Home", `Portfolio home for ${name}`, [
+            hero(name, `Selected work by ${name} — browse the portfolio, then join for members-only pieces and updates.`,
+              "View work", "/work"),
+            C("custom-list", "Featured work", "Live portfolio pieces from the module",
+              { entity: works, allowSubmit: false,
+                search: { fields: ["title"], filters: ["category", "year", "visibility"] } }),
+            C("about", `About ${name}`, "Story and approach",
+              { sub: `${name} — work, process and the ideas behind it. Edit this story in Pages.` }),
+            footer(name),
+          ]),
+          page("work", "Work", "Full searchable portfolio", [
+            hero(`Work — ${name}`, "Search and filter the full portfolio.",
+              paid ? "Become a member" : "Join free", "/membership"),
+            C("custom-list", "All work", "Live portfolio with category/year filters",
+              { entity: works, allowSubmit: false,
+                search: { fields: ["title"], filters: ["category", "year"] } }),
+            footer(name),
+          ]),
+          page("membership", "Membership", "Join and member benefits", [
+            hero(`Membership — ${name}`,
+              paid ? "Members get exclusive pieces, early access and updates."
+                : "Join free for exclusive pieces and updates.",
+              paid ? "Become a member" : "Join free", "#section-form"),
+            ...(paid ? [C("pricing", "Membership tiers", "Tier comparison", { items: [
+              { name: "Free", price: 0, desc: "Public work and occasional updates." },
+              { name: "Member", price: 499, desc: "Members-only pieces and early access." },
+              { name: "Pro", price: 999, desc: "Everything, plus direct feedback sessions." },
+            ] })] : []),
+            C("form", paid ? "Become a member" : "Join free",
+              "Membership signup; submissions become CRM contacts",
+              { entity: members, cta: paid ? "Become a member" : "Join free", fields: [
+                IN("name", "Your name", "name", true),
+                IN("email", "Email", "email", true),
+                IN("tier", "Tier", "dropdown", false,
+                  paid ? ["Free", "Member", "Pro"] : ["Free", "Member"]),
+              ] }),
+            footer(name),
+          ]),
+          page("members", "Members area", "Members-only pieces and updates", [
+            hero(`Members area — ${name}`, "Exclusive pieces and member updates.",
+              "Browse work", "#section-custom-list"),
+            C("custom-list", "Members-only work", "Live members-only pieces",
+              { entity: works, allowSubmit: false,
+                search: { fields: ["title"], filters: ["category"] } }),
+            C("support", "Member support", "Ticket into Desk with tracking",
+              { fields: supportFields(["Membership", "Access", "Billing", "Other"]) }),
+            footer(name),
+          ], { audience: "members" }),
+          contactPage(name, "Commission / enquire"),
+        ],
+        questions: [
+          { id: "paid-or-free", question: "Paid membership, free membership, or both tiers?",
+            why: "Paid tiers need Razorpay before anyone can actually pay.",
+            options: ["Free + paid tiers", "Free only", "Paid only"],
+            defaultAssumption: paid ? "Free and paid tiers; payment setup is a follow-up step."
+              : "Free membership until you add paid tiers.",
+            answeredBy: /\b(paid membership|free membership|subscription|₹\s?\d+)\b/ },
+          { id: "member-content", question: "What do members get that visitors do not?",
+            why: "The members area is built around that content.",
+            options: ["Exclusive work", "Downloads / resources", "Community / sessions"],
+            defaultAssumption: "Members-only portfolio pieces and updates.",
+            answeredBy: /\b(members? (get|only|receive)|exclusive|downloads?|community)\b/ },
+        ],
+        assumptions: [
+          "Portfolio pieces live in a custom module; no sample work is invented.",
+          "Members are CRM contacts with a tier; login gating uses workspace/member access.",
+        ],
+        limits: [
+          "Paid membership checkout needs Razorpay subscription setup — signup alone does not charge.",
+          "No content paywall DRM, community forum or download delivery in this slice.",
+        ],
+      };
+    }
+
+    case "internal-portal": {
+      const leave = has(/\b(leave|time off|holiday requests?)\b/);
+      const docs = entity("Documents & policies", "custom-module", "Custom modules",
+        ["custom_records"], [
+          F("Title", "text", { required: true, searchable: true }),
+          SEL("Category", ["Policy", "Form", "Guide", "Announcement"],
+            { filterable: true }),
+          F("Owner", "user", { filterable: true }),
+          F("Updated", "date", { filterable: true }),
+          F("Summary", "textarea"),
+        ]);
+      const requests = entity("Staff requests", "existing-app", "Desk", ["cases"], [
+        F("Subject", "text", { required: true, searchable: true }),
+        SEL("Category", ["IT", "HR", "Facilities", "Finance", "Other"],
+          { filterable: true }),
+        SEL("Status", ["Open", "In progress", "Resolved"], { filterable: true }),
+        F("Requester", "user", { filterable: true }),
+      ]);
+      const leaveEntity = entity("Leave requests", "custom-module", "Custom modules",
+        ["custom_records"], [
+          F("Employee", "text", { required: true, searchable: true }),
+          SEL("Leave type", ["Casual", "Sick", "Earned", "Other"], { filterable: true }),
+          F("From", "date", { required: true, filterable: true }),
+          F("To", "date", { required: true }),
+          SEL("Status", ["Pending", "Approved", "Rejected"], { filterable: true }),
+        ]);
+      return {
+        audience: "Staff (internal)",
+        primaryAction: "Raise a request",
+        entities: [docs, requests, ...(leave ? [leaveEntity] : [])],
+        pages: [
+          page("home", "Home", `Internal portal home for ${name}`, [
+            hero(name, `Internal portal for ${name} — announcements, documents and staff requests in one place.`,
+              "Raise a request", "/requests"),
+            C("app-screen", "Portal screens", "In-page staff screens",
+              { screens: [
+                { id: "documents", label: "Documents", heading: "Documents",
+                  body: "Policies, forms and guides.", target: "/documents", cta: "Open documents" },
+                { id: "requests", label: "Requests", heading: "Requests",
+                  body: "IT, HR and facilities tickets.", target: "/requests", cta: "Raise a request" },
+                ...(leave ? [{ id: "leave", label: "Leave", heading: "Leave",
+                  body: "Apply for leave and track approval.", target: "/leave", cta: "Apply for leave" }] : []),
+              ] }),
+            C("custom-list", "Announcements & documents",
+              "Live internal documents from the module",
+              { entity: docs, allowSubmit: false,
+                search: { fields: ["title"], filters: ["category", "owner"] } }),
+            footer(name),
+          ], { audience: "staff" }),
+          page("documents", "Documents", "Searchable policies and forms", [
+            hero(`Documents — ${name}`, "Search policies, forms and guides.",
+              "Raise a request", "/requests"),
+            C("custom-list", "All documents", "Live document library with filters",
+              { entity: docs, allowSubmit: false,
+                search: { fields: ["title"], filters: ["category", "owner", "updated"] } }),
+            footer(name),
+          ], { audience: "staff" }),
+          page("requests", "Staff requests", "Internal helpdesk", [
+            hero(`Staff requests — ${name}`, "IT, HR or facilities — raise a ticket and track it.",
+              "Raise a request", "#section-support"),
+            C("support", "Raise a request", "Ticket into Desk with tracking",
+              { entity: requests,
+                fields: supportFields(["IT", "HR", "Facilities", "Finance", "Other"]) }),
+            footer(name),
+          ], { audience: "staff" }),
+          ...(leave ? [page("leave", "Leave", "Leave application and approval tracking", [
+            hero(`Leave — ${name}`, "Apply for leave; your manager approves in the module.",
+              "Apply for leave", "#section-form"),
+            C("form", "Apply for leave", "Leave form; submissions are stored for approval",
+              { entity: leaveEntity, cta: "Submit leave request", fields: [
+                IN("employee", "Your name", "name", true),
+                IN("leaveType", "Leave type", "dropdown", true,
+                  ["Casual", "Sick", "Earned", "Other"]),
+                IN("from", "From", "date", true),
+                IN("to", "To", "date", true),
+                IN("reason", "Reason", "textarea"),
+              ] }),
+            footer(name),
+          ], { audience: "staff" as SpecAudience })] : []),
+          contactPage(name, "Contact admin"),
+        ],
+        questions: [
+          { id: "who-access", question: "All staff, or only some teams/departments?",
+            why: "Access scope decides role gating for every portal page.",
+            options: ["All staff", "Specific teams"],
+            defaultAssumption: "All workspace staff can use the portal.",
+            answeredBy: /\b(all staff|everyone|specific teams?|departments? only)\b/ },
+          { id: "approvals", question: "Which requests need manager approval?",
+            why: "Approval steps change the request status flow.",
+            options: ["Leave only", "Leave + expenses", "None — direct tickets"],
+            defaultAssumption: leave ? "Leave needs approval; other requests are direct tickets."
+              : "Requests are direct tickets without an approval step.",
+            answeredBy: /\b(approval|approve|manager sign[- ]off)\b/ },
+        ],
+        assumptions: [
+          "Portal pages are staff-audience in the spec; access uses workspace roles, never public links.",
+          "Documents live in a custom module; no sample policies are invented.",
+        ],
+        limits: [
+          "No SSO, org-chart, payroll or attendance engine in this slice.",
+          "Document file storage depends on the custom module's records; this spec does not upload files.",
+        ],
+      };
+    }
+
+    default: {
+      const leads = entity("Enquiries", "existing-app", "CRM", ["leads"], [
+        F("Name", "text", { required: true, searchable: true }),
+        F("Phone", "phone", { required: true }),
+        F("Message", "textarea"),
+      ]);
+      return {
+        audience: "Customers",
+        primaryAction: "Send an enquiry",
+        entities: [leads],
+        pages: [
+          page("home", "Home", `Introduce ${name}`, [
+            hero(name, `${name} — what we do, what it costs, and how to reach us.`,
+              "Send an enquiry", "/contact"),
+            C("services", "What we offer", "Core offer", { items: [
+              { name: "Our services", desc: "Confirm your real services and prices before publishing." },
+            ] }),
+            C("enquiry", "Send an enquiry", "Lead capture into CRM",
+              { entity: leads, fields: enquiryFields() }),
+            footer(name),
+          ]),
+          page("about", "About", `About ${name}`, [
+            hero(`About — ${name}`, "The people, the promise, and why customers come back.",
+              "Send an enquiry", "/contact"),
+            C("about", `Why customers choose ${name}`, "Story and trust points",
+              { sub: `Edit this story in Pages with your real history and proof.` }),
+            footer(name),
+          ]),
+          page("services", "Services", "Services and pricing", [
+            hero(`Services — ${name}`, "Everything we offer, with clear prices.",
+              "Send an enquiry", "/contact"),
+            C("services", "What we offer", "Service catalogue", { items: [
+              { name: "Our services", desc: "Confirm your real services and prices before publishing." },
+            ] }),
+            footer(name),
+          ]),
+          contactPage(name),
+        ],
+        questions: [],
+        assumptions: [
+          "No functional project type was detected, so this is a business website spec; " +
+          "ask for ordering, listings, a portal, a store or bookings to get a functional spec.",
+        ],
+        limits: [
+          "Generic business site: enquiry capture only, no ordering/listings/portal flows.",
+        ],
+      };
+    }
+  }
+}
+
+/* ---------------- build + variety ---------------- */
+
+function hashSeed(seed: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function rng(seed: number): () => number {
+  let a = seed || 1;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Prompt -> structured project spec. Deterministic for a given seed:
+ * the seed rotates block variants, hero layout and the order of
+ * non-functional middle sections only — pages, functional blocks,
+ * entities and wiring the prompt asked for never rotate away.
+ */
+export function buildProjectSpec(prompt: string,
+  opts: ProjectSpecOptions = {}): ProjectSpec {
+  const clean = prompt.replace(/\s+/g, " ").trim();
+  const cls = classifyProjectPrompt(clean);
+  const name = (opts.businessName ?? "").trim() || "My Business";
+  const seed = String(opts.seed ?? `${cls.type}|${clean.toLowerCase()}|${name}`);
+  const bp = blueprint(cls.type, name, ` ${clean.toLowerCase()} `);
+  const rand = rng(hashSeed(seed));
+
+  const pages: SpecPage[] = bp.pages.map((p) => {
+    const comps = p.components.map((c) => ({ ...c }));
+    // Variant rotation from the renderer's real variant lists.
+    for (const c of comps) {
+      const variants = BLOCK_VARIANTS[c.blockType];
+      if (variants?.length) {
+        c.variant = variants[Math.floor(rand() * variants.length)];
+      }
+    }
+    // Rotate non-functional middle sections (never hero/footer, never
+    // a functional block the prompt asked for).
+    const head = comps.filter((c) => c.blockType === "hero");
+    const tail = comps.filter((c) => c.blockType === "footer");
+    const middle = comps.filter((c) => c.blockType !== "hero" && c.blockType !== "footer");
+    const contentIdx = middle
+      .map((c, i) => (c.wiring.mode === "content" ? i : -1)).filter((i) => i >= 0);
+    if (contentIdx.length > 1 && rand() > 0.5) {
+      const rotated = contentIdx.map((i) => middle[i]).reverse();
+      contentIdx.forEach((pos, n) => { middle[pos] = rotated[n]; });
+    }
+    return {
+      ...p, components: [...head, ...middle, ...tail],
+      seoTitle: p.slug === "home" ? `${name} — ${cls.typeLabel}`.slice(0, 60)
+        : `${p.title} — ${name}`.slice(0, 60),
+      seoDescription: `${p.purpose}. ${bp.primaryAction} with ${name}.`.slice(0, 160),
+    };
+  });
+
+  const answers = opts.answers ?? {};
+  const questions: SpecQuestion[] = bp.questions
+    .filter((q) => !q.answeredBy.test(clean) && !answers[q.id])
+    .slice(0, 3)
+    .map(({ answeredBy: _answeredBy, ...q }) => q);
+  const assumptions = [...bp.assumptions];
+  for (const q of bp.questions) {
+    if (answers[q.id]) assumptions.push(`${q.question} Answer: ${answers[q.id]}.`);
+    else if (!q.answeredBy.test(clean)) {
+      assumptions.push(`Assumed until answered: ${q.defaultAssumption}`);
+    }
+  }
+  if (!opts.businessName?.trim()) {
+    assumptions.push("Business name not supplied — using a placeholder name to replace.");
+  }
+
+  const wiring: SpecComponentWiring[] = [];
+  const seenWire = new Set<string>();
+  for (const p of pages) for (const c of p.components) {
+    const w = c.wiring;
+    const k = `${c.blockType}|${w.app}|${w.mode}|${w.entity ?? ""}`;
+    if (!seenWire.has(k)) { seenWire.add(k); wiring.push(w); }
+  }
+
+  const fingerprint = hashSeed(JSON.stringify([
+    cls.type, pages.map((p) => [p.slug,
+      p.components.map((c) => `${c.blockType}:${c.variant ?? ""}`)]),
+  ])).toString(36);
+
+  const spec: ProjectSpec = {
+    version: "1.0", engine: "urbis-own-engine", engineNote: ENGINE_NOTE,
+    prompt: clean, type: cls.type, typeLabel: cls.typeLabel,
+    confidence: cls.confidence, matchedSignals: cls.matchedSignals,
+    businessName: name, audience: bp.audience,
+    primaryAction: bp.primaryAction, seed, fingerprint,
+    sitemap: pages, dataModel: bp.entities, wiring,
+    clarifyingQuestions: questions, assumptions,
+    limits: [...bp.limits,
+      "Own-engine composition, not an LLM: novel copy and unseen business types are limited to the blueprint/knowledge base."],
+    lifecycle: LIFECYCLE, validation: [],
+  };
+  spec.validation = validateProjectSpec(spec);
+  return spec;
+}
+
+/* ---------------- validation ---------------- */
+
+const ALLOWED_BLOCKS = new Set<string>([
+  ...BLOCK_TYPES, ...FUNCTIONAL_BLOCK_TYPES, "app-screen",
+]);
+
+/**
+ * Structural gate for a spec (built or hand-edited in review):
+ * sitemap integrity, allowlisted blocks only, wiring that matches
+ * the real APP_INTEGRATIONS registry, entity/field integrity, and
+ * type-specific must-haves (ordering needs inventory + checkout,
+ * listings need filterable fields, portals need gated audiences).
+ */
+export function validateProjectSpec(spec: ProjectSpec): SpecIssue[] {
+  const issues: SpecIssue[] = [];
+  const err = (code: string, message: string) =>
+    issues.push({ severity: "error", code, message });
+  const warn = (code: string, message: string) =>
+    issues.push({ severity: "warning", code, message });
+
+  if (!spec.sitemap.length) err("no-pages", "Spec has no pages");
+  const slugs = new Set<string>();
+  for (const p of spec.sitemap) {
+    if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(p.slug))
+      err("invalid-slug", `Page slug "${p.slug}" is not URL-safe`);
+    if (slugs.has(p.slug)) err("duplicate-slug", `Duplicate page slug "${p.slug}"`);
+    slugs.add(p.slug);
+    if (!p.components.some((c) => c.blockType === "hero"))
+      err("missing-hero", `Page "${p.slug}" has no hero/primary heading`);
+    if (p.components.filter((c) => c.blockType === "hero").length > 1)
+      err("duplicate-hero", `Page "${p.slug}" has more than one hero`);
+    const ids = new Set<string>();
+    for (const c of p.components) {
+      if (ids.has(c.id)) err("duplicate-component",
+        `Component id "${c.id}" repeats on page "${p.slug}"`);
+      ids.add(c.id);
+      if (!ALLOWED_BLOCKS.has(c.blockType))
+        err("unknown-block", `Block type "${c.blockType}" is not an existing Pages block`);
+      const reg = APP_INTEGRATIONS.find((a) => a.blockType === c.blockType);
+      if (reg && (c.wiring.app !== reg.app || c.wiring.mode !== reg.wiring ||
+          c.wiring.flow !== reg.flow)) {
+        err("wiring-mismatch",
+          `${c.blockType} wiring claims ${c.wiring.app}/${c.wiring.mode} but the registry says ${reg.app}/${reg.wiring}`);
+      }
+      if (!reg && c.wiring.mode !== "content" && c.wiring.records.length)
+        err("fake-wiring",
+          `${c.blockType} claims records ${c.wiring.records.join(",")} with no registered flow`);
+      if (["order", "reservation", "enquiry", "support", "appointment",
+        "form", "newsletter", "reviews-submit", "catering"].includes(c.blockType) &&
+          !c.fields?.length) {
+        err("missing-fields", `${c.blockType} component "${c.heading}" has no fields`);
+      }
+      if (c.search && !c.search.filters.length)
+        warn("search-without-filters",
+          `"${c.heading}" declares search but no filter facets`);
+      if (c.ctaHref?.startsWith("/") && !c.ctaHref.includes("#")) {
+        const target = c.ctaHref.slice(1);
+        if (target && !spec.sitemap.some((x) => x.slug === target))
+          err("dead-link", `CTA on "${p.slug}" links to missing page "${c.ctaHref}"`);
+      }
+    }
+  }
+  if (!slugs.has("home")) err("no-home", "Sitemap has no home page");
+  if (!slugs.has("contact")) warn("no-contact", "Sitemap has no contact page");
+
+  const entitySlugs = new Set<string>();
+  for (const e of spec.dataModel) {
+    if (entitySlugs.has(e.slug)) err("duplicate-entity", `Duplicate entity "${e.slug}"`);
+    entitySlugs.add(e.slug);
+    const fieldKeys = new Set<string>();
+    for (const f of e.fields) {
+      if (fieldKeys.has(f.key))
+        err("duplicate-field", `Entity "${e.slug}" repeats field "${f.key}"`);
+      fieldKeys.add(f.key);
+      if (f.type === "lookup" && f.lookupEntity &&
+          !spec.dataModel.some((x) => x.slug === f.lookupEntity)) {
+        err("broken-relation",
+          `Entity "${e.slug}" field "${f.key}" points at missing entity "${f.lookupEntity}"`);
+      }
+      if (f.type === "select" && !f.options?.length)
+        err("select-without-options", `Field "${e.slug}.${f.key}" is a select with no options`);
+    }
+    if (e.owner === "existing-app" && e.tables.includes("custom_records"))
+      err("entity-owner-mismatch",
+        `Entity "${e.slug}" claims existing-app but stores in custom_records`);
+    if (e.owner === "custom-module" && !e.setupRequired)
+      warn("setup-not-stated",
+        `Custom entity "${e.slug}" does not state its setup requirement`);
+  }
+  for (const p of spec.sitemap) for (const c of p.components) {
+    if (c.wiring.entity && !entitySlugs.has(c.wiring.entity))
+      err("unknown-entity",
+        `Component "${c.heading}" wires to missing entity "${c.wiring.entity}"`);
+    if (c.search) {
+      const e = spec.dataModel.find((x) => x.slug === c.wiring.entity);
+      if (e) {
+        for (const facet of [...c.search.fields, ...c.search.filters]) {
+          if (!e.fields.some((f) => f.key === facet))
+            err("unknown-facet",
+              `"${c.heading}" search facet "${facet}" is not a field of "${e.slug}"`);
+        }
+      }
+    }
+  }
+
+  const allBlocks = spec.sitemap.flatMap((p) => p.components.map((c) => c.blockType));
+  const need = (cond: boolean, code: string, message: string) => {
+    if (!cond) err(code, message);
+  };
+  switch (spec.type) {
+    case "restaurant-ordering":
+      need(allBlocks.includes("live-menu"), "missing-menu",
+        "Restaurant spec has no live menu bound to inventory");
+      need(allBlocks.includes("order") || allBlocks.includes("reservation"),
+        "missing-flow", "Restaurant spec has neither ordering nor reservations");
+      break;
+    case "real-estate-listings": {
+      const listings = spec.dataModel.find((e) => e.slug === "property-listings");
+      need(Boolean(listings?.fields.some((f) => f.filterable)),
+        "listings-not-searchable", "Listings entity has no filterable fields");
+      need(allBlocks.includes("custom-list"), "missing-listings",
+        "Real-estate spec has no listings component");
+      break;
+    }
+    case "ecommerce-store":
+      need(allBlocks.includes("products") && allBlocks.includes("order"),
+        "missing-store-flow", "Store spec needs a catalogue and checkout");
+      break;
+    case "booking-platform":
+      need(allBlocks.includes("appointment"), "missing-booking",
+        "Booking platform spec has no booking component");
+      break;
+    case "school-portal":
+    case "internal-portal":
+    case "crm-app":
+      need(spec.sitemap.some((p) => p.audience !== "public"),
+        "portal-not-gated", "Portal/app spec has no member/staff-audience page");
+      break;
+    case "saas-landing-dashboard":
+      need(allBlocks.includes("pricing"), "missing-pricing",
+        "SaaS spec has no pricing component");
+      need(slugs.has("dashboard"), "missing-dashboard",
+        "SaaS spec has no dashboard page");
+      break;
+    case "portfolio-membership":
+      need(slugs.has("membership") && slugs.has("members"),
+        "missing-membership", "Portfolio spec needs membership + members pages");
+      break;
+    default:
+      break;
+  }
+  if (spec.clarifyingQuestions.length > 3)
+    err("too-many-questions", "More than 3 clarifying questions — ask only essentials");
+  return issues;
+}
+
+export const specErrors = (spec: ProjectSpec) =>
+  spec.validation.filter((i) => i.severity === "error");
+
+/* ---------------- spec -> Pages blocks ---------------- */
+
+export interface MaterializeContext {
+  phone?: string;
+  email?: string;
+  address?: string;
+  /** Existing Forms slug to bind form blocks to, when one exists. */
+  formSlug?: string;
+  /** entity slug -> real custom module slug, once created/published. */
+  moduleSlugs?: Record<string, string>;
+  navLinks?: { label: string; href: string; slug: string }[];
+  includeFooter?: boolean;
+}
+
+export type SpecBlock = Record<string, unknown> & { id: string; type: string };
+
+let blockSeq = 0;
+const bid = () => `spec-${Date.now().toString(36)}${(blockSeq++).toString(36)}`;
+
+/**
+ * Materialise one spec page into existing Pages blocks (the same
+ * jsonb shape generateSiteFromPlan emits and the public renderer
+ * walks). Functional blocks carry the bindings/fields their flow
+ * modules require; live blocks carry no invented items — records
+ * come from Inventory / the custom module at render time, with an
+ * honest empty state until setup is done.
+ */
+export function materializeSpecPageBlocks(spec: ProjectSpec, pageSlug: string,
+  ctx: MaterializeContext = {}): SpecBlock[] {
+  const planned = spec.sitemap.find((p) => p.slug === pageSlug);
+  if (!planned) return [];
+  const name = spec.businessName;
+  const blocks: SpecBlock[] = [];
+  for (const c of planned.components) {
+    if (c.blockType === "footer" && ctx.includeFooter === false) continue;
+    const base: SpecBlock = { id: bid(), type: c.blockType, heading: c.heading,
+      ...(c.sub ? { sub: c.sub } : {}),
+      ...(c.variant ? { variant: c.variant } : {}) };
+    switch (c.blockType) {
+      case "hero":
+        // Text-led only: split/banner/grid heroes need a verified
+        // image or the renderer shows a letter tile (validateSite
+        // errors), and the spec layer has no verified photos.
+        const layout = c.variant === "left" || c.variant === "minimal"
+          ? c.variant : c.variant === "split" ? "left" : "center";
+        blocks.push({ ...base, layout, variant: layout,
+          align: layout === "left" || layout === "minimal" ? "left" : "center",
+          cta: c.cta ?? spec.primaryAction, ctaHref: c.ctaHref ?? "#section-enquiry",
+          buttons: [{ id: "btn-primary", label: c.cta ?? spec.primaryAction,
+            href: c.ctaHref ?? "#section-enquiry", kind: "primary" }],
+          ...(ctx.navLinks ? { navLinks: ctx.navLinks } : {}) });
+        break;
+      case "live-menu":
+        blocks.push({ ...base, source: "inventory", binding: "inventory",
+          live: true, showPrices: true, showAvailability: true, items: [],
+          categories: [], search: c.search,
+          emptyState: "Our menu is being updated — please call or WhatsApp us for today's items." });
+        break;
+      case "products":
+        blocks.push({ ...base, source: "inventory", binding: "inventory",
+          live: true, items: [], search: c.search,
+          emptyState: "Products appear here once they are added to Inventory." });
+        break;
+      case "order":
+        blocks.push({ ...base, source: "inventory", binding: "orders", live: true,
+          cart: true, checkout: true, fulfillment: ["pickup", "delivery"],
+          payment: ["upi", "cash"], fields: c.fields ?? [], items: [],
+          emptyState: "Ordering opens once items are in inventory.",
+          cta: c.cta ?? "Place order", purpose: "order", bound: true });
+        break;
+      case "reservation":
+        blocks.push({ ...base, binding: "reservations", purpose: "reservation",
+          bound: true, fields: c.fields ?? [], cta: c.cta ?? "Reserve",
+          confirmation: "We confirm every reservation by phone or WhatsApp." });
+        break;
+      case "appointment":
+        blocks.push({ ...base, binding: "reservations", purpose: "appointment",
+          bound: true, fields: c.fields ?? [], cta: c.cta ?? "Book",
+          confirmation: "We confirm your booking shortly." });
+        break;
+      case "enquiry":
+        blocks.push({ ...base, binding: "crm-lead", purpose: "enquiry",
+          bound: true, destination: "crm", fields: c.fields ?? [],
+          showForm: true, cta: "Send enquiry" });
+        break;
+      case "catering":
+        blocks.push({ ...base, binding: "crm-lead", purpose: "catering",
+          bound: true, destination: "crm", fields: c.fields ?? [],
+          cta: "Request catering quote" });
+        break;
+      case "support":
+        blocks.push({ ...base, binding: "support-ticket", purpose: "support",
+          bound: true, tracking: true, fields: c.fields ?? [],
+          cta: "Raise a ticket" });
+        break;
+      case "reviews-submit":
+        blocks.push({ ...base, binding: "reviews", purpose: "review",
+          bound: true, moderation: true, fields: c.fields ?? [],
+          cta: "Submit review" });
+        break;
+      case "newsletter":
+        blocks.push({ ...base, purpose: "newsletter", bound: true,
+          binding: "newsletter", formSlug: ctx.formSlug ?? "",
+          fields: c.fields ?? [], doubleOptIn: true, cta: "Subscribe",
+          consentText: "We will email a confirmation link — click it to finish subscribing. Unsubscribe anytime." });
+        break;
+      case "form":
+        blocks.push({ ...base, formSlug: ctx.formSlug ?? "", bound: true,
+          binding: ctx.formSlug ? "form" : "inline-enquiry",
+          fields: c.fields ?? [], cta: c.cta ?? "Submit" });
+        break;
+      case "custom-list": {
+        const entitySlug = c.wiring.entity ?? "";
+        const moduleSlug = ctx.moduleSlugs?.[entitySlug] ?? entitySlug;
+        blocks.push({ ...base, source: "custom-module", binding: "custom-module",
+          moduleName: c.heading, moduleSlug, liveRecords: true,
+          allowSubmit: c.allowSubmit === true,
+          submitLabel: `Add to ${c.heading}`, items: [], search: c.search,
+          ...(ctx.moduleSlugs?.[entitySlug] ? {}
+            : { setupRequired: c.wiring.setupRequired ??
+                `Create and publish the "${entitySlug}" custom module before live records appear.` }) });
+        break;
+      }
+      case "app-screen":
+        blocks.push({ ...base, binding: "app-screens", screens: c.screens ?? [] });
+        break;
+      case "location":
+        blocks.push({ ...base, phone: ctx.phone ?? "", email: ctx.email ?? "",
+          address: ctx.address ?? `Add your street address here (edit me)`,
+          ...(ctx.address ? {} : { addressPlaceholder: true }),
+          hours: "Open daily · 9:00 AM – 9:00 PM",
+          mapQuery: ctx.address ? `${name}, ${ctx.address}` : name });
+        break;
+      case "whatsapp-cta":
+        blocks.push({ ...base, label: "Chat on WhatsApp",
+          buttonLabel: "Chat on WhatsApp", phone: ctx.phone ?? "",
+          href: ctx.phone
+            ? `https://wa.me/${ctx.phone.replace(/[^0-9]/g, "")}` : "",
+          visible: true, floating: true,
+          message: `Hi ${name}, I have a question.`,
+          ...(ctx.phone ? {} : { phonePlaceholder: true }) });
+        break;
+      case "about":
+        blocks.push({ ...base, text: c.sub ?? `${name} — edit this story in Pages.` });
+        break;
+      case "services":
+      case "pricing":
+      case "faq":
+        blocks.push({ ...base, items: c.items ?? [] });
+        break;
+      case "cta":
+        blocks.push({ ...base, cta: c.cta ?? spec.primaryAction,
+          ctaHref: c.ctaHref ?? "/contact", align: "center", bg: "accent",
+          buttons: [{ id: "btn-primary", label: c.cta ?? spec.primaryAction,
+            href: c.ctaHref ?? "/contact", kind: "primary" }] });
+        break;
+      case "footer":
+        blocks.push({ ...base, text: `© ${name}`,
+          ...(ctx.navLinks ? { navLinks: ctx.navLinks } : {}) });
+        break;
+      default:
+        blocks.push(base);
+        break;
+    }
+  }
+  return blocks;
+}

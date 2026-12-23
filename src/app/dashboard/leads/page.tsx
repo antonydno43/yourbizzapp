@@ -4,7 +4,11 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Btn, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
-import { saveView, deleteView } from "../growth-actions";
+import { SavedViewsBar } from "@/components/saved-views-bar";
+import { CrmDedupePanel } from "@/components/crm-dedupe-panel";
+import { hiddenFields, visibleColumns } from "@/lib/crm-depth";
+import { loadFieldAccess, loadMembers } from "@/lib/crm-permissions";
+import { recalculateLeadScores } from "../crm-depth-actions";
 import { Pagination, pageParams } from "@/components/pagination";
 import { bulkLeadAction, mergeDuplicateLeads } from "../phase-actions";
 import { inlineLeadStatus } from "../phase3-actions";
@@ -24,10 +28,17 @@ export default async function LeadsPage({
   const supabase = await createClient();
 
   const paging = pageParams(params.page);
+  // Field-level permissions: hidden columns never leave the DB.
+  const hidden = hiddenFields(await loadFieldAccess(supabase, org.orgId, "leads", org.role));
+  const members = await loadMembers(supabase, org.orgId);
+  const leadColumns = visibleColumns(
+    ["id", "first_name", "last_name", "company", "email", "phone", "source", "status", "rating", "score", "created_at"],
+    hidden
+  ).join(", ");
   const buildQuery = () => {
     let q = supabase
       .from("leads")
-      .select("id, first_name, last_name, company, email, phone, source, status, rating, score, created_at", { count: "exact" })
+      .select(leadColumns, { count: "exact" })
       .eq("org_id", org.orgId)
       .order(params.sort === "score" ? "score" : params.sort === "name" ? "first_name" : "created_at",
         { ascending: params.sort === "name", nullsFirst: false })
@@ -39,20 +50,22 @@ export default async function LeadsPage({
     }
     return q;
   };
-  let { data: leads, count: leadTotal, error: leadsError } = await buildQuery().is("archived_at", null);
+  type LeadRow = {
+    id: string; first_name: string; last_name: string;
+    company: string | null; email: string | null; phone: string | null;
+    source: string; status: string; rating: string; score: number;
+    created_at: string;
+  };
+  let { data: leads, count: leadTotal, error: leadsError } =
+    (await buildQuery().is("archived_at", null)) as unknown as {
+      data: LeadRow[] | null; count: number | null; error: unknown;
+    };
   if (leadsError) {
     // archived_at arrives with a later migration; degrade gracefully.
-    ({ data: leads, count: leadTotal } = await buildQuery());
+    ({ data: leads, count: leadTotal } =
+      (await buildQuery()) as unknown as { data: LeadRow[] | null; count: number | null });
   }
-  const { data: views } = await supabase
-    .from("saved_views")
-    .select("id, name, query")
-    .eq("org_id", org.orgId)
-    .eq("entity", "leads")
-    .order("created_at");
-  const currentQuery = new URLSearchParams(
-    Object.entries(params).filter(([, v]) => v) as [string, string][]
-  ).toString();
+  const currentQuery = [params.q && `q=${encodeURIComponent(params.q)}`, params.status && `status=${encodeURIComponent(params.status)}`, params.sort && `sort=${encodeURIComponent(params.sort)}`].filter(Boolean).join("&");
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
@@ -97,24 +110,8 @@ export default async function LeadsPage({
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
       {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Views</span>
-        <Link href="/dashboard/leads" className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200">All leads</Link>
-        {(views ?? []).map((v) => (
-          <span key={v.id} className="flex items-center gap-1 rounded-full bg-indigo-50 py-1 pl-3 pr-1.5 text-xs font-semibold text-indigo-700">
-            <Link href={`/dashboard/leads${v.query ? `?${v.query}` : ""}`}>{v.name}</Link>
-            <form action={deleteView.bind(null, v.id, "leads")}>
-              <button aria-label={`Delete view ${v.name}`} className="rounded-full px-1 text-indigo-400 hover:text-red-600">×</button>
-            </form>
-          </span>
-        ))}
-        <form action={saveView} className="flex items-center gap-1.5">
-          <input type="hidden" name="entity" value="leads" />
-          <input type="hidden" name="query" value={currentQuery} />
-          <input name="name" required placeholder="Save current filter as…" className="w-44 rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs outline-none focus:border-indigo-500" />
-          <button className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700">Save view</button>
-        </form>
-      </div>
+      <SavedViewsBar orgId={org.orgId} userId={org.userId} entity="leads" currentQuery={currentQuery} />
+      <CrmDedupePanel orgId={org.orgId} role={org.role} entity="leads" hidden={hidden} />
 
       {(leads ?? []).length === 0 && (params.q || params.status) ? (
         <NoResults noun="leads" clearHref="/dashboard/leads" />
@@ -137,12 +134,17 @@ export default async function LeadsPage({
             <option value="qualified">Mark qualified</option>
             <option value="unqualified">Mark unqualified</option>
             <option value="assign_me">Assign to me</option>
+            <option value="assign_to">Assign to teammate…</option>
             <option value="set_territory">Set territory…</option>
             <option value="set_source">Set source…</option>
             <option value="delete">Delete selected</option>
           </select>
-          <input name="bulk_value" form="bulk-leads" placeholder="Territory / source value"
+          <input name="bulk_value" form="bulk-leads" placeholder="Territory / source (website, referral…)"
             className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" />
+          <select name="assignee_id" form="bulk-leads" aria-label="Assign to teammate"
+            className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium">
+            {members.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+          </select>
           <SubmitButton form="bulk-leads" pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
             Apply to selected
           </SubmitButton>
@@ -171,10 +173,10 @@ export default async function LeadsPage({
                       <Link href={`/dashboard/leads/${l.id}`} className="font-medium text-slate-900 hover:text-indigo-700">
                         {l.first_name} {l.last_name}
                       </Link>
-                      <span className="block text-xs text-slate-500">{l.email ?? l.phone ?? "—"}</span>
+                      <span className="block text-xs text-slate-500">{hidden.has("email") && hidden.has("phone") ? "Hidden for your role" : (l.email ?? l.phone ?? "—")}</span>
                     </td>
-                    <td className="px-4 py-3 text-slate-600">{l.company ?? "—"}</td>
-                    <td className="px-4 py-3"><Badge tone="slate">{l.source}</Badge></td>
+                    <td className="px-4 py-3 text-slate-600">{hidden.has("company") ? "Hidden" : (l.company ?? "—")}</td>
+                    <td className="px-4 py-3">{hidden.has("source") ? <span className="text-xs text-slate-400">Hidden</span> : <Badge tone="slate">{l.source}</Badge>}</td>
                     <td className="px-4 py-3">
                       <form action={inlineLeadStatus} className="flex items-center gap-1.5">
                         <input type="hidden" name="lead_id" value={l.id} />
@@ -187,10 +189,16 @@ export default async function LeadsPage({
                       </form>
                     </td>
                     <td className="px-4 py-3">
-                      <span className={`font-bold ${l.score >= 70 ? "text-red-600" : l.score >= 40 ? "text-amber-600" : "text-slate-500"}`}>
-                        {l.score}
-                      </span>
-                      <span className="ml-1 text-xs text-slate-400">({l.rating})</span>
+                      {hidden.has("score") ? (
+                        <span className="text-xs text-slate-400">Hidden</span>
+                      ) : (
+                        <>
+                          <span className={`font-bold ${(l.score ?? 0) >= 70 ? "text-red-600" : (l.score ?? 0) >= 40 ? "text-amber-600" : "text-slate-500"}`}>
+                            {l.score}
+                          </span>
+                          <span className="ml-1 text-xs text-slate-400">({l.rating})</span>
+                        </>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-slate-500">
                       {fmtDate(l.created_at)}
@@ -211,10 +219,15 @@ export default async function LeadsPage({
         </Card>
         </>
       )}
-      <div className="flex justify-end">
+      <div className="flex flex-wrap justify-end gap-2">
+        <form action={recalculateLeadScores}>
+          <SubmitButton pendingText="Recalculating…" className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+            Recalculate lead scores
+          </SubmitButton>
+        </form>
         <form action={mergeDuplicateLeads}>
           <SubmitButton pendingText="Merging…" className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-            Merge duplicate leads (same email)
+            Merge all duplicate leads (history kept)
           </SubmitButton>
         </form>
       </div>

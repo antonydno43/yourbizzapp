@@ -8,9 +8,13 @@ import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
 
 import {
-  appendMessage, createVersion, getOrCreateThread, getProject, recordRun,
-  updateProject, type StudioActor,
+  appendMessage, appendOutcomeSummary, createVersion, getOrCreateThread,
+  getProject, recordRun, updateProject, type StudioActor,
 } from "@/lib/studio/projects";
+import {
+  checkDraftConcurrency, draftFingerprint, pageVersionSnapshot,
+  type ChangeProposal,
+} from "@/lib/studio/continuation";
 import { classifyStudioError, STUDIO_MIGRATION_FILE } from "@/lib/studio/types";
 import { buildSitePlan, generateSiteWithLiveImages, type SitePlan } from "@/lib/urbis/site-plan";
 import { validateSite } from "@/lib/urbis/validate-site";
@@ -57,22 +61,54 @@ type DbError = { message: string; code?: string };
 async function updatePageRow(
   supabase: Awaited<ReturnType<typeof createClient>>,
   orgId: string, pageId: string, row: Record<string, unknown>,
+  opts?: { expectedDraftVersion?: number | null },
 ): Promise<{ error: DbError | null; rows: number }> {
   // Never write to a deleted page; drop the filter only if the
-  // deleted_at column does not exist yet.
-  const first = await supabase.from("pages").update(row)
-    .eq("org_id", orgId).eq("id", pageId).is("deleted_at", null)
-    .select("id").then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+  // deleted_at column does not exist yet. expectedDraftVersion adds
+  // the optimistic-concurrency guard (Phase 6): the update only lands
+  // if nobody saved the draft since the proposal was made.
+  const run = (withDeleted: boolean, withVersion: boolean,
+      patch: Record<string, unknown> = row) => {
+    let q = supabase.from("pages").update(patch)
+      .eq("org_id", orgId).eq("id", pageId);
+    if (withDeleted) q = q.is("deleted_at", null);
+    if (withVersion && typeof opts?.expectedDraftVersion === "number")
+      q = q.eq("draft_version", opts.expectedDraftVersion);
+    return q.select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+  };
+  let first = await run(true, true);
+  if (first.error && /draft_version/i.test((first.error as DbError).message)) {
+    // Pre-migration: drop the counter (fingerprint guard already ran).
+    const { draft_version: _dv, ...rest } = row;
+    first = await run(true, false, rest);
+  }
   if (!first.error)
     return { error: null, rows: Array.isArray(first.data) ? first.data.length : 0 };
   const err = first.error as DbError;
   if (!/deleted_at|column|schema cache|PGRST204/i.test(err.message))
     return { error: err, rows: 0 };
-  const retry = await supabase.from("pages").update(row)
-    .eq("org_id", orgId).eq("id", pageId).select("id")
-    .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
+  const retry = await run(false, true);
   return { error: retry.error as DbError | null,
     rows: Array.isArray(retry.data) ? retry.data.length : 0 };
+}
+
+/** Current draft identity (blocks/title/theme/version), degrading
+ *  column-by-column pre-migration. */
+async function loadDraftIdentity(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  orgId: string, pageId: string,
+) {
+  for (const cols of [
+    "id, title, slug, theme, blocks, draft_blocks, draft_design, design, draft_version",
+    "id, title, slug, theme, blocks, draft_blocks, draft_design, design",
+    "id, title, slug, theme, blocks",
+  ]) {
+    const r = await supabase.from("pages").select(cols)
+      .eq("org_id", orgId).eq("id", pageId).maybeSingle();
+    if (!r.error) return r.data as Record<string, unknown> | null;
+  }
+  return null;
 }
 
 async function loadProject(supabase: Awaited<ReturnType<typeof createClient>>, actor: StudioActor, id: string) {
@@ -266,13 +302,16 @@ export async function publishSiteAction(formData: FormData) {
       back(id, undefined, "Pages are live, but the project status could not be updated — refresh to check.");
   }
   await recordRun(supabase, actor, { projectId: id, kind: "publish", status: "succeeded" });
+  await appendOutcomeSummary(supabase, actor, id, `Published: ${rows.length} page(s) live`);
   await say(supabase, actor, id, `Published ${rows.length} page(s). They are live under your workspace Pages URLs.`,
     { kind: "site_published", pages: pages.map((p) => p.slug) });
   revalidatePath(`/dashboard/studio/${id}`);
   back(id, "Site published");
 }
 
-/** Apply a pending chat edit proposal (preview -> apply, versioned). */
+/** Apply a pending chat edit proposal (preview -> apply, versioned,
+ *  concurrency-guarded: a draft edited since the proposal is never
+ *  silently overwritten). */
 export async function applyProposalAction(formData: FormData) {
   const { actor, supabase } = await ctx();
   const id = String(formData.get("project_id") ?? "");
@@ -284,32 +323,70 @@ export async function applyProposalAction(formData: FormData) {
   if (!msg || payload?.kind !== "edit_proposal" || payload.state !== "pending")
     back(id, undefined, "That proposal is no longer pending.");
   const pageId = String(payload!.pageId ?? "");
+  const current = await loadDraftIdentity(supabase, actor.orgId, pageId);
+  if (!current) back(id, undefined, NO_ACCESS);
+  const currentBlocks = (current!.draft_blocks ?? current!.blocks ?? []) as unknown[];
+  const verdict = checkDraftConcurrency(
+    { baseFingerprint: (payload!.baseFingerprint as string) ?? null,
+      baseDraftVersion: (payload!.baseDraftVersion as number) ?? null },
+    { fingerprint: draftFingerprint(currentBlocks,
+        String(current!.title ?? ""), String(current!.theme ?? "")),
+      draftVersion: typeof current!.draft_version === "number"
+        ? current!.draft_version : null });
+  if (!verdict.ok) {
+    await supabase.from("builder_messages")
+      .update({ payload: { ...payload, state: "conflict" } })
+      .eq("org_id", actor.orgId).eq("id", messageId).select("id");
+    await say(supabase, actor, id,
+      `${verdict.message} The proposal was discarded so it cannot overwrite the newer draft — ask again and I will propose against the current draft.`,
+      { kind: "edit_conflict" });
+    back(id, undefined, verdict.message);
+  }
+  const newTitle = typeof payload!.pageTitle === "string" && payload!.pageTitle
+    ? payload!.pageTitle.slice(0, 160) : null;
   const proposalPatch: Record<string, unknown> = {
     draft_blocks: payload!.blocks,
+    ...(newTitle ? { title: newTitle } : {}),
+    ...(typeof current!.draft_version === "number"
+      ? { draft_version: current!.draft_version + 1 } : {}),
     ...(payload!.theme ? { theme: payload!.theme } : {}),
     ...(payload!.design ? { draft_design: payload!.theme
       ? pageThemeDesign(payload!.theme, payload!.design as Record<string, unknown>)
       : payload!.design } : {}),
   };
-  let applied = await updatePageRow(supabase, actor.orgId, pageId, proposalPatch);
+  const guard = { expectedDraftVersion:
+    typeof current!.draft_version === "number" ? current!.draft_version : null };
+  let applied = await updatePageRow(supabase, actor.orgId, pageId, proposalPatch, guard);
   if (applied.error && isPageThemeConstraintError(applied.error.message))
     applied = await updatePageRow(supabase, actor.orgId, pageId,
-      { ...proposalPatch, theme: dbSafePageTheme(payload!.theme) });
+      { ...proposalPatch, theme: dbSafePageTheme(payload!.theme) }, guard);
   if (applied.error) back(id, undefined, `Could not apply: ${applied.error.message}`);
-  if (!applied.rows) back(id, undefined, NO_ACCESS);
+  if (!applied.rows)
+    back(id, undefined, "This draft changed at the same moment — nothing was overwritten. Refresh, then ask again.");
   const marked = await supabase.from("builder_messages")
     .update({ payload: { ...payload, state: "applied" } })
     .eq("org_id", actor.orgId).eq("id", messageId).select("id");
   if (marked.error || !marked.data?.length)
     back(id, undefined, "Change applied to the draft, but the proposal could not be marked applied — do not apply it again.");
-  await createVersion(supabase, actor, {
+  const summary = (payload!.summary as string[] | undefined)?.join("; ") ?? "Chat edit";
+  const version = await createVersion(supabase, actor, {
     projectId: id,
-    snapshot: { pages: [{ id: pageId, blocks: payload!.blocks, theme: payload!.theme ?? null }] },
-    changeSummary: (payload!.summary as string[] | undefined)?.join("; ") ?? "Chat edit",
+    snapshot: pageVersionSnapshot({
+      pageId, title: newTitle ?? String(current!.title ?? ""),
+      slug: String(current!.slug ?? ""),
+      theme: (payload!.theme as string) ?? String(current!.theme ?? ""),
+      design: (payload!.design as Record<string, unknown>)
+        ?? (current!.draft_design as Record<string, unknown>) ?? null,
+      blocks: payload!.blocks, source: "studio-chat",
+      proposal: (payload!.proposal as ChangeProposal) ?? null,
+    }),
+    changeSummary: summary,
     prompt: String(payload!.prompt ?? ""),
   });
-  await say(supabase, actor, id, "Applied to the draft. Publish when ready, or keep editing.",
-    { kind: "edit_applied" });
+  await appendOutcomeSummary(supabase, actor, id, `Applied: ${summary}`);
+  await say(supabase, actor, id,
+    `Applied to the draft${version.ok ? ` (version ${version.data.version_number} saved — restore it below to undo)` : ""}. Publish when ready, or keep editing.`,
+    { kind: "edit_applied", version: version.ok ? version.data.version_number : null });
   revalidatePath(`/dashboard/studio/${id}`);
   back(id, "Change applied to draft");
 }
@@ -346,8 +423,12 @@ export async function rollbackVersionAction(formData: FormData) {
   let restoredCount = 0; let failedCount = 0;
   for (const p of snapPages) {
     if (!p.id || !p.blocks) { failedCount++; continue; }
+    const cur = await loadDraftIdentity(supabase, actor.orgId, p.id as string);
     const restorePatch: Record<string, unknown> = {
       draft_blocks: p.blocks, ...(p.theme ? { theme: p.theme } : {}),
+      ...(typeof p.title === "string" && p.title ? { title: p.title.slice(0, 160) } : {}),
+      ...(typeof cur?.draft_version === "number"
+        ? { draft_version: cur.draft_version + 1 } : {}),
       ...(p.design ? { draft_design: p.theme
         ? pageThemeDesign(p.theme, p.design as Record<string, unknown>)
         : p.design } : {}),
@@ -368,6 +449,8 @@ export async function rollbackVersionAction(formData: FormData) {
     projectId: id, snapshot: (version as { snapshot: Record<string, unknown> }).snapshot,
     changeSummary: `Rolled back to v${(version as { version_number: number }).version_number}`,
   });
+  await appendOutcomeSummary(supabase, actor, id,
+    `Rolled back: draft restored from v${(version as { version_number: number }).version_number}`);
   await say(supabase, actor, id,
     `Draft restored from v${(version as { version_number: number }).version_number}. Publish to make it live.`,
     { kind: "rollback" });

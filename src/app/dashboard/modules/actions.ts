@@ -17,11 +17,15 @@ import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { appAccess } from "@/lib/integration/permissions";
 import {
+  createCustomRecordChecked, decideCustomApproval,
   deleteCustomRecordChecked, loadModuleBySlug, moduleAccessConfig,
-  recordValuesFromFormData, saveModulePermissions,
-  updateCustomRecordChecked, type PermissionsInput,
-  type RecordActor, type RecordScope,
+  normalizeFieldType, recordValuesFromFormData, requestSchemaApproval,
+  rollbackSchemaVersion, saveModulePermissions,
+  updateCustomRecordChecked, uploadCustomRecordFile,
+  type ModuleRow, type PermissionsInput, type RecordActor,
+  type RecordField, type RecordScope,
 } from "@/lib/custom-apps/service";
+import { diffSchema } from "@/lib/custom-apps/plan";
 import { screenHref } from "@/lib/custom-apps/screens";
 
 const clean = (v: FormDataEntryValue | null, max: number) =>
@@ -40,6 +44,83 @@ async function actorAndModule(slug: string) {
   return { org: org!, supabase, mod: mod!, actor };
 }
 
+/**
+ * Form values + real file uploads. File inputs upload to private
+ * storage first and the stored path becomes the field value; an
+ * untouched file field keeps its existing path. If the checked save
+ * then fails, callers remove the just-uploaded files.
+ */
+async function valuesWithUploads(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  actor: RecordActor, mod: ModuleRow,
+  fields: RecordField[], formData: FormData,
+): Promise<
+  | { ok: true; values: Record<string, unknown>; uploaded: string[] }
+  | { ok: false; error: string; uploaded: string[] }
+> {
+  const values = recordValuesFromFormData(fields, formData);
+  const uploaded: string[] = [];
+  for (const f of fields) {
+    if (normalizeFieldType(f) !== "file") continue;
+    const entry = formData.get(`f_${f.key}`);
+    const existing = clean(formData.get(`f_${f.key}_existing`), 500);
+    if (entry && typeof entry === "object" && "arrayBuffer" in entry &&
+        (entry as File).size > 0) {
+      const up = await uploadCustomRecordFile(
+        supabase, actor.orgId, mod.id, f, entry as File);
+      if (!up.ok) return { ok: false, error: up.error, uploaded };
+      values[f.key] = up.path;
+      uploaded.push(up.path);
+    } else if (existing) {
+      values[f.key] = existing;
+    } else {
+      delete values[f.key];
+    }
+  }
+  return { ok: true, values, uploaded };
+}
+
+async function removeUploaded(
+  supabase: Awaited<ReturnType<typeof createClient>>, paths: string[],
+) {
+  if (paths.length)
+    await supabase.storage.from("org-files").remove(paths)
+      .then(() => undefined, () => undefined);
+}
+
+export async function createCustomRecordFromModule(
+  slug: string, formData: FormData,
+) {
+  const { supabase, mod, actor } = await actorAndModule(slug);
+  const testMode = formData.get("environment") === "test";
+  const back = (key: string, msg: string) =>
+    `${screenHref(slug, { kind: "list" }, { testMode })}${testMode ? "&" : "?"}${key}=${encodeURIComponent(msg)}`;
+  const fields = ((testMode && mod.draft_fields?.length
+    ? mod.draft_fields : mod.fields) ?? []);
+  const prepared = await valuesWithUploads(
+    supabase, actor, mod, fields, formData);
+  if (!prepared.ok) {
+    await removeUploaded(supabase, prepared.uploaded);
+    redirect(back("error", prepared.error));
+  }
+  const svc = await createServiceClient().catch(() => null);
+  const created = await createCustomRecordChecked(
+    supabase, svc, actor, mod, {
+      title: clean(formData.get("title"), 200),
+      values: prepared.ok ? prepared.values : {},
+      contactId: clean(formData.get("contact_id"), 60) || null,
+      accountId: clean(formData.get("account_id"), 60) || null,
+      environment: testMode ? "test" : "live",
+    });
+  if (!created.ok) {
+    await removeUploaded(supabase, prepared.ok ? prepared.uploaded : []);
+    redirect(back("error", created.error));
+  }
+  revalidatePath(`/dashboard/modules/${slug}`);
+  redirect(back("done", testMode
+    ? "Test record added (not live)." : "Record added."));
+}
+
 export async function updateCustomRecord(slug: string, formData: FormData) {
   const { supabase, mod, actor } = await actorAndModule(slug);
   const testMode = formData.get("environment") === "test";
@@ -48,16 +129,24 @@ export async function updateCustomRecord(slug: string, formData: FormData) {
   const recordId = clean(formData.get("record_id"), 60);
   const fields = ((testMode && mod.draft_fields?.length
     ? mod.draft_fields : mod.fields) ?? []);
+  const prepared = await valuesWithUploads(
+    supabase, actor, mod, fields, formData);
+  if (!prepared.ok) {
+    await removeUploaded(supabase, prepared.uploaded);
+    redirect(back({ kind: "edit", recordId }, "error", prepared.error));
+  }
   const svc = await createServiceClient().catch(() => null);
   const updated = await updateCustomRecordChecked(
     supabase, svc, actor, mod, recordId, {
       title: clean(formData.get("title"), 200),
-      values: recordValuesFromFormData(fields, formData),
+      values: prepared.ok ? prepared.values : {},
       contactId: clean(formData.get("contact_id"), 60) || null,
       accountId: clean(formData.get("account_id"), 60) || null,
     });
-  if (!updated.ok)
+  if (!updated.ok) {
+    await removeUploaded(supabase, prepared.ok ? prepared.uploaded : []);
     redirect(back({ kind: "edit", recordId }, "error", updated.error));
+  }
   revalidatePath(`/dashboard/modules/${slug}`);
   redirect(back({ kind: "detail", recordId }, "done", "Record updated."));
 }
@@ -139,4 +228,66 @@ export async function saveModulePermissionsAction(
   redirect(list("done", saved.publishRequired
     ? "Permissions saved to the draft — publish the module/app to make them live. Live permissions are unchanged until then."
     : "Permissions saved — they apply when this draft is published."));
+}
+
+/** Decide a record/schema approval from the module screens. */
+export async function decideCustomApprovalAction(
+  slug: string, formData: FormData,
+) {
+  const { supabase, mod, actor } = await actorAndModule(slug);
+  const recordId = clean(formData.get("record_id"), 60);
+  const back = (key: string, msg: string) => recordId
+    ? `${screenHref(slug, { kind: "detail", recordId })}&${key}=${encodeURIComponent(msg)}`
+    : `/dashboard/modules/${slug}?screen=design&${key}=${encodeURIComponent(msg)}`;
+  const decision = formData.get("decision") === "rejected"
+    ? "rejected" as const : "approved" as const;
+  const svc = await createServiceClient().catch(() => null);
+  const decided = await decideCustomApproval(
+    supabase, svc, actor, mod,
+    clean(formData.get("approval_id"), 60), decision,
+    clean(formData.get("decision_note"), 500) || undefined);
+  if (!decided.ok) redirect(back("error", decided.error));
+  revalidatePath(`/dashboard/modules/${slug}`);
+  redirect(back("done", decision === "approved"
+    ? "Approved." : "Rejected."));
+}
+
+/** Ask owner/admin to approve the current draft schema change. */
+export async function requestSchemaApprovalAction(
+  slug: string, _formData: FormData,
+) {
+  const { supabase, mod, actor } = await actorAndModule(slug);
+  const back = (key: string, msg: string) =>
+    `/dashboard/modules/${slug}?screen=design&${key}=${encodeURIComponent(msg)}`;
+  const changes = diffSchema(
+    [{ slug: mod.slug, fields: mod.fields ?? [],
+       config: (mod.config ?? {}) as never }],
+    [{
+      name: mod.name, slug: mod.slug, icon: mod.icon,
+      fields: (mod.draft_fields?.length ? mod.draft_fields : mod.fields) ?? [],
+      config: {
+        ...((mod.config ?? {}) as Record<string, unknown>),
+        ...((mod.draft_config ?? {}) as Record<string, unknown>),
+      } as never,
+    }]);
+  const asked = await requestSchemaApproval(supabase, actor, mod, changes);
+  if (!asked.ok) redirect(back("error", asked.error));
+  revalidatePath(`/dashboard/modules/${slug}`);
+  redirect(back("done",
+    "Schema approval requested — an owner/admin can decide below. Publishing still needs the explicit Publish step."));
+}
+
+/** Restore a schema version into the draft. */
+export async function rollbackSchemaVersionAction(
+  slug: string, formData: FormData,
+) {
+  const { supabase, mod, actor } = await actorAndModule(slug);
+  const back = (key: string, msg: string) =>
+    `/dashboard/modules/${slug}?screen=design&${key}=${encodeURIComponent(msg)}`;
+  const rolled = await rollbackSchemaVersion(
+    supabase, actor, mod, clean(formData.get("version_id"), 60));
+  if (!rolled.ok) redirect(back("error", rolled.error));
+  revalidatePath(`/dashboard/modules/${slug}`);
+  redirect(back("done",
+    `Schema v${rolled.ok ? rolled.version : ""} restored into the draft — preview in test mode, then Publish.`));
 }

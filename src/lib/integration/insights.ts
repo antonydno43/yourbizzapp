@@ -143,42 +143,91 @@ export function whatsAppConsentDecision(
   return { ok: true, phone: phone.length === 10 ? `91${phone}` : phone };
 }
 
+export type CampaignAudienceKind = "leads" | "contacts" | "subscribers" | "all";
+
+export interface CampaignSegment {
+  source?: string; status?: string; min_score?: number;
+  /** Who the campaign mails. Default "leads" (legacy campaigns). */
+  audience?: CampaignAudienceKind;
+  /** Saved audience_segments id — resolved by campaign-send. */
+  segment_id?: string;
+  lifecycle?: string; city?: string;
+}
+
 export interface CampaignAudience {
-  /** Leads that will actually receive mail. */
+  /** People that will actually receive mail (each tagged _kind). */
   eligible: Row[];
   /** Segment matches excluded by suppression / do-not-contact. */
   excluded: number;
   /** Segment matches before consent exclusions. */
   matched: number;
+  byKind: Record<"lead" | "contact", number>;
 }
+
+const validEmail = (v: unknown) =>
+  typeof v === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v.trim());
 
 /**
  * Campaign consent filter shared by stats, preview and the real
- * send: segment-matched leads minus email suppressions minus
- * do-not-contact. One implementation — stats can never promise a
- * bigger audience than the send will mail.
+ * send: segment-matched leads/contacts/subscribers minus email
+ * suppressions minus do-not-contact, deduped by email (a lead and a
+ * contact with the same email get ONE mail; the lead row wins so
+ * campaign_members.lead_id stays populated). Subscribers are
+ * contacts with a recorded email opt-in (email_opt_in === true,
+ * set by the Forms subscriber target / newsletter flow) — never
+ * presumed. One implementation — stats can never promise a bigger
+ * audience than the send will mail.
  */
 export function campaignAudience(input: {
   leads: Row[];
-  segment: { source?: string; status?: string; min_score?: number };
+  contacts?: Row[];
+  segment: CampaignSegment;
   suppressedEmails: Iterable<string>;
   doNotContactEmails: Iterable<string>;
 }): CampaignAudience {
   const blocked = new Set<string>();
   for (const e of input.suppressedEmails) blocked.add(e.trim().toLowerCase());
   for (const e of input.doNotContactEmails) blocked.add(e.trim().toLowerCase());
-  const { source, status, min_score } = input.segment;
-  const matched = input.leads.filter((l) => {
-    const email = typeof l.email === "string" ? l.email.trim() : "";
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return false;
-    if (source && l.source !== source) return false;
-    if (status && l.status !== status) return false;
-    if (num(l.score) < (min_score ?? 0)) return false;
-    return true;
-  });
-  const eligible = matched.filter(
+  const seg = input.segment;
+  const kind = seg.audience ?? "leads";
+  const leadMatches = (kind === "leads" || kind === "all")
+    ? input.leads.filter((l) => {
+        if (!validEmail(l.email)) return false;
+        if (seg.source && l.source !== seg.source) return false;
+        if (seg.status && l.status !== seg.status) return false;
+        if (num(l.score) < (seg.min_score ?? 0)) return false;
+        return true;
+      }).map((l): Row => ({ ...l, _kind: "lead" }))
+    : [];
+  const contactMatches = (kind !== "leads")
+    ? (input.contacts ?? []).filter((c) => {
+        if (!validEmail(c.email)) return false;
+        if (kind === "subscribers" && c.email_opt_in !== true) return false;
+        if (seg.lifecycle && c.lifecycle_stage !== seg.lifecycle) return false;
+        if (seg.city && String(c.city ?? c.billing_city ?? "").toLowerCase()
+          !== seg.city.toLowerCase()) return false;
+        if (seg.status && c.lifecycle_stage !== seg.status) return false;
+        return true;
+      }).map((c): Row => ({ ...c, _kind: "contact" }))
+    : [];
+  const seen = new Set<string>();
+  const matchedRows: Row[] = [];
+  for (const r of [...leadMatches, ...contactMatches]) {
+    const key = String(r.email).trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    matchedRows.push(r);
+  }
+  const eligible = matchedRows.filter(
     (l) => !blocked.has(String(l.email).trim().toLowerCase()));
-  return { eligible, matched: matched.length, excluded: matched.length - eligible.length };
+  return {
+    eligible, matched: matchedRows.length,
+    excluded: matchedRows.length - eligible.length,
+    byKind: {
+      lead: eligible.filter((r) => r._kind === "lead").length,
+      contact: eligible.filter((r) => r._kind === "contact").length,
+    },
+  };
 }
 
 /* ---------------- People ---------------- */

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getOrgContext } from "@/lib/org";
-import { isPaidPlanId, planById, annualPricePaise } from "@/lib/plans";
+import { isPaidPlanId, planById, annualChargePaise, monthlyChargePaise } from "@/lib/plans";
 import { rateLimitRequest } from "@/lib/rate-limit";
 
 /**
@@ -25,7 +25,8 @@ export async function POST(request: Request) {
   }
   const plan = planById(planId);
   const interval = (body as { interval?: unknown }).interval === "annual" ? "annual" : "monthly";
-  const amount = interval === "annual" ? annualPricePaise(plan) : plan.pricePaise;
+  // Price + 18% GST, as advertised ("+ GST") — see plans.ts.
+  const amount = interval === "annual" ? annualChargePaise(plan) : monthlyChargePaise(plan);
   const keyId = process.env.RAZORPAY_KEY_ID;
   const secret = process.env.RAZORPAY_KEY_SECRET;
   if (!keyId || !secret) {

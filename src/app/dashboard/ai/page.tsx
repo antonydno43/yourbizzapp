@@ -540,15 +540,13 @@ async function BuildProjects({ orgId, role, done, error: bannerError }: {
       <details className="group rounded-2xl border border-[#e7dfd0] bg-[#fffdf7] px-4 py-2.5 text-xs text-[#7d7260]">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-[#5d5546] [&::-webkit-details-marker]:hidden">
           <span>
-            AI provider: {provider.active === "local" ? provider.local.label : provider.external.label}
+            AI engine: {provider.local.label}
             {" · "}
-            {provider.active === "local" ? provider.local.costNote : provider.external.costNote}
+            {provider.local.costNote}
           </span>
           <Icon name="chevron" className="h-3.5 w-3.5 shrink-0 text-[#a89a7d] transition group-open:rotate-180" />
         </summary>
-        {!provider.external.configured && (
-          <p className="mt-1.5 leading-relaxed">{provider.external.setupHint}</p>
-        )}
+        <p className="mt-1.5 leading-relaxed">{provider.external.setupHint}</p>
       </details>
 
       {!projects.length && !error ? (

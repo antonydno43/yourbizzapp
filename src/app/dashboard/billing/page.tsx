@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { PLANS, planById, trialDaysLeft } from "@/lib/plans";
+import { monthlyChargePaise, PLANS, planById, trialDaysLeft } from "@/lib/plans";
 import { PageHeader, Card, Badge, DoneErrorBanner } from "@/components/ui";
 import { Icon } from "@/components/icons";
 import { fmtDate, inr } from "@/lib/utils";
@@ -23,12 +23,13 @@ export default async function BillingPage({
   const params = await searchParams;
   if (!["owner", "admin"].includes(org.role)) redirect("/dashboard");
   const supabase = await createClient();
-  const [{ data: sub }, { count: memberCount }, { count: leadCount }, { count: contactCount }, { data: payments }] =
+  const [{ data: sub }, { count: memberCount }, { count: leadCount }, { count: contactCount }, { count: workflowCount }, { data: payments }] =
     await Promise.all([
       supabase.from("subscriptions").select("*").eq("org_id", org.orgId).maybeSingle(),
       supabase.from("organization_members").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
       supabase.from("leads").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
       supabase.from("contacts").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
+      supabase.from("workflows").select("id", { count: "exact", head: true }).eq("org_id", org.orgId),
       supabase.from("payments").select("*").eq("org_id", org.orgId)
         .order("created_at", { ascending: false }).limit(10),
     ]);
@@ -83,6 +84,7 @@ export default async function BillingPage({
           {[
             { label: "Team members", used: memberCount ?? 0, limit: effective.seats },
             { label: "Records (leads + contacts)", used: records, limit: effective.records },
+            { label: "Workflows", used: workflowCount ?? 0, limit: effective.workflows },
           ].map((u) => (
             <div key={u.label}>
               <div className="flex justify-between text-sm">
@@ -126,7 +128,11 @@ export default async function BillingPage({
                 <span className="text-4xl font-extrabold text-slate-900">{p.priceLabel}</span>{" "}
                 <span className="text-sm text-slate-500">{p.per}</span>
               </p>
-              {p.pricePaise > 0 && <p className="mt-1 text-xs text-slate-400">+ GST as applicable</p>}
+              {p.pricePaise > 0 && (
+                <p className="mt-1 text-xs text-slate-400">
+                  + 18% GST — {inr(monthlyChargePaise(p))}/month charged in total
+                </p>
+              )}
               <ul className="mt-6 flex-1 space-y-2.5 text-sm text-slate-600">
                 {p.features.map((f) => (
                   <li key={f} className="flex items-start gap-2">
@@ -187,6 +193,12 @@ export default async function BillingPage({
                 </span>
                 <span className="font-semibold text-slate-900">{inr(pay.amount_paise)}</span>
                 <Badge tone="green">{pay.status}</Badge>
+                <a
+                  href={`/dashboard/billing/invoice/${pay.id}`}
+                  className="text-sm font-semibold text-indigo-600 hover:underline"
+                >
+                  Tax invoice
+                </a>
               </div>
             ))}
           </div>

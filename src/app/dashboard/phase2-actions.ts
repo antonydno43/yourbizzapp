@@ -16,6 +16,8 @@ import { writeFailure as writeError } from "@/lib/write-check";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { emitSafe } from "@/lib/integration/emit";
 import { uploadCheck } from "@/lib/hardening";
+import { isOrgMember } from "@/lib/crm-permissions";
+import { applyApprovalSource } from "@/lib/approvals-core";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -130,7 +132,10 @@ export async function recordInvoicePayment(formData: FormData) {
   }).eq("id", invoiceId).eq("org_id", org.orgId).select("id");
   const updateFailure = writeError(updated, "Could not update the invoice balance");
   if (updateFailure)
-    throw new Error(`${updateFailure} The payment row was recorded, but the invoice balance/status was NOT updated — do not record the payment again; fix the invoice status manually.`);
+    throw new Error(`${updateFailure} The payment row was recorded, but the invoice balance/status was NOT updated — do not record the payment again; fix the invoice status manually.` +
+      (status === "partially_paid"
+        ? " If this mentions a status check constraint, run migration 20261223210000_p0_finance_portal.sql in Supabase (it allows partially_paid), then set the invoice status to partially_paid."
+        : ""));
   // Domain events via outbox (Phase 6): payment + paid transition.
   await emitSafe(supabase, {
     orgId: org.orgId, eventType: "invoice.payment_recorded",
@@ -200,16 +205,33 @@ async function syncDealAmount(orgId: string, dealId: string): Promise<string | n
 
 export async function createAssignmentRule(formData: FormData) {
   const org = await ctx();
-  if (!canManage(org.role)) throw new Error("Only owners, admins and managers can set assignment rules.");
+  if (!canManage(org.role))
+    back("/dashboard/settings", "error", "Only owners, admins and managers can set assignment rules. Nothing was changed.");
   const source = cleanText(formData.get("source"), 40) || "any";
+  if (!["any", "website", "referral", "social", "advertisement", "event", "cold_call", "other", "api", "whatsapp"].includes(source))
+    back("/dashboard/settings", "error", "Unknown lead source for the assignment rule. Nothing was changed.");
   const assigneeId = cleanText(formData.get("assignee_id"), 60);
+  const territory = cleanText(formData.get("territory"), 80) || null;
+  const minScoreRaw = cleanText(formData.get("min_score"), 10);
+  const minScore = minScoreRaw === "" ? null : Math.trunc(Number(minScoreRaw));
+  if (minScore !== null && (!Number.isFinite(minScore) || minScore < 0 || minScore > 100))
+    back("/dashboard/settings", "error", "Minimum score must be between 0 and 100. Nothing was changed.");
   const supabase = await createClient();
-  const { error } = await supabase.from("assignment_rules").insert({
+  if (!(await isOrgMember(supabase, org.orgId, assigneeId)))
+    back("/dashboard/settings", "error", "That teammate is not in this workspace. Nothing was changed.");
+  let { error } = await supabase.from("assignment_rules").insert({
     org_id: org.orgId, source, assignee_id: assigneeId,
+    territory, min_score: minScore,
   });
-  if (error) throw new Error(error.message);
+  if (error && (territory || minScore !== null)) {
+    // territory/min_score arrive with 20261223230000 — say so
+    // instead of silently dropping the criteria.
+    back("/dashboard/settings", "error",
+      `Territory / minimum-score rules need migration 20261223230000_crm_depth_phase2.sql first (${error.message}). The rule was NOT saved.`);
+  }
+  if (error) back("/dashboard/settings", "error", `Could not save the rule: ${error.message} Nothing was changed.`);
   revalidatePath("/dashboard/settings");
-  redirect("/dashboard/settings");
+  back("/dashboard/settings", "done", "Assignment rule added.");
 }
 
 export async function deleteAssignmentRule(id: string) {
@@ -271,19 +293,49 @@ export async function requestApproval(formData: FormData) {
   if (!title) throw new Error("Approval title is required.");
   if (!["discount", "expense", "leave", "other"].includes(kind)) throw new Error("Invalid kind.");
   const amount = rupeesToPaise(formData.get("amount_rupees"));
+  const approverId = cleanText(formData.get("approver_id"), 60) || null;
   const supabase = await createClient();
-  const { data, error } = await supabase.from("approvals").insert({
+  if (approverId) {
+    const { data: approver } = await supabase.from("organization_members")
+      .select("profile_id, role").eq("org_id", org.orgId)
+      .eq("profile_id", approverId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!approver || !["owner", "admin", "manager"].includes(approver.role))
+      throw new Error("Approver must be an owner, admin or manager here. Request was NOT sent.");
+    if (approverId === org.userId)
+      throw new Error("You cannot assign yourself as approver. Request was NOT sent.");
+  }
+  const baseApproval = {
     org_id: org.orgId, kind, title,
     detail: cleanText(formData.get("detail"), 500) || null,
     amount_paise: amount > 0 ? amount : null,
     requested_by: org.userId,
-  }).select("id").single();
+  };
+  let { data, error } = await supabase.from("approvals")
+    .insert({ ...baseApproval, approver_id: approverId })
+    .select("id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (error && /approver_id|column|schema cache|pre-migration/i.test(error.message))
+    ({ data, error } = await supabase.from("approvals")
+      .insert(baseApproval).select("id").single());
   if (error || !data) throw new Error(error?.message ?? "Could not send approval request.");
+  // Notify the assigned approver, else every manager.
+  const { data: managers } = approverId
+    ? { data: [{ profile_id: approverId }] }
+    : await supabase.from("organization_members").select("profile_id")
+        .eq("org_id", org.orgId).in("role", ["owner", "admin", "manager"])
+        .neq("profile_id", org.userId).limit(20)
+        .then((r) => r, () => ({ data: null }));
+  if (managers?.length)
+    await supabase.from("notifications").insert(managers.map((m) => ({
+      org_id: org.orgId, profile_id: m.profile_id,
+      title: "Approval requested", body: title, link: "/dashboard/approvals",
+    }))).then(() => undefined, () => undefined);
   revalidatePath("/dashboard/approvals");
   redirect(`/dashboard/approvals?done=${encodeURIComponent("Approval request sent.")}&highlight=${data.id}&created=1`);
 }
 
-export async function decideApproval(id: string, decision: "approved" | "rejected") {
+export async function decideApproval(id: string, decision: "approved" | "rejected", formData?: FormData) {
   const org = await ctx();
   if (!canManage(org.role))
     back("/dashboard/approvals", "error",
@@ -298,20 +350,54 @@ export async function decideApproval(id: string, decision: "approved" | "rejecte
   if (!approval)
     back("/dashboard/approvals", "error",
       "That approval is no longer pending (already decided, or not in this workspace). Nothing was changed again.");
+  // Segregation of duties (MASTER_AUDIT §2.6): nobody approves their
+  // own request. Rejecting your own request stays allowed (that is
+  // withdrawing it, not approving it).
+  if (decision === "approved" && approval!.requested_by === org.userId)
+    back("/dashboard/approvals", "error",
+      "You cannot approve your own request — another owner, admin or manager must decide it. Nothing was changed.");
+  // Assigned approver (Phase 3-B): only they (or an owner) decide.
+  const assignedApprover = (approval as { approver_id?: string | null }).approver_id;
+  if (assignedApprover && assignedApprover !== org.userId && org.role !== "owner")
+    back("/dashboard/approvals", "error",
+      "This approval is assigned to another manager — they (or the workspace owner) must decide it. Nothing was changed.");
+  const decisionNote = formData
+    ? cleanText(formData.get("decision_note"), 500) || null : null;
   // Claim it first (conditional on still-pending) so two managers
   // cannot both apply the side effects.
-  const claimed = await supabase.from("approvals")
-    .update({ status: decision, decided_by: org.userId, decided_at: new Date().toISOString() })
+  let claimed = await supabase.from("approvals")
+    .update({ status: decision, decided_by: org.userId, decided_at: new Date().toISOString(), decision_note: decisionNote })
     .eq("id", id).eq("org_id", org.orgId).eq("status", "pending")
-    .select("id");
+    .select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (claimed.error && /decision_note|column|schema cache|pre-migration/i.test(claimed.error.message))
+    claimed = await supabase.from("approvals")
+      .update({ status: decision, decided_by: org.userId, decided_at: new Date().toISOString() })
+      .eq("id", id).eq("org_id", org.orgId).eq("status", "pending")
+      .select("id");
   const claimFailure = writeError(claimed, "Could not record the decision");
   if (claimFailure)
     back("/dashboard/approvals", "error", `${claimFailure} The approval was NOT decided.`);
 
   const sideEffects: string[] = [];
   let sideFailure: string | null = null;
+  // One-engine source records (leave/claim/timesheet/change):
+  // deciding here applies the source; failure reverts below.
+  const sourceType = (approval as { source_type?: string | null }).source_type;
+  const sourceId = (approval as { source_id?: string | null }).source_id;
+  if (sourceType && sourceId) {
+    const applied = await applyApprovalSource(supabase, {
+      orgId: org.orgId, sourceType, sourceId, decision,
+    });
+    if ("error" in applied) sideFailure = applied.error;
+    else {
+      sideEffects.push(applied.note);
+      revalidatePath("/dashboard/people");
+      revalidatePath("/dashboard/projects");
+    }
+  }
   // Approved expense posts straight into Books — one engine, no re-entry.
-  if (decision === "approved" && approval!.kind === "expense" && approval!.amount_paise) {
+  if (!sideFailure && decision === "approved" && approval!.kind === "expense" && approval!.amount_paise) {
     const posted = await supabase.from("expenses").insert({
       org_id: org.orgId,
       owner_id: approval!.requested_by,
@@ -396,6 +482,12 @@ export async function decideApproval(id: string, decision: "approved" | "rejecte
         "resume is triggered (deciding this approval again will not do it)");
     }
   } catch { sideEffects.push("automation resume could not run — check Automation runs"); }
+  if (approval!.requested_by && approval!.requested_by !== org.userId)
+    await supabase.from("notifications").insert({
+      org_id: org.orgId, profile_id: approval!.requested_by,
+      title: `Approval ${decision}: ${approval!.title}`,
+      body: decisionNote, link: "/dashboard/approvals",
+    }).then(() => undefined, () => undefined);
   revalidatePath("/dashboard/approvals");
   back("/dashboard/approvals", "done",
     `Approval ${decision}.` + (sideEffects.length ? ` (${sideEffects.join("; ")}.)` : ""));

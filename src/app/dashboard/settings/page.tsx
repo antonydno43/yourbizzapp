@@ -1,4 +1,6 @@
 import { redirect } from "next/navigation";
+import { cookies } from "next/headers";
+import { ApiKeyFlash } from "@/components/api-key-flash";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
 import { PageHeader, Card, Badge, Field, inputCls } from "@/components/ui";
@@ -17,13 +19,21 @@ import { updatePlatformSettings, addTestimonial } from "../batch3-actions";
 import { saveSignature, addIncident } from "../batch4-actions";
 import { EmbeddedOnPages } from "@/components/embedded-on-pages";
 import { EMBED_SOURCES } from "@/lib/cross-app-embeds";
+import { saveFieldPermissions, saveScoringSettings } from "../crm-depth-actions";
+import {
+  CRM_FIELD_CATALOG, FIELD_RULE_ROLES, resolveFieldAccess, type CrmEntity,
+} from "@/lib/crm-depth";
+import { loadScoringWeights } from "@/lib/crm-permissions";
 
 export default async function SettingsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; api_key?: string; portal_token?: string; portal_email?: string; done?: string; audit_q?: string }>;
+  searchParams: Promise<{ error?: string; portal_token?: string; portal_email?: string; done?: string; audit_q?: string }>;
 }) {
   const params = await searchParams;
+  // Show-once API key flash (httpOnly cookie set by createApiKey;
+  // the plaintext never travels in a URL).
+  const newApiKey = (await cookies()).get("yourbizz_new_api_key")?.value || null;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
@@ -69,11 +79,30 @@ export default async function SettingsPage({
       .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(20)
       .then((r) => r, () => ({ data: null })),
   ]);
+  // API-key scopes (separate query so a pre-scope-column database
+  // still lists keys; missing scope reads as read + write).
+  const { data: apiKeyScopes } = await supabase.from("api_keys")
+    .select("id, scope").eq("org_id", org.orgId)
+    .then((r) => r, () => ({ data: null }));
+  const scopeByKeyId = new Map(
+    ((apiKeyScopes ?? []) as { id: string; scope?: string }[])
+      .map((k) => [k.id, k.scope ?? "write"]));
   const prefs = (prefsRow?.prefs ?? {}) as {
     hidePulse?: boolean; hideChecklist?: boolean; compactLists?: boolean;
   };
   const savedLocale = (localeRow as { locale?: string } | null)?.locale ?? "en";
   const savedSignature = (signatureRow as { signature?: string | null } | null)?.signature ?? "";
+  // CRM depth: assignment criteria, field permissions, scoring.
+  const { data: assignmentCriteria } = await supabase.from("assignment_rules")
+    .select("id, territory, min_score").eq("org_id", org.orgId)
+    .then((r) => r, () => ({ data: null }));
+  const criteriaByRule = new Map(
+    ((assignmentCriteria ?? []) as { id: string; territory?: string | null; min_score?: number | null }[])
+      .map((r) => [r.id, r]));
+  const { data: fieldPermRows } = await supabase.from("crm_field_permissions")
+    .select("entity, field, role, access").eq("org_id", org.orgId)
+    .then((r) => r, () => ({ data: null }));
+  const scoringWeights = await loadScoringWeights(supabase, org.orgId);
   const featureFlagsText = platformRow?.feature_flags &&
     Object.keys(platformRow.feature_flags as object).length > 0
     ? JSON.stringify(platformRow.feature_flags) : "";
@@ -95,12 +124,7 @@ export default async function SettingsPage({
           </code>
         </div>
       )}
-      {params.api_key && (
-        <div className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          <b>Copy your API key now — it is shown only once:</b>
-          <code className="mt-1 block break-all rounded-lg bg-white px-3 py-2 font-mono text-xs">{params.api_key}</code>
-        </div>
-      )}
+      {newApiKey && <ApiKeyFlash apiKey={newApiKey} />}
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Workspace</h2>
@@ -285,6 +309,9 @@ export default async function SettingsPage({
                   <span>
                     <b>{k.name}</b>{" "}
                     <span className="font-mono text-xs text-slate-400">{k.prefix}…</span>
+                    <Badge tone={scopeByKeyId.get(k.id) === "read" ? "slate" : "indigo"}>
+                      {scopeByKeyId.get(k.id) === "read" ? "read-only" : "read + write"}
+                    </Badge>
                     {k.revoked_at && <Badge tone="red">revoked</Badge>}
                   </span>
                   {!k.revoked_at && (
@@ -298,6 +325,10 @@ export default async function SettingsPage({
           )}
           <form action={createApiKey} className="mt-4 flex flex-wrap gap-2">
             <input name="name" placeholder="Key name (e.g. Website)" className={`${inputCls} min-w-48 flex-1`} />
+            <select name="scope" defaultValue="write" aria-label="API key scope" className={inputCls}>
+              <option value="write">Read + write</option>
+              <option value="read">Read-only</option>
+            </select>
             <SubmitButton pendingText="Creating…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Create API key
             </SubmitButton>
@@ -332,6 +363,9 @@ export default async function SettingsPage({
                 <option value="form.submitted">Form submitted</option>
                 <option value="deal.won">Deal won</option>
                 <option value="invoice.paid">Invoice paid</option>
+                <option value="custom_record.created">Custom app record created</option>
+                <option value="custom_record.updated">Custom app record updated</option>
+                <option value="custom_record.deleted">Custom app record deleted</option>
               </select>
             </Field>
             <Field label="HTTPS URL">
@@ -421,8 +455,10 @@ export default async function SettingsPage({
       <Card className="p-5">
         <h2 className="font-semibold text-slate-900">Lead assignment rules</h2>
         <p className="mt-1 text-xs text-slate-500">
-          New website/API leads are assigned round-robin to the teammates below
-          (least recently assigned first). Source “any” catches everything.
+          New leads (website, API and manual) are assigned by the most
+          specific matching rule; ties go round-robin to whoever was
+          assigned least recently. Source “any” catches everything;
+          territory and minimum score narrow a rule further.
         </p>
         {(assignmentRules ?? []).length > 0 && (
           <ul className="mt-3 space-y-2 text-sm">
@@ -440,7 +476,7 @@ export default async function SettingsPage({
             })}
           </ul>
         )}
-        <form action={createAssignmentRule} className="mt-4 grid gap-3 sm:grid-cols-3">
+        <form action={createAssignmentRule} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <Field label="Lead source">
             <select name="source" className={inputCls} defaultValue="any">
               <option value="any">Any source</option>
@@ -458,9 +494,103 @@ export default async function SettingsPage({
               })}
             </select>
           </Field>
+          <Field label="Territory (optional)">
+            <input name="territory" placeholder="e.g. Chennai" className={inputCls} />
+          </Field>
+          <Field label="Minimum score (optional)">
+            <input name="min_score" type="number" min={0} max={100} placeholder="0–100" className={inputCls} />
+          </Field>
           <div className="flex items-end">
             <SubmitButton pendingText="Adding…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Add rule
+            </SubmitButton>
+          </div>
+        </form>
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Field permissions (CRM)</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          Hide or lock core CRM fields per role. Hidden fields are removed
+          from that role&apos;s list queries and stripped on record pages;
+          locked fields cannot be changed in edits or bulk actions.
+          Owners and admins always see everything. Only the owner or an
+          admin can save these rules.
+        </p>
+        <form action={saveFieldPermissions} className="mt-4 space-y-5">
+          {(Object.keys(CRM_FIELD_CATALOG) as CrmEntity[]).map((entity) => (
+            <div key={entity}>
+              <h3 className="text-sm font-bold capitalize text-slate-800">{entity}</h3>
+              <div className="mt-2 overflow-x-auto">
+                <table className="w-full min-w-[560px] text-left text-sm">
+                  <thead>
+                    <tr className="text-xs uppercase tracking-wide text-slate-500">
+                      <th className="py-1.5 pr-3">Field</th>
+                      {FIELD_RULE_ROLES.map((role) => (
+                        <th key={role} className="py-1.5 pr-3 capitalize">{role}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {CRM_FIELD_CATALOG[entity].map((def) => (
+                      <tr key={def.key} className="border-t border-slate-100">
+                        <td className="py-1.5 pr-3 text-slate-700">{def.label}</td>
+                        {FIELD_RULE_ROLES.map((role) => (
+                          <td key={role} className="py-1.5 pr-3">
+                            <select
+                              name={`fp_${entity}_${role}_${def.key}`}
+                              aria-label={`${entity} ${def.label} for ${role}`}
+                              defaultValue={resolveFieldAccess(fieldPermRows ?? [], entity, role).get(def.key)}
+                              className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium"
+                            >
+                              <option value="edit">Can edit</option>
+                              <option value="readonly">Read only</option>
+                              <option value="hidden">Hidden</option>
+                            </select>
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ))}
+          <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+            Save field permissions
+          </SubmitButton>
+        </form>
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">Lead scoring</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          Points per lead source and status, plus hot/warm thresholds.
+          Engagement (recent activity, notes) and staleness still adjust
+          the score automatically. After saving, use “Recalculate lead
+          scores” on the Leads page to apply to existing leads.
+        </p>
+        <form action={saveScoringSettings} className="mt-4 grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
+          {([
+            ["score_referral", "Referral points", scoringWeights.sourcePoints.referral],
+            ["score_event", "Event points", scoringWeights.sourcePoints.event],
+            ["score_website", "Website points", scoringWeights.sourcePoints.website],
+            ["score_social", "Social points", scoringWeights.sourcePoints.social],
+            ["score_advertisement", "Advertisement points", scoringWeights.sourcePoints.advertisement],
+            ["score_cold_call", "Cold call points", scoringWeights.sourcePoints.cold_call],
+            ["score_other", "Other source points", scoringWeights.sourcePoints.other],
+            ["score_qualified", "Qualified points", scoringWeights.qualifiedPoints],
+            ["score_contacted", "Contacted points", scoringWeights.contactedPoints],
+            ["score_hot", "Hot at score ≥", scoringWeights.hotThreshold],
+            ["score_warm", "Warm at score ≥", scoringWeights.warmThreshold],
+          ] as [string, string, number][]).map(([name, label, value]) => (
+            <Field key={name} label={label}>
+              <input name={name} type="number" min={0} max={100} defaultValue={value} className={inputCls} />
+            </Field>
+          ))}
+          <div className="flex items-end">
+            <SubmitButton pendingText="Saving…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+              Save scoring
             </SubmitButton>
           </div>
         </form>
@@ -614,7 +744,8 @@ export default async function SettingsPage({
             </SubmitButton>
           </form>
           <p className="mt-3 text-xs text-slate-400">
-            API keys can be read-only (scope) — read keys cannot create records.
+            Read-only API keys can fetch records but every create/write
+            call is refused, on leads, contacts, deals and invoices alike.
             Webhook deliveries are logged with status. Bulk exports/deletes appear
             in the audit trail above.
           </p>

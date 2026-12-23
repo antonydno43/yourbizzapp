@@ -8,11 +8,9 @@
  * the winner carries a confidence, and when the top two are too close
  * the caller asks a clarifying question instead of silently guessing.
  *
- * Optional future plug-in: if URBIS_LLM_API_KEY is ever set in the
- * environment, an LLM re-ranker can be layered behind
- * `semanticEntityScores()` — the interface (ranked scores + confidence)
- * is already the shape such a model would return. Off by default,
- * nothing here requires a key.
+ * Own-engine only (ram's ruling): no external LLM plug-in exists and
+ * no environment variable enables one. Improvements land in this
+ * lexicon/scoring engine itself.
  */
 import type { UrbisEntity } from "./parser.ts";
 

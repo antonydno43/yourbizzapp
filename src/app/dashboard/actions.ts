@@ -13,13 +13,66 @@ import { loadSenderIdentity } from "@/lib/email-identity";
 import { generateInviteToken, hashInviteToken } from "@/lib/invite-token";
 import { logAudit } from "@/lib/audit";
 import { planById } from "@/lib/plans";
+import { checkRecordLimit } from "@/lib/plan-limits";
 import { escapeHtml, isValidEmail } from "@/lib/security";
 import { isDoNotContact, DO_NOT_CONTACT_ERROR } from "@/lib/do-not-contact";
 import { createTicketCore, updateTicketStatusCore } from "@/lib/desk-ticket";
+import {
+  preserveLeadHistoryOnConversion, resolveCustomerLink,
+} from "@/lib/crm-lifecycle";
 import { emitSafe } from "@/lib/integration/emit";
 import {
   createdIdempotencyKey, dealStageEventType,
 } from "@/lib/integration/events-core";
+import { lockedFields, lockedFieldViolation } from "@/lib/crm-depth";
+import {
+  loadFieldAccess, loadScoringWeights, refreshLeadScore,
+} from "@/lib/crm-permissions";
+import { pickAssignee } from "@/lib/assignment";
+import { appointmentEnd, findAppointmentConflicts } from "@/lib/service-work";
+
+/**
+ * Field-level permissions guard for core CRM updates: a hidden or
+ * readonly field may be resubmitted unchanged (forms still render
+ * it) but never changed or cleared by that role.
+ */
+/** Engagement just landed on a lead — refresh its stored score so
+ *  lists/detail never show a stale number (audit R6). */
+async function refreshScoreIfLead(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  orgId: string,
+  relatedType: string | null,
+  relatedId: string | null
+): Promise<void> {
+  if (relatedType !== "lead" || !relatedId) return;
+  const { data: lead } = await supabase.from("leads")
+    .select("id, source, status, email, phone, company, created_at, score, rating")
+    .eq("id", relatedId).eq("org_id", orgId).maybeSingle();
+  if (lead) await refreshLeadScore(supabase, orgId, lead);
+}
+
+async function fieldGuard(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  org: { orgId: string; role: string },
+  entity: "leads" | "contacts" | "accounts" | "deals",
+  id: string,
+  payload: Record<string, unknown>,
+  path: string
+): Promise<void> {
+  const locked = lockedFields(
+    await loadFieldAccess(supabase, org.orgId, entity, org.role)
+  );
+  if (locked.size === 0) return;
+  const { data: current } = await supabase
+    .from(entity).select("*").eq("id", id).eq("org_id", org.orgId).maybeSingle();
+  const violation = lockedFieldViolation(
+    payload, current as Record<string, unknown> | null, locked
+  );
+  if (violation) {
+    back(path, "error",
+      `The "${violation.replace(/_/g, " ")}" field is locked for your role (field permissions). Nothing was changed.`);
+  }
+}
 
 async function ctx() {
   const org = await getOrgContext();
@@ -112,14 +165,23 @@ export async function createLead(formData: FormData) {
     const { data: dup } = await dupQuery.maybeSingle();
     if (dup) redirect(`/dashboard/leads/${dup.id}?duplicate=1`);
   }
+  // Plan record limit (leads + contacts) — enforced on core creates,
+  // not only CSV import (P0 §2.11).
+  const recordGate = await checkRecordLimit(supabase, org.orgId, org.effectivePlan);
+  if (!recordGate.allowed)
+    redirect("/dashboard/leads?error=" + encodeURIComponent(recordGate.message!));
+  const weights = await loadScoringWeights(supabase, org.orgId);
   const { score, band } = scoreLead({
     source, status: "new", hasEmail: !!email, hasPhone: !!phone, hasCompany: !!company,
     daysSinceCreated: 0, activityCount: 0, lastActivityDaysAgo: null,
-  });
+  }, weights);
+  // Assignment rules apply to manual leads too (audit L6), not only
+  // website/API leads; no matching rule = the creator owns it.
+  const ownerId = (await pickAssignee(org.orgId, source, { score })) ?? org.userId;
   const { data, error } = await supabase
     .from("leads")
     .insert({
-      org_id: org.orgId, owner_id: org.userId, first_name: first, last_name: last,
+      org_id: org.orgId, owner_id: ownerId, first_name: first, last_name: last,
       company, email, phone, source, rating: band, score,
     })
     .select("id, first_name, last_name, email, phone, source, status, owner_id")
@@ -134,7 +196,7 @@ export async function createLead(formData: FormData) {
     idempotencyKey: createdIdempotencyKey("lead.created", data.id),
     payload: {
       source, email, phone, first_name: first, last_name: last,
-      company, owner_id: org.userId, via: "manual",
+      company, owner_id: ownerId, via: "manual",
     },
   }, data as unknown as Record<string, unknown>);
   revalidatePath("/dashboard/leads");
@@ -160,35 +222,36 @@ export async function updateLead(id: string, formData: FormData) {
       "That email address is not valid. Nothing was changed.");
   const { data: lead } = await supabase
     .from("leads")
-    .select("source, email, phone, company, created_at")
+    .select("id, source, status, email, phone, company, created_at, score, rating")
     .eq("id", id)
     .eq("org_id", org.orgId)
-    .single();
-  const { score, band } = scoreLead({
-    source: String(formData.get("source") ?? lead?.source ?? "website"),
+    .maybeSingle();
+  if (!lead)
+    back(`/dashboard/leads/${id}`, "error", "Lead not found. Nothing was changed.");
+  const payload = {
+    first_name: firstName,
+    last_name: lastName,
+    company: String(formData.get("company") ?? "").trim() || null,
+    email,
+    phone: String(formData.get("phone") ?? "").trim() || null,
+    source: String(formData.get("source") ?? "website"),
     status,
-    hasEmail: !!String(formData.get("email") ?? lead?.email ?? ""),
-    hasPhone: !!String(formData.get("phone") ?? lead?.phone ?? ""),
-    hasCompany: !!String(formData.get("company") ?? lead?.company ?? ""),
-    daysSinceCreated: lead ? Math.floor((Date.now() - new Date(lead.created_at).getTime()) / 86400000) : 0,
-    activityCount: 0, lastActivityDaysAgo: null,
-  });
+  };
+  await fieldGuard(supabase, org, "leads", id, payload, `/dashboard/leads/${id}`);
   const result = await supabase
     .from("leads")
-    .update({
-      first_name: firstName,
-      last_name: lastName,
-      company: String(formData.get("company") ?? "").trim() || null,
-      email,
-      phone: String(formData.get("phone") ?? "").trim() || null,
-      source: String(formData.get("source") ?? "website"),
-      status, rating: band, score,
-    })
+    .update(payload)
     .eq("id", id)
     .eq("org_id", org.orgId)
     .select("id");
   const failure = writeError(result, "Could not update lead");
   if (failure) back(`/dashboard/leads/${id}`, "error", `${failure} The lead was NOT updated.`);
+  // Stored score from REAL engagement (audit R6) — one number,
+  // same as the detail-page breakdown.
+  await refreshLeadScore(supabase, org.orgId, {
+    ...lead!, source: payload.source, status,
+    email, phone: payload.phone, company: payload.company,
+  });
   await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "lead.updated", targetType: "lead", targetId: id });
   revalidatePath("/dashboard/leads");
   redirect("/dashboard/leads?done=" + encodeURIComponent("Lead updated."));
@@ -269,6 +332,13 @@ export async function convertLead(id: string, formData: FormData) {
     }) ?? null;
   }
 
+  // A conversion that creates a NEW contact adds a record, so the
+  // plan record limit applies (reusing an existing contact doesn't).
+  if (!existingContact) {
+    const recordGate = await checkRecordLimit(supabase, org.orgId, org.effectivePlan);
+    if (!recordGate.allowed) back(leadPath, "error", recordGate.message!);
+  }
+
   let accountId: string | null = existingContact?.account_id ?? null;
   if (lead.company && !accountId) {
     const pattern = String(lead.company).trim()
@@ -321,16 +391,24 @@ export async function convertLead(id: string, formData: FormData) {
   const makeDeal = formData.get("make_deal") === "on";
   let dealId: string | null = null;
   if (makeDeal) {
-    const { data: deal, error } = await supabase
-      .from("deals")
-      .insert({
-        org_id: org.orgId, owner_id: org.userId, account_id: accountId, contact_id: contactId,
-        title: `${lead.company ?? lead.last_name} — New deal`,
-        stage: "Qualification", amount_paise: Math.round(num(formData.get("amount_rupees")) * 100),
-        probability: 10,
-      })
-      .select("id")
-      .single();
+    const dealRow = {
+      org_id: org.orgId, owner_id: org.userId, account_id: accountId, contact_id: contactId,
+      title: `${lead.company ?? lead.last_name} — New deal`,
+      stage: "Qualification", amount_paise: Math.round(num(formData.get("amount_rupees")) * 100),
+      probability: 10,
+    };
+    // lead_id is the canonical lead→deal trace (Phase 2-A); the
+    // legacy source marker stays for pre-migration readers.
+    let dealResult = await supabase.from("deals")
+      .insert({ ...dealRow, lead_id: id, source: `lead:${id}` })
+      .select("id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+    if (dealResult.error) {
+      dealResult = await supabase.from("deals")
+        .insert({ ...dealRow, source: `lead:${id}` })
+        .select("id").single();
+    }
+    const { data: deal, error } = dealResult;
     if (error || !deal) await fail(`Could not create the deal: ${error?.message ?? "unknown error"}.`);
     dealId = deal!.id;
     created.push({ table: "deals", id: deal!.id });
@@ -346,9 +424,18 @@ export async function convertLead(id: string, formData: FormData) {
   const markFailure = writeError(marked, "Could not mark the lead converted");
   if (markFailure) await fail(`${markFailure}.`);
 
+  // History preservation (audit R7): notes/activities/open tasks/
+  // enrollments and email-carrying customer records move onto the
+  // contact with canonical FKs; the lead page reads back through
+  // the conversion alias, so nothing vanishes from either side.
+  const preserved = await preserveLeadHistoryOnConversion(supabase, {
+    orgId: org.orgId, leadId: id, contactId, accountId,
+    email: lead.email,
+  }).catch(() => ({} as Record<string, number>));
+
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "lead.converted", targetType: "lead",
-    targetId: id, detail: { contact_id: contactId, account_id: accountId, deal_id: dealId },
+    targetId: id, detail: { contact_id: contactId, account_id: accountId, deal_id: dealId, preserved },
   });
   // Conversion creates real contact/deal records — same created
   // events as the manual doors, emitted only after the conversion
@@ -383,6 +470,10 @@ export async function convertLead(id: string, formData: FormData) {
 export async function createContact(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
+  // Plan record limit (leads + contacts) on core creates (P0 §2.11).
+  const recordGate = await checkRecordLimit(supabase, org.orgId, org.effectivePlan);
+  if (!recordGate.allowed)
+    redirect("/dashboard/contacts?error=" + encodeURIComponent(recordGate.message!));
   const { data, error } = await supabase.from("contacts").insert({
     org_id: org.orgId, owner_id: org.userId,
     first_name: String(formData.get("first_name") ?? "").trim(),
@@ -425,13 +516,16 @@ export async function updateContact(id: string, formData: FormData) {
       .eq("id", accountId).eq("org_id", org.orgId).maybeSingle();
     if (!account) back(path, "error", "That account is not in this workspace. Nothing was changed.");
   }
-  const result = await supabase.from("contacts").update({
+  const contactPayload = {
     first_name: first, last_name: last, email,
     phone: String(formData.get("phone") ?? "").trim().slice(0, 30) || null,
     title: String(formData.get("title") ?? "").trim().slice(0, 120) || null,
     lifecycle_stage: ["lead", "mql", "sql", "customer", "churned"].includes(stage) ? stage : "lead",
     ...(formData.has("account_id") ? { account_id: accountId } : {}),
-  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  };
+  await fieldGuard(supabase, org, "contacts", id, contactPayload, path);
+  const result = await supabase.from("contacts").update(contactPayload)
+    .eq("id", id).eq("org_id", org.orgId).select("id");
   const failure = writeError(result, "Could not update contact");
   if (failure) back(path, "error", `${failure} The contact was NOT changed.`);
   await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "contact.updated", targetType: "contact", targetId: id });
@@ -480,7 +574,7 @@ export async function updateAccount(id: string, formData: FormData) {
   if (!name) back(path, "error", "Account name is required. Nothing was changed.");
   const type = String(formData.get("type") ?? "prospect");
   const supabase = await createClient();
-  const result = await supabase.from("accounts").update({
+  const accountPayload = {
     name,
     type: ["customer", "prospect", "partner", "vendor"].includes(type) ? type : "prospect",
     industry: String(formData.get("industry") ?? "").trim().slice(0, 120) || null,
@@ -488,7 +582,10 @@ export async function updateAccount(id: string, formData: FormData) {
     phone: String(formData.get("phone") ?? "").trim().slice(0, 30) || null,
     billing_city: String(formData.get("billing_city") ?? "").trim().slice(0, 120) || null,
     billing_country: String(formData.get("billing_country") ?? "").trim().slice(0, 120) || null,
-  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  };
+  await fieldGuard(supabase, org, "accounts", id, accountPayload, path);
+  const result = await supabase.from("accounts").update(accountPayload)
+    .eq("id", id).eq("org_id", org.orgId).select("id");
   const failure = writeError(result, "Could not update account");
   if (failure) back(path, "error", `${failure} The account was NOT changed.`);
   await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "account.updated", targetType: "account", targetId: id });
@@ -514,6 +611,14 @@ export async function createDeal(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
   const stage = String(formData.get("stage") ?? "Qualification");
+  // Canonical customer link: explicit ids validated in-org, missing
+  // contact/account filled from the lead (converted) or email.
+  const dealLink = await resolveCustomerLink(supabase, org.orgId, {
+    email: String(formData.get("customer_email") ?? "") || null,
+    contactId: String(formData.get("contact_id") ?? "") || null,
+    accountId: String(formData.get("account_id") ?? "") || null,
+    leadId: String(formData.get("lead_id") ?? "") || null,
+  });
   const pipelineId = String(formData.get("pipeline_id") ?? "") || null;
   let stageLookup = supabase.from("deal_stages")
     .select("probability_default, pipeline_id, forecast_category")
@@ -526,8 +631,9 @@ export async function createDeal(formData: FormData) {
     .insert({
       org_id: org.orgId, owner_id: org.userId,
       title: String(formData.get("title") ?? "").trim(),
-      account_id: String(formData.get("account_id") ?? "") || null,
-      contact_id: String(formData.get("contact_id") ?? "") || null,
+      account_id: dealLink.accountId,
+      contact_id: dealLink.contactId,
+      lead_id: dealLink.leadId,
       stage,
       pipeline_id: pipelineId ?? stageRow?.pipeline_id ?? null,
       next_step: String(formData.get("next_step") ?? "").trim() || null,
@@ -543,8 +649,8 @@ export async function createDeal(formData: FormData) {
     const retry = await supabase.from("deals").insert({
       org_id: org.orgId, owner_id: org.userId,
       title: String(formData.get("title") ?? "").trim(),
-      account_id: String(formData.get("account_id") ?? "") || null,
-      contact_id: String(formData.get("contact_id") ?? "") || null,
+      account_id: dealLink.accountId,
+      contact_id: dealLink.contactId,
       stage,
       amount_paise: Math.round(num(formData.get("amount_rupees")) * 100),
       probability: stageRow?.probability_default ?? 10,
@@ -773,13 +879,16 @@ export async function updateDeal(id: string, formData: FormData) {
     back(path, "error", "Deal amount must be ₹0 or more. Nothing was changed.");
   const probability = Math.trunc(Number(formData.get("probability")));
   const supabase = await createClient();
-  const result = await supabase.from("deals").update({
+  const dealPayload = {
     title,
     amount_paise: Math.round(Math.min(amountRupees, 100_000_000) * 100),
     expected_close_date: String(formData.get("expected_close_date") ?? "") || null,
     ...(Number.isFinite(probability)
       ? { probability: Math.min(100, Math.max(0, probability)) } : {}),
-  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  };
+  await fieldGuard(supabase, org, "deals", id, dealPayload, path);
+  const result = await supabase.from("deals").update(dealPayload)
+    .eq("id", id).eq("org_id", org.orgId).select("id");
   const failure = writeError(result, "Could not update deal");
   if (failure) back(path, "error", `${failure} The deal was NOT changed.`);
   await afterMutationSafe({ orgId: org.orgId, actorId: org.userId, action: "deal.updated", targetType: "deal", targetId: id });
@@ -844,6 +953,9 @@ export async function logActivity(formData: FormData) {
   });
   if (error)
     back("/dashboard/activities", "error", `Could not log the activity: ${error.message} Nothing was saved.`);
+  await refreshScoreIfLead(
+    supabase, org.orgId,
+    String(formData.get("related_type") ?? "") || null, relatedId || null);
   revalidatePath("/dashboard/activities");
   back("/dashboard/activities", "done", `Activity logged: ${subject}`);
 }
@@ -859,6 +971,8 @@ export async function addNote(formData: FormData) {
     org_id: org.orgId, owner_id: org.userId, related_type: relatedType, related_id: relatedId, body,
   });
   if (error) throw new Error(error.message);
+  // A note is engagement too — refreshLeadScore counts notes.
+  await refreshScoreIfLead(supabase, org.orgId, relatedType, relatedId);
   // @mentions: notify mentioned teammates (by email) in-app.
   const mentioned = [...new Set(
     (body.match(/@[\w.+-]+@[\w-]+\.[\w.]+/g) ?? []).map((m) => m.slice(1).toLowerCase())
@@ -913,12 +1027,26 @@ export async function updateProduct(id: string, formData: FormData) {
   if (!Number.isFinite(priceRupees) || priceRupees < 0)
     back("/dashboard/inventory", "error", "Product price must be ₹0 or more. Nothing was changed.");
   const supabase = await createClient();
-  const result = await supabase.from("products").update({
+  const baseUpdate = {
     name,
     sku: String(formData.get("sku") ?? "").trim().slice(0, 80) || null,
     price_paise: Math.round(Math.min(priceRupees, 100_000_000) * 100),
     description: String(formData.get("description") ?? "").trim().slice(0, 500) || null,
+  };
+  const costRupees = Number(formData.get("cost_rupees"));
+  const gstRaw = formData.get("gst_percent");
+  let result = await supabase.from("products").update({
+    ...baseUpdate,
+    ...(Number.isFinite(costRupees) && formData.get("cost_rupees") !== null
+      ? { cost_price_paise: Math.round(Math.max(0, costRupees) * 100) } : {}),
+    ...(gstRaw !== null && String(gstRaw) !== ""
+      ? { gst_rate: Math.min(100, Math.max(0, Number(gstRaw) || 0)) } : {}),
+    ...(formData.get("hsn_code") !== null
+      ? { hsn_code: String(formData.get("hsn_code") ?? "").trim().slice(0, 12) || null } : {}),
   }).eq("id", id).eq("org_id", org.orgId).select("id");
+  if (result.error && /cost_price|gst_rate|hsn|column|schema cache|PGRST204/i.test(result.error.message))
+    result = await supabase.from("products").update(baseUpdate)
+      .eq("id", id).eq("org_id", org.orgId).select("id");
   const failure = writeError(result, "Could not update product");
   if (failure) back("/dashboard/inventory", "error", `${failure} The product was NOT changed.`);
   revalidatePath("/dashboard/inventory"); revalidatePath("/dashboard/products");
@@ -930,18 +1058,56 @@ export async function updateProduct(id: string, formData: FormData) {
 export async function createQuote(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { data: quote, error } = await supabase
-    .from("quotes")
-    .insert({
-      org_id: org.orgId, owner_id: org.userId,
-      deal_id: String(formData.get("deal_id") ?? "") || null,
-      account_id: String(formData.get("account_id") ?? "") || null,
-      contact_id: String(formData.get("contact_id") ?? "") || null,
-      valid_until: String(formData.get("valid_until") ?? "") || null,
-      notes: String(formData.get("notes") ?? "").trim() || null,
-    })
-    .select("id")
-    .single();
+  // Canonical customer link: inherit from the deal when present,
+  // else resolve explicit ids / customer email inside this org.
+  const quoteDealId = String(formData.get("deal_id") ?? "") || null;
+  let quoteLink = await resolveCustomerLink(supabase, org.orgId, {
+    email: String(formData.get("customer_email") ?? "") || null,
+    contactId: String(formData.get("contact_id") ?? "") || null,
+    accountId: String(formData.get("account_id") ?? "") || null,
+    leadId: String(formData.get("lead_id") ?? "") || null,
+  });
+  if (quoteDealId && (!quoteLink.contactId || !quoteLink.leadId)) {
+    const { data: deal } = await supabase.from("deals").select("*")
+      .eq("id", quoteDealId).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (deal) {
+      const d = deal as Record<string, unknown>;
+      quoteLink = {
+        contactId: quoteLink.contactId ?? (d.contact_id as string) ?? null,
+        accountId: quoteLink.accountId ?? (d.account_id as string) ?? null,
+        leadId: quoteLink.leadId ?? (d.lead_id as string) ??
+          (typeof d.source === "string" && d.source.startsWith("lead:")
+            ? d.source.slice(5) : null),
+      };
+    }
+  }
+  const quoteRow = {
+    org_id: org.orgId, owner_id: org.userId,
+    deal_id: quoteDealId,
+    account_id: quoteLink.accountId,
+    contact_id: quoteLink.contactId,
+    customer_email: String(formData.get("customer_email") ?? "").trim() || null,
+    customer_name: String(formData.get("customer_name") ?? "").trim() || null,
+    valid_until: String(formData.get("valid_until") ?? "") || null,
+    notes: String(formData.get("notes") ?? "").trim() || null,
+  };
+  let quoteResult = await supabase.from("quotes")
+    .insert({ ...quoteRow, lead_id: quoteLink.leadId })
+    .select("id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (quoteResult.error) {
+    // Pre-migration shapes: drop lead_id, then customer_* columns.
+    quoteResult = await supabase.from("quotes").insert(quoteRow)
+      .select("id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+    if (quoteResult.error) {
+      const { customer_email: _e, customer_name: _n, ...coreRow } = quoteRow;
+      quoteResult = await supabase.from("quotes").insert(coreRow)
+        .select("id").single();
+    }
+  }
+  const { data: quote, error } = quoteResult;
   if (error || !quote) throw new Error(error?.message ?? "Could not create quote.");
   // Items arrive as JSON from the form.
   const items: { product_id?: string; description: string; qty: number; unit_price_paise: number }[] =
@@ -1090,6 +1256,7 @@ export async function createCase(formData: FormData) {
     channel: String(formData.get("channel") ?? "manual"),
     category: String(formData.get("category") ?? "") || null,
     customerEmail: String(formData.get("customer_email") ?? "") || null,
+    leadId: String(formData.get("lead_id") ?? "") || null,
   });
   await afterMutationSafe({
     orgId: org.orgId, actorId: org.userId, action: "case.created", targetType: "case",
@@ -1159,37 +1326,10 @@ export async function updateCaseStatus(id: string, status: string) {
 }
 
 /* ============================== WORKFLOWS ============================== */
-
-export async function createWorkflow(formData: FormData) {
-  const org = await ctx();
-  if (!canManage(org.role)) throw new Error("Only managers and above can create workflows.");
-  const supabase = await createClient();
-  const actions: { type: string; [k: string]: unknown }[] =
-    JSON.parse(String(formData.get("actions") ?? "[]"));
-  const { error } = await supabase.from("workflows").insert({
-    org_id: org.orgId,
-    name: String(formData.get("name") ?? "").trim(),
-    trigger_event: String(formData.get("trigger_event") ?? "lead.created"),
-    conditions: JSON.parse(String(formData.get("conditions") ?? "{}")),
-    actions,
-  });
-  if (error) throw new Error(error.message);
-  revalidatePath("/dashboard/automation");
-  redirect("/dashboard/automation");
-}
-
-export async function toggleWorkflow(id: string, active: boolean) {
-  const org = await ctx();
-  if (!canManage(org.role))
-    back("/dashboard/automation", "error", "Only owners, admins and managers can change workflows. Nothing was changed.");
-  const supabase = await createClient();
-  const result = await supabase.from("workflows").update({ is_active: active })
-    .eq("id", id).eq("org_id", org.orgId).select("id");
-  const failure = writeError(result, active ? "Could not activate workflow" : "Could not pause workflow");
-  if (failure) back("/dashboard/automation", "error", `${failure} The workflow was NOT changed.`);
-  revalidatePath("/dashboard/automation");
-  back("/dashboard/automation", "done", active ? "Workflow activated." : "Workflow paused.");
-}
+/* Canonical workflow creation/toggle: createWorkflowFromBuilder /
+   setWorkflowActive / installWorkflowRecipe (depth3-actions.ts).
+   The old createWorkflow/toggleWorkflow copies here had no UI
+   references and were retired in the Phase 8 dedupe. */
 
 export async function deleteWorkflow(id: string) {
   const org = await ctx();
@@ -1726,14 +1866,43 @@ export async function updateAppointment(id: string, formData: FormData) {
   if (email && !isValidEmail(email))
     back("/dashboard/calendar", "error", "That email is not valid. Nothing was changed.");
   const supabase = await createClient();
-  const result = await supabase.from("appointments").update({
+  const startsISO = new Date(startsAt).toISOString();
+  const duration = Math.min(1440, Math.max(5,
+    Number(formData.get("duration_minutes")) || 30));
+  const assigneeId = String(formData.get("assignee_id") ?? "").trim().slice(0, 60) || null;
+  const nextStatus = ["booked", "done", "no_show", "cancelled"].includes(status) ? status : "booked";
+  // Conflict check on edit too (Phase 3-B), excluding itself.
+  if (nextStatus === "booked" && formData.get("allow_conflict") !== "on") {
+    const { data: existing } = await supabase.from("appointments")
+      .select("id, customer_name, starts_at, ends_at, status, assignee_id")
+      .eq("org_id", org.orgId)
+      .gte("starts_at", new Date(new Date(startsISO).getTime() - 86400000).toISOString())
+      .lte("starts_at", appointmentEnd(startsISO, duration)).limit(200)
+      .then((r) => r, () => ({ data: null }));
+    const conflicts = findAppointmentConflicts(existing ?? [], {
+      startsAt: startsISO, endsAt: appointmentEnd(startsISO, duration),
+      assigneeId, excludeId: id,
+    });
+    if (conflicts.length)
+      back("/dashboard/calendar", "error",
+        `Clashes with ${conflicts[0].customer_name ?? "another appointment"}. Pick another time/assignee, or tick 'book anyway'. Nothing was changed.`);
+  }
+  const baseUpdate = {
     customer_name: customer,
     phone: String(formData.get("phone") ?? "").trim().slice(0, 30) || null,
     email,
     service: String(formData.get("service") ?? "").trim().slice(0, 200) || null,
-    starts_at: new Date(startsAt).toISOString(),
-    status: ["booked", "done", "no_show", "cancelled"].includes(status) ? status : "booked",
-  }).eq("id", id).eq("org_id", org.orgId).select("id");
+    starts_at: startsISO,
+    status: nextStatus,
+  };
+  let result = await supabase.from("appointments").update({
+    ...baseUpdate, ends_at: appointmentEnd(startsISO, duration),
+    duration_minutes: duration, assignee_id: assigneeId,
+  }).eq("id", id).eq("org_id", org.orgId).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (result.error && /duration|assignee|ends_at|column|schema cache|pre-migration/i.test(result.error.message))
+    result = await supabase.from("appointments").update(baseUpdate)
+      .eq("id", id).eq("org_id", org.orgId).select("id");
   const failure = writeError(result, "Could not update appointment");
   if (failure) back("/dashboard/calendar", "error", `${failure} The appointment was NOT changed.`);
   revalidatePath("/dashboard/calendar");
@@ -1761,10 +1930,28 @@ export async function updateWikiPage(id: string, formData: FormData) {
   const title = String(formData.get("title") ?? "").trim().slice(0, 200);
   if (!title) back("/dashboard/help-internal", "error", "Wiki page title is required. Nothing was changed.");
   const supabase = await createClient();
-  const result = await supabase.from("wiki_pages").update({
-    title,
-    body: String(formData.get("body") ?? "").trim().slice(0, 20000) || null,
-  }).eq("id", id).eq("org_id", org.orgId).select("id");
+  const body = String(formData.get("body") ?? "").trim().slice(0, 20000) || null;
+  const parentId = String(formData.get("parent_id") ?? "").trim().slice(0, 60) || null;
+  if (parentId === id)
+    back("/dashboard/help-internal", "error", "A wiki page cannot be its own parent. Nothing was changed.");
+  // Snapshot the previous version first (Phase 3-B history).
+  const { data: current } = await supabase.from("wiki_pages")
+    .select("title, body").eq("id", id).eq("org_id", org.orgId)
+    .maybeSingle().then((r) => r, () => ({ data: null }));
+  if (current && (current.title !== title || (current.body ?? null) !== body))
+    await supabase.from("wiki_page_versions").insert({
+      org_id: org.orgId, page_id: id,
+      title: current.title, body: current.body, edited_by: org.userId,
+    }).then(() => undefined, () => undefined);
+  let result = await supabase.from("wiki_pages").update({
+    title, body, parent_id: parentId,
+    tags: String(formData.get("tags") ?? "").trim().slice(0, 200) || null,
+    updated_at: new Date().toISOString(),
+  }).eq("id", id).eq("org_id", org.orgId).select("id")
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (result.error && /parent_id|tags|updated_at|column|schema cache|pre-migration/i.test(result.error.message))
+    result = await supabase.from("wiki_pages").update({ title, body })
+      .eq("id", id).eq("org_id", org.orgId).select("id");
   const failure = writeError(result, "Could not update wiki page");
   if (failure) back("/dashboard/help-internal", "error", `${failure} The wiki page was NOT changed.`);
   revalidatePath("/dashboard/help-internal");

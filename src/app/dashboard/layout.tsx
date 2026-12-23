@@ -2,7 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, getUserOrgs } from "@/lib/org";
-import { planById, trialDaysLeft } from "@/lib/plans";
+import { gatedAppForPath, planAllowsApp, planById, trialDaysLeft } from "@/lib/plans";
 import { Logo } from "@/components/brand";
 import { Icon, type IconName } from "@/components/icons";
 import { DashboardSidebar, DashboardContent } from "@/components/dashboard-sidebar";
@@ -201,6 +201,10 @@ export default async function DashboardLayout({
       if (item.href === "/dashboard/team" && org.role === "viewer") return false;
       const app = APP_BY_HREF[item.href];
       if (customPerms && app && customPerms[app] === "none") return false;
+      // Per-plan app gating (proxy enforces; nav just doesn't offer
+      // apps the plan doesn't include — upgrade lives in Billing).
+      const gated = gatedAppForPath(item.href);
+      if (gated && !planAllowsApp(org.effectivePlan, gated)) return false;
         return true;
       }),
   })).filter((section) => section.items.length > 0);

@@ -16,6 +16,16 @@ Requires migration `20261219140000_builder_projects.sql` applied by ram
 1. Create project from a natural-language brief (saved with thread+messages).
 2. **Generate plan** — sitemap (default home/about/services/contact, explicit
    page lists honoured), theme/brand, assumptions, gap questions.
+   Functional prompts (restaurant ordering/reservations, real-estate
+   listings, school portal, SaaS landing+dashboard, e-commerce,
+   booking platform, CRM app, portfolio/membership, internal
+   portal) first become a structured project spec
+   (`src/lib/urbis/project-spec.ts`): type, sitemap with audiences,
+   data model mapped to real app tables or draft custom modules,
+   components wired via the existing app-integration registry,
+   essential clarifying questions only, assumptions and honest
+   limits. The spec drives the plan sitemap unless the brief itself
+   dictated structure.
 3. **Approve & build draft** — multi-page draft created in existing Pages
    (`draft_blocks`), nav between sibling pages, verified images only
    (no placeholder/letter tiles; text-led when none verified), no invented
@@ -46,6 +56,12 @@ brief/type/follow-up inputs, status/alert banners.
 ## Honest limits
 Single site per project linked via `artifact_ref.pages`; collections/dynamic
 pages, drag-drop, image generation, custom domains not in this slice.
+Phase 5 spec layer: finite blueprints (unseen types fall back to a
+business website), composed copy (not an LLM), custom-module
+entities empty until created/published, booking = request/lead
+flow (no real-time calendar lock), paid checkout/membership/fees
+need Razorpay setup, no map search/courier rates/attendance/SSO/
+payouts. See `docs/URBIS_ENGINE.md` Phase 5 section.
 Images persist as verified licence-safe URLs + attribution in blocks,
 not as copied project assets. Generation is compositional (knowledge
 base + prompt analysis), not an LLM. Live publish/preview

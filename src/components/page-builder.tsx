@@ -28,10 +28,13 @@ import { CarouselBlock } from "@/components/public-page/Carousel";
 import { CustomListBlock } from "@/components/public-page/CustomListBlock";
 import { PageImg } from "@/components/public-page/PageImg";
 import {
-  improveCopy, improveLayout, addSection, suggestSections, applyPagePrompt,
+  improveCopy, improveLayout, addSection, suggestSections,
   reorderBlocks, SECTION_LABELS, type EditChoice, type EditSuggestion,
   type TransformResult,
 } from "@/lib/urbis/page-ai";
+import {
+  applyContinuationEdit, draftFingerprint,
+} from "@/lib/studio/continuation";
 import { applySectionAction } from "@/lib/urbis/edit-intents";
 import { PageBuilderChat, type PageChatTurn } from "@/components/page-builder-chat";
 import {
@@ -39,7 +42,7 @@ import {
   encodeLinkTarget,
   otherPages, storedNavPageRows, withSelfNavRow, type NavPageRow,
 } from "@/lib/page-links";
-import { loadPageChat, appendPageChat, loadPageAnalytics } from "@/app/dashboard/pages/editor-actions";
+import { loadPageChat, appendPageChat, loadPageAnalytics, rollbackPageVersion } from "@/app/dashboard/pages/editor-actions";
 import {
   quickEditEmbeddedForm, convertInlineFormToForms,
   type EmbeddedFormSummary,
@@ -64,6 +67,8 @@ export interface PageEditorData {
   social_image_url?: string | null; noindex?: boolean | null;
   connected_form_slug?: string | null;
   is_published: boolean; views?: number | null;
+  /** Phase 6 optimistic-concurrency counter (null pre-migration). */
+  draft_version?: number | null;
 }
 const LABELS: Record<string, string> = {
   ...SECTION_LABELS,
@@ -475,6 +480,17 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
   }, []);
   const [published, setPublished] = useState(page.is_published);
   const [pendingAi, setPendingAi] = useState<TransformResult | null>(null);
+  // Phase 6: draft identity this editor based its edits on (concurrency
+  // guard) + retained requirements from the shared continuation context.
+  const baseDraftVersion = useRef<number | null>(page.draft_version ?? null);
+  const baseFingerprint = useRef(draftFingerprint(
+    page.draft_blocks ?? page.blocks ?? [], page.title, page.theme));
+  const requirementsRef = useRef<string[]>([]);
+  const noteSaved = useCallback((r: { draftVersion?: number | null;
+      fingerprint?: string }) => {
+    if (typeof r.draftVersion === "number") baseDraftVersion.current = r.draftVersion;
+    if (r.fingerprint) baseFingerprint.current = r.fingerprint;
+  }, []);
   // Did-you-mean picks + suggestion chips from the last Urbis reply.
   const [chatChoices, setChatChoices] = useState<EditChoice[]>([]);
   const [chatChips, setChatChips] = useState<EditSuggestion[]>([]);
@@ -588,6 +604,8 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     title, slug, theme, blocks, seo_title: seoTitle, seo_description: seoDesc,
     design: design as Record<string, unknown>,
     social_image_url: socialImage, noindex, connected_form_slug: connectedForm,
+    baseDraftVersion: baseDraftVersion.current,
+    baseFingerprint: baseFingerprint.current,
   }), [title, slug, theme, blocks, seoTitle, seoDesc, design, socialImage, noindex, connectedForm]);
 
   // Autosave draft (debounced) — live page untouched until Publish.
@@ -611,6 +629,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       saveTimer.current = null;
       const gen = editGen.current;
       void savePageDraft(page.id, payloadRef.current()).then((r) => {
+        if (r.ok) noteSaved(r);
         setMsg(r.ok ? r.message.replace(/^Draft saved\.?$/, "Draft autosaved ✓") : r.message, !r.ok);
         if (r.ok && editGen.current === gen) setDirty(false);
       }).catch((e: unknown) => {
@@ -620,7 +639,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
       });
     }, 1500);
     return () => { if (saveTimer.current) clearTimeout(saveTimer.current); };
-  }, [payload, page.id, canEdit, setDirty, setMsg]);
+  }, [payload, page.id, canEdit, setDirty, setMsg, noteSaved]);
 
   // Flush a pending autosave on unmount (in-app navigation) and warn
   // before a tab close/reload with unsaved changes.
@@ -657,6 +676,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         const gen = editGen.current;
         const r = await savePageDraft(page.id, payloadRef.current());
         if (!r.ok) { setMsg(r.message, true); return { ok: false, message: r.message }; }
+        noteSaved(r);
         if (editGen.current === gen) { setDirty(false); return { ok: true, message: "" }; }
         // Edited while saving: loop and save the newer draft too.
       } catch (e) {
@@ -670,7 +690,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     }
     setDirty(false);
     return { ok: true, message: "" };
-  }, [page.id, canEdit, setDirty, setMsg]);
+  }, [page.id, canEdit, setDirty, setMsg, noteSaved]);
 
   async function publish() {
     if (busyRef.current) return; // no double-publish
@@ -737,6 +757,7 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     let alive = true;
     void loadPageChat(page.id).then((r) => {
       if (!alive) return;
+      if (r.requirements?.length) requirementsRef.current = r.requirements;
       setChatSync(r.ok ? "server" : "device");
       if (!r.ok || !r.turns.length) return;
       setChatTurns((prev) => {
@@ -814,85 +835,113 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
     if (focusId) requestAnimationFrame(() =>
       document.getElementById(`canvas-block-${focusId}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
   }
-  /** Free-text prompt: propose in chat, apply only on confirm.
-   *  Ambiguous section names answer with did-you-mean chips and
-   *  vague style asks with suggestion chips — never a dead reply. */
+  /** Unified edit options — same set Studio chat passes (rename
+   *  pageTitle, real phone/email from blocks, modules, slugs, form). */
+  const editOptions = () => ({
+    pageTitle: title, businessName: title,
+    customModules, pageSlugs: siblings.map((x) => x.slug),
+    formSlug: connectedForm || formList[0]?.slug || undefined,
+  });
+  const toTransform = (r: ReturnType<typeof applyContinuationEdit>):
+  TransformResult => ({
+    blocks: r.blocks, summary: r.proposal?.lines ?? r.summary,
+    theme: r.theme, design: r.design, pageTitle: r.pageTitle,
+    choices: r.choices, suggestions: r.suggestions,
+    changedSectionIds: r.changedSectionIds, intent: r.intent,
+  });
+  /** Free-text prompt: propose in chat with a structured before/after
+   *  summary, apply only on confirm. Ambiguous names answer with
+   *  did-you-mean chips; unrecognised prompts fail honestly. */
   function runAiPrompt(text: string) {
-    const result = applyPagePrompt(blocks, text, selectedId ?? undefined,
-      { pageTitle: title });
-    if (!result) {
-      setChatChoices([]);
-      setChatChips([
-        { label: "Improve copy", prompt: "improve copy" },
-        { label: "Improve layout", prompt: "improve layout" },
-        { label: "Change the font", prompt: "change the font" },
-      ]);
-      appendTurns([turn("user", text), turn("assistant",
-        "I couldn't tell what to change — try “improve copy”, “add FAQ”, “centre this”, or “change heading to …”. Or tap a suggestion:")]);
-      return;
-    }
+    const result = applyContinuationEdit(blocks, text, {
+      selectedId: selectedId ?? undefined, options: editOptions(),
+      requirements: [...requirementsRef.current, text],
+      baseDraftVersion: baseDraftVersion.current, theme,
+    });
+    requirementsRef.current = result.requirements;
     setChatChoices(result.choices ?? []);
     setChatChips(result.suggestions ?? []);
-    if (result.clarification) {
+    if (!result.applied) {
+      if (!result.clarification && !result.suggestions?.length)
+        setChatChips([
+          { label: "Improve copy", prompt: "improve copy" },
+          { label: "Improve layout", prompt: "improve layout" },
+          { label: "Change the font", prompt: "change the font" },
+        ]);
       appendTurns([turn("user", text),
-        turn("assistant", result.clarification, result.summary)]);
-      return;
-    }
-    const noChange = result.intent !== "select-section"
-      && !result.theme && !result.design
-      && (!result.pageTitle || result.pageTitle === title)
-      && JSON.stringify(result.blocks) === JSON.stringify(blocks);
-    if (noChange) {
-      appendTurns([turn("user", text), turn("assistant",
-        "It's already like that — no change needed. Try “improve copy” or “improve layout” for a fresh take.")]);
+        turn("assistant", result.reason ?? "Nothing was changed.")]);
       return;
     }
     appendTurns([turn("user", text), turn("assistant", "Here's what I'd change — apply it?")]);
-    setPendingAi(result);
+    setPendingAi(toTransform(result));
   }
   /** Did-you-mean chip: run the pending action on the chosen section
    *  through the same confirm card as a typed prompt. */
   function runChatChoice(choice: EditChoice) {
-    const result: TransformResult | null = choice.sectionId && choice.action
-      ? applySectionAction(blocks, choice.action, choice.sectionId,
-          { pageTitle: title },
-          { value: choice.value, anchorId: choice.anchorId })
-      : choice.prompt
-        ? applyPagePrompt(blocks, choice.prompt, selectedId ?? undefined,
-            { pageTitle: title })
-        : null;
-    if (!result) return;
-    setChatChoices("choices" in result ? result.choices ?? [] : []);
-    setChatChips(result.suggestions ?? []);
-    const clarification: string | null =
-      ("needsClarification" in result &&
-        typeof result.needsClarification === "string"
-        ? result.needsClarification : null) ??
-      ("clarification" in result &&
-        typeof result.clarification === "string"
-        ? result.clarification : null);
-    if (clarification) {
+    if (choice.sectionId && choice.action) {
+      const r = applySectionAction(blocks, choice.action, choice.sectionId,
+        editOptions(), { value: choice.value, anchorId: choice.anchorId });
+      const clarification = "needsClarification" in r
+        ? r.needsClarification : undefined;
+      setChatChoices(r.choices ?? []);
+      setChatChips(r.suggestions ?? []);
+      if (clarification) {
+        appendTurns([turn("user", choice.label), turn("assistant", clarification)]);
+        return;
+      }
       appendTurns([turn("user", choice.label),
-        turn("assistant", clarification)]);
+        turn("assistant", "Here's what I'd change — apply it?")]);
+      setPendingAi({ blocks: r.blocks, summary: r.summary, theme: r.theme,
+        design: r.design, pageTitle: r.pageTitle, choices: r.choices,
+        suggestions: r.suggestions, changedSectionIds: r.changedSectionIds,
+        intent: r.intent });
+      return;
+    }
+    if (!choice.prompt) return;
+    const result = applyContinuationEdit(blocks, choice.prompt, {
+      selectedId: selectedId ?? undefined, options: editOptions(),
+      requirements: requirementsRef.current, theme,
+      baseDraftVersion: baseDraftVersion.current,
+    });
+    setChatChoices(result.choices ?? []);
+    setChatChips(result.suggestions ?? []);
+    if (!result.applied) {
+      appendTurns([turn("user", choice.label),
+        turn("assistant", result.reason ?? "Nothing was changed.")]);
       return;
     }
     appendTurns([turn("user", choice.label),
       turn("assistant", "Here's what I'd change — apply it?")]);
-    setPendingAi(result);
+    setPendingAi(toTransform(result));
   }
   /** Suggestion chip: an explicit tap is confirmation — apply now. */
   function runChatChip(chip: EditSuggestion) {
-    const result = applyPagePrompt(blocks, chip.prompt,
-      selectedId ?? undefined, { pageTitle: title });
-    if (!result) return;
-    if (result.clarification) {
+    const result = applyContinuationEdit(blocks, chip.prompt, {
+      selectedId: selectedId ?? undefined, options: editOptions(),
+      requirements: requirementsRef.current, theme,
+      baseDraftVersion: baseDraftVersion.current,
+    });
+    if (!result.applied) {
       setChatChoices(result.choices ?? []);
       setChatChips(result.suggestions ?? []);
       appendTurns([turn("user", chip.label),
-        turn("assistant", result.clarification)]);
+        turn("assistant", result.reason ?? "Nothing was changed.")]);
       return;
     }
-    applyTransform(result, chip.label, chip.label);
+    applyTransform(toTransform(result), chip.label, chip.label);
+  }
+  /** Durable undo: roll the draft back to the previous saved version
+   *  (canvas + chat edits are versioned on every save). */
+  async function restorePreviousVersion() {
+    if (!canEdit) { setMsg("View-only access — ask an owner, admin or manager to restore a version.", true); return; }
+    setMsg("Restoring previous saved version…");
+    try {
+      const r = await rollbackPageVersion(page.id);
+      setMsg(r.message, !r.ok);
+      if (r.ok) window.location.reload();
+    } catch (e) {
+      setMsg(`Rollback failed: ${e instanceof Error ? e.message : "network error"} — draft unchanged.`, true);
+    }
   }
   /** Record one undo snapshot at the start of a slider/resize gesture. */
   const beginGesture = () => {
@@ -1954,6 +2003,10 @@ export function PageBuilder({ page, publicUrl, forms = [], siblings = [], analyt
         ))}
         <button onClick={undo} disabled={!undoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Undo"><Icon name="undo" className="h-4 w-4" /></button>
         <button onClick={redo} disabled={!redoStack.current.length} className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40" aria-label="Redo"><Icon name="redo" className="h-4 w-4" /></button>
+        <button onClick={() => void restorePreviousVersion()} disabled={!canEdit}
+          title="Restore the previous saved version of this draft (every canvas/chat edit is versioned)"
+          className="rounded-full border border-[#e7dfd0] bg-white px-3 py-2 text-sm disabled:opacity-40">
+          Previous version</button>
         <span className="ml-auto flex flex-wrap items-center gap-2">
         <span className="text-xs whitespace-nowrap text-slate-500">{dirty ? "Unsaved changes…" : published ? "Live" : "Draft"}</span>
         <button onClick={() => void openPreview()} disabled={previewing || publishing}

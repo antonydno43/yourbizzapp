@@ -36,6 +36,7 @@ import {
   normalizePhone, processSubmission, type LeadAction,
 } from "@/lib/forms/submission";
 import { emitAndProcess } from "@/lib/integration/events";
+import { formUploadDecision } from "@/lib/engagement";
 
 interface FormRow {
   id: string;
@@ -135,6 +136,32 @@ export async function submitWebForm(slug: string, formData: FormData) {
         ? value.slice(0, 200000)
         : cleanText(value, 2000);
   }
+  // Real file uploads: the file posts as file_<fieldId>. A filename
+  // alone is never stored as if a file arrived — ans_ for a file
+  // field is discarded, and only a validated file (shared type
+  // allowlist, 4 MB cap) counts toward required/answers. Bytes are
+  // stored after the other validations pass, below.
+  interface PendingFile {
+    fieldId: string; file: File; contentType: string; safeName: string;
+  }
+  const pendingFiles: PendingFile[] = [];
+  for (const field of builderFields) {
+    if (field.type !== "file") continue;
+    delete raw[field.id];
+    const entry = formData.get(`file_${field.id}`);
+    if (entry instanceof File && entry.size > 0) {
+      const decision = formUploadDecision({ name: entry.name, size: entry.size });
+      if (!decision.ok) redirect(`${base}?error=file${anchor}`);
+      const safeName = entry.name.replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "upload";
+      pendingFiles.push({
+        fieldId: field.id, file: entry,
+        contentType: decision.contentType, safeName,
+      });
+      raw[field.id] = safeName;
+    }
+  }
+  if (pendingFiles.length > 5) redirect(`${base}?error=file${anchor}`);
+
   const processed = processSubmission({ fields: builderFields, raw, settings });
   if (builderFields.length > 0 && processed.missingRequired.length > 0) {
     redirect(`${base}?error=invalid${anchor}`);
@@ -167,6 +194,26 @@ export async function submitWebForm(slug: string, formData: FormData) {
   }
   if (email && !isValidEmail(email)) redirect(`${base}?error=invalid${anchor}`);
   const safeName = name || "Form respondent";
+
+  // Store validated files in the private org-files bucket. If
+  // storage refuses, the whole submission fails honestly with a
+  // retry message — never a fake success with the file dropped.
+  const uploadedFiles: { safeName: string; path: string; size: number }[] = [];
+  for (const pending of pendingFiles) {
+    if (!processed.visibleFieldIds.includes(pending.fieldId)) continue;
+    const path = `${form.org_id}/form/${form.id}/` +
+      `${Date.now()}-${globalThis.crypto.randomUUID().slice(0, 8)}-${pending.safeName}`;
+    const { error: uploadError } = await svc.storage.from("org-files")
+      .upload(path, pending.file, { contentType: pending.contentType })
+      .then((r) => r, () => ({ error: { message: "upload failed" } }));
+    if (uploadError) {
+      console.error(`Form upload failed for ${safeSlug}: ${uploadError.message}`);
+      redirect(`${base}?error=file${anchor}`);
+    }
+    uploadedFiles.push({ safeName: pending.safeName, path, size: pending.file.size });
+    processed.answers[pending.fieldId] =
+      `${pending.safeName} (stored in org-files: ${path})`;
+  }
 
   const [firstName, ...rest] = safeName.split(/\s+/);
   const { score, band } = scoreLead({
@@ -235,6 +282,8 @@ export async function submitWebForm(slug: string, formData: FormData) {
         org_id: form.org_id, first_name: firstName,
         last_name: rest.join(" ") || "-", email, phone,
         lifecycle_stage: "lead",
+        // Consent recorded from the form, never presumed.
+        whatsapp_opt_in: processed.consent ?? false,
       }).select("id").single().then((r) => r, () => ({ data: null }));
       mappedRecordId = (contact as { id: string } | null)?.id ?? null;
       if (!mappedRecordId && email) {
@@ -248,9 +297,16 @@ export async function submitWebForm(slug: string, formData: FormData) {
       if (!mappedRecordId) mappedAction = "none";
     }
     if (target === "subscriber" && mappedRecordId && email) {
-      // Consent recorded above: re-subscribing clears a prior opt-out.
+      // Consent recorded above: re-subscribing clears a prior opt-out
+      // and stamps the recorded email opt-in Campaigns sends to.
       await svc.from("email_suppressions").delete()
         .eq("org_id", form.org_id).ilike("email", email)
+        .then(() => undefined, () => undefined);
+      await svc.from("contacts").update({
+        email_opt_in: true,
+        email_opt_in_at: new Date().toISOString(),
+        email_opt_in_source: "form_subscriber",
+      }).eq("org_id", form.org_id).eq("id", mappedRecordId)
         .then(() => undefined, () => undefined);
     }
     if (decision.action === "created" && target === "ticket") {
@@ -324,6 +380,11 @@ export async function submitWebForm(slug: string, formData: FormData) {
   let leadAction: LeadAction = decision.action;
   const consentPatch =
     processed.consent != null ? { whatsapp_opt_in: processed.consent } : {};
+  // New leads: no consent field on the form means NOT opted in
+  // (explicit false, so this holds even before the default-false
+  // migration). Updates above only touch opt-in when the form
+  // actually asked, so a resubmit cannot wipe recorded consent.
+  const createConsentPatch = { whatsapp_opt_in: processed.consent ?? false };
 
   if (decision.action === "updated" && duplicate) {
     leadId = duplicate.lead.id;
@@ -357,10 +418,10 @@ export async function submitWebForm(slug: string, formData: FormData) {
         company, email, phone,
         source: utmSource ? `website:${utmSource}`.slice(0, 40) : "website",
         owner_id: ownerId, rating: band, score,
-        utm_source: utmSource, utm_campaign: utmCampaign, ...consentPatch },
+        utm_source: utmSource, utm_campaign: utmCampaign, ...createConsentPatch },
       { org_id: form.org_id, first_name: firstName, last_name: rest.join(" ") || "-",
         company, email, phone, source: "website",
-        owner_id: ownerId, rating: band, score, ...consentPatch },
+        owner_id: ownerId, rating: band, score, ...createConsentPatch },
       { org_id: form.org_id, first_name: firstName, last_name: rest.join(" ") || "-",
         company, email, phone, source: "website",
         owner_id: ownerId, rating: band, score },
@@ -499,6 +560,31 @@ export async function submitWebForm(slug: string, formData: FormData) {
       const { answers: _a, score: _s, ...legacy } = mid;
       void _a; void _s;
       await insertSubmission(legacy);
+    }
+  }
+
+  // Attachment rows for uploaded files, on the mapped record when
+  // there is one (lead/contact/case), else on the submission itself
+  // ('form_submission' needs migration 20261223220000; before it the
+  // answer text above still carries the exact storage path).
+  if (uploadedFiles.length > 0) {
+    const relatedType = target === "lead" && mappedRecordId ? "lead"
+      : (target === "contact" || target === "subscriber") && mappedRecordId ? "contact"
+      : target === "ticket" && mappedRecordId ? "case"
+      : submissionId ? "form_submission" : null;
+    const relatedId = relatedType === "form_submission"
+      ? submissionId : mappedRecordId;
+    if (relatedType && relatedId) {
+      for (const uploaded of uploadedFiles) {
+        const { error: fileRowError } = await svc.from("record_files").insert({
+          org_id: form.org_id, related_type: relatedType,
+          related_id: relatedId, file_name: uploaded.safeName,
+          storage_path: uploaded.path, size_bytes: uploaded.size,
+        }).then((r) => r, () => ({ error: { message: "insert failed" } }));
+        if (fileRowError)
+          console.error(
+            `Form upload stored at ${uploaded.path} but record_files row failed: ${fileRowError.message}`);
+      }
     }
   }
 

@@ -1,8 +1,6 @@
-import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { createServiceClient } from "@/lib/supabase/server";
+import { guardApiRequest } from "@/lib/api-auth";
 import { cleanText, isValidEmail } from "@/lib/security";
-import { rateLimitRequest } from "@/lib/rate-limit";
 import { fireOutboundWebhooks } from "@/lib/outbound-webhooks";
 import { pickAssignee } from "@/lib/assignment";
 import { emitAndProcess } from "@/lib/integration/events";
@@ -12,35 +10,17 @@ import {
 
 /**
  * Public API v1 — leads.
- * Auth: Authorization: Bearer yb_... (created in Settings > API).
+ * Auth: Authorization: Bearer <redacted> (created in Settings > API),
+ * via the shared guardApiRequest (rate limit + authenticateApiKey)
+ * — a read-only key can GET but
+ * its POST is refused here exactly like every other v1 route.
  * Keys are stored hashed; the workspace is resolved from the key,
  * never from the request, so a key can only touch its own workspace.
  */
-async function authenticate(request: Request) {
-  const header = request.headers.get("authorization") ?? "";
-  const plain = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-  if (!plain.startsWith("yb_")) return null;
-  const svc = await createServiceClient().catch(() => null);
-  if (!svc) return null;
-  const hash = crypto.createHash("sha256").update(plain).digest("hex");
-  const { data: key } = await svc
-    .from("api_keys")
-    .select("id, org_id, revoked_at")
-    .eq("key_hash", hash)
-    .maybeSingle();
-  if (!key || key.revoked_at) return null;
-  await svc.from("api_keys")
-    .update({ last_used_at: new Date().toISOString() })
-    .eq("id", key.id);
-  return { svc, orgId: key.org_id as string };
-}
 
 export async function GET(request: Request) {
-  if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
-  }
-  const auth = await authenticate(request);
-  if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
+  const { auth, response } = await guardApiRequest(request);
+  if (!auth) return response;
   const { data, error } = await auth.svc
     .from("leads")
     .select("id, first_name, last_name, company, email, phone, source, status, score, created_at")
@@ -52,11 +32,8 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
-  }
-  const auth = await authenticate(request);
-  if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
+  const { auth, response } = await guardApiRequest(request);
+  if (!auth) return response;
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const name = cleanText(body.name, 120);
   const email = cleanText(body.email, 254) || null;
@@ -85,6 +62,8 @@ export async function POST(request: Request) {
       source,
       owner_id: ownerId,
       status: "new",
+      // Consent is never presumed for API-created records.
+      whatsapp_opt_in: false,
     })
     .select("id")
     .single();

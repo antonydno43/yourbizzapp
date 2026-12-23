@@ -345,6 +345,14 @@ export async function confirmNewsletterSignup(
   await svc.from("email_suppressions").delete()
     .eq("org_id", orgId).ilike("email", esc(email))
     .then(() => undefined, () => undefined);
+  // Recorded email opt-in — the audience Campaigns "subscribers"
+  // (and the Newsletter saved segment) sends to.
+  await svc.from("contacts").update({
+    email_opt_in: true,
+    email_opt_in_at: new Date().toISOString(),
+    email_opt_in_source: "newsletter_double_opt_in",
+  }).eq("org_id", orgId).eq("id", contact.contactId)
+    .then(() => undefined, () => undefined);
 
   /* Campaigns segment (filter-based) + leads row for the audience. */
   let segmentId: string | undefined;
@@ -355,7 +363,7 @@ export async function confirmNewsletterSignup(
   if (!segmentId) {
     const { data, error } = await svc.from("audience_segments").insert({
       org_id: orgId, name: "Newsletter",
-      filter_json: { tag: "Newsletter", source: "website", utm_source: "newsletter" },
+      filter_json: { audience: "subscribers", tag: "Newsletter", source: "website", utm_source: "newsletter" },
     }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "insert failed" } }));
     if (error || !data) warnings.push(`Newsletter segment not created (${error?.message ?? "unknown"}).`);
     else segmentId = (data as Row).id as string;

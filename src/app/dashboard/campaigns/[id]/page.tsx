@@ -25,7 +25,7 @@ export default async function CampaignDetailPage({
     .then((r) => r, () => ({ data: null }));
   const variantStats = (variant: string) => {
     const rows = (members ?? []).filter((m) => (m.variant ?? "a") === variant);
-    const sent = rows.filter((m) => m.status !== "bounced").length;
+    const sent = rows.filter((m) => !["bounced", "complained"].includes(m.status)).length;
     const opened = rows.filter((m) => ["opened", "clicked"].includes(m.status)).length;
     const clicked = rows.filter((m) => m.status === "clicked").length;
     return { sent, opened, clicked };
@@ -62,6 +62,15 @@ export default async function CampaignDetailPage({
             </div>
           ))}
         </div>
+      )}
+
+      {(a.sent > 0 || b.sent > 0) && (
+        <p className="text-xs text-slate-400">
+          Opens, clicks, bounces and complaints are recorded from Resend
+          delivery events (webhook) — they stay at zero until open/click
+          tracking is enabled on the sending domain in Resend and the
+          webhook secret is configured.
+        </p>
       )}
 
       <Card className="p-5">

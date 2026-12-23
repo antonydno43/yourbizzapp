@@ -137,7 +137,7 @@ export default async function SetupPage() {
       ok: !!process.env.RESEND_API_KEY && !!process.env.RESEND_FROM_EMAIL,
       detail: process.env.RESEND_API_KEY
         ? "Resend key configured. Verify your sending domain (SPF/DKIM) and set Supabase Auth SMTP to Resend."
-        : "Add RESEND_API_KEY + RESEND_FROM_EMAIL in Vercel, verify the domain, set Supabase Auth SMTP to Resend.",
+        : "Add RESEND_API_KEY + RESEND_FROM_EMAIL in Vercel, verify the domain, set Supabase Auth SMTP to Resend. For campaign open/click/bounce stats also enable tracking in Resend, add its webhook to /api/webhooks/resend and set RESEND_WEBHOOK_SECRET.",
     },
     {
       title: "Payments via Razorpay",
@@ -151,7 +151,7 @@ export default async function SetupPage() {
       ok: !!process.env.CRON_SECRET,
       detail: process.env.CRON_SECRET
         ? "Cron secret set; sequences, reminders and recurring invoices run daily."
-        : "Optional but recommended: add CRON_SECRET in Vercel so only Vercel can trigger the daily engine.",
+        : "Required in production: without CRON_SECRET the daily engine refuses to run (fail closed). Add it in Vercel so only Vercel Cron can trigger it.",
     },
     {
       title: "WhatsApp (optional)",

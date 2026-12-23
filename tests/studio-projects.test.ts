@@ -130,31 +130,27 @@ test("continuation intent: continue / change header / add a form stay on project
   assert.equal(detectContinuationIntent("what are your prices?").isContinuation, false);
 });
 
-test("provider state is truthful: external off by default, never fake-free", () => {
+test("provider state is own-engine only: env vars never flip the label", () => {
   const off = providerState({});
   assert.equal(off.active, "local");
   assert.equal(off.external.configured, false);
-  assert.match(off.external.setupHint ?? "", /URBIS_LLM_PROVIDER/);
-  assert.match(off.external.costNote, /charge per use/);
+  assert.match(off.local.label, /own engine.*not an LLM/);
+  assert.match(off.external.label, /not used — own engine only/);
   assert.equal(getProvider({}).id, "local");
 
-  // Provider name without a key is still not configured.
-  const half = providerState({ URBIS_LLM_PROVIDER: "some-llm" });
-  assert.equal(half.external.configured, false);
-  assert.equal(half.active, "local");
-
+  // Setting the old env vars changes NOTHING (P0 trust trap removed).
   const on = providerState({
     URBIS_LLM_PROVIDER: "some-llm",
     URBIS_LLM_API_KEY: "secret-value",
   });
-  assert.equal(on.external.configured, true);
-  assert.equal(on.active, "external");
-  assert.equal(on.external.providerName, "some-llm");
-  // The key value must never leak into the state shown to users.
+  assert.deepEqual(on, off);
+  assert.equal(on.active, "local");
+  assert.equal(on.external.providerName, null);
+  assert.equal(getProvider({ URBIS_LLM_PROVIDER: "x", URBIS_LLM_API_KEY: "k" }).id, "local");
   assert.equal(JSON.stringify(on).includes("secret-value"), false);
 });
 
-test("external provider refuses instead of faking generation", async () => {
+test("external provider hard-refuses: no external LLM exists", async () => {
   await assert.rejects(
     () => externalProvider({}).generate({ prompt: "site", businessName: "Co" }),
     ProviderNotConfiguredError
@@ -165,7 +161,7 @@ test("external provider refuses instead of faking generation", async () => {
         URBIS_LLM_PROVIDER: "some-llm",
         URBIS_LLM_API_KEY: "k",
       }).generate({ prompt: "site", businessName: "Co" }),
-    /not enabled in Studio Phase 1/
+    /own Urbis engine only/
   );
 });
 

@@ -23,8 +23,9 @@ export async function PosDepth({
         .in("status", ["open", "kot_sent", "billed"])
         .order("created_at", { ascending: false }).limit(30)
         .then((r) => r, () => ({ data: null })),
-      supabase.from("products").select("id, name, price_paise")
-        .eq("org_id", orgId).eq("active", true).order("name").limit(200),
+      supabase.from("products").select("id, name, price_paise, gst_rate")
+        .eq("org_id", orgId).eq("active", true).order("name").limit(200)
+        .then((r) => r, () => ({ data: null })),
       supabase.from("pos_sales").select("total_paise, tax_paise, discount_paise, payment_mode")
         .eq("org_id", orgId).gte("created_at", today).limit(1000)
         .then((r) => r, () => ({ data: null })),
@@ -132,7 +133,7 @@ export async function PosDepth({
                     <select name="product_id" required className={inputCls} defaultValue="">
                       <option value="" disabled>Choose item</option>
                       {(products ?? []).map((p) => (
-                        <option key={p.id} value={p.id}>{p.name} — {inr(p.price_paise)}</option>
+                        <option key={p.id} value={p.id}>{p.name} — {inr(p.price_paise)}{p.gst_rate != null ? ` + GST ${p.gst_rate}%` : " + GST 5%"}</option>
                       ))}
                     </select>
                   </Field>
@@ -170,7 +171,7 @@ export async function PosDepth({
               </ul>
               <div className="mt-3 space-y-1 border-t border-slate-200 pt-2 text-sm">
                 <p className="flex justify-between"><span>Subtotal</span><b>{inr(selected.subtotal_paise)}</b></p>
-                <p className="flex justify-between text-slate-500"><span>GST 5%</span><span>{inr(selected.tax_paise)}</span></p>
+                <p className="flex justify-between text-slate-500"><span>GST (per-item rate)</span><span>{inr(selected.tax_paise)}</span></p>
                 <p className="flex justify-between text-lg font-extrabold">
                   <span>Total</span><span>{inr(selected.total_paise)}</span>
                 </p>

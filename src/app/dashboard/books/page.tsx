@@ -16,6 +16,7 @@ import { addJournalEntry, addFixedAsset, addLoan } from "../batch5-actions";
 import { JustCreatedBadge } from "@/components/urbis";
 import { ListToolbar, NoResults } from "@/components/list-toolbar";
 import { filterByQuery, sortBy, countBy } from "@/lib/list-enhance";
+import { profitAndLoss, trialBalance, GL_ACCOUNTS, cogsForLines } from "@/lib/finance-ops";
 
 const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"> = {
   draft: "slate", sent: "indigo", paid: "green", overdue: "red", cancelled: "slate", partially_paid: "amber",
@@ -24,7 +25,7 @@ const STATUS_TONE: Record<string, "slate" | "green" | "amber" | "red" | "indigo"
 export default async function BooksPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string; q?: string; status?: string; sort?: string }>;
+  searchParams: Promise<{ error?: string; done?: string; highlight?: string; created?: string; updated?: string; q?: string; status?: string; sort?: string; from?: string; to?: string; gst_period?: string }>;
 }) {
   const params = await searchParams;
   const org = await getOrgContext();
@@ -93,10 +94,72 @@ export default async function BooksPage({
         .then((r) => r, () => ({ data: null })),
     ]);
 
+  // P&L + trial balance + cash balance use ALL rows (paginated, no
+  // 50/30/20-row caps silently understating totals — audit §2).
+  const booksOrgId = org.orgId;
+  async function fetchAll<T>(table: string, columns: string): Promise<T[]> {
+    const out: T[] = [];
+    for (let offset = 0; offset < 50000; offset += 1000) {
+      const { data, error } = await supabase.from(table).select(columns)
+        .eq("org_id", booksOrgId).range(offset, offset + 999)
+        .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+      if (error || !data || data.length === 0) break;
+      out.push(...(data as T[]));
+      if (data.length < 1000) break;
+    }
+    return out;
+  }
+  const [plInvoices, plExpenses, plCreditNotes, allJournal, allCash] = await Promise.all([
+    fetchAll<{ id: string; status: string; issue_date: string; subtotal_paise: number; tax_paise: number; total_paise: number }>(
+      "invoices", "id, status, issue_date, subtotal_paise, tax_paise, total_paise"),
+    fetchAll<{ spent_on: string; amount_paise: number; category: string }>(
+      "expenses", "spent_on, amount_paise, category"),
+    fetchAll<{ amount_paise: number; created_at: string }>("credit_notes", "amount_paise, created_at"),
+    fetchAll<{ account: string; debit_paise: number; credit_paise: number }>(
+      "journal_entries", "account, debit_paise, credit_paise"),
+    fetchAll<{ direction: string; amount_paise: number }>("cash_book", "direction, amount_paise"),
+  ]);
+  const tb = trialBalance(allJournal);
+  const cashBalanceAll = allCash.reduce(
+    (sum, e) => sum + (e.direction === "in" ? e.amount_paise : -e.amount_paise), 0);
+  const plFrom = /^\d{4}-\d{2}-\d{2}$/.test(params.from ?? "") ? params.from!
+    : `${istToday().slice(0, 7)}-01`;
+  const plTo = /^\d{4}-\d{2}-\d{2}$/.test(params.to ?? "") ? params.to! : istToday();
+  // COGS from invoice lines × product cost price (Phase 3-A). Lines
+  // whose product has no cost price are counted, not silently zeroed.
+  const plInvoiceIds = new Set(plInvoices
+    .filter((i) => !["draft", "cancelled"].includes(i.status)
+      && i.issue_date >= plFrom && i.issue_date <= plTo)
+    .map((i) => i.id));
+  const [plItems, plProducts] = await Promise.all([
+    // invoice_items has no org_id; scope via the PL invoice id set.
+    (async () => {
+      const out: { invoice_id: string; product_id: string | null; description: string; qty: number }[] = [];
+      const ids = [...plInvoiceIds];
+      for (let i = 0; i < ids.length; i += 200) {
+        const { data } = await supabase.from("invoice_items")
+          .select("invoice_id, product_id, description, qty")
+          .in("invoice_id", ids.slice(i, i + 200)).limit(10000)
+          .then((r) => r, () => ({ data: null }));
+        out.push(...((data ?? []) as typeof out));
+      }
+      return out;
+    })(),
+    fetchAll<{ id: string; name: string; price_paise: number; cost_price_paise?: number }>(
+      "products", "id, name, price_paise, cost_price_paise"),
+  ]);
+  const cogs = cogsForLines(
+    plItems.map((l) => ({ product_id: l.product_id, name: l.description, qty: l.qty })),
+    plProducts);
+  const pl = profitAndLoss({
+    invoices: plInvoices, expenses: plExpenses, creditNotes: plCreditNotes,
+    cogsPaise: cogs.cogsPaise, from: plFrom, to: plTo,
+  });
+
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <PageHeader title="Books" sub="GST invoices, payments and expenses for your workspace." />
-      <BooksDepth orgId={org.orgId} />
+      <BooksDepth orgId={org.orgId} gstPeriod={params.gst_period} />
       {params.error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{params.error}</p>}
       {params.done && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{params.done}</p>}
 
@@ -121,27 +184,36 @@ export default async function BooksPage({
           <div className="grid gap-6 lg:grid-cols-2">
             <Card className="p-5">
               <h2 className="font-semibold text-slate-900">Profit &amp; loss</h2>
+              <p className="mt-1 text-xs text-slate-500">
+                Accrual, ex-GST, all records in range ({pl.invoiceCount} invoices · {pl.expenseCount} expenses).
+                COGS from invoice lines × cost price{cogs.missingCostLines > 0
+                  ? ` (${cogs.missingCostLines} line(s) have no cost price set — COGS understated for them)` : ""}.
+              </p>
+              <form method="get" action="/dashboard/books" className="mt-3 flex flex-wrap items-end gap-2">
+                <Field label="From"><input name="from" type="date" defaultValue={plFrom} className={inputCls} /></Field>
+                <Field label="To"><input name="to" type="date" defaultValue={plTo} className={inputCls} /></Field>
+                <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white">Show P&amp;L</button>
+              </form>
               <ul className="mt-3 divide-y divide-slate-100 text-sm">
-                {periods.map(([label, from]) => {
-                  const revenue = inv
-                    .filter((i) => i.status === "paid" && i.paid_at && new Date(i.paid_at) >= from)
-                    .reduce((sum, i) => sum + i.total_paise, 0);
-                  const costs = exp
-                    .filter((e) => new Date(e.spent_on) >= from)
-                    .reduce((sum, e) => sum + e.amount_paise, 0);
-                  const profit = revenue - costs;
-                  return (
-                    <li key={label} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-                      <span className="font-medium text-slate-700">{label}</span>
-                      <span className="text-slate-500">
-                        {inr(revenue)} in · {inr(costs)} out ·{" "}
-                        <b className={profit >= 0 ? "text-emerald-600" : "text-red-600"}>
-                          {profit >= 0 ? "+" : "−"}{inr(Math.abs(profit))}
-                        </b>
-                      </span>
-                    </li>
-                  );
-                })}
+                <li className="flex justify-between py-2"><span className="text-slate-600">Revenue (ex-GST)</span><b>{inr(pl.revenuePaise)}</b></li>
+                {pl.creditNotesPaise > 0 && (
+                  <li className="flex justify-between py-2"><span className="text-slate-600">Credit notes</span><b>−{inr(pl.creditNotesPaise)}</b></li>
+                )}
+                {pl.cogsPaise > 0 && (
+                  <li className="flex justify-between py-2"><span className="text-slate-600">Cost of goods sold</span><b>−{inr(pl.cogsPaise)}</b></li>
+                )}
+                <li className="flex justify-between py-2"><span className="text-slate-600">Expenses</span><b>−{inr(pl.expensesPaise)}</b></li>
+                {pl.expensesByCategory.slice(0, 5).map((c) => (
+                  <li key={c.category} className="flex justify-between py-1 pl-4 text-xs capitalize text-slate-500">
+                    <span>{c.category}</span><span>{inr(c.amountPaise)}</span>
+                  </li>
+                ))}
+                <li className="flex justify-between py-2.5">
+                  <span className="font-semibold text-slate-800">Net profit {plFrom} → {plTo}</span>
+                  <b className={pl.netProfitPaise >= 0 ? "text-emerald-600" : "text-red-600"}>
+                    {pl.netProfitPaise >= 0 ? "+" : "−"}{inr(Math.abs(pl.netProfitPaise))}
+                  </b>
+                </li>
               </ul>
             </Card>
             <Card className="p-5">
@@ -425,8 +497,7 @@ export default async function BooksPage({
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Cash book</h2>
           {(() => {
-            const balance = (cashBook ?? []).reduce(
-              (sum, e) => sum + (e.direction === "in" ? e.amount_paise : -e.amount_paise), 0);
+            const balance = cashBalanceAll;
             return <p className="mt-1 text-sm text-slate-500">Cash balance: <b>{inr(balance)}</b></p>;
           })()}
           <form action={addCashBookEntry} className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -521,10 +592,10 @@ export default async function BooksPage({
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Bank reconciliation</h2>
           <p className="mt-1 text-sm text-slate-500">
-            Paste your bank statement CSV — amounts matching open invoices are marked paid.
+            Paste your bank statement CSV (Date, Narration/Reference, Credit). One line pays one invoice only when the amount equals its balance due; same-amount ambiguity is reported, never guessed.
           </p>
           <form action={reconcileBankCsv} className="mt-4 space-y-3">
-            <textarea name="csv" rows={5} required placeholder="Date,Description,Amount&#10;2026-12-15,UPI/ACME,29500"
+            <textarea name="csv" rows={5} required placeholder="Date,Narration,Credit&#10;2026-12-15,UPI INV-1001 ACME,29500"
               className={inputCls} aria-label="Bank statement CSV" />
             <button className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
               Match &amp; mark paid
@@ -633,40 +704,58 @@ export default async function BooksPage({
 
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="p-5">
-          <h2 className="font-semibold text-slate-900">Journal entries</h2>
+          <h2 className="font-semibold text-slate-900">Journal entries (GL-lite)</h2>
+          <p className="mt-1 text-xs text-slate-500">Debits must equal credits — unbalanced journals are refused.</p>
           <form action={addJournalEntry} className="mt-4 grid gap-3">
-            <Field label="Account"><input name="account" required placeholder="Rent expense" className={inputCls} /></Field>
-            <Field label="Debit (₹)"><input name="debit_rupees" type="number" min={0} className={inputCls} /></Field>
-            <Field label="Credit (₹)"><input name="credit_rupees" type="number" min={0} className={inputCls} /></Field>
+            <Field label="Debit account">
+              <input name="account" required placeholder="Rent expense" list="gl-accounts" className={inputCls} />
+            </Field>
+            <Field label="Debit (₹)"><input name="debit_rupees" type="number" min={0} step="0.01" required className={inputCls} /></Field>
+            <Field label="Credit account">
+              <input name="account_2" required placeholder="Bank" list="gl-accounts" className={inputCls} />
+            </Field>
+            <Field label="Credit (₹)"><input name="credit_rupees_2" type="number" min={0} step="0.01" required className={inputCls} /></Field>
+            <datalist id="gl-accounts">
+              {GL_ACCOUNTS.map((a) => <option key={a} value={a} />)}
+            </datalist>
             <Field label="Note"><input name="note" className={inputCls} /></Field>
-            <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Post journal</button>
+            <button className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700">Post balanced journal</button>
           </form>
-          <p className="mt-2 text-xs text-slate-400">Trial balance = sum of debits vs credits across journals + invoices/expenses.</p>
-          {(journal ?? []).length === 0 ? (
-            <p className="mt-3 text-sm text-slate-500">No journal entries yet.</p>
-          ) : (
-            <>
-              <p className="mt-3 text-sm text-slate-600">
-                Debits <b>{inr((journal ?? []).reduce((s, j) => s + j.debit_paise, 0))}</b>
-                {" "}· Credits <b>{inr((journal ?? []).reduce((s, j) => s + j.credit_paise, 0))}</b>
-              </p>
-              <ul className="mt-2 divide-y divide-slate-100 text-sm">
-                {(journal ?? []).map((j) => (
-                  <li key={j.id} className="py-2.5">
-                    <span className="flex flex-wrap justify-between gap-2">
-                      <b className="text-slate-800">{j.account}</b>
-                      <span className="text-slate-600">
-                        {j.debit_paise > 0 ? `Dr ${inr(j.debit_paise)}` : ""}
-                        {j.credit_paise > 0 ? ` Cr ${inr(j.credit_paise)}` : ""}
-                      </span>
+          <p className="mt-3 text-sm text-slate-600">
+            Trial balance (all journals): Debits <b>{inr(tb.totalDebitPaise)}</b>
+            {" "}· Credits <b>{inr(tb.totalCreditPaise)}</b>
+            {" "}· {tb.balanced ? <b className="text-emerald-600">balanced ✓</b>
+              : <b className="text-red-600">out of balance — legacy single-line entries</b>}
+          </p>
+          {tb.rows.length > 0 && (
+            <ul className="mt-2 divide-y divide-slate-100 text-sm">
+              {tb.rows.slice(0, 12).map((r) => (
+                <li key={r.account} className="flex justify-between py-1.5">
+                  <span className="text-slate-700">{r.account}</span>
+                  <span className="text-slate-500">
+                    Dr {inr(r.debitPaise)} · Cr {inr(r.creditPaise)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {(journal ?? []).length > 0 && (
+            <ul className="mt-3 divide-y divide-slate-100 text-sm">
+              {(journal ?? []).slice(0, 8).map((j) => (
+                <li key={j.id} className="py-2">
+                  <span className="flex flex-wrap justify-between gap-2">
+                    <b className="text-slate-800">{j.account}</b>
+                    <span className="text-slate-600">
+                      {j.debit_paise > 0 ? `Dr ${inr(j.debit_paise)}` : ""}
+                      {j.credit_paise > 0 ? ` Cr ${inr(j.credit_paise)}` : ""}
                     </span>
-                    <span className="text-xs text-slate-400">
-                      {fmtDate(j.entry_date)}{j.note ? ` · ${j.note}` : ""}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </>
+                  </span>
+                  <span className="text-xs text-slate-400">
+                    {fmtDate(j.entry_date)}{j.note ? ` · ${j.note}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
           )}
         </Card>
         <Card className="p-5">

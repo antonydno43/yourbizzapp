@@ -8,6 +8,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { cleanText } from "@/lib/security";
 import { writeFailure } from "@/lib/write-check";
+import { mirrorApproval } from "@/lib/approvals-core";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -234,15 +235,23 @@ export async function addSocialDraft(formData: FormData) {
 export async function addChangeRequest(formData: FormData) {
   const org = await ctx();
   const supabase = await createClient();
-  const { error } = await supabase.from("change_requests").insert({
+  const title = cleanText(formData.get("title"), 200);
+  const costPaise = rupees(formData, "cost_rupees");
+  const { data, error } = await supabase.from("change_requests").insert({
     org_id: org.orgId,
     project_id: cleanText(formData.get("project_id"), 60) || null,
-    title: cleanText(formData.get("title"), 200),
-    cost_paise: rupees(formData, "cost_rupees"),
+    title, cost_paise: costPaise,
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message ?? "Could not log change request.");
+  await mirrorApproval(supabase, {
+    orgId: org.orgId, sourceType: "change_request", sourceId: data.id,
+    title: `Change request: ${title}`, amountPaise: costPaise,
+    requestedBy: org.userId,
   });
-  if (error) throw new Error(error.message);
   revalidatePath("/dashboard/projects");
-  redirect("/dashboard/projects");
+  revalidatePath("/dashboard/approvals");
+  redirect("/dashboard/projects?done=" + encodeURIComponent(
+    "Change request logged — pending in Approvals."));
 }
 
 export async function setProjectHealth(formData: FormData) {

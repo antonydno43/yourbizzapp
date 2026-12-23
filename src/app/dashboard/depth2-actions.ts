@@ -14,6 +14,8 @@ import { isDoNotContact } from "@/lib/do-not-contact";
 import { sendCampaignCore } from "@/lib/campaign-send";
 import { emitSafe } from "@/lib/integration/emit";
 import { writeFailure } from "@/lib/write-check";
+import { closeApprovalMirror } from "@/lib/approvals-core";
+import { TDS_SECTIONS, isValidPan, tdsForBill, weightedAverageCost } from "@/lib/finance-ops";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -33,21 +35,54 @@ export async function createVendorBill(formData: FormData) {
   const supabase = await createClient();
   const amount = rupees(formData, "amount_rupees");
   const taxRate = Number(formData.get("tax_percent")) || 0;
-  const { error } = await supabase.from("vendor_bills").insert({
+  const taxPaise = Math.round(amount * taxRate / (100 + taxRate));
+  // TDS (Phase 3-A): section + vendor PAN recorded; percent defaults
+  // from the section when not typed; base excludes GST.
+  const sectionRaw = cleanText(formData.get("tds_section"), 10).toUpperCase();
+  const tdsSection = sectionRaw in TDS_SECTIONS ? sectionRaw : null;
+  const panRaw = cleanText(formData.get("vendor_pan"), 10).toUpperCase();
+  if (panRaw && !isValidPan(panRaw))
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      `Vendor PAN "${panRaw}" does not look like a PAN (e.g. ABCDE1234F) — bill not recorded.`));
+  if (tdsSection && !panRaw)
+    redirect("/dashboard/books?error=" + encodeURIComponent(
+      "TDS section chosen but vendor PAN is missing — PAN is required for the TDS return (26Q). Bill not recorded."));
+  const typedPercent = formData.get("tds_percent");
+  const tdsPercent = Math.min(30, Math.max(0,
+    typedPercent !== null && String(typedPercent) !== ""
+      ? Number(typedPercent) || 0
+      : tdsSection ? TDS_SECTIONS[tdsSection].defaultPercent : 0));
+  const tds = tdsForBill({ amountPaise: amount, taxPaise, tdsPercent });
+  const baseRow = {
     org_id: org.orgId,
     vendor_name: cleanText(formData.get("vendor_name"), 120),
     bill_number: cleanText(formData.get("bill_number"), 60) || null,
     category: cleanText(formData.get("category"), 40) || "other",
     amount_paise: amount,
-    tax_paise: Math.round(amount * taxRate / (100 + taxRate)),
-    tds_percent: Math.min(30, Math.max(0, Number(formData.get("tds_percent")) || 0)),
+    tax_paise: taxPaise,
+    tds_percent: tdsPercent,
     bill_date: cleanText(formData.get("bill_date"), 20) || new Date().toISOString().slice(0, 10),
     due_date: cleanText(formData.get("due_date"), 20) || null,
     notes: cleanText(formData.get("notes"), 500) || null,
+  };
+  let { error } = await supabase.from("vendor_bills").insert({
+    ...baseRow, tds_section: tdsSection, vendor_pan: panRaw || null,
+    tds_amount_paise: tds.tdsPaise,
   });
+  if (error) {
+    // Pre-Phase-3 migration: section/PAN columns absent. Record the
+    // bill and say plainly that TDS detail needs the migration.
+    ({ error } = await supabase.from("vendor_bills").insert(baseRow));
+    if (!error && (tdsSection || panRaw))
+      redirect("/dashboard/books?done=" + encodeURIComponent(
+        "Vendor bill recorded, but TDS section/PAN were NOT saved — run migration 20261223235000_phase3_finance_ops.sql, then re-enter them."));
+  }
   if (error) redirect("/dashboard/books?error=" + encodeURIComponent(HINT));
   revalidatePath("/dashboard/books");
-  redirect("/dashboard/books?done=" + encodeURIComponent("Vendor bill recorded."));
+  redirect("/dashboard/books?done=" + encodeURIComponent(
+    tds.tdsPaise > 0
+      ? `Vendor bill recorded. TDS ${tdsSection ?? ""} ${tdsPercent}% on ex-GST base = ₹${(tds.tdsPaise / 100).toLocaleString("en-IN")}; payable ₹${(tds.payablePaise / 100).toLocaleString("en-IN")}.`
+      : "Vendor bill recorded."));
 }
 
 export async function payVendorBill(formData: FormData) {
@@ -55,11 +90,13 @@ export async function payVendorBill(formData: FormData) {
   const id = cleanText(formData.get("bill_id"), 60);
   const supabase = await createClient();
   const { data: bill } = await supabase.from("vendor_bills")
-    .select("amount_paise, amount_paid_paise, tds_percent, vendor_name")
+    .select("amount_paise, tax_paise, amount_paid_paise, tds_percent, vendor_name")
     .eq("id", id).eq("org_id", org.orgId).maybeSingle();
   if (!bill) redirect("/dashboard/books?error=" + encodeURIComponent("Vendor bill not found — no payment recorded."));
-  const payable = bill.amount_paise -
-    Math.round(bill.amount_paise * Number(bill.tds_percent) / 100);
+  const payable = tdsForBill({
+    amountPaise: bill.amount_paise, taxPaise: bill.tax_paise ?? 0,
+    tdsPercent: Number(bill.tds_percent),
+  }).payablePaise;
   const pay = rupees(formData, "pay_rupees") || Math.max(0, payable - bill.amount_paid_paise);
   if (!(pay > 0))
     redirect("/dashboard/books?error=" + encodeURIComponent(
@@ -157,17 +194,43 @@ export async function receivePurchase(formData: FormData) {
   let stockUpdated = false;
   if (productId) {
     const { data: product } = await supabase.from("products")
-      .select("name, stock_quantity").eq("id", productId).eq("org_id", org.orgId).maybeSingle();
-    if (!product) {
+      .select("name, stock_quantity, cost_price_paise").eq("id", productId).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    let productRow = product as { name: string; stock_quantity: number; cost_price_paise?: number | null } | null;
+    if (!productRow) {
+      const retry = await supabase.from("products")
+        .select("name, stock_quantity").eq("id", productId).eq("org_id", org.orgId).maybeSingle()
+        .then((r) => r, () => ({ data: null }));
+      productRow = retry.data;
+    }
+    if (!productRow) {
       redirect("/dashboard/inventory?error=" + encodeURIComponent(
         "That item is not in this workspace's catalogue."));
     }
-    productName = productName || product.name;
+    productName = productName || productRow!.name;
     const stockResult = await supabase.from("products")
-      .update({ stock_quantity: product.stock_quantity + quantity })
+      .update({ stock_quantity: productRow!.stock_quantity + quantity })
       .eq("id", productId).eq("org_id", org.orgId)
-      .eq("stock_quantity", product.stock_quantity).select("id");
+      .eq("stock_quantity", productRow!.stock_quantity).select("id");
     stockUpdated = !writeFailure(stockResult, "stock");
+  }
+  // Cost price (Phase 3-A): weighted average when a unit cost is given.
+  const unitCost = rupees(formData, "unit_cost_rupees");
+  if (productId && unitCost > 0 && stockUpdated) {
+    const { data: cur } = await supabase.from("products")
+      .select("stock_quantity, cost_price_paise").eq("id", productId).eq("org_id", org.orgId)
+      .maybeSingle().then((r) => r, () => ({ data: null }));
+    if (cur) {
+      const newCost = weightedAverageCost({
+        existingQty: Math.max(0, (cur.stock_quantity ?? 0) - quantity),
+        existingCostPaise: cur.cost_price_paise ?? 0,
+        receivedQty: quantity, receivedUnitCostPaise: unitCost,
+      });
+      const costResult = await supabase.from("products").update({ cost_price_paise: newCost })
+        .eq("id", productId).eq("org_id", org.orgId).select("id")
+        .then((r) => r, () => ({ data: null, error: { message: "cost update failed" } }));
+      if (writeFailure(costResult, "cost price")) stockUpdated = false;
+    }
   }
   if (warehouseId && productId) {
     const { data: row } = await supabase.from("warehouse_stock")
@@ -181,6 +244,20 @@ export async function receivePurchase(formData: FormData) {
       .then((r) => r, () => ({ data: null, error: { message: "x" } }));
     if (writeFailure(whResult, "warehouse"))
       stockUpdated = false;
+    else {
+      // Warehouse sum is the truth for located products (audit D10):
+      // re-derive the product total instead of trusting total+qty.
+      const { data: rows } = await supabase.from("warehouse_stock")
+        .select("quantity").eq("org_id", org.orgId).eq("product_id", productId)
+        .then((r) => r, () => ({ data: null }));
+      if (rows && rows.length > 0) {
+        const total = rows.reduce((sum, r) => sum + r.quantity, 0);
+        const fix = await supabase.from("products").update({ stock_quantity: total })
+          .eq("id", productId).eq("org_id", org.orgId).select("id")
+          .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+        if (writeFailure(fix, "total")) stockUpdated = false;
+      }
+    }
   }
   const { error } = await supabase.from("purchase_receives").insert({
     org_id: org.orgId,
@@ -340,6 +417,9 @@ export async function saveCampaignBlocks(campaignId: string, formData: FormData)
     subject_b: cleanText(formData.get("subject_b"), 200) || null,
     ab_split_percent: Math.min(90, Math.max(10, Number(formData.get("ab_split_percent")) || 50)),
     segment: {
+      audience: ["leads", "contacts", "subscribers", "all"].includes(
+        cleanText(formData.get("segment_audience"), 20))
+        ? cleanText(formData.get("segment_audience"), 20) : "leads",
       source: cleanText(formData.get("segment_source"), 60),
       status: cleanText(formData.get("segment_status"), 60),
       min_score: Number(formData.get("segment_min_score")) || 0,
@@ -376,7 +456,9 @@ export async function sendCampaign(campaignId: string) {
   });
   revalidatePath(`/dashboard/campaigns/${campaignId}`);
   redirect(`/dashboard/campaigns/${campaignId}?done=` +
-    encodeURIComponent(`Sent to ${result.sent} lead(s).`));
+    encodeURIComponent(result.remaining > 0
+      ? `Sent this chunk to ${result.sent} recipient(s); ${result.remaining} still queued — press Send again to continue (nobody gets it twice).`
+      : `Sent to ${result.sent} recipient(s).`));
 }
 
 /* ================= WHATSAPP: inbox ================= */
@@ -395,6 +477,7 @@ export async function replyWhatsApp(formData: FormData) {
   await supabase.from("whatsapp_messages").insert({
     org_id: org.orgId, direction: "outbound", to_phone: phone, body,
     status: res.ok ? "sent" : "queued",
+    provider_message_id: res.providerId ?? null,
   });
   const convResult = await supabase.from("whatsapp_conversations").upsert({
     org_id: org.orgId, phone, status: "open",
@@ -616,15 +699,34 @@ export async function approveTimeEntry(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
-  const { data: updated, error } = await supabase.from("time_entries")
-    .update({ approval_status: formData.get("decision") === "rejected" ? "rejected" : "approved" })
+  const decision = formData.get("decision") === "rejected" ? "rejected" : "approved";
+  // No self-approval, pending-only (Phase 3-B one-engine rules).
+  const { data: entry } = await supabase.from("time_entries")
+    .select("id, profile_id, approval_status")
     .eq("id", cleanText(formData.get("entry_id"), 60)).eq("org_id", org.orgId)
+    .maybeSingle().then((r) => r, () => ({ data: null }));
+  if (!entry)
+    redirect("/dashboard/projects?error=" + encodeURIComponent("Time entry not found — nothing was updated."));
+  if (decision === "approved" && entry!.profile_id === org.userId)
+    redirect("/dashboard/projects?error=" + encodeURIComponent(
+      "You cannot approve your own timesheet — another manager must decide it. Nothing was changed."));
+  const { data: updated, error } = await supabase.from("time_entries")
+    .update({ approval_status: decision })
+    .eq("id", cleanText(formData.get("entry_id"), 60)).eq("org_id", org.orgId)
+    .eq("approval_status", "pending")
     .select("id");
   if (error) redirect("/dashboard/projects?error=" + encodeURIComponent(
     `Timesheet not updated: ${error.message}`));
   if (!updated || updated.length === 0) {
-    redirect("/dashboard/projects?error=" + encodeURIComponent("Time entry not found — nothing was updated."));
+    redirect("/dashboard/projects?error=" + encodeURIComponent("Time entry is no longer pending — nothing was updated."));
   }
+  await closeApprovalMirror(supabase, {
+    orgId: org.orgId, sourceType: "time_entry",
+    sourceId: cleanText(formData.get("entry_id"), 60),
+    decision: formData.get("decision") === "rejected" ? "rejected" : "approved",
+    decidedBy: org.userId,
+  });
   revalidatePath("/dashboard/projects");
+  revalidatePath("/dashboard/approvals");
   redirect("/dashboard/projects?done=" + encodeURIComponent("Timesheet updated."));
 }

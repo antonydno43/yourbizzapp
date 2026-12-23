@@ -122,7 +122,7 @@ test("every dashboard update/delete/upsert returns affected rows (.select)", () 
     for (const site of writeSites(file, read(file))) {
       if (EXCLUDED_FUNCTIONS.has(site.fn)) continue;
       // pages/actions updatePageRow builds the query then q.select("id").
-      if (site.fn === "updatePageRow") continue;
+      if (site.fn === "updatePageRow" || site.fn === "rollbackPageVersion") continue; // builds query then q.select("id") + zero-row check
       checked++;
       if (!site.stmt.includes(".select("))
         bad.push(`${file}:${site.line} ${site.fn} ${site.table}.${site.op}`);

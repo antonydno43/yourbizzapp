@@ -17,6 +17,8 @@ import { planById } from "@/lib/plans";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { logAudit } from "@/lib/audit";
 import { emitSafe } from "@/lib/integration/emit";
+import { mirrorApproval, closeApprovalMirror } from "@/lib/approvals-core";
+import { leaveWorkingDays, dateRangesOverlap } from "@/lib/service-work";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -265,20 +267,43 @@ export async function createProject(formData: FormData) {
   const name = cleanText(formData.get("name"), 120);
   if (!name) throw new Error("Project name is required.");
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("projects")
-    .insert({
-      org_id: org.orgId,
-      owner_id: org.userId,
-      name,
-      description: cleanText(formData.get("description"), 500) || null,
-      status: "active",
-      due_date: cleanText(formData.get("due_date"), 10) || null,
-      budget_paise: rupeesToPaise(formData.get("budget_rupees")),
-    })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
+  // CRM link (Phase 3-B): account/deal validated in-org; a deal
+  // also fills its account so delivery inherits the customer.
+  const accountId = cleanText(formData.get("account_id"), 60) || null;
+  const dealId = cleanText(formData.get("deal_id"), 60) || null;
+  let dealAccountId: string | null = null;
+  if (accountId) {
+    const { data: account } = await supabase.from("accounts").select("id")
+      .eq("id", accountId).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!account) throw new Error("That account is not in this workspace. Project was NOT created.");
+  }
+  if (dealId) {
+    const { data: deal } = await supabase.from("deals")
+      .select("id, account_id").eq("id", dealId).eq("org_id", org.orgId)
+      .maybeSingle().then((r) => r, () => ({ data: null }));
+    if (!deal) throw new Error("That deal is not in this workspace. Project was NOT created.");
+    dealAccountId = (deal as { account_id?: string | null }).account_id ?? null;
+  }
+  const baseProject = {
+    org_id: org.orgId,
+    owner_id: org.userId,
+    name,
+    description: cleanText(formData.get("description"), 500) || null,
+    status: "active",
+    due_date: cleanText(formData.get("due_date"), 10) || null,
+    budget_paise: rupeesToPaise(formData.get("budget_rupees")),
+    account_id: accountId ?? dealAccountId,
+  };
+  let { data, error } = await supabase.from("projects")
+    .insert({ ...baseProject, deal_id: dealId }).select("id").single()
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (error && /deal_id|column|schema cache|pre-migration/i.test(error.message)) {
+    // Pre-20261223243000: project + account link still save.
+    ({ data, error } = await supabase.from("projects")
+      .insert(baseProject).select("id").single());
+  }
+  if (error || !data) throw new Error(error?.message ?? "Could not create project.");
   await auditSafe(org.orgId, org.userId, "project.created", "project", data.id);
   revalidatePath("/dashboard/projects");
   redirect(`/dashboard/projects?done=${encodeURIComponent("Project created.")}&highlight=${data.id}&created=1`);
@@ -346,20 +371,49 @@ export async function createProjectTask(projectId: string, formData: FormData) {
   const title = cleanText(formData.get("title"), 200);
   if (!title) throw new Error("Task title is required.");
   const supabase = await createClient();
-  const { error } = await supabase.from("tasks").insert({
+  const assignee = cleanText(formData.get("assignee_id"), 60) || null;
+  if (assignee) {
+    const { data: member } = await supabase.from("organization_members")
+      .select("profile_id").eq("org_id", org.orgId)
+      .eq("profile_id", assignee).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    if (!member) throw new Error("That assignee is not in this workspace. Task was NOT created.");
+  }
+  const { data: projectRow } = await supabase.from("projects").select("id")
+    .eq("id", projectId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!projectRow) throw new Error("Project not found in this workspace. Task was NOT created.");
+  const taskBase = {
     org_id: org.orgId,
-    owner_id: org.userId,
+    owner_id: assignee ?? org.userId,
     project_id: projectId,
     title,
+    description: cleanText(formData.get("description"), 1000) || null,
     priority: ["low", "medium", "high", "urgent"].includes(cleanText(formData.get("priority"), 10))
       ? cleanText(formData.get("priority"), 10)
       : "medium",
     due_at: cleanText(formData.get("due_date"), 10)
       ? new Date(`${cleanText(formData.get("due_date"), 10)}T23:59:59`).toISOString()
       : null,
-  });
+  };
+  let { error } = await supabase.from("tasks").insert({
+    ...taskBase,
+    start_date: cleanText(formData.get("start_date"), 10) || null,
+  }).then((r) => r, () => ({ error: { message: "pre-migration" } }));
+  if (error && /start_date|description|column|schema cache|pre-migration/i.test(error.message)) {
+    const { description: _d, ...coreTask } = taskBase;
+    ({ error } = await supabase.from("tasks").insert(coreTask));
+  }
   if (error) throw new Error(error.message);
+  if (assignee && assignee !== org.userId) {
+    await supabase.from("notifications").insert({
+      org_id: org.orgId, profile_id: assignee,
+      title: `Project task assigned: ${title}`,
+      link: `/dashboard/projects/${projectId}`,
+    }).then(() => undefined, () => undefined);
+  }
   revalidatePath("/dashboard/projects");
+  revalidatePath(`/dashboard/projects/${projectId}`);
 }
 
 /* ================================ PEOPLE =============================== */
@@ -475,17 +529,48 @@ export async function createLeaveRequest(formData: FormData) {
   if (!employeeId || !start || !end) throw new Error("Employee and leave dates are required.");
   if (end < start) throw new Error("Leave end date cannot be before the start date.");
   const supabase = await createClient();
-  const { error } = await supabase.from("leave_requests").insert({
+  const { data: employee } = await supabase.from("employees")
+    .select("id, full_name, profile_id")
+    .eq("id", employeeId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!employee) throw new Error("Employee not found in this workspace. Leave was NOT filed.");
+  const [{ data: holidays }, { data: existing }] = await Promise.all([
+    supabase.from("holidays").select("holiday_date")
+      .eq("org_id", org.orgId).gte("holiday_date", start).lte("holiday_date", end)
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("leave_requests").select("start_date, end_date")
+      .eq("org_id", org.orgId).eq("employee_id", employeeId)
+      .in("status", ["pending", "approved"])
+      .then((r) => r, () => ({ data: null })),
+  ]);
+  if ((existing ?? []).some((l) => dateRangesOverlap(start, end, l.start_date, l.end_date)))
+    throw new Error("That employee already has pending/approved leave overlapping those dates. Leave was NOT filed.");
+  const workingDays = leaveWorkingDays(start, end, new Set(
+    (holidays ?? []).map((h) => String(h.holiday_date).slice(0, 10))));
+  if (workingDays === 0)
+    throw new Error("That range is only Sundays/holidays — no leave days would be charged. Leave was NOT filed.");
+  const { data: leave, error } = await supabase.from("leave_requests").insert({
     org_id: org.orgId,
     employee_id: employeeId,
     leave_type: ["casual", "sick", "earned", "unpaid", "other"].includes(leaveType) ? leaveType : "casual",
     start_date: start,
     end_date: end,
     reason: cleanText(formData.get("reason"), 300) || null,
+  }).select("id").single();
+  if (error || !leave) throw new Error(error?.message ?? "Could not file leave.");
+  // One approvals queue (Phase 3-B): mirror with the employee's
+  // login as requester when linked, so self-approval stays blocked
+  // without locking out a manager who filed it for them.
+  await mirrorApproval(supabase, {
+    orgId: org.orgId, sourceType: "leave_request", sourceId: leave.id,
+    title: `${employee.full_name} — ${leaveType} leave ${start} to ${end}`,
+    detail: `${workingDays} working day(s) (Sundays/holidays not charged)`,
+    requestedBy: (employee as { profile_id?: string | null }).profile_id ?? null,
   });
-  if (error) throw new Error(error.message);
   revalidatePath("/dashboard/people");
-  redirect("/dashboard/people");
+  revalidatePath("/dashboard/approvals");
+  redirect("/dashboard/people?done=" + encodeURIComponent(
+    `Leave filed for ${workingDays} working day(s) — pending in Approvals.`));
 }
 
 export async function decideLeaveRequest(id: string, decision: "approved" | "rejected") {
@@ -505,7 +590,12 @@ export async function decideLeaveRequest(id: string, decision: "approved" | "rej
   if (failure)
     throw new Error(`${failure} It may already have been decided — refresh to check.`);
   await auditSafe(org.orgId, org.userId, `leave.${decision}`, "leave_request", id);
+  await closeApprovalMirror(supabase, {
+    orgId: org.orgId, sourceType: "leave_request", sourceId: id,
+    decision, decidedBy: org.userId,
+  });
   revalidatePath("/dashboard/people");
+  revalidatePath("/dashboard/approvals");
 }
 
 /* ================================ FORMS ================================ */
@@ -626,7 +716,7 @@ export async function createInventoryItem(formData: FormData) {
   const name = cleanText(formData.get("name"), 120);
   if (!name) throw new Error("Item name is required.");
   const supabase = await createClient();
-  const { error } = await supabase.from("products").insert({
+  const baseRow = {
     org_id: org.orgId,
     name,
     sku: cleanText(formData.get("sku"), 60) || null,
@@ -635,7 +725,24 @@ export async function createInventoryItem(formData: FormData) {
     reorder_level: intIn(formData.get("reorder_level"), 0, 100000, 5),
     unit: cleanText(formData.get("unit"), 20) || "pcs",
     description: cleanText(formData.get("description"), 300) || null,
+  };
+  const gstRaw = formData.get("gst_percent");
+  let { error } = await supabase.from("products").insert({
+    ...baseRow,
+    cost_price_paise: rupeesToPaise(formData.get("cost_rupees")),
+    gst_rate: gstRaw === null || String(gstRaw) === "" ? null
+      : Math.min(100, Math.max(0, Number(gstRaw) || 0)),
+    hsn_code: cleanText(formData.get("hsn_code"), 12) || null,
   });
+  if (error) {
+    // Pre-Phase-3/page-flows columns absent: keep the item, say so via
+    // the redirect done message below is not possible on throw path,
+    // so retry core-only and surface cost/GST loss in the URL.
+    ({ error } = await supabase.from("products").insert(baseRow));
+    if (!error && (formData.get("cost_rupees") || gstRaw))
+      redirect("/dashboard/inventory?done=" + encodeURIComponent(
+        `Item "${name}" added, but cost price/GST rate were NOT saved — run migration 20261223235000_phase3_finance_ops.sql.`));
+  }
   if (error) throw new Error(error.message);
   revalidatePath("/dashboard/inventory");
   redirect("/dashboard/inventory");

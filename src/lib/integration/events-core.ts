@@ -23,7 +23,8 @@ export interface EventDef {
   /** Existing Automation trigger this maps to, if any (no duplicate engine). */
   workflowEvent?: string;
   /** Existing outbound-webhook event name, if subscribers may listen. */
-  webhookEvent?: "lead.created" | "deal.won" | "invoice.paid" | "form.submitted";
+  webhookEvent?: "lead.created" | "deal.won" | "invoice.paid" | "form.submitted"
+    | "custom_record.created" | "custom_record.updated" | "custom_record.deleted";
 }
 
 export const EVENT_DEFS: Record<string, EventDef> = {
@@ -68,18 +69,21 @@ export const EVENT_DEFS: Record<string, EventDef> = {
   // Phase 5 custom apps: live custom-module records (never test/sample).
   "custom_record.created": {
     schemaVersion: 1,
-    consumers: ["workflows", "timeline"],
+    consumers: ["workflows", "outbound_webhooks", "timeline"],
     workflowEvent: "custom_record.created",
+    webhookEvent: "custom_record.created",
   },
   "custom_record.updated": {
     schemaVersion: 1,
-    consumers: ["workflows"],
+    consumers: ["workflows", "outbound_webhooks"],
     workflowEvent: "custom_record.updated",
+    webhookEvent: "custom_record.updated",
   },
   "custom_record.deleted": {
     schemaVersion: 1,
-    consumers: ["workflows"],
+    consumers: ["workflows", "outbound_webhooks"],
     workflowEvent: "custom_record.deleted",
+    webhookEvent: "custom_record.deleted",
   },
   // Phase 6 Do/Insights breadth. Campaign signup already emits
   // subscriber.subscribed (Phase 4 form target); ticket creation
@@ -120,6 +124,16 @@ export const EVENT_DEFS: Record<string, EventDef> = {
     schemaVersion: 1,
     consumers: ["workflows"],
     workflowEvent: "campaign.sent",
+  },
+  // Schedule triggers (Phase 3-C): produced by cron/tick once per
+  // org per IST day (weekly = Mondays), idempotency-keyed.
+  "schedule.daily": {
+    schemaVersion: 1, consumers: ["workflows"],
+    workflowEvent: "schedule.daily",
+  },
+  "schedule.weekly": {
+    schemaVersion: 1, consumers: ["workflows"],
+    workflowEvent: "schedule.weekly",
   },
   "whatsapp.message_sent": {
     schemaVersion: 1,
@@ -238,6 +252,8 @@ export const WORKFLOW_TRIGGERS = [
   "task.overdue",
   "invoice.overdue",
   "leave.requested",
+  "schedule.daily",
+  "schedule.weekly",
 ] as const;
 
 /** Triggers with no producer anywhere — never offer or create these. */
@@ -521,4 +537,30 @@ export function isClaimable(
     return now.getTime() - new Date(row.locked_at).getTime() > OUTBOX_LOCK_STALE_MS;
   }
   return false;
+}
+
+/** IST calendar facts for schedule producers (UTC+5:30, no DST). */
+export function istCalendar(now = new Date()): {
+  day: string; weekday: number; // 0=Sunday … 1=Monday
+} {
+  const ist = new Date(now.getTime() + 330 * 60000);
+  return {
+    day: ist.toISOString().slice(0, 10),
+    weekday: ist.getUTCDay(),
+  };
+}
+
+/** Is a schedule trigger due on this IST day? Weekly = Monday. */
+export function scheduleTriggerDue(
+  trigger: string, now = new Date(),
+): boolean {
+  if (trigger === "schedule.daily") return true;
+  if (trigger === "schedule.weekly") return istCalendar(now).weekday === 1;
+  return false;
+}
+
+export function scheduleTriggerKey(
+  trigger: string, orgId: string, istDay: string,
+): string {
+  return `${trigger.replace(".", "-")}:${orgId}:${istDay}`;
 }

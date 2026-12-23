@@ -11,6 +11,7 @@ import { SubmitButton } from "@/components/submit-button";
 import { fmtDate } from "@/lib/utils";
 import { ListToolbar, NoResults } from "@/components/list-toolbar";
 import { filterByQuery, sortBy, countBy, expiryState } from "@/lib/list-enhance";
+import { computeQuoteTotals } from "@/lib/integration/quote-totals";
 
 export default async function QuotesPage({ searchParams }: { searchParams: Promise<{ accept_token?: string; done?: string; error?: string; q?: string; status?: string; sort?: string }> }) {
   const params = await searchParams;
@@ -115,19 +116,28 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
       {(quotes ?? []).length > 0 && (
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Send acceptance link</h2>
+          <p className="mt-1 text-sm text-slate-500">
+            The customer accepts the total computed from the quote&apos;s line
+            items, discount and GST — it is never typed in separately.
+          </p>
           <form action={createQuoteAcceptLink} className="mt-4 grid gap-3 sm:grid-cols-2">
             <Field label="Quote">
               <select name="quote_id" className={inputCls}>
-                {(quotes ?? []).map((q) => (
-                  <option key={q.id} value={q.id}>
-                    {(q.accounts as unknown as { name: string } | null)?.name ?? (q.deals as unknown as { title: string } | null)?.title ?? "Quote"} · {q.status}
-                  </option>
-                ))}
+                {(quotes ?? []).map((q) => {
+                  const t = computeQuoteTotals(
+                    (q.quote_items as unknown as { qty: number; unit_price_paise: number }[]) ?? [],
+                    (q as { discount_percent?: number }).discount_percent
+                  );
+                  return (
+                    <option key={q.id} value={q.id}>
+                      {(q.accounts as unknown as { name: string } | null)?.name ?? (q.deals as unknown as { title: string } | null)?.title ?? "Quote"} · {q.status} · ₹{(t.totalPaise / 100).toLocaleString("en-IN")} incl. GST
+                    </option>
+                  );
+                })}
               </select>
             </Field>
             <Field label="Customer name"><input name="customer_name" className={inputCls} /></Field>
             <Field label="Customer email"><input name="customer_email" type="email" className={inputCls} /></Field>
-            <Field label="Total incl. GST (₹)"><input name="total_rupees" type="number" min={1} step="0.01" required className={inputCls} /></Field>
             <div className="sm:col-span-2">
               <SubmitButton pendingText="Creating…" className="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
                 Create acceptance link

@@ -10,19 +10,39 @@ import { appAccess } from "@/lib/integration/permissions";
 import { canModuleAccess, moduleAnalytics, type AppField } from "@/lib/custom-apps/plan";
 import { modulePermissions, moduleStatus, type ModuleRow } from "@/lib/custom-apps/service";
 import Link from "next/link";
+import {
+  ANALYTICS_ROW_CAP, parseDateRange, truncationNotice,
+} from "@/lib/analytics-range";
 
-export default async function ReportsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string }> }) {
+export default async function ReportsPage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; from?: string; to?: string }> }) {
   const params = await searchParams;
   const org = await getOrgContext();
   if (!org) redirect("/onboarding");
   const supabase = await createClient();
+  const range = parseDateRange({ from: params.from, to: params.to });
+  // Date range applies in the query (not after a silent cap); every
+  // capped query is labelled below when it hits the cap.
+  const ranged = <Q,>(q: Q): Q => {
+    let query = q as { gte: (c: string, v: string) => unknown;
+                        lt: (c: string, v: string) => unknown };
+    if (range.fromIso) query = query.gte("created_at", range.fromIso) as typeof query;
+    if (range.toIsoExclusive)
+      query = query.lt("created_at", range.toIsoExclusive) as typeof query;
+    return query as Q;
+  };
   const [{ data: deals }, { data: stages }, { data: leads }, { data: activities }, { data: cases }] = await Promise.all([
-    supabase.from("deals").select("stage, amount_paise, probability, source, created_at, expected_close_date, owner_id, competitor, lost_reason, won_reason").eq("org_id", org.orgId),
+    ranged(supabase.from("deals").select("stage, amount_paise, probability, source, created_at, expected_close_date, owner_id, competitor, lost_reason, won_reason").eq("org_id", org.orgId)).limit(ANALYTICS_ROW_CAP),
     supabase.from("deal_stages").select("name, is_closed_won, is_closed_lost").eq("org_id", org.orgId).order("position"),
-    supabase.from("leads").select("source, status, created_at, first_name, last_name, score").eq("org_id", org.orgId),
-    supabase.from("activities").select("kind, created_at").eq("org_id", org.orgId).limit(1000),
-    supabase.from("cases").select("status").eq("org_id", org.orgId),
+    ranged(supabase.from("leads").select("source, status, created_at, first_name, last_name, score").eq("org_id", org.orgId)).limit(ANALYTICS_ROW_CAP),
+    ranged(supabase.from("activities").select("kind, created_at").eq("org_id", org.orgId)).limit(ANALYTICS_ROW_CAP),
+    ranged(supabase.from("cases").select("status, created_at").eq("org_id", org.orgId)).limit(ANALYTICS_ROW_CAP),
   ]);
+  const truncationNotes = [
+    truncationNotice({ shown: deals?.length ?? 0, cap: ANALYTICS_ROW_CAP, what: "deals" }),
+    truncationNotice({ shown: leads?.length ?? 0, cap: ANALYTICS_ROW_CAP, what: "leads" }),
+    truncationNotice({ shown: activities?.length ?? 0, cap: ANALYTICS_ROW_CAP, what: "activities" }),
+    truncationNotice({ shown: cases?.length ?? 0, cap: ANALYTICS_ROW_CAP, what: "cases" }),
+  ].filter(Boolean) as string[];
   const [{ data: okrs }, { data: contracts }] = await Promise.all([
     supabase.from("okrs")
       .select("id, objective, key_result, progress_percent, quarter, created_at")
@@ -99,6 +119,27 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
     <div className="mx-auto max-w-7xl space-y-8">
       <PageHeader title="Reports" sub="Your business, measured. All figures computed live from your records." />
       <DoneErrorBanner done={params.done} error={params.error} />
+      <Card className="p-4">
+        <form method="get" className="flex flex-wrap items-end gap-3">
+          <Field label="From"><input type="date" name="from" defaultValue={range.from ?? ""} className={inputCls} /></Field>
+          <Field label="To"><input type="date" name="to" defaultValue={range.to ?? ""} className={inputCls} /></Field>
+          <button className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Apply range</button>
+          <a href="/dashboard/reports" className="text-sm font-semibold text-slate-500 hover:text-slate-800">All time</a>
+          <span className="ml-auto flex gap-2 text-sm font-semibold">
+            {(["leads", "deals", "cases"] as const).map((entity) => (
+              <a key={entity}
+                href={`/api/reports-export?entity=${entity}${range.from ? `&from=${range.from}` : ""}${range.to ? `&to=${range.to}` : ""}`}
+                className="rounded-lg border border-slate-300 px-3 py-2 capitalize hover:border-indigo-400 hover:text-indigo-700">
+                Export {entity} CSV
+              </a>
+            ))}
+          </span>
+        </form>
+        <p className="mt-2 text-xs text-slate-500">Range: {range.label}. Exports use the same range and are formula-safe.</p>
+        {truncationNotes.map((note) => (
+          <p key={note} className="mt-1 text-xs font-semibold text-amber-700">⚠ {note}</p>
+        ))}
+      </Card>
       <ReportsDepth orgId={org.orgId} />
       {customAnalytics.length > 0 && (
         <Card className="p-5">
@@ -124,7 +165,7 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
         <Card className="p-5">
           <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Total pipeline</p>
           <p className="mt-2 text-2xl font-extrabold text-slate-900">{inrShort(allDeals.reduce((s, d) => s + d.amount_paise, 0))}</p>
-          <p className="mt-1 text-xs text-slate-500">{allDeals.length} deals all time</p>
+          <p className="mt-1 text-xs text-slate-500">{allDeals.length} deals · {range.label}</p>
         </Card>
         <Card className="p-5">
           <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Won revenue</p>

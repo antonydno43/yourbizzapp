@@ -100,3 +100,74 @@ probes the new column.
 - Live behaviour pending ram applying the migrations
   (Dec 19 + Dec 22 lists in `docs/IMPLEMENTATION_STATUS.md`)
   and retesting.
+
+## Phase 7 depth (Dec 23)
+
+- **File fields** (`file`): real uploads to the existing private
+  `org-files` bucket under `<org>/custom/<module>/<uuid>-<name>`,
+  extension allowlist + per-field accept list/size cap (≤25 MB),
+  signed-URL download on the record page, replaced/deleted record
+  files removed. Crafted paths (other workspace, traversal, URL)
+  never validate.
+- **Many-to-many** (`many-to-many`): record-id arrays in values plus
+  the `custom_record_links` junction (RLS + integrity guard:
+  same workspace, live never links test/sample), reverse related
+  lists, sample links test→test only.
+- **Formulas**: arithmetic plus `IF`, `COALESCE`, text
+  (`CONCAT/UPPER/LOWER/LEN/LEFT/RIGHT/CONTAINS`, `&`), date
+  (`TODAY/DAYS_BETWEEN/DATE_ADD/YEAR/MONTH/DAY`, date−date,
+  date+days), comparisons, `LOOKUP(field, "key")`,
+  `SUM/COUNT/AVG/MIN/MAX_RELATED("entity", "field")` rollups over
+  child records and `*_LINKED` over many-to-many targets. Context
+  is loaded org/environment-scoped in service.ts; without context
+  aggregates are blank, never guessed. Computed values may be
+  text/date/boolean, not only numbers.
+- **Conditional rules**: `visibleIf` (incl. `endsWith`),
+  `requiredIf`, per-field `editableRoles` (non-editors keep the
+  stored value). A DB trigger additionally refuses authenticated
+  writes that set a field the role may not see/edit, and
+  `custom_records_visible(module, env, limit)` returns rows with
+  restricted keys stripped for direct-API readers.
+- **Approvals**: `config.approval` opens a `custom_app_approvals`
+  request on live create/update (status-field aware); approver
+  roles decide on the record page (nobody approves their own
+  request except owner/admin), decision writes the status value
+  back and fires `custom_record.updated`. Schema-change approval
+  requests carry the diff; deciding never auto-publishes.
+- **Reports/charts**: `config.reports` (count/group_by/sum/avg/
+  min/max/monthly, bar/line/pie/number) rendered on the dashboard
+  over live records only, with sensible defaults; CSV shaping in
+  `phase7.ts:reportToCsv`. Dashboard widgets also gained
+  avg/min/max/monthly.
+- **Workflows**: config workflow specs validate trigger/action
+  against the existing Automation engine, install inactive with
+  module + optional field conditions and action params.
+- **API/webhooks**: `GET/POST /api/v1/custom-records` (API-key,
+  published modules, live only, same checked write path);
+  `custom_record.created/updated/deleted` are outbound-webhook
+  events through the existing outbox/signer (Settings picker).
+- **Versioning**: publish snapshots schema into
+  `custom_schema_versions` (DB trigger snapshots any published
+  schema write); Design tab lists versions and restores one into
+  the draft, publish gate reapplies.
+- **Sample isolation** is verified, not assumed:
+  `phase7.ts:verifySampleIsolation` flags sample-not-test and
+  live→test links; reports/analytics/search exclude samples.
+
+Migration: `20261223261000_phase7_custom_apps.sql` (additive;
+junction/approvals/versions tables with RLS + grants, field guard,
+stripped-values RPC, webhook event widening, `notify pgrst`).
+Pre-migration, many-to-many/approval saves that need the new
+tables fail honestly naming the migration; other record saves
+keep working.
+
+Phase 7 honest limits: raw PostgREST `SELECT values` can still
+read restricted field keys for a role allowed to view the record
+(RLS cannot strip JSONB keys; the RPC + write guard are the
+DB-enforced paths — closing the raw read needs column revoke +
+migrating every authenticated reader). Storage policies are
+workspace-member scoped, so a member who learns a file path could
+fetch it outside the field-visibility check. Related rollups read
+at most 500 child records. Schema approval does not replace the
+explicit publish tick. Reports render over the module page's
+fetched record window.

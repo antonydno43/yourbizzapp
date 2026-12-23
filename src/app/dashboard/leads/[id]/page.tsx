@@ -4,6 +4,8 @@ import { RecordFiles } from "@/components/record-files";
 import { RecordTimeline } from "@/components/record-timeline";
 import { JourneyCard } from "@/components/journey-card";
 import { Customer360Card } from "@/components/customer-360";
+import { LifecycleTraceCard } from "@/components/lifecycle-trace";
+import { CadenceCard } from "@/components/cadence-card";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
@@ -14,6 +16,8 @@ import { updateLead, deleteLead, convertLead, addNote, sendWhatsAppMessage, send
 import { logCallOutcome, saveMeetingNotes } from "../../batch3-actions";
 import { completeness, emailTypoSuggestion, isIndianMobile, looksJunkLead } from "@/lib/quality";
 import { toggleLeadVip, toggleDoNotContact } from "../../batch4-actions";
+import { hiddenFields, stripHiddenFields } from "@/lib/crm-depth";
+import { loadFieldAccess, loadScoringWeights } from "@/lib/crm-permissions";
 
 export default async function LeadDetailPage({
   params,
@@ -28,30 +32,39 @@ export default async function LeadDetailPage({
   const query = await searchParams;
   const supabase = await createClient();
 
-  const { data: lead } = await supabase
+  const { data: leadRow } = await supabase
     .from("leads")
     .select("*")
     .eq("id", id)
     .eq("org_id", org.orgId)
     .single();
-  if (!lead) notFound();
+  if (!leadRow) notFound();
+  // Field-level permissions: hidden values are stripped server-side
+  // before anything renders.
+  const hidden = hiddenFields(await loadFieldAccess(supabase, org.orgId, "leads", org.role));
+  const lead = stripHiddenFields(
+    leadRow as unknown as Record<string, unknown>, hidden
+  ) as typeof leadRow;
 
   const [{ data: notes }, { data: activities }] = await Promise.all([
     supabase.from("notes").select("*").eq("org_id", org.orgId).eq("related_type", "lead").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
     supabase.from("activities").select("*").eq("org_id", org.orgId).eq("related_type", "lead").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
   ]);
 
-  const lastAct = activities?.[0]?.created_at as string | undefined;
+  const engagement = [...(activities ?? []), ...(notes ?? [])]
+    .map((r) => r.created_at as string).sort().reverse();
+  const lastAct = engagement[0];
+  const weights = await loadScoringWeights(supabase, org.orgId);
   const breakdown = scoreLead({
-    source: lead.source,
-    status: lead.status,
-    hasEmail: !!lead.email,
-    hasPhone: !!lead.phone,
-    hasCompany: !!lead.company,
-    daysSinceCreated: daysAgo(lead.created_at) ?? 0,
-    activityCount: activities?.length ?? 0,
+    source: leadRow.source,
+    status: leadRow.status,
+    hasEmail: !!leadRow.email,
+    hasPhone: !!leadRow.phone,
+    hasCompany: !!leadRow.company,
+    daysSinceCreated: daysAgo(leadRow.created_at) ?? 0,
+    activityCount: Math.min(50, engagement.length),
     lastActivityDaysAgo: lastAct ? daysAgo(lastAct) : null,
-  });
+  }, weights);
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
@@ -62,14 +75,18 @@ export default async function LeadDetailPage({
             {lead.first_name} {lead.last_name}
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            {lead.company ?? "No company"} · {lead.email ?? "No email"} · {lead.phone ?? "No phone"}
+            {hidden.has("company") ? "Company hidden" : (lead.company ?? "No company")} · {hidden.has("email") ? "Email hidden" : (lead.email ?? "No email")} · {hidden.has("phone") ? "Phone hidden" : (lead.phone ?? "No phone")}
           </p>
         </div>
         <div className="flex gap-2">
           <Badge tone={lead.status === "converted" ? "green" : lead.status === "qualified" ? "indigo" : "amber"}>{lead.status}</Badge>
-          <Badge tone={lead.score >= 70 ? "red" : lead.score >= 40 ? "amber" : "slate"}>
-            Score {lead.score} · {lead.rating}
-          </Badge>
+          {hidden.has("score") ? (
+            <Badge tone="slate">Score hidden for your role</Badge>
+          ) : (
+            <Badge tone={breakdown.band === "hot" ? "red" : breakdown.band === "warm" ? "amber" : "slate"}>
+              Score {breakdown.score} · {breakdown.band}
+            </Badge>
+          )}
         </div>
       </div>
 
@@ -318,8 +335,10 @@ export default async function LeadDetailPage({
         </Card>
       </div>
       <JourneyCard leadId={lead.id} leadName={`${lead.first_name} ${lead.last_name}`.trim()} />
+      <LifecycleTraceCard orgId={org.orgId} leadId={lead.id} contactId={lead.converted_contact_id} />
+      <CadenceCard orgId={org.orgId} kind="lead" recordId={lead.id} email={lead.email} name={`${lead.first_name} ${lead.last_name}`.trim()} />
       <Customer360Card org={org} kind="lead" id={lead.id} />
-      <RecordTimeline orgId={org.orgId} relatedType="lead" relatedId={lead.id} />
+      <RecordTimeline orgId={org.orgId} relatedType="lead" relatedId={lead.id} email={lead.email} />
       <RecordFiles orgId={org.orgId} relatedType="lead" relatedId={lead.id} back={`/dashboard/leads/${lead.id}`} />
     </div>
   );

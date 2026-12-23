@@ -115,7 +115,7 @@ export default async function PublicFormPage({
               <p className="mt-1 text-sm text-slate-500">
                 Share your details and we will reach out shortly.
               </p>
-              {query.error && query.error !== "invalid" && (
+              {query.error && query.error !== "invalid" && query.error !== "file" && query.error !== "consent" && (
                 <p role="alert" className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">
                   Something went wrong sending your details — please check them and try again.
                 </p>
@@ -123,6 +123,12 @@ export default async function PublicFormPage({
               {query.error === "invalid" && (
                 <p role="alert" className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">
                   Please complete the required fields and check your email/phone.
+                </p>
+              )}
+              {query.error === "file" && (
+                <p role="alert" className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">
+                  Your file could not be uploaded — please attach a PDF, image
+                  or document up to 4 MB and try again. Nothing was submitted.
                 </p>
               )}
               {query.error === "consent" && (

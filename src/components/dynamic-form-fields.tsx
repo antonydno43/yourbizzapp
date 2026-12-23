@@ -70,6 +70,7 @@ export function DynamicFormFields({
 
   const page = Math.min(step, Math.max(0, pages.length - 1));
   const isLast = page >= pages.length - 1;
+  const pageFieldIds = new Set((pages[page] ?? []).map((f) => f.id));
 
   function set(id: string, value: string) {
     beaconStart();
@@ -84,6 +85,11 @@ export function DynamicFormFields({
 
   function renderField(field: FormField) {
     const name = `ans_${field.id}`;
+    // All visible fields stay mounted (off-page ones hidden) so a
+    // chosen file survives page/card navigation; browser-required
+    // only applies on the page the respondent can actually see —
+    // the server re-checks every visible required field anyway.
+    const req = !!field.required && pageFieldIds.has(field.id);
     const value = answers[field.id] ?? "";
     const label = (
       <label className="mb-1.5 block text-sm font-medium text-slate-700">
@@ -108,14 +114,14 @@ export function DynamicFormFields({
       case "address":
       case "subform":
         return (<div>{label}
-          <textarea name={name} required={field.required} rows={field.type === "subform" ? 4 : 3}
+          <textarea name={name} required={req} rows={field.type === "subform" ? 4 : 3}
             placeholder={field.placeholder} className={inputCls}
             value={value} onChange={(e) => set(field.id, e.target.value)} />
         </div>);
       case "dropdown":
       case "appointment":
         return (<div>{label}
-          <select name={name} required={field.required} className={inputCls}
+          <select name={name} required={req} className={inputCls}
             value={value} onChange={(e) => set(field.id, e.target.value)}>
             <option value="">Select…</option>
             {(field.options ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
@@ -136,7 +142,7 @@ export function DynamicFormFields({
             {(field.options ?? []).map((o) => (
               <label key={o} className={`cursor-pointer rounded-xl border px-4 py-2.5 text-sm font-medium transition ${
                 value === o ? "border-indigo-600 bg-indigo-50 text-indigo-800" : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"}`}>
-                <input type="radio" name={name} value={o} required={field.required}
+                <input type="radio" name={name} value={o} required={req}
                   checked={value === o} onChange={() => set(field.id, o)} className="sr-only" />
                 {field.type === "image_choice" ? `🖼 ${o}` : o}
               </label>
@@ -169,7 +175,7 @@ export function DynamicFormFields({
             {["Yes", "No"].map((o) => (
               <label key={o} className={`flex-1 cursor-pointer rounded-xl border px-4 py-3 text-center text-sm font-semibold transition ${
                 value === o ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"}`}>
-                <input type="radio" name={name} value={o} required={field.required}
+                <input type="radio" name={name} value={o} required={req}
                   checked={value === o} onChange={() => set(field.id, o)} className="sr-only" />
                 {o}
               </label>
@@ -307,7 +313,7 @@ export function DynamicFormFields({
       case "consent":
         return (
           <label className="flex items-start gap-2.5 rounded-xl bg-slate-50 px-4 py-3 text-sm text-slate-700">
-            <input type="checkbox" name={name} value="agreed" required={field.required}
+            <input type="checkbox" name={name} value="agreed" required={req}
               checked={value === "agreed"}
               onChange={(e) => set(field.id, e.target.checked ? "agreed" : "")}
               className="mt-0.5 h-4 w-4 rounded" />
@@ -340,11 +346,20 @@ export function DynamicFormFields({
           <input type="hidden" name={name} value={value} />
         </div>);
       case "file":
+        // Real upload: the file itself posts as file_<fieldId> and
+        // the server stores it in the private org-files bucket
+        // (type allowlist + 4 MB cap enforced server-side). The
+        // filename in state is only for conditional logic/labels.
         return (<div>{label}
-          <input type="file" aria-label={field.label}
+          <input type="file" name={`file_${field.id}`} required={req}
+            aria-label={field.label}
+            accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.txt,.csv,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.mp3,.mp4,.wav"
             onChange={(e) => set(field.id, e.target.files?.[0]?.name ?? "")}
             className="w-full rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm" />
-          <input type="hidden" name={name} value={value} />
+          <p className="mt-1 text-xs text-slate-400">
+            PDF, image or document, up to 4 MB — uploaded with your submission.
+            {value ? ` Selected: ${value}` : ""}
+          </p>
         </div>);
       default: {
         const inputType =
@@ -356,10 +371,16 @@ export function DynamicFormFields({
           field.type === "datetime" ? "datetime-local" :
           ["number", "decimal", "currency", "payment"].includes(field.type) ? "number" : "text";
         return (<div>{label}
-          <input name={name} type={inputType} required={field.required}
+          <input name={name} type={inputType} required={req}
             step={field.type === "decimal" || field.type === "currency" || field.type === "payment" ? "0.01" : undefined}
             placeholder={field.placeholder} className={inputCls}
             value={value} onChange={(e) => set(field.id, e.target.value)} />
+          {field.type === "payment" && (
+            <p className="mt-1 text-xs text-slate-400">
+              This records the amount only — no payment is taken on this
+              form. The business will share payment details separately.
+            </p>
+          )}
         </div>);
       }
     }
@@ -376,16 +397,13 @@ export function DynamicFormFields({
         </div>
       )}
       <div className="grid grid-cols-1 gap-5 [&>*]:min-w-0 sm:grid-cols-2">
-        {(pages[page] ?? []).map((field) => (
-          <div key={field.id} className={field.width === "half" && mode !== "card" ? "" : "sm:col-span-2"}>
+        {visible.filter((f) => f.type !== "page_break").map((field) => (
+          <div key={field.id}
+            className={`${field.width === "half" && mode !== "card" ? "" : "sm:col-span-2"}${pageFieldIds.has(field.id) ? "" : " hidden"}`}>
             {renderField(field)}
           </div>
         ))}
       </div>
-      {/* Keep off-page answers in the submission */}
-      {visible.filter((f) => !(pages[page] ?? []).includes(f)).map((f) => (
-        <input key={f.id} type="hidden" name={`ans_${f.id}`} value={answers[f.id] ?? ""} />
-      ))}
       <div className="flex gap-2">
         {page > 0 && (
           <button type="button" onClick={() => setStep(page - 1)}

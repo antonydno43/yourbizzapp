@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
-import { isPaidPlanId, planById } from "@/lib/plans";
+import { isPaidPlanId, monthlyChargePaise, planById } from "@/lib/plans";
 import { rateLimitRequest } from "@/lib/rate-limit";
 
 /**
@@ -65,6 +65,21 @@ export async function POST(request: Request) {
   }
 
   let razorpayPlanId = sub?.plan === plan.id ? sub.razorpay_plan_id : null;
+  if (razorpayPlanId) {
+    // A cached Razorpay plan from before GST charging carries the
+    // ex-GST amount; reusing it would charge an amount activation
+    // now rejects. Verify the cached plan's amount, else recreate.
+    const check = await fetch(
+      `https://api.razorpay.com/v1/plans/${razorpayPlanId}`,
+      { headers }
+    ).catch(() => null);
+    const checkJson = (await check?.json().catch(() => ({}))) as {
+      item?: { amount?: number };
+    };
+    if (!check?.ok || checkJson.item?.amount !== monthlyChargePaise(plan)) {
+      razorpayPlanId = null;
+    }
+  }
   if (!razorpayPlanId) {
     const planRes = await fetch("https://api.razorpay.com/v1/plans", {
       method: "POST",
@@ -74,9 +89,10 @@ export async function POST(request: Request) {
         interval: 1,
         item: {
           name: `YourBizz ${plan.name}`,
-          amount: plan.pricePaise,
+          // Price + 18% GST, as advertised ("+ GST") — see plans.ts.
+          amount: monthlyChargePaise(plan),
           currency: "INR",
-          description: `YourBizz ${plan.name} plan, billed monthly`,
+          description: `YourBizz ${plan.name} plan incl. GST, billed monthly`,
         },
         notes: { plan: plan.id },
       }),

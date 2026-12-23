@@ -75,7 +75,7 @@ export const FIELD_TYPES: FieldTypeDef[] = [
   { type: "consent", label: "Consent checkbox", group: "Uploads & legal", icon: "✔" },
   // Advanced
   { type: "calculation", label: "Calculation", group: "Advanced", icon: "∑" },
-  { type: "payment", label: "Payment amount ₹", group: "Advanced", icon: "💳" },
+  { type: "payment", label: "Amount to pay ₹ (recorded, not collected)", group: "Advanced", icon: "💳" },
   { type: "subform", label: "Repeatable rows", group: "Advanced", icon: "⧉" },
   { type: "hidden", label: "Hidden field", group: "Advanced", icon: "👁" },
   { type: "unique_id", label: "Unique ID", group: "Advanced", icon: "🆔", displayOnly: true },
@@ -146,7 +146,7 @@ export const FORM_TEMPLATES: { name: string; fields: () => FormField[] }[] = [
       { ...newField("phone"), label: "Phone", required: true },
       { ...newField("address"), label: "Delivery address" },
       { ...newField("subform"), label: "Items (one per line: item × qty)" },
-      { ...newField("payment"), label: "Amount to pay (₹)" },
+      { ...newField("payment"), label: "Amount to pay (₹) — pay later, not collected here" },
     ],
   },
   {
@@ -167,7 +167,7 @@ export const FORM_TEMPLATES: { name: string; fields: () => FormField[] }[] = [
       { ...newField("phone"), label: "Phone", width: "half" },
       { ...newField("dropdown"), label: "Position", options: ["Sales", "Support", "Engineering", "Operations"] },
       { ...newField("number"), label: "Years of experience" },
-      { ...newField("file"), label: "Resume (link or file name)" },
+      { ...newField("file"), label: "Resume (PDF/document, up to 4 MB)" },
       { ...newField("signature"), label: "Signature" },
     ],
   },

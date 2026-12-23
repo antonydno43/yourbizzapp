@@ -20,16 +20,29 @@
  * types, defaults, unique flag, min/max/length/pattern validation
  * spec, and a screens spec (list/detail/form/dashboard) in config.
  * All additions are optional keys inside the existing fields/config
- * JSONB, so old stored schemas keep working unchanged. A file field
- * type is deliberately NOT added: there is no storage/upload wiring
- * for custom records yet, and a name-only field would fake it.
+ * JSONB, so old stored schemas keep working unchanged.
+ *
+ * Phase 7: file fields (real private-bucket storage, ./phase7.ts +
+ * service upload), many-to-many link fields (junction table),
+ * richer formulas (date/text/lookup/related aggregates in
+ * ./expressions.ts), requiredIf + per-field editableRoles,
+ * report specs, record-approval config and workflow specs with
+ * conditions/params. All optional JSONB keys; old schemas unchanged.
  */
 
 import {
-  cmp, evaluateExpression, evaluateFormula, fieldEq, fieldRef, isBlank,
-  or, parseFormula, validateExpression, validateFormula,
+  cmp, evaluateExpression, evaluateFormulaValue, fieldEq, fieldRef,
+  isBlank, or, parseFormula, validateExpression, validateFormula,
   type Expr, type ExprContext,
 } from "./expressions.ts";
+import {
+  CUSTOM_WORKFLOW_ACTIONS, CUSTOM_WORKFLOW_TRIGGERS, FILE_EXTENSIONS,
+  MAX_FILE_MB, isCustomFilePath, validateReportSpec,
+  type ApprovalConfig, type CustomWorkflowSpec, type ReportSpec,
+} from "./phase7.ts";
+
+export type { ApprovalConfig, CustomWorkflowSpec, ReportSpec }
+  from "./phase7.ts";
 
 export type { Expr, ExprContext } from "./expressions.ts";
 
@@ -40,6 +53,8 @@ export const FIELD_TYPES = [
   "select", "checkbox", "email", "phone", "lookup",
   // Phase 2: computed (formula), multi-select, datetime, user/assignee.
   "computed", "multi-select", "datetime", "user",
+  // Phase 7: file (private storage path), many-to-many (record ids).
+  "file", "many-to-many",
 ] as const;
 export type FieldType = (typeof FIELD_TYPES)[number];
 
@@ -77,6 +92,15 @@ export interface AppField {
   /** Roles that may see this field; absent = unrestricted, [] = owner/admin only. */
   visibleRoles?: string[];
   visible_roles?: string[];
+  /** Roles that may EDIT this field; absent = anyone who can edit the
+   *  record, [] = owner/admin only. Others keep the stored value. */
+  editableRoles?: string[];
+  /** Required only when the expression holds (conditional required). */
+  requiredIf?: Expr;
+  /** File fields: allowed extensions (subset of FILE_EXTENSIONS). */
+  fileAccept?: string[];
+  /** File fields: max upload size in MB (capped at MAX_FILE_MB). */
+  fileMaxMb?: number;
   /** Explicit public-page marking (custom-list embed allowlist). */
   public?: boolean;
 }
@@ -88,7 +112,7 @@ export interface EntityPermissions {
 }
 
 export interface DashboardWidget {
-  kind: "count" | "group_by" | "sum";
+  kind: "count" | "group_by" | "sum" | "avg" | "min" | "max" | "monthly";
   field?: string;
   label: string;
 }
@@ -115,12 +139,17 @@ export interface ValidationRule {
 }
 
 export interface EntityConfig {
-  relationships: { field: string; toEntity: string; kind: "lookup" }[];
+  relationships: { field: string; toEntity: string;
+    kind: "lookup" | "many-to-many" }[];
   views: { listColumns: string[]; detailFields: string[]; searchable: string[] };
   form: { fields: string[] };
   dashboard: { widgets: DashboardWidget[] };
   permissions: EntityPermissions;
-  workflows: { name: string; trigger: string; action: string }[];
+  workflows: CustomWorkflowSpec[];
+  /** Report/chart specs rendered on the dashboard screen. */
+  reports?: ReportSpec[];
+  /** Record approval flow (request on save, decide in module). */
+  approval?: ApprovalConfig;
   screens?: ScreenSpec[];
   validationRules?: ValidationRule[];
   /** field key -> roles that may see it ([] = owner/admin only). */
@@ -203,7 +232,7 @@ function configFor(name: string, slug: string, fields: AppField[]): EntityConfig
       : []),
   ];
   const listColumns = fields
-    .filter((f) => !["textarea", "multi-select"].includes(f.type))
+    .filter((f) => !["textarea", "multi-select", "many-to-many"].includes(f.type))
     .slice(0, 4).map((f) => f.key);
   const detailFields = fields.map((f) => f.key);
   // Computed fields are read-only: shown on list/detail, never on the form.
@@ -211,13 +240,15 @@ function configFor(name: string, slug: string, fields: AppField[]): EntityConfig
   const singular = name.replace(/s$/, "");
   return {
     relationships: fields
-      .filter((f) => f.type === "lookup" && f.lookupEntity)
-      .map((f) => ({ field: f.key, toEntity: f.lookupEntity!, kind: "lookup" as const })),
+      .filter((f) => (f.type === "lookup" || f.type === "many-to-many") &&
+        f.lookupEntity)
+      .map((f) => ({ field: f.key, toEntity: f.lookupEntity!,
+        kind: f.type as "lookup" | "many-to-many" })),
     views: {
       listColumns,
       detailFields,
       searchable: fields
-        .filter((f) => ["text", "email", "phone", "select", "multi-select", "user"].includes(f.type))
+        .filter((f) => ["text", "email", "phone", "select", "multi-select", "user", "file"].includes(f.type))
         .map((f) => f.key),
     },
     form: { fields: formFields },
@@ -466,6 +497,7 @@ function explicitEntities(brief: string): string[] {
 function enrichFromPrompt(entities: AppEntity[], brief: string, assumptions: string[]): void {
   const text = brief.toLowerCase();
   const touched = new Set<AppEntity>();
+  const pendingApproval = new Set<AppEntity>();
   const addField = (e: AppEntity, f: AppField) => {
     if (e.fields.some((x) => x.key === f.key)) return;
     e.fields.push(f);
@@ -558,8 +590,39 @@ function enrichFromPrompt(entities: AppEntity[], brief: string, assumptions: str
       { options: ["Urgent", "Follow-up", "VIP", "Internal"] }));
   if (/\b(date and time|datetime|starts? at|scheduled at|appointment time)\b/.test(text))
     addField(entities[0], F("Scheduled at", "datetime"));
+  if (/\b(file upload|attach(ment|ed)?|upload (a )?(file|document|photo|image)|document upload)\b/.test(text)) {
+    addField(entities[0], F("Attachment", "file", { fileMaxMb: 10 }));
+    assumptions.push(`${entities[0].name}.Attachment stores a real file in your private workspace storage.`);
+  }
+  if (/\b(approval|approve|sign[- ]?off)\b/.test(text)) {
+    const host = entities[0];
+    const status = host.fields.find((f) => f.type === "select" &&
+      /^(status|stage)$/.test(f.key));
+    if (status && !status.options?.includes("Pending approval")) {
+      status.options = [...(status.options ?? []),
+        "Pending approval", "Approved", "Rejected"];
+      touched.add(host);
+    }
+    assumptions.push(
+      `${host.name} records can request approval; owners/admins/managers decide from the record page.`);
+    // Config is rebuilt below for touched entities; approval is
+    // attached after that rebuild via pendingApproval.
+    pendingApproval.add(host);
+  }
 
   for (const e of touched) e.config = configFor(e.name, e.slug, e.fields);
+  for (const e of pendingApproval) {
+    const status = e.fields.find((f) => f.type === "select" &&
+      /^(status|stage)$/.test(f.key));
+    e.config.approval = {
+      enabled: true, approverRoles: ["owner", "admin", "manager"],
+      ...(status ? {
+        statusField: status.key, pendingValue: "Pending approval",
+        approvedValue: "Approved", rejectedValue: "Rejected",
+      } : {}),
+      on: "both",
+    };
+  }
 }
 
 /**
@@ -657,6 +720,26 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
       for (const role of f.visibleRoles ?? f.visible_roles ?? [])
         if (!ALL_ROLES.includes(role as typeof ALL_ROLES[number]))
           issues.push({ severity: "error", message: `${e.name}.${f.label}: unknown role “${role}” in field visibility.` });
+      for (const role of f.editableRoles ?? [])
+        if (!ALL_ROLES.includes(role as typeof ALL_ROLES[number]))
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: unknown role “${role}” in editable roles.` });
+      if (f.requiredIf)
+        for (const err of validateExpression(f.requiredIf,
+            { fieldKeys: e.fields.map((x) => x.key) }))
+          issues.push({ severity: "error", message: `${e.name}.${f.label} requiredIf: ${err}` });
+      if (f.type === "file") {
+        for (const ext of f.fileAccept ?? [])
+          if (!(FILE_EXTENSIONS as readonly string[])
+              .includes(ext.toLowerCase().replace(/^\./, "")))
+            issues.push({ severity: "error", message: `${e.name}.${f.label}: file type “${ext}” is not allowed.` });
+        if (f.fileMaxMb !== undefined &&
+            (!(f.fileMaxMb > 0) || f.fileMaxMb > MAX_FILE_MB))
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: file size limit must be 1–${MAX_FILE_MB} MB.` });
+        if (f.unique)
+          issues.push({ severity: "error", message: `${e.name}.${f.label}: unique does not apply to file fields.` });
+      } else if (f.fileAccept || f.fileMaxMb !== undefined) {
+        issues.push({ severity: "error", message: `${e.name}.${f.label}: file settings only apply to file fields.` });
+      }
       keys.add(f.key);
       if (!FIELD_TYPES.includes(f.type))
         issues.push({ severity: "error", message: `${e.name}.${f.label}: unknown type “${f.type}”.` });
@@ -681,7 +764,7 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
         for (const err of validateExpression(f.visibleIf,
             { fieldKeys: e.fields.map((x) => x.key) }))
           issues.push({ severity: "error", message: `${e.name}.${f.label} visibleIf: ${err}` });
-      if (f.unique && ["textarea", "multi-select", "checkbox", "computed"].includes(f.type))
+      if (f.unique && ["textarea", "multi-select", "checkbox", "computed", "many-to-many", "file"].includes(f.type))
         issues.push({ severity: "error", message: `${e.name}.${f.label}: unique does not apply to ${f.type} fields.` });
       if (f.defaultValue !== undefined) {
         if (f.type === "select" && typeof f.defaultValue === "string" &&
@@ -715,10 +798,13 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
           }
         }
       }
-      if (f.type === "lookup" && (!f.lookupEntity || !plan.entities.some((x) => x.slug === f.lookupEntity)))
-        issues.push({ severity: "error", message: `${e.name}.${f.label}: lookup target “${f.lookupEntity}” is not an entity in this app.` });
+      if ((f.type === "lookup" || f.type === "many-to-many") &&
+          (!f.lookupEntity || !plan.entities.some((x) => x.slug === f.lookupEntity)))
+        issues.push({ severity: "error", message: `${e.name}.${f.label}: ${f.type} target “${f.lookupEntity}” is not an entity in this app.` });
       if (f.type === "lookup" && f.lookupEntity === e.slug)
         issues.push({ severity: "warning", message: `${e.name}.${f.label}: self-lookup (parent record).` });
+      if (f.type === "many-to-many" && f.lookupEntity === e.slug)
+        issues.push({ severity: "warning", message: `${e.name}.${f.label}: self many-to-many (related records of the same entity).` });
     }
     // Computed fields may chain (total → tax) but never cycle.
     const computedRefs = new Map<string, string[]>();
@@ -812,9 +898,38 @@ export function validateAppPlan(plan: CustomAppPlan): PlanIssue[] {
     if (e.config.recordScope &&
         !["own", "team", "org"].includes(e.config.recordScope))
       issues.push({ severity: "error", message: `${e.name}: unknown record scope “${e.config.recordScope}”.` });
-    for (const wf of e.config.workflows ?? [])
-      if (!["custom_record.created", "custom_record.updated", "custom_record.deleted"].includes(wf.trigger))
+    for (const wf of e.config.workflows ?? []) {
+      if (!(CUSTOM_WORKFLOW_TRIGGERS as readonly string[]).includes(wf.trigger))
         issues.push({ severity: "error", message: `${e.name}: workflow “${wf.name}” trigger “${wf.trigger}” is not a custom-record trigger.` });
+      if (!(CUSTOM_WORKFLOW_ACTIONS as readonly string[]).includes(wf.action))
+        issues.push({ severity: "error", message: `${e.name}: workflow “${wf.name}” action “${wf.action}” is not an Automation action.` });
+      if (wf.conditionField && !fieldKeys.includes(wf.conditionField))
+        issues.push({ severity: "error", message: `${e.name}: workflow “${wf.name}” condition names unknown field “${wf.conditionField}”.` });
+    }
+    const reportIds = new Set<string>();
+    for (const report of e.config.reports ?? []) {
+      if (reportIds.has(report.id))
+        issues.push({ severity: "error", message: `${e.name}: duplicate report id “${report.id}”.` });
+      reportIds.add(report.id);
+      for (const err of validateReportSpec(report, e.fields))
+        issues.push({ severity: "error", message: `${e.name}: ${err}` });
+    }
+    const approval = e.config.approval;
+    if (approval?.enabled) {
+      for (const role of approval.approverRoles ?? [])
+        if (!ALL_ROLES.includes(role as typeof ALL_ROLES[number]))
+          issues.push({ severity: "error", message: `${e.name}: unknown approver role “${role}”.` });
+      if (approval.statusField) {
+        const sf = e.fields.find((f) => f.key === approval.statusField);
+        if (!sf)
+          issues.push({ severity: "error", message: `${e.name}: approval status field “${approval.statusField}” does not exist.` });
+        else if (sf.type === "select")
+          for (const v of [approval.pendingValue, approval.approvedValue,
+                           approval.rejectedValue])
+            if (v && !(sf.options ?? []).includes(v))
+              issues.push({ severity: "error", message: `${e.name}: approval value “${v}” is not an option of ${sf.label}.` });
+      }
+    }
   }
   return issues;
 }
@@ -892,6 +1007,32 @@ export function diffSchema(
       if (of_.visibleIf && !nf.visibleIf)
         changes.push({ kind: "destructive", entity: old.slug,
           detail: `Remove the show/hide rule from ${next.name}.${of_.label} (it would always show)` });
+      // Editable-roles widening (absent = everyone who can edit).
+      if (of_.editableRoles && !nf.editableRoles)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Make ${next.name}.${of_.label} editable by every editor role` });
+      else if (of_.editableRoles && nf.editableRoles)
+        for (const role of nf.editableRoles)
+          if (!of_.editableRoles.includes(role))
+            changes.push({ kind: "destructive", entity: old.slug,
+              detail: `Make ${next.name}.${of_.label} editable by role “${role}”` });
+      if (of_.requiredIf && !nf.requiredIf)
+        changes.push({ kind: "destructive", entity: old.slug,
+          detail: `Remove the conditional-required rule from ${next.name}.${of_.label}` });
+      if (of_.type === "file" && nf.type === "file") {
+        const before = new Set((of_.fileAccept ?? []).map((x) => x.toLowerCase()));
+        if (before.size && !(nf.fileAccept ?? []).length)
+          changes.push({ kind: "destructive", entity: old.slug,
+            detail: `Allow every file type on ${next.name}.${of_.label}` });
+        else if (before.size)
+          for (const ext of nf.fileAccept ?? [])
+            if (!before.has(ext.toLowerCase()))
+              changes.push({ kind: "destructive", entity: old.slug,
+                detail: `Allow .${ext} files on ${next.name}.${of_.label}` });
+        if ((nf.fileMaxMb ?? 10) > (of_.fileMaxMb ?? 10))
+          changes.push({ kind: "destructive", entity: old.slug,
+            detail: `Raise ${next.name}.${of_.label} file size limit to ${nf.fileMaxMb} MB` });
+      }
       if (of_.unique && !nf.unique)
         changes.push({ kind: "destructive", entity: old.slug,
           detail: `Drop uniqueness from ${next.name}.${of_.label}` });
@@ -921,6 +1062,9 @@ export function diffSchema(
         if (!oldPerms[action].includes(role))
           changes.push({ kind: "destructive", entity: old.slug,
             detail: `Widen ${next.name} ${action} permission to role “${role}”` });
+    if (old.config?.approval?.enabled && !next.config.approval?.enabled)
+      changes.push({ kind: "destructive", entity: old.slug,
+        detail: `Turn off record approvals on ${next.name}` });
     const scopeRank = { own: 0, team: 1, org: 2 } as const;
     const oldScope = old.config?.recordScope ?? "org";
     const newScope = next.config.recordScope ?? "org";
@@ -990,6 +1134,24 @@ export const visibleFields = (
   fields: AppField[], values: Record<string, unknown>, user?: ExprContext["user"]
 ): AppField[] => fields.filter((f) => isFieldVisible(f, values, user));
 
+/** Required right now: static flag, or requiredIf holds. */
+export function isFieldRequired(
+  field: AppField, values: Record<string, unknown>,
+  user?: ExprContext["user"],
+): boolean {
+  if (field.required) return true;
+  if (!field.requiredIf) return false;
+  return evaluateExpression(field.requiredIf,
+    { field: values, this: values, user });
+}
+
+/** May this role edit the field? Owner/admin always; absent = yes. */
+export function canEditField(field: AppField, role?: string): boolean {
+  if (!role || role === "owner" || role === "admin") return true;
+  if (!field.editableRoles) return true;
+  return field.editableRoles.includes(role);
+}
+
 export interface ValidateRecordOptions {
   user?: ExprContext["user"];
   /** Entity validation rules (config.validationRules). */
@@ -1031,26 +1193,36 @@ export function validateRecordValues(
       clean[f.key] = raw === true || raw === "on" || raw === "true";
       continue;
     }
-    if (f.type === "multi-select") {
+    if (f.type === "multi-select" || f.type === "many-to-many") {
       const list = (Array.isArray(raw) ? raw
         : typeof raw === "string" && raw.trim() ? raw.split(",") : [])
         .map((x) => String(x).trim()).filter(Boolean);
-      const deduped = [...new Set(list)].slice(0, 20);
+      const deduped = [...new Set(list)].slice(0, f.type === "many-to-many" ? 100 : 20);
       if (!deduped.length) {
-        if (f.required) errors.push(`“${f.label}” is required.`);
+        if (isFieldRequired(f, effective, opts.user))
+          errors.push(`“${f.label}” is required.`);
         continue;
       }
-      for (const v of deduped)
-        if (!(f.options ?? []).includes(v))
-          errors.push(`“${f.label}” must be chosen from: ${(f.options ?? []).join(", ")}.`);
+      if (f.type === "multi-select") {
+        for (const v of deduped)
+          if (!(f.options ?? []).includes(v))
+            errors.push(`“${f.label}” must be chosen from: ${(f.options ?? []).join(", ")}.`);
+      } else {
+        for (const v of deduped)
+          if (!/^[A-Za-z0-9_-]{1,64}$/.test(v))
+            errors.push(`“${f.label}” contains an invalid record reference.`);
+      }
       clean[f.key] = deduped;
       continue;
     }
     const v = raw == null ? "" : String(raw).trim();
     if (!v) {
-      if (f.required) errors.push(`“${f.label}” is required.`);
+      if (isFieldRequired(f, effective, opts.user))
+        errors.push(`“${f.label}” is required.`);
       continue;
     }
+    if (f.type === "file" && !isCustomFilePath(v))
+      errors.push(`“${f.label}” must be an uploaded file (upload it through the form).`);
     const spec = f.validation;
     const fail = (msg: string) => errors.push(spec?.message ?? msg);
     if (f.type === "select" && !(f.options ?? []).includes(v))
@@ -1094,7 +1266,7 @@ export function validateRecordValues(
       const parsed = parseFormula(f.formula!);
       if ("error" in parsed) continue;
       if (!parsed.refs.every((r) => r in clean || !(r in effective))) continue;
-      const result = evaluateFormula(parsed, { ...effective, ...clean });
+      const result = evaluateFormulaValue(parsed, { ...effective, ...clean });
       if (result != null) {
         if (isFieldVisible(f, { ...effective, ...clean }, opts.user))
           clean[f.key] = String(result);
@@ -1146,13 +1318,15 @@ export function sampleRecordsFor(e: AppEntity, count = 3) {
         case "phone": values[f.key] = `900000000${i}`; break;
         case "checkbox": values[f.key] = i % 2 === 0; break;
         case "lookup": break; // linked by the seeder when a target sample exists
+        case "many-to-many": break; // samples never fake links
+        case "file": break; // samples never fake an uploaded file
         case "computed": break; // derived below from the sample siblings
         default: values[f.key] = `Sample ${f.label} ${word}`;
       }
     }
     for (const f of e.fields)
       if (f.type === "computed" && f.formula) {
-        const result = evaluateFormula(f.formula, values);
+        const result = evaluateFormulaValue(f.formula, values);
         if (result != null) values[f.key] = String(result);
       }
     return {
@@ -1310,7 +1484,9 @@ export function applyAppEditIntent(
     if (!target) return { clarification: `Which entity should get the ${label} field? Entities: ${next.entities.map((e) => e.name).join(", ")}.` };
     if (/\bcomputed\b/i.test(addField[1]))
       return { clarification: `What should ${label} compute? Try “add a ${label.toLowerCase()} field computed as quantity * unit_price”.` };
-    const type: FieldType = /date and time|datetime/i.test(addField[1]) ? "datetime"
+    const type: FieldType = /file|attachment|upload/i.test(addField[1]) ? "file"
+      : /many[- ]to[- ]many|multiple linked|linked records/i.test(addField[1]) ? "many-to-many"
+      : /date and time|datetime/i.test(addField[1]) ? "datetime"
       : /multi-?select|tags/i.test(addField[1]) ? "multi-select"
       : /assignee|assigned|owner/i.test(addField[1]) ? "user"
       : /date/i.test(addField[1]) ? "date"

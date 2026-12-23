@@ -14,7 +14,9 @@ import {
   BillingValidationError,
   type BillingDb,
 } from "../src/lib/billing-core.ts";
-import { effectivePlanId, planById, trialDaysLeft } from "../src/lib/plans.ts";
+import {
+  effectivePlanId, monthlyChargePaise, planById, trialDaysLeft,
+} from "../src/lib/plans.ts";
 
 /**
  * Billing QA: exact-price/currency/status verification, org ownership,
@@ -26,9 +28,11 @@ import { effectivePlanId, planById, trialDaysLeft } from "../src/lib/plans.ts";
 
 const ORG_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const ORG_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-const STARTER = planById("starter").pricePaise;
-const GROWTH = planById("growth").pricePaise;
-const SCALE = planById("scale").pricePaise;
+// Charges are price + 18% GST (P0 §2.11); annual charge = 10× monthly
+// charge for these price points, which the *10 assertions below use.
+const STARTER = monthlyChargePaise(planById("starter"));
+const GROWTH = monthlyChargePaise(planById("growth"));
+const SCALE = monthlyChargePaise(planById("scale"));
 
 /* ---------------- exact price / currency ---------------- */
 

@@ -20,9 +20,13 @@ import {
   type AppField, type EntityPermissions, type FieldType,
 } from "./plan.ts";
 import {
-  evaluateExpression, evaluateFormula, parseFormula, validateExpression,
-  type Expr,
+  evaluateExpression, evaluateFormula, evaluateFormulaValue,
+  parseFormula, validateExpression, validateFormula, type Expr,
 } from "./expressions.ts";
+export {
+  buildReport, defaultReports, reportToCsv, verifySampleIsolation,
+  type ReportResult, type ReportSpec,
+} from "./phase7.ts";
 
 export interface ScreenModule {
   id: string;
@@ -207,16 +211,20 @@ export function lookupLinks(
 ): LookupLink[] {
   const byLogical = new Map(modules.map((m) => [logicalSlugOf(m), m]));
   return fields
-    .filter((f) => f.type === "lookup" && f.lookupEntity &&
+    .filter((f) => ["lookup", "many-to-many"].includes(screenFieldType(f)) &&
+      f.lookupEntity &&
       (!opts.visibleFieldKeys || opts.visibleFieldKeys.includes(f.key)))
     .flatMap((field) => {
-      const recordId = record.values?.[field.key];
-      if (typeof recordId !== "string" || !recordId) return [];
+      const raw = record.values?.[field.key];
+      const ids = Array.isArray(raw) ? raw.map(String)
+        : typeof raw === "string" && raw ? [raw] : [];
+      return ids.flatMap((recordId) => {
       const target = byLogical.get(field.lookupEntity!) ?? null;
       const href = target && canOpenModule(target, actor)
         ? screenHref(target.slug, { kind: "detail", recordId }, opts)
         : null;
-      return [{ field, recordId, targetModule: target, href }];
+        return [{ field, recordId, targetModule: target, href }];
+      });
     });
 }
 
@@ -248,14 +256,17 @@ export function relatedRecords(
     const fields = (opts.testMode && m.draft_fields?.length
       ? m.draft_fields : m.fields) ?? [];
     for (const field of fields) {
-      if (field.type !== "lookup" || field.lookupEntity !== currentLogical)
+      if (!["lookup", "many-to-many"].includes(screenFieldType(field)) ||
+          field.lookupEntity !== currentLogical)
         continue;
       const visibleKeys = opts.visibleFieldKeysByModule?.get(m.id);
       if (visibleKeys && !visibleKeys.includes(field.key)) continue;
       const ownerIds = opts.scopeOwnerIdsByModule?.get(m.id);
       const records = environmentRecords(
         recordsByModule.get(m.id) ?? [], !!opts.testMode,
-      ).filter((r) => r.values?.[field.key] === record.id &&
+      ).filter((r) => (Array.isArray(r.values?.[field.key])
+          ? (r.values[field.key] as unknown[]).map(String).includes(record.id)
+          : r.values?.[field.key] === record.id) &&
         (!ownerIds || (!!r.owner_id && ownerIds.includes(r.owner_id))));
       if (records.length) groups.push({ module: m, field, records });
     }
@@ -280,7 +291,7 @@ export type VisibilityOp =
 
 export interface VisibilityRule { field: string; op: VisibilityOp; value: string }
 
-export interface ScreenField extends Omit<AppField, "type" | "visibleIf" | "defaultValue"> {
+export interface ScreenField extends Omit<AppField, "type" | "visibleIf" | "defaultValue" | "requiredIf"> {
   type: FieldType | "multiselect" | (string & {});
   visibleIf?: unknown;
   visible_if?: unknown;
@@ -297,6 +308,10 @@ export interface ScreenField extends Omit<AppField, "type" | "visibleIf" | "defa
   visible_roles?: string[];
   public?: boolean;
   is_public?: boolean;
+  editableRoles?: string[];
+  requiredIf?: unknown;
+  fileAccept?: string[];
+  fileMaxMb?: number;
 }
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
@@ -307,7 +322,9 @@ const asRecord = (v: unknown): Record<string, unknown> | null =>
 export const screenFieldType = (f: ScreenField): string =>
   ({ multiselect: "multi-select", multi_select: "multi-select",
      calculated: "computed", formula: "computed",
-     member: "user", assignee: "user" } as Record<string, string>)[String(f.type)]
+     member: "user", assignee: "user",
+     attachment: "file", m2m: "many-to-many",
+     many_to_many: "many-to-many" } as Record<string, string>)[String(f.type)]
   ?? String(f.type);
 
 export function fieldComputedFormula(f: ScreenField): string {
@@ -446,7 +463,7 @@ export function resolveRecordValues(
   const computed = fields.filter(isComputedField);
   for (let pass = 0; pass <= computed.length; pass++)
     for (const f of computed) {
-      const v = evaluateFormula(fieldComputedFormula(f), out);
+      const v = evaluateFormulaValue(fieldComputedFormula(f), out);
       if (v !== null) out[f.key] = String(v);
       else delete out[f.key];
     }
@@ -456,7 +473,7 @@ export function resolveRecordValues(
 /* ---------------- screen config: views / form / dashboard ---------------- */
 
 export interface DashboardWidget {
-  kind: "count" | "group_by" | "sum";
+  kind: "count" | "group_by" | "sum" | "avg" | "min" | "max" | "monthly";
   field?: string;
   label: string;
 }
@@ -492,8 +509,10 @@ export function dashboardWidgets(
 ): DashboardWidget[] {
   const configured = (cfg?.dashboard?.widgets ?? []).filter((w) =>
     w && typeof w.label === "string" &&
-    ["count", "group_by", "sum"].includes(w.kind) &&
-    (w.kind === "count" || fields.some((f) => f.key === w.field)));
+    ["count", "group_by", "sum", "avg", "min", "max", "monthly"]
+      .includes(w.kind) &&
+    (["count", "monthly"].includes(w.kind) ||
+      fields.some((f) => f.key === w.field)));
   if (configured.length) return configured.slice(0, 8);
   const firstSelect = fields.find((f) => screenFieldType(f) === "select");
   const firstMoney = fields.find((f) =>
@@ -519,6 +538,20 @@ export function computeWidgets(
   const resolved = records.map((r) => resolveRecordValues(fields, r.values));
   return widgets.map((w) => {
     if (w.kind === "count") return { ...w, value: records.length };
+    if (w.kind === "monthly") {
+      const counts = new Map<string, number>();
+      for (const r of records) {
+        const month = typeof r.created_at === "string"
+          ? r.created_at.slice(0, 7) : "";
+        if (/^\d{4}-\d{2}$/.test(month))
+          counts.set(month, (counts.get(month) ?? 0) + 1);
+      }
+      return {
+        ...w, value: records.length,
+        groups: [...counts.entries()].sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, count]) => ({ key, count })),
+      };
+    }
     if (w.kind === "group_by") {
       const counts = new Map<string, number>();
       for (const v of resolved) {
@@ -530,10 +563,13 @@ export function computeWidgets(
         .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
       return { ...w, value: records.length, groups };
     }
-    const value = resolved.reduce((s, v) => {
-      const n = Number(v[w.field!]);
-      return s + (Number.isFinite(n) ? n : 0);
-    }, 0);
+    const nums = resolved.map((v) => Number(v[w.field!]))
+      .filter((n) => Number.isFinite(n));
+    const value = !nums.length ? 0
+      : w.kind === "avg" ? nums.reduce((a, b) => a + b, 0) / nums.length
+      : w.kind === "min" ? Math.min(...nums)
+      : w.kind === "max" ? Math.max(...nums)
+      : nums.reduce((a, b) => a + b, 0);
     return { ...w, value: Math.round(value * 100) / 100 };
   });
 }
@@ -623,7 +659,7 @@ export function sanitizeEditorPayload(raw: unknown):
       key = `${key}_${n}`;
     }
     usedKeys.add(key);
-    const formula = fieldComputedFormula(f as unknown as ScreenField).slice(0, 200);
+    const formula = fieldComputedFormula(f as unknown as ScreenField).slice(0, 500);
     let type = screenFieldType(f as unknown as ScreenField);
     if (!(FIELD_TYPES as readonly string[]).includes(type)) type = "text";
     if (formula) type = "computed"; // only computed fields may carry one
@@ -634,12 +670,28 @@ export function sanitizeEditorPayload(raw: unknown):
       : undefined;
     if (["select", "multi-select"].includes(type) && !options?.length)
       errors.push(`“${label}” is a dropdown — give it at least one option.`);
-    const lookupEntity = type === "lookup" ? cleanStr(f.lookupEntity, 60) : "";
-    if (type === "lookup" && !lookupEntity)
-      errors.push(`“${label}” is a lookup — choose which entity it points at.`);
-    if (type === "lookup" && lookupEntity &&
-        !/^[a-z0-9][a-z0-9-]{0,49}$/.test(lookupEntity))
+    const lookupEntity = ["lookup", "many-to-many"].includes(type)
+      ? cleanStr(f.lookupEntity, 60) : "";
+    if (["lookup", "many-to-many"].includes(type) && !lookupEntity)
+      errors.push(`“${label}” is a ${type} — choose which entity it points at.`);
+    if (lookupEntity && !/^[a-z0-9][a-z0-9-]{0,49}$/.test(lookupEntity))
       errors.push(`“${label}” lookup target “${lookupEntity}” is not a valid entity slug.`);
+    const fileAccept = type === "file" && Array.isArray(f.fileAccept)
+      ? [...new Set(f.fileAccept.map((x) =>
+          cleanStr(x, 10).toLowerCase().replace(/^\./, "")).filter(Boolean))]
+          .slice(0, 20)
+      : undefined;
+    const fileMaxMb = type === "file" && typeof f.fileMaxMb === "number" &&
+        f.fileMaxMb > 0 && f.fileMaxMb <= 25 ? f.fileMaxMb : undefined;
+    if (type === "file" && typeof f.fileMaxMb === "number" && !fileMaxMb)
+      errors.push(`“${label}”: file size limit must be 1–25 MB.`);
+    const editableRoles = Array.isArray(f.editableRoles)
+      ? [...new Set(f.editableRoles.map((r) =>
+          cleanStr(r, 30).toLowerCase()).filter((r) =>
+          ["owner", "admin", "manager", "rep", "viewer"].includes(r)))]
+      : undefined;
+    const requiredIf = f.requiredIf && typeof f.requiredIf === "object"
+      ? f.requiredIf : undefined;
     // Visibility: simple rule from the builder, or an advanced engine
     // expression passed through untouched (validated, never flattened).
     const rule = fieldVisibility(f as unknown as ScreenField);
@@ -709,6 +761,10 @@ export function sanitizeEditorPayload(raw: unknown):
       ...(def !== undefined && type !== "computed" ? { defaultValue: def } : {}),
       ...(f.unique === true ? { unique: true } : {}),
       ...(visibleRoles ? { visibleRoles } : {}),
+      ...(editableRoles ? { editableRoles } : {}),
+      ...(requiredIf ? { requiredIf } : {}),
+      ...(fileAccept?.length ? { fileAccept } : {}),
+      ...(fileMaxMb ? { fileMaxMb } : {}),
       ...(f.public === true || f.is_public === true ||
           f.visibility === "public" ? { public: true } : {}),
       ...(validation ? { validation } : {}),
@@ -719,15 +775,12 @@ export function sanitizeEditorPayload(raw: unknown):
     if (isComputedField(f)) {
       const err = formulaError(fieldComputedFormula(f));
       if (err) errors.push(`“${f.label}”: ${err}`);
-      for (const ref of formulaReferences(fieldComputedFormula(f))) {
-        if (ref === f.key)
-          errors.push(`“${f.label}” formula cannot reference itself.`);
-        else if (!usedKeys.has(ref))
-          errors.push(`“${f.label}” formula uses unknown field “${ref}”.`);
-        else if (!["number", "currency", "computed"].includes(
-          screenFieldType(fields.find((x) => x.key === ref)!)))
-          errors.push(`“${f.label}” formula field “${ref}” is not numeric.`);
-      }
+      else
+        for (const e of validateFormula(fieldComputedFormula(f),
+            fields.map((x) => ({ key: x.key, type: screenFieldType(x) }))))
+          errors.push(`“${f.label}”: ${e}`);
+      if (formulaReferences(fieldComputedFormula(f)).includes(f.key))
+        errors.push(`“${f.label}” formula cannot reference itself.`);
     }
     const rule = fieldVisibility(f);
     if (rule && !usedKeys.has(rule.field))
@@ -735,6 +788,9 @@ export function sanitizeEditorPayload(raw: unknown):
     if (hasAdvancedVisibility(f))
       for (const err of validateExpression(f.visibleIf, { fieldKeys: keys }))
         errors.push(`“${f.label}” visibility: ${err}`);
+    if (f.requiredIf)
+      for (const err of validateExpression(f.requiredIf, { fieldKeys: keys }))
+        errors.push(`“${f.label}” requiredIf: ${err}`);
   }
   if (errors.length) return { ok: false, errors: [...new Set(errors)] };
 
@@ -748,13 +804,16 @@ export function sanitizeEditorPayload(raw: unknown):
     ? dashRaw.widgets : []).slice(0, 8).flatMap((w) => {
       const r = asRecord(w);
       if (!r) return [];
-      const kind = ["count", "group_by", "sum"].includes(String(r.kind))
+      const kind = ["count", "group_by", "sum", "avg", "min", "max",
+        "monthly"].includes(String(r.kind))
         ? r.kind as DashboardWidget["kind"] : null;
       const label = cleanStr(r.label, 80);
       const field = cleanStr(r.field, 50);
       if (!kind || !label) return [];
-      if (kind !== "count" && !usedKeys.has(field)) return [];
-      return [{ kind, label, ...(kind === "count" ? {} : { field }) }];
+      if (!["count", "monthly"].includes(kind) && !usedKeys.has(field))
+        return [];
+      return [{ kind, label,
+        ...(["count", "monthly"].includes(kind) ? {} : { field }) }];
     });
   return {
     ok: true,
@@ -801,6 +860,12 @@ export function destructiveFieldChanges(
           out.push(`Make “${old.label}” visible to role “${role}”`);
     if (old.visibleIf && !next.visibleIf)
       out.push(`Remove the show/hide rule from “${old.label}”`);
+    if (old.editableRoles && !next.editableRoles)
+      out.push(`Make “${old.label}” editable by every editor role`);
+    else if (old.editableRoles && next.editableRoles)
+      for (const role of next.editableRoles)
+        if (!old.editableRoles.includes(role))
+          out.push(`Make “${old.label}” editable by role “${role}”`);
     if (old.unique && !next.unique)
       out.push(`Drop uniqueness from “${old.label}”`);
     if (isComputedField(old) && isComputedField(next) &&

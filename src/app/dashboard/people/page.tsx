@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation";
+import type { ReactNode } from "react";
 import { createClient } from "@/lib/supabase/server";
 import { PeopleDepth } from "@/components/depth3/people-depth";
 import { getOrgContext, canManage } from "@/lib/org";
@@ -13,6 +14,10 @@ import { JustCreatedBadge } from "@/components/urbis";
 import { toggleChecklistState } from "../checklist-actions";
 import { ListToolbar, NoResults } from "@/components/list-toolbar";
 import { filterByQuery, sortBy, countBy, distinctValues } from "@/lib/list-enhance";
+import {
+  updateEmployeeOrg, requestMyLeave, markMyAttendance,
+} from "../service-work-actions";
+import { buildOrgChart, leaveWorkingDays, type OrgNode } from "@/lib/service-work";
 
 export default async function PeoplePage({ searchParams }: { searchParams: Promise<{ done?: string; error?: string; docs_employee?: string; highlight?: string; created?: string; updated?: string; q?: string; dept?: string; status?: string; sort?: string }> }) {
   const params = await searchParams;
@@ -66,6 +71,33 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
         .then((r) => r, () => ({ data: null })),
     ]);
   const manager = canManage(org.role);
+  const [{ data: members }, { data: mySlips }] = await Promise.all([
+    supabase.from("organization_members")
+      .select("profile_id, profiles(full_name, email)")
+      .eq("org_id", org.orgId).then((r) => r, () => ({ data: null })),
+    supabase.from("payslips").select("id, employee_id, net_paise, payroll_runs(month)")
+      .eq("org_id", org.orgId).order("created_at", { ascending: false }).limit(100)
+      .then((r) => r, () => ({ data: null })),
+  ]);
+  const memberName = new Map((members ?? []).map((mm) => {
+    const profile = mm.profiles as unknown as
+      { full_name?: string | null; email?: string | null } | null;
+    return [mm.profile_id, profile?.full_name || profile?.email || "Team member"];
+  }));
+  const myEmployee = staff.find(
+    (e) => (e as { profile_id?: string | null }).profile_id === org.userId) ?? null;
+  const holidaySet = new Set((holidays ?? []).map(
+    (h) => String(h.holiday_date).slice(0, 10)));
+  const myLeave = myEmployee
+    ? leaveList.filter((l) =>
+        (l as unknown as { employee_id?: string }).employee_id === myEmployee.id)
+    : [];
+  const myUsedDays = myLeave.filter((l) => l.status === "approved")
+    .reduce((sum, l) => sum + leaveWorkingDays(l.start_date, l.end_date, holidaySet), 0);
+  const myQuota = (myEmployee as { leave_quota_days?: number } | null)?.leave_quota_days ?? 18;
+  const myPayslips = myEmployee
+    ? (mySlips ?? []).filter((sl) => sl.employee_id === myEmployee.id).slice(0, 6)
+    : [];
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
@@ -76,6 +108,72 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
       />
       <DoneErrorBanner done={params.done} error={params.error} />
       <PeopleDepth orgId={org.orgId} />
+
+      <Card className="p-5">
+        <h2 className="font-semibold text-slate-900">My self-service</h2>
+        {!myEmployee ? (
+          <p className="mt-2 text-sm text-slate-500">
+            No employee record is linked to your login yet. A manager can link it
+            in the directory below (“Manager, emergency &amp; login link”) — then
+            you can check in, file leave and see your payslips here.
+          </p>
+        ) : (
+          <div className="mt-3 grid gap-5 lg:grid-cols-3">
+            <div>
+              <p className="text-sm text-slate-600">
+                <b className="text-slate-900">{myEmployee.full_name}</b>
+                {myEmployee.job_title ? ` · ${myEmployee.job_title}` : ""}
+                <span className="block text-xs text-slate-500">
+                  Leave: {myUsedDays} working day(s) used · {Math.max(0, myQuota - myUsedDays)} of {myQuota} left
+                  (Sundays/holidays not charged)
+                </span>
+                <span className="block text-xs text-slate-500">
+                  Today: {attendanceMap.get(myEmployee.id)?.replace("_", " ") ?? "not marked"}
+                </span>
+              </p>
+              <form action={markMyAttendance} className="mt-3 flex items-center gap-2">
+                <select name="status" aria-label="Check-in status" className={`${inputCls} w-auto`} defaultValue="present">
+                  <option value="present">Present</option>
+                  <option value="half_day">Half day</option>
+                </select>
+                <SubmitButton pendingText="Marking…" className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">
+                  Check in today
+                </SubmitButton>
+              </form>
+              {myPayslips.length > 0 && (
+                <ul className="mt-3 space-y-1 text-sm">
+                  {myPayslips.map((sl) => (
+                    <li key={sl.id}>
+                      <a href={`/dashboard/people/payslip/${sl.id}`}
+                        className="font-medium text-indigo-700 hover:underline">
+                        Payslip {(sl.payroll_runs as unknown as { month?: string } | null)?.month ?? ""}
+                      </a>
+                      <span className="text-slate-500"> · ₹{((sl.net_paise ?? 0) / 100).toLocaleString("en-IN")} net</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <form action={requestMyLeave} className="grid gap-3 sm:grid-cols-2 lg:col-span-2">
+              <Field label="Leave type">
+                <select name="leave_type" className={inputCls} defaultValue="casual">
+                  {["casual", "sick", "earned", "unpaid", "other"].map((t) => (
+                    <option key={t} value={t}>{t[0].toUpperCase() + t.slice(1)}</option>))}
+                </select>
+              </Field>
+              <Field label="Reason"><input name="reason" placeholder="Family function" maxLength={300} className={inputCls} /></Field>
+              <Field label="From"><input name="start_date" type="date" required className={inputCls} /></Field>
+              <Field label="To"><input name="end_date" type="date" required className={inputCls} /></Field>
+              <div className="sm:col-span-2">
+                <SubmitButton pendingText="Filing…" className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                  Request my leave
+                </SubmitButton>
+                <span className="ml-2 text-xs text-slate-400">Goes to the Approvals queue; overlaps are rejected.</span>
+              </div>
+            </form>
+          </div>
+        )}
+      </Card>
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
@@ -236,6 +334,42 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
                     </form>
                   </details>
                 )}
+                {manager && (
+                  <details className="mt-2">
+                    <summary className="cursor-pointer text-xs font-semibold text-indigo-700">
+                      Manager, emergency &amp; login link
+                    </summary>
+                    <form action={updateEmployeeOrg} className="mt-3 grid gap-3 sm:grid-cols-3">
+                      <input type="hidden" name="employee_id" value={e.id} />
+                      <Field label="Reports to">
+                        <select name="manager_id" className={inputCls}
+                          defaultValue={(e as { manager_id?: string | null }).manager_id ?? ""}>
+                          <option value="">No manager (top level)</option>
+                          {staff.filter((x) => x.id !== e.id).map((x) => (
+                            <option key={x.id} value={x.id}>{x.full_name}</option>))}
+                        </select>
+                      </Field>
+                      <Field label="Emergency contact">
+                        <input name="emergency_contact"
+                          defaultValue={(e as { emergency_contact?: string | null }).emergency_contact ?? ""}
+                          placeholder="Name + phone" className={inputCls} />
+                      </Field>
+                      <Field label="Login user (self-service)">
+                        <select name="profile_id" className={inputCls}
+                          defaultValue={(e as { profile_id?: string | null }).profile_id ?? ""}>
+                          <option value="">Not linked</option>
+                          {[...memberName.entries()].map(([id, name]) => (
+                            <option key={id} value={id}>{name}</option>))}
+                        </select>
+                      </Field>
+                      <div className="sm:col-span-3">
+                        <SubmitButton pendingText="Saving…" className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800">
+                          Save org fields
+                        </SubmitButton>
+                      </div>
+                    </form>
+                  </details>
+                )}
                 {manager && (e.status === "exited" ? (
                   <form action={reactivateEmployee.bind(null, e.id)} className="mt-2">
                     <button className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100">Reactivate employee</button>
@@ -290,7 +424,7 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
 
       {staff.length > 0 && (
         <Card className="p-5">
-          <h2 className="font-semibold text-slate-900">Leave balance ({new Date().getFullYear()})</h2>
+          <h2 className="font-semibold text-slate-900">Leave balance ({new Date().getFullYear()}, working days)</h2>
           <ul className="mt-3 divide-y divide-slate-100">
             {staff.map((e) => {
               const quota = (e as { leave_quota_days?: number }).leave_quota_days ?? 18;
@@ -298,8 +432,8 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
                 .filter((l) => l.status === "approved"
                   && (l as unknown as { employee_id?: string }).employee_id === e.id
                   && l.start_date.startsWith(String(new Date().getFullYear())))
-                .reduce((sum, l) => sum + Math.max(1,
-                  Math.round((new Date(l.end_date).getTime() - new Date(l.start_date).getTime()) / 86400000) + 1), 0);
+                .reduce((sum, l) => sum + leaveWorkingDays(
+                  l.start_date, l.end_date, holidaySet), 0);
               const left = Math.max(0, quota - used);
               return (
                 <li key={e.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm">
@@ -391,7 +525,8 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
             ))}
           </ul>
           <p className="mt-2 text-xs text-slate-400">
-            Holidays feed reminder timing and SLA expectations.
+            Holidays are not charged as leave, show on the Calendar, and pause
+            business-hours Desk SLA clocks.
           </p>
         </Card>
         <Card className="p-5">
@@ -446,9 +581,13 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
                   <Badge tone={c.status === "approved" || c.status === "paid" ? "green" : c.status === "rejected" ? "red" : "amber"}>{c.status}</Badge>
                   {manager && c.status === "pending" && (
                     <>
-                      <form action={decideExpenseClaim.bind(null, c.id, "approved")}>
-                        <button className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white">Approve</button>
-                      </form>
+                      {(c as { requested_by?: string | null }).requested_by === org.userId ? (
+                        <span className="text-xs text-slate-500">Your claim — another manager must approve</span>
+                      ) : (
+                        <form action={decideExpenseClaim.bind(null, c.id, "approved")}>
+                          <button className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white">Approve</button>
+                        </form>
+                      )}
                       <form action={decideExpenseClaim.bind(null, c.id, "rejected")}>
                         <button className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600">Reject</button>
                       </form>
@@ -526,17 +665,33 @@ export default async function PeoplePage({ searchParams }: { searchParams: Promi
         </Card>
         <Card className="p-5">
           <h2 className="font-semibold text-slate-900">Org chart &amp; emergency contacts</h2>
-          <ul className="mt-3 space-y-1.5 text-sm text-slate-600">
-            {staff.map((e) => (
-              <li key={e.id}>
-                <b className="text-slate-800">{e.full_name}</b>
-                {e.designation ? ` · ${e.designation}` : ""}
-                {e.department ? ` · ${e.department}` : ""}
-                {(e as { emergency_contact?: string | null }).emergency_contact
-                  ? ` · 🚨 ${(e as { emergency_contact?: string }).emergency_contact}` : ""}
+          {(() => {
+            type Emp = typeof staff[number] & {
+              manager_id?: string | null; emergency_contact?: string | null;
+            };
+            const renderNode = (node: OrgNode<Emp>, depth: number): ReactNode => (
+              <li key={node.employee.id}>
+                <div className="flex flex-wrap items-baseline gap-x-2 py-1"
+                  style={{ marginLeft: depth * 18 }}>
+                  {depth > 0 && <span className="text-slate-300">└─</span>}
+                  <b className="text-slate-800">{node.employee.full_name}</b>
+                  <span className="text-xs text-slate-500">
+                    {[node.employee.job_title, node.employee.department]
+                      .filter(Boolean).join(" · ")}
+                    {node.employee.emergency_contact
+                      ? ` · 🚨 ${node.employee.emergency_contact}` : ""}
+                  </span>
+                </div>
+                {node.children.length > 0 && (
+                  <ul>{node.children.map((c) => renderNode(c, depth + 1))}</ul>
+                )}
               </li>
-            ))}
-          </ul>
+            );
+            const roots = buildOrgChart(staff as Emp[]);
+            return staff.length === 0
+              ? <p className="mt-2 text-sm text-slate-500">Add employees and set “Reports to” to build the chart.</p>
+              : <ul className="mt-3 text-sm text-slate-600">{roots.map((r) => renderNode(r, 0))}</ul>;
+          })()}
         </Card>
       </div>
     </div>

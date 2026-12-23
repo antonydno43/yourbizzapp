@@ -46,7 +46,10 @@ export async function WhatsAppDepth({
   const thread = selected ? [...(byPhone.get(selected) ?? [])].reverse() : [];
   const delivered = (messages ?? []).filter((m) =>
     m.direction === "outbound" && ["delivered", "read"].includes(m.status)).length;
-  const read = (messages ?? []).filter((m) => m.status === "read").length;
+  // Outbound only: inbound rows are stored as "read" (seen by the
+  // team) and must not inflate the read-receipt rate.
+  const read = (messages ?? []).filter((m) =>
+    m.direction === "outbound" && m.status === "read").length;
   const outbound = (messages ?? []).filter((m) => m.direction === "outbound").length;
 
   return (

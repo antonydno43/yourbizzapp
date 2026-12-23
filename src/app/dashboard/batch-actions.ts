@@ -12,6 +12,9 @@ import { isEmailConfigured, sendEmail, emailShell } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { inr } from "@/lib/utils";
 import { writeFailure } from "@/lib/write-check";
+import { computeQuoteTotals } from "@/lib/integration/quote-totals";
+import { lockedFields } from "@/lib/crm-depth";
+import { isOrgMember, loadFieldAccess } from "@/lib/crm-permissions";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -24,27 +27,40 @@ export async function bulkContactAction(formData: FormData) {
   const org = await ctx();
   const action = cleanText(formData.get("bulk_action"), 30);
   const ids = [...new Set(formData.getAll("contact_ids").map(String).filter(Boolean))].slice(0, 200);
-  if (ids.length === 0) redirect("/dashboard/contacts?error=" + encodeURIComponent("Select at least one contact."));
+  if (ids.length === 0) redirect("/dashboard/contacts?error=" + encodeURIComponent("Select at least one contact. Nothing was changed."));
   const supabase = await createClient();
   if (org.role === "viewer")
     redirect("/dashboard/contacts?error=" + encodeURIComponent("Viewers cannot change contacts. Nothing was changed."));
+  const locked = lockedFields(await loadFieldAccess(supabase, org.orgId, "contacts", org.role));
   let result: { error: { message: string } | null; data?: unknown[] | null };
   if (action === "delete") {
-    if (!canDelete(org.role)) throw new Error("Your role cannot delete contacts.");
+    if (!canDelete(org.role))
+      redirect("/dashboard/contacts?error=" + encodeURIComponent("Your role cannot delete contacts. Nothing was deleted."));
     result = await supabase.from("contacts").delete().eq("org_id", org.orgId).in("id", ids).select("id");
-  } else if (["lead", "customer", "churned"].includes(action)) {
+  } else if (["lead", "mql", "sql", "customer", "churned"].includes(action)) {
+    if (locked.has("lifecycle_stage"))
+      redirect("/dashboard/contacts?error=" + encodeURIComponent("Lifecycle stage is locked for your role (field permissions). Nothing was changed."));
     result = await supabase.from("contacts").update({ lifecycle_stage: action })
+      .eq("org_id", org.orgId).in("id", ids).select("id");
+  } else if (action === "assign_me" || action === "assign_to") {
+    const assignee = action === "assign_me"
+      ? org.userId
+      : cleanText(formData.get("assignee_id"), 60);
+    if (!(await isOrgMember(supabase, org.orgId, assignee)))
+      redirect("/dashboard/contacts?error=" + encodeURIComponent("That teammate is not in this workspace. Nothing was changed."));
+    result = await supabase.from("contacts").update({ owner_id: assignee })
       .eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (action === "whatsapp_opt_out") {
     result = await supabase.from("contacts").update({ whatsapp_opt_in: false })
       .eq("org_id", org.orgId).in("id", ids).select("id");
   } else {
-    redirect("/dashboard/contacts?error=" + encodeURIComponent("Unknown bulk action."));
+    redirect("/dashboard/contacts?error=" + encodeURIComponent("Unknown bulk action. Nothing was changed."));
   }
   const failure = writeFailure(result!, "Bulk action failed", { expected: ids.length, noun: "contacts" });
-  if (failure) redirect("/dashboard/contacts?error=" + encodeURIComponent(failure));
+  if (failure) redirect("/dashboard/contacts?error=" + encodeURIComponent(`${failure} The contacts were NOT all changed.`));
   revalidatePath("/dashboard/contacts");
-  redirect("/dashboard/contacts?done=" + encodeURIComponent(`${ids.length} contacts updated.`));
+  redirect("/dashboard/contacts?done=" + encodeURIComponent(
+    `${ids.length} contacts ${action === "delete" ? "deleted" : "updated"}.`));
 }
 
 export async function bulkTaskAction(formData: FormData) {
@@ -75,24 +91,38 @@ export async function bulkTaskAction(formData: FormData) {
   redirect("/dashboard/tasks?done=" + encodeURIComponent(`${ids.length} tasks updated.`));
 }
 
-/* B6: quote acceptance link */
+/* B6: quote acceptance link. The total is COMPUTED from the quote's
+ * line items + discount + GST (quote-totals.ts) — never hand-typed,
+ * so the customer accepts exactly what the quote record says (P0). */
 export async function createQuoteAcceptLink(formData: FormData) {
   const org = await ctx();
   const quoteId = cleanText(formData.get("quote_id"), 60);
   const customerName = cleanText(formData.get("customer_name"), 120);
   const customerEmail = cleanText(formData.get("customer_email"), 254) || null;
-  const totalRupees = Number(formData.get("total_rupees"));
   if (customerEmail && !isValidEmail(customerEmail)) throw new Error("Customer email is not valid.");
+  const supabase = await createClient();
+  const { data: quote } = await supabase.from("quotes")
+    .select("id, discount_percent, quote_items(qty, unit_price_paise)")
+    .eq("id", quoteId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  if (!quote) throw new Error("Quote not found in this workspace. No acceptance link was created.");
+  const items = (quote as unknown as {
+    quote_items: { qty: number; unit_price_paise: number }[] | null;
+  }).quote_items ?? [];
+  if (items.length === 0)
+    throw new Error("This quote has no line items, so there is no total to accept. Add line items first — no acceptance link was created.");
+  const totals = computeQuoteTotals(
+    items,
+    (quote as { discount_percent?: number }).discount_percent
+  );
   const plain = crypto.randomBytes(24).toString("hex");
   const hash = crypto.createHash("sha256").update(plain).digest("hex");
-  const supabase = await createClient();
   const result = await supabase.from("quotes").update({
     accept_token_hash: hash,
     status: "sent",
     customer_name: customerName || null,
     customer_email: customerEmail,
-    total_paise: Number.isFinite(totalRupees) && totalRupees > 0
-      ? Math.round(totalRupees * 100) : 0,
+    total_paise: totals.totalPaise,
   }).eq("id", quoteId).eq("org_id", org.orgId).select("id");
   const failure = writeFailure(result, "Could not create the quote acceptance link");
   if (failure) throw new Error(`${failure} No acceptance link was created.`);

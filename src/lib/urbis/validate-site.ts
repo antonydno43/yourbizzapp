@@ -247,7 +247,7 @@ const KNOWN_TYPES = new Set([
   "support", "reviews-submit", "newsletter", "whatsapp-cta",
   "location", "reviews",
   // Embed-palette blocks (Dec 22).
-  "carousel", "quote", "appointment", "custom-list",
+  "carousel", "quote", "appointment", "custom-list", "app-screen",
 ]);
 const ITEM_TYPES = new Set(["services", "pricing", "products", "testimonials", "faq", "reviews", "custom-list"]);
 /** Blocks whose visible fields ARE the function. */
@@ -485,7 +485,15 @@ export function validateSite(
       // Empty sections / unbound forms / dead contact.
       if (ITEM_TYPES.has(b.type)) {
         const items = arr(b.items);
-        if (!items.length) at("error", "empty-section", `${b.type} section has no items`);
+        // Live-bound blocks render real records (custom module /
+        // inventory) with an honest empty state — empty items in the
+        // stored block is correct there, not an empty section.
+        const liveBound =
+          (b.type === "custom-list" && b.liveRecords === true) ||
+          (b.type === "products" &&
+            (str(b.source) === "inventory" || str(b.binding) === "inventory"));
+        if (!items.length && !liveBound)
+          at("error", "empty-section", `${b.type} section has no items`);
         for (const it of items) {
           const item = (it ?? {}) as Record<string, unknown>;
           const label = str(item.name) || str(item.q) || str(item.quote);

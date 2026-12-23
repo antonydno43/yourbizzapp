@@ -26,7 +26,8 @@ const CONCURRENCY = 10;
 
 export async function fireOutboundWebhooks(
   orgId: string,
-  event: "lead.created" | "deal.won" | "invoice.paid" | "form.submitted",
+  event: "lead.created" | "deal.won" | "invoice.paid" | "form.submitted"
+    | "custom_record.created" | "custom_record.updated" | "custom_record.deleted",
   payload: Record<string, unknown>,
   deps: {
     svc?: SupabaseClient;

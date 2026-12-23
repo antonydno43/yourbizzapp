@@ -21,9 +21,11 @@ import {
   validateToolArgs, type ToolDef,
 } from "./tools";
 import { appAccess, canAccess } from "./permissions";
+import { canModuleAccess } from "@/lib/custom-apps/plan";
 import {
-  canModuleAccess, isLiveRecord, recordMatchesQuery,
-} from "@/lib/custom-apps/plan";
+  CUSTOMER_SEARCH_ENTITIES, paletteLabel, sanitizeSearchQuery,
+  searchCustomRecords as sharedSearchCustomRecords, searchWorkspace,
+} from "@/lib/search-service";
 import {
   createCustomRecordChecked, loadModuleBySlug, modulePermissions,
   moduleStatus, type ModuleRow,
@@ -65,7 +67,13 @@ export async function fetchCustomer360(
   const table = kind === "lead" ? "leads" : kind === "contact" ? "contacts" : "accounts";
   const identity = await one(client, table, ctx.orgId, id);
   if (!identity) throw new Error(`${kind} not found in this workspace.`);
-  const email = typeof identity.email === "string" ? identity.email : null;
+  // FK-only linkage (Phase 4): sections join on lead_id / contact_id /
+  // account_id foreign keys (incl. converted lead -> contact/account).
+  // Email-string matching is gone — it merged strangers who share an
+  // inbox and missed records whose email changed. Records without an
+  // FK link simply do not appear until linked (the Phase 2 trigger
+  // fills links at creation; backfill covers legacy rows).
+  const leadId = kind === "lead" ? id : null;
   const contactId =
     kind === "contact" ? id
     : kind === "lead" ? (identity.converted_contact_id as string | null)
@@ -75,134 +83,82 @@ export async function fetchCustomer360(
     : kind === "contact" ? (identity.account_id as string | null)
     : (identity.converted_account_id as string | null);
 
-  const byContactOrAccount = (q: Query): Query => {
+  const fkFilter = (q: Query): Query => {
+    const parts: string[] = [];
+    if (leadId) parts.push(`lead_id.eq.${leadId}`);
+    if (contactId) parts.push(`contact_id.eq.${contactId}`);
+    if (accountId) parts.push(`account_id.eq.${accountId}`);
     let query = q;
-    if (contactId && accountId)
-      query = query.or(`contact_id.eq.${contactId},account_id.eq.${accountId}`);
-    else if (contactId) query = query.eq("contact_id", contactId);
-    else if (accountId) query = query.eq("account_id", accountId);
+    if (parts.length === 1) {
+      const [col, , val] = parts[0].split(".");
+      query = query.eq(col, val);
+    } else if (parts.length > 1) query = query.or(parts.join(","));
     return query.order("created_at", { ascending: false }).limit(20);
   };
-  const linked = contactId || accountId;
+  const linked = Boolean(leadId || contactId || accountId);
 
   const [deals, quotes, invoices, tickets, tasks, submissions, activities, notes] =
     await Promise.all([
-      kind === "lead"
-        ? many(client, "deals", ctx.orgId, (q) =>
-            (q as never as { eq: (c: string, v: string) => { limit: (n: number) => unknown } })
-              .eq("source", `lead:${id}`).limit(20))
-        : linked ? many(client, "deals", ctx.orgId, byContactOrAccount) : [],
+      linked ? many(client, "deals", ctx.orgId, fkFilter) : [],
       canAccess(ctx, "quotes", "view") && linked
-        ? many(client, "quotes", ctx.orgId, byContactOrAccount) : [],
-      canAccess(ctx, "books", "view") && (linked || email)
-        ? many(client, "invoices", ctx.orgId, (q) =>
-            linked ? byContactOrAccount(q)
-            : (q as never as { ilike: (c: string, v: string) => { limit: (n: number) => unknown } })
-                .ilike("customer_email", email!).limit(20))
-        : [],
-      canAccess(ctx, "desk", "view") && (linked || email)
-        ? many(client, "cases", ctx.orgId, (q) =>
-            linked ? byContactOrAccount(q)
-            : (q as never as { ilike: (c: string, v: string) => { limit: (n: number) => unknown } })
-                .ilike("customer_email", email!).limit(20))
-        : [],
+        ? many(client, "quotes", ctx.orgId, fkFilter) : [],
+      canAccess(ctx, "books", "view") && linked
+        ? many(client, "invoices", ctx.orgId, fkFilter) : [],
+      canAccess(ctx, "desk", "view") && linked
+        ? many(client, "cases", ctx.orgId, fkFilter) : [],
       many(client, "tasks", ctx.orgId, (q) =>
-        (q as never as { eq: (c: string, v: string) => { eq: (c: string, v: string) => { limit: (n: number) => unknown } } })
-          .eq("related_type", kind).eq("related_id", id).limit(20)),
+        q.eq("related_type", kind).eq("related_id", id).limit(20)),
       canAccess(ctx, "forms", "view")
-        ? many(client, "form_submissions", ctx.orgId, (q) =>
-            kind === "lead"
-              ? (q as never as { eq: (c: string, v: string) => { limit: (n: number) => unknown } })
-                  .eq("lead_id", id).limit(20)
-              : email
-                ? (q as never as { ilike: (c: string, v: string) => { limit: (n: number) => unknown } })
-                    .ilike("email", email).limit(20)
-                : (q as never as { limit: (n: number) => unknown }).limit(0))
+        ? many(client, "form_submissions", ctx.orgId, (q) => {
+            const parts: string[] = [];
+            if (leadId) parts.push(`lead_id.eq.${leadId}`);
+            if (contactId) parts.push(`mapped_record_id.eq.${contactId}`);
+            if (!parts.length) return q.limit(0);
+            return (parts.length === 1
+              ? q.eq(parts[0].split(".")[0], parts[0].split(".")[2])
+              : q.or(parts.join(","))).limit(20);
+          })
         : [],
       many(client, "activities", ctx.orgId, (q) =>
-        (q as never as { eq: (c: string, v: string) => { eq: (c: string, v: string) => { order: (c: string, o: object) => { limit: (n: number) => unknown } } } })
-          .eq("related_type", kind).eq("related_id", id)
+        q.eq("related_type", kind).eq("related_id", id)
           .order("created_at", { ascending: false }).limit(30)),
       many(client, "notes", ctx.orgId, (q) =>
-        (q as never as { eq: (c: string, v: string) => { eq: (c: string, v: string) => { limit: (n: number) => unknown } } })
-          .eq("related_type", kind).eq("related_id", id).limit(20)),
+        q.eq("related_type", kind).eq("related_id", id).limit(20)),
     ]);
-
   return assembleCustomer360({
     kind, identity, deals, quotes, invoices, tickets, tasks,
     submissions, activities, notes,
   });
 }
 
+/**
+ * Urbis customer search — thin wrapper over the shared search
+ * service (Phase 8 dedupe): same entities, labels and custom-role
+ * permission filtering as the palette and search page. Result
+ * shape ({kind, id, label, href}) is the tool contract, unchanged.
+ */
 async function searchCustomers(
   ctx: OrgContext, client: SupabaseClient, query: string
 ) {
-  const q = query.replace(/[%_,()]/g, " ").trim();
-  const like = `%${q}%`;
-  const [leads, contacts, accounts] = await Promise.all([
-    client.from("leads").select("id, first_name, last_name, company, email")
-      .eq("org_id", ctx.orgId)
-      .or(`first_name.ilike.${like},last_name.ilike.${like},company.ilike.${like},email.ilike.${like},phone.ilike.${like}`)
-      .limit(5).then((r) => r.data ?? [], () => []),
-    client.from("contacts").select("id, first_name, last_name, email")
-      .eq("org_id", ctx.orgId)
-      .or(`first_name.ilike.${like},last_name.ilike.${like},email.ilike.${like},phone.ilike.${like}`)
-      .limit(5).then((r) => r.data ?? [], () => []),
-    client.from("accounts").select("id, name")
-      .eq("org_id", ctx.orgId).ilike("name", like)
-      .limit(5).then((r) => r.data ?? [], () => []),
-  ]);
-  return [
-    ...(leads as Row[]).map((l) => ({
-      kind: "lead", id: l.id,
-      label: `${l.first_name} ${l.last_name}${l.company ? ` · ${l.company}` : ""}`,
-      href: `/dashboard/leads/${l.id}`,
-    })),
-    ...(contacts as Row[]).map((c) => ({
-      kind: "contact", id: c.id,
-      label: `${c.first_name} ${c.last_name}${c.email ? ` · ${c.email}` : ""}`,
-      href: `/dashboard/contacts/${c.id}`,
-    })),
-    ...(accounts as Row[]).map((a) => ({
-      kind: "account", id: a.id, label: String(a.name),
-      href: `/dashboard/accounts/${a.id}`,
-    })),
-  ];
+  const results = await searchWorkspace(client, ctx, query, {
+    entities: CUSTOMER_SEARCH_ENTITIES,
+    perEntityLimit: 5,
+  });
+  return results.map((r) => ({
+    kind: r.entity, id: r.id, label: paletteLabel(r), href: r.href,
+  }));
 }
 
-/** Phase 5: live records of published custom modules, permission-filtered. */
+/** Live records of published custom modules, via the shared service. */
 async function searchCustomRecords(
   ctx: OrgContext, client: SupabaseClient, query: string, moduleSlug?: string
 ) {
-  const { data: modules } = await client.from("custom_modules").select("*")
-    .eq("org_id", ctx.orgId)
-    .then((r) => r, () => ({ data: null }));
-  const visible = ((modules ?? []) as ModuleRow[]).filter((m) =>
-    moduleStatus(m) === "published" &&
-    (!moduleSlug || m.slug === moduleSlug) &&
-    canModuleAccess({
-      permissions: modulePermissions(m), role: ctx.role, action: "view",
-      crmAccess: appAccess(ctx, "crm"),
-    }));
-  if (!visible.length) return [];
-  const { data: records } = await client.from("custom_records")
-    .select("id, module_id, title, values, environment, is_sample")
-    .eq("org_id", ctx.orgId)
-    .in("module_id", visible.map((m) => m.id))
-    .order("created_at", { ascending: false }).limit(300)
-    .then((r) => r, () => ({ data: null }));
-  const byId = new Map(visible.map((m) => [m.id, m]));
-  return ((records ?? []) as Row[])
-    .filter((r) => isLiveRecord(r as never) && recordMatchesQuery(r as never, query))
-    .slice(0, 10)
-    .map((r) => {
-      const mod = byId.get(String(r.module_id))!;
-      return {
-        kind: "custom_record", id: r.id,
-        label: `${r.title} · ${mod.name}`,
-        href: `/dashboard/modules/${mod.slug}`,
-      };
-    });
+  const results = await sharedSearchCustomRecords(
+    client, ctx, sanitizeSearchQuery(query), { moduleSlug, limit: 10 });
+  return results.map((r) => ({
+    kind: "custom_record", id: r.id,
+    label: paletteLabel(r), href: r.href,
+  }));
 }
 
 async function publishedModuleOrThrow(
@@ -362,11 +318,17 @@ async function runHandler(
       const name = `${lead.first_name} ${lead.last_name}`.trim();
       const marker = `lead:${lead.id}`;
       let deal = (await many(client, "deals", ctx.orgId, (q) =>
-        (q as never as { eq: (c: string, v: string) => { limit: (n: number) => unknown } })
-          .eq("source", marker).limit(1)))[0];
+        (q as never as { or: (f: string) => { limit: (n: number) => unknown } })
+          .or(`lead_id.eq.${lead.id},source.eq.${marker}`).limit(1)))[0];
+      if (!deal) {
+        // Pre-migration fallback: no deals.lead_id column yet.
+        deal = (await many(client, "deals", ctx.orgId, (q) =>
+          (q as never as { eq: (c: string, v: string) => { limit: (n: number) => unknown } })
+            .eq("source", marker).limit(1)))[0];
+      }
       let dealCreated = false;
       if (!deal) {
-        const { data, error } = await client.from("deals").insert({
+        const dealRow = {
           org_id: ctx.orgId, owner_id: ctx.userId,
           account_id: lead.converted_account_id ?? null,
           contact_id: lead.converted_contact_id ?? null,
@@ -374,8 +336,17 @@ async function runHandler(
           stage: "Qualification",
           amount_paise: Number(args.amount_paise ?? 0),
           source: marker,
-        }).select("*").single()
+        };
+        let insertResult = await client.from("deals")
+          .insert({ ...dealRow, lead_id: lead.id })
+          .select("*").single()
           .then((r) => r, () => ({ data: null, error: { message: "deal insert failed" } }));
+        if (insertResult.error) {
+          insertResult = await client.from("deals").insert(dealRow)
+            .select("*").single()
+            .then((r) => r, () => ({ data: null, error: { message: "deal insert failed" } }));
+        }
+        const { data, error } = insertResult;
         if (error || !data) throw new Error(error?.message ?? "Could not create deal.");
         deal = data as Row;
         dealCreated = true;
@@ -429,14 +400,29 @@ async function runHandler(
           .eq("deal_id", String(deal.id)).ilike("notes", `%${marker}%`).limit(1)))[0];
       let created = false;
       if (!quote) {
-        const { data, error } = await client.from("quotes").insert({
+        const quoteRow = {
           org_id: ctx.orgId, owner_id: ctx.userId, deal_id: deal.id,
           account_id: deal.account_id ?? null,
           contact_id: deal.contact_id ?? null,
           status: "draft",
           notes: `${args.notes ? `${args.notes} ` : ""}${marker}`,
-        }).select("*").single()
+        };
+        let quoteResult = await client.from("quotes")
+          .insert({
+            ...quoteRow,
+            lead_id: (deal as Row).lead_id ??
+              (typeof deal.source === "string" &&
+               deal.source.startsWith("lead:")
+                ? deal.source.slice(5) : null),
+          })
+          .select("*").single()
           .then((r) => r, () => ({ data: null, error: { message: "quote insert failed" } }));
+        if (quoteResult.error) {
+          quoteResult = await client.from("quotes").insert(quoteRow)
+            .select("*").single()
+            .then((r) => r, () => ({ data: null, error: { message: "quote insert failed" } }));
+        }
+        const { data, error } = quoteResult;
         if (error || !data) throw new Error(error?.message ?? "Could not create quote.");
         quote = data as Row;
         created = true;

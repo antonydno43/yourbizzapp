@@ -10,6 +10,10 @@ import {
   applyNavLinksToBlocks, buildStoredNav, sanitizeNavLinks,
   storedNavPageRows, type StoredNavEntry,
 } from "@/lib/page-links";
+import {
+  checkDraftConcurrency, draftFingerprint, pageVersionSnapshot,
+} from "@/lib/studio/continuation";
+import { appendOutcomeSummary, recordPageVersion } from "@/lib/studio/projects";
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
 async function ctx() {
@@ -29,15 +33,25 @@ const isSlugCollision = (e: DbError | null | undefined) =>
 /** Update one page row, returning how many rows actually changed. */
 async function updatePageRow(
   supabase: Supabase, orgId: string, id: string, row: Record<string, unknown>,
-  opts?: { excludeDeleted?: boolean },
+  opts?: { excludeDeleted?: boolean; expectedDraftVersion?: number | null },
 ): Promise<{ error: DbError | null; rows: number }> {
-  const run = (excludeDeleted: boolean) => {
-    let q = supabase.from("pages").update(row).eq("id", id).eq("org_id", orgId);
+  const run = (excludeDeleted: boolean, patch: Record<string, unknown> = row,
+      withVersion = true) => {
+    let q = supabase.from("pages").update(patch).eq("id", id).eq("org_id", orgId);
     if (excludeDeleted) q = q.is("deleted_at", null);
+    // Phase 6 optimistic concurrency: only land if the draft has not
+    // moved since the editor loaded / last saved it.
+    if (withVersion && typeof opts?.expectedDraftVersion === "number")
+      q = q.eq("draft_version", opts.expectedDraftVersion);
     return q.select("id")
       .then((r) => r, () => ({ data: null, error: { message: "update failed" } }));
   };
   let { data, error } = await run(!!opts?.excludeDeleted);
+  if (error && /draft_version/i.test((error as DbError).message)) {
+    // Pre-migration: fingerprint guard already ran; drop the counter.
+    const { draft_version: _dv, ...rest } = row;
+    ({ data, error } = await run(!!opts?.excludeDeleted, rest, false));
+  }
   // Drop the deleted filter only if that column does not exist yet.
   if (error && opts?.excludeDeleted &&
       /deleted_at|column|schema cache|PGRST204/i.test((error as DbError).message) &&
@@ -50,11 +64,14 @@ async function updatePageRow(
  *  instead of churning a new random slug every time). */
 async function updatePageRowSlugRetry(
   supabase: Supabase, orgId: string, id: string, row: Record<string, unknown>,
+  opts?: { expectedDraftVersion?: number | null },
 ): Promise<{ error: DbError | null; rows: number; slugUsed?: string }> {
-  const first = await updatePageRow(supabase, orgId, id, row, { excludeDeleted: true });
+  const first = await updatePageRow(supabase, orgId, id, row,
+    { excludeDeleted: true, ...opts });
   if (!isSlugCollision(first.error) || typeof row.slug !== "string") return first;
   const slug = `${row.slug.slice(0, 70)}-${id.replace(/-/g, "").slice(0, 4).toLowerCase()}`;
-  const retry = await updatePageRow(supabase, orgId, id, { ...row, slug }, { excludeDeleted: true });
+  const retry = await updatePageRow(supabase, orgId, id, { ...row, slug },
+    { excludeDeleted: true, ...opts });
   return { ...retry, slugUsed: retry.error ? undefined : slug };
 }
 export async function createPage(formData: FormData) {
@@ -376,14 +393,49 @@ export interface PageDraftPayload {
   seo_title: string; seo_description: string;
   design?: Record<string, unknown>;
   social_image_url?: string; noindex?: boolean; connected_form_slug?: string;
+  /** Phase 6 concurrency base: draft identity this edit started from. */
+  baseDraftVersion?: number | null;
+  baseFingerprint?: string | null;
+  /** What produced this save, for the version history label. */
+  source?: "canvas" | "editor-chat";
+  changeSummary?: string;
 }
-/** Autosave editor working copy — never touches the live page. */
+/** Autosave editor working copy — never touches the live page.
+ *  Phase 6: concurrency-guarded (base fingerprint/draft_version) and
+ *  every distinct save snapshots a builder_version, so canvas edits
+ *  have the same undo/rollback history as chat edits. */
 export async function savePageDraft(id: string, payload: PageDraftPayload) {
   const { org, supabase } = await ctx();
   // Slug is shared draft/live: renaming a published page's address in
   // the editor moves the public URL immediately, so the old address
   // gets a permanent redirect (recorded after a successful save).
   const before = await pageSlugBefore(supabase, org.orgId, id);
+  // Current draft identity for the guard (degrade pre-migration).
+  let current: Record<string, unknown> | null = null;
+  for (const cols of [
+    "title, theme, blocks, draft_blocks, draft_design, design, draft_version",
+    "title, theme, blocks, draft_blocks, draft_design, design",
+    "title, theme, blocks",
+  ]) {
+    const r = await supabase.from("pages").select(cols)
+      .eq("org_id", org.orgId).eq("id", id).maybeSingle();
+    if (!r.error) { current = r.data as Record<string, unknown> | null; break; }
+  }
+  if (!current) return { ok: false, message: PAGE_NO_ACCESS_MESSAGE };
+  const currentVersion = typeof current.draft_version === "number"
+    ? current.draft_version : null;
+  const verdict = checkDraftConcurrency(
+    { baseFingerprint: payload.baseFingerprint ?? null,
+      baseDraftVersion: payload.baseDraftVersion ?? null },
+    { fingerprint: draftFingerprint(
+        current.draft_blocks ?? current.blocks ?? [],
+        String(current.title ?? ""),
+        effectivePageTheme(current.theme,
+          (current.draft_design ?? current.design) as Record<string, unknown> | null)),
+      draftVersion: currentVersion });
+  if (!verdict.ok)
+    return { ok: false, conflict: true, draftVersion: currentVersion,
+      message: verdict.message! };
   const full: Record<string, unknown> = {
     title: payload.title.slice(0, 160), slug: slugify(payload.slug), theme: payload.theme,
     draft_blocks: payload.blocks,
@@ -392,19 +444,45 @@ export async function savePageDraft(id: string, payload: PageDraftPayload) {
     social_image_url: payload.social_image_url?.slice(0, 500) || null,
     noindex: !!payload.noindex,
     connected_form_slug: payload.connected_form_slug?.slice(0, 120) || null,
+    ...(currentVersion !== null ? { draft_version: currentVersion + 1 } : {}),
   };
-  let r = await updatePageRowSlugRetry(supabase, org.orgId, id, full);
+  const guard = { expectedDraftVersion: currentVersion };
+  let r = await updatePageRowSlugRetry(supabase, org.orgId, id, full, guard);
   if (r.error && isPageThemeConstraintError(r.error.message))
     r = await updatePageRowSlugRetry(supabase, org.orgId, id,
-      { ...full, theme: dbSafePageTheme(payload.theme) });
+      { ...full, theme: dbSafePageTheme(payload.theme) }, guard);
   if (!r.error) {
-    if (!r.rows) return { ok: false, message: PAGE_NO_ACCESS_MESSAGE };
+    if (!r.rows)
+      return { ok: false, conflict: true, draftVersion: currentVersion,
+        message: "This draft changed at the same moment — nothing was overwritten. Refresh to see the latest draft." };
     revalidatePath("/dashboard/pages");
     const actualSlug = r.slugUsed ?? String(full.slug);
     const redirectNote = await slugChangeNote(supabase, org.orgId, id, before, actualSlug);
-    return { ok: true, slug: actualSlug, message: (r.slugUsed
-      ? `Draft saved — that web address was taken, so this page uses /${r.slugUsed}.`
-      : "Draft saved.") + redirectNote };
+    // Version every distinct edit (deduped by fingerprint). A missing
+    // builder table is reported honestly, never as saved history.
+    const actor = { orgId: org.orgId, userId: org.userId, role: org.role };
+    const versioned = await recordPageVersion(supabase, actor, {
+      pageId: id, pageTitle: String(full.title),
+      snapshot: pageVersionSnapshot({
+        pageId: id, title: String(full.title), slug: actualSlug,
+        theme: payload.theme, design: full.draft_design as Record<string, unknown>,
+        blocks: payload.blocks, source: payload.source ?? "canvas",
+      }),
+      changeSummary: payload.changeSummary
+        ?? (payload.source === "editor-chat" ? "Editor chat edit" : "Canvas edit"),
+    }).catch((e: unknown) => ({ ok: false as const,
+      error: { message: e instanceof Error ? e.message : "version failed" } }));
+    if (versioned.ok && !versioned.data.deduped)
+      await appendOutcomeSummary(supabase, actor, versioned.data.projectId,
+        `Canvas edit: ${payload.changeSummary ?? "draft updated"} (v${versioned.data.version?.version_number ?? "?"})`);
+    return { ok: true, slug: actualSlug,
+      draftVersion: currentVersion !== null ? currentVersion + 1 : null,
+      fingerprint: draftFingerprint(payload.blocks, String(full.title), payload.theme),
+      versionNumber: versioned.ok ? versioned.data.version?.version_number ?? null : null,
+      message: (r.slugUsed
+        ? `Draft saved — that web address was taken, so this page uses /${r.slugUsed}.`
+        : "Draft saved.") + redirectNote
+        + (versioned.ok ? "" : " Version history unavailable until the Studio builder migration is applied.") };
   }
   if (/draft_blocks|draft_design|social_image|noindex|connected_form/.test(r.error.message)) {
     // Pre-canvas migration: save straight to live blocks (old behaviour).

@@ -1,6 +1,10 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { safeRedirectPath } from "@/lib/redirect";
+import {
+  effectivePlanId, gatedAppForPath, planAllowsApp, planById,
+  PLAN_APP_MIN_PLAN,
+} from "@/lib/plans";
 
 /**
  * Session refresh + route protection (Next.js 16 proxy convention).
@@ -54,6 +58,45 @@ export async function proxy(request: NextRequest) {
   if (user && isAuthRoute) {
     const next = safeRedirectPath(request.nextUrl.searchParams.get("next"));
     return NextResponse.redirect(new URL(next, request.url));
+  }
+
+  // Per-plan app gating (P0 §2.11): apps advertised as Starter+/
+  // Growth+ are route-blocked for lower plans (trial = Growth, so
+  // nothing locks during trial). Only gated paths pay the extra
+  // membership query. Fail open on query error — a transient DB
+  // problem must not lock a paying workspace out of its apps; the
+  // sidebar still hides gated apps and Billing explains the gate.
+  const gatedApp = user ? gatedAppForPath(path) : null;
+  if (user && gatedApp) {
+    try {
+      const { data: memberships } = await supabase
+        .from("organization_members")
+        .select("organizations!inner(id, plan, trial_ends_at)")
+        .eq("profile_id", user.id)
+        .order("created_at", { ascending: false });
+      const rows = ((memberships ?? []) as unknown as {
+        organizations: { id: string; plan: string; trial_ends_at: string | null };
+      }[]).filter((m) => !!m.organizations);
+      const activeId = request.cookies.get("yourbizz_org_id")?.value;
+      const picked =
+        rows.find((m) => m.organizations.id === activeId) ?? rows[0];
+      if (picked) {
+        const effective = effectivePlanId(
+          picked.organizations.plan,
+          picked.organizations.trial_ends_at
+        );
+        if (!planAllowsApp(effective, gatedApp)) {
+          const billing = new URL("/dashboard/billing", request.url);
+          billing.searchParams.set(
+            "error",
+            `The ${gatedApp} app is included from the ${planById(PLAN_APP_MIN_PLAN[gatedApp]).name} plan. Your workspace is on ${planById(effective).name} — upgrade here to open it. Your existing data is untouched.`
+          );
+          return NextResponse.redirect(billing);
+        }
+      }
+    } catch {
+      /* fail open, see above */
+    }
   }
   return response;
 }

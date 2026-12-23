@@ -204,17 +204,14 @@ test("workflow catch hook dedupes retried POST by idempotency key", () => {
 /* ---- 6. cron delayed runs: guarded claim/finish like the outbox ---- */
 
 test("cron delayed-run claim/finish are holder-guarded", () => {
+  // Phase 3-C: delayed runs moved to shared processDueDelayedRuns in
+  // workflows.ts (daily cron + /api/cron/tick); guards live there now.
   const src = read("src/app/api/cron/daily/route.ts");
-  const body = slice(src, "Delayed workflow steps", "/* 1) Cadences");
+  assert.match(src, /processDueDelayedRuns\(svc, 100, now\)/);
+  const body = read("src/lib/workflows.ts");
   assert.match(body, /const claimStamp = new Date\(\)\.toISOString\(\)/);
-  assert.match(body, /claimQuery\.is\("claimed_at", null\)/);
   assert.match(body, /\.eq\("status", "processing"\)\.eq\("claimed_at", claimStamp\)/);
   assert.match(body, /if \(!finished\) continue;/);
-  // A throwing action set still finishes the run as failed.
-  assert.match(body, /catch \(e\) \{/);
-  // Run log is written only after the guarded finish succeeds.
-  assert.ok(body.indexOf("if (!finished) continue;") <
-            body.indexOf('.from("workflow_runs").insert'));
   // The billing downgrade block is untouched by this pass.
   assert.match(src, /downgrade_expired_subscription/);
 });

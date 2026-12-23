@@ -10,6 +10,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { isDoNotContact } from "@/lib/do-not-contact";
 import { normalizePhone, sendWhatsApp } from "@/lib/whatsapp";
 import { writeFailure } from "@/lib/write-check";
+import { resolveCustomerLink } from "@/lib/crm-lifecycle";
+import { addBusinessHours, parseWorkDays } from "@/lib/service-work";
 
 type Row = Record<string, unknown>;
 
@@ -20,34 +22,85 @@ export const TICKET_STATUSES = [
 export async function createTicketCore(
   client: SupabaseClient,
   input: {
-    orgId: string; userId: string; subject: string;
+    orgId: string; userId: string | null; subject: string;
     description?: string | null; priority?: string;
     accountId?: string | null; contactId?: string | null;
     departmentId?: string | null; ticketType?: string;
     channel?: string; category?: string | null;
-    customerEmail?: string | null;
+    customerEmail?: string | null; leadId?: string | null;
+    externalMessageId?: string | null;
   }
 ): Promise<Row> {
   const priority = ["low", "medium", "high", "urgent"].includes(
     String(input.priority)) ? String(input.priority) : "medium";
-  const { data: policy } = await client.from("sla_policies")
-    .select("first_response_hours, resolution_hours")
+  // Business-hours columns arrive with 20261223243000; degrade to
+  // the wall-clock policy shape pre-migration.
+  type PolicyRow = {
+    first_response_hours: number; resolution_hours: number;
+    business_hours_only?: boolean | null; work_start_hour?: number | null;
+    work_end_hour?: number | null; work_days?: string | null;
+  };
+  let policy: PolicyRow | null = null;
+  const richPolicy = await client.from("sla_policies")
+    .select("first_response_hours, resolution_hours, business_hours_only, work_start_hour, work_end_hour, work_days")
     .eq("org_id", input.orgId).eq("priority", priority).maybeSingle()
-    .then((r) => r, () => ({ data: null }));
+    .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (!richPolicy.error) policy = richPolicy.data as PolicyRow | null;
+  else {
+    const legacy = await client.from("sla_policies")
+      .select("first_response_hours, resolution_hours")
+      .eq("org_id", input.orgId).eq("priority", priority).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    policy = legacy.data as PolicyRow | null;
+  }
   const defaults: Record<string, { frt: number; res: number }> = {
     urgent: { frt: 1, res: 8 }, high: { frt: 2, res: 24 },
     medium: { frt: 4, res: 48 }, low: { frt: 8, res: 120 },
   };
   const frt = Number(policy?.first_response_hours ?? defaults[priority].frt);
   const res = Number(policy?.resolution_hours ?? defaults[priority].res);
+  // Business-hours SLA (Phase 3-B): when the policy opts in, clocks
+  // only tick inside working hours/days, skipping workspace
+  // holidays (People holidays finally feed Desk). Otherwise the
+  // historic wall-clock behaviour is unchanged.
+  const nowISO = new Date().toISOString();
+  let slaDueAt = new Date(Date.now() + res * 3600000).toISOString();
+  let firstResponseDueAt = new Date(Date.now() + frt * 3600000).toISOString();
+  if (policy?.business_hours_only) {
+    const { data: holidayRows } = await client.from("holidays")
+      .select("holiday_date").eq("org_id", input.orgId)
+      .gte("holiday_date", nowISO.slice(0, 10)).limit(366)
+      .then((r) => r, () => ({ data: null }));
+    const holidays = new Set(
+      (holidayRows ?? []).map((h) => String(h.holiday_date).slice(0, 10)));
+    const cfg = {
+      startHour: policy.work_start_hour ?? 9,
+      endHour: policy.work_end_hour ?? 18,
+      workDays: parseWorkDays(policy.work_days),
+    };
+    slaDueAt = addBusinessHours(nowISO, res, cfg, holidays);
+    firstResponseDueAt = addBusinessHours(nowISO, frt, cfg, holidays);
+  }
+  // Canonical customer link (Phase 2-A): a ticket raised with only
+  // a customer email still lands on that contact/account/lead.
+  const link = await resolveCustomerLink(client, input.orgId, {
+    email: input.customerEmail ?? null,
+    contactId: input.contactId ?? null,
+    accountId: input.accountId ?? null,
+    leadId: input.leadId ?? null,
+  }).catch(() => ({
+    contactId: input.contactId ?? null,
+    accountId: input.accountId ?? null,
+    leadId: input.leadId ?? null,
+  }));
   const base = {
-    org_id: input.orgId, owner_id: input.userId,
+    org_id: input.orgId, owner_id: input.userId || null,
     subject: input.subject.trim(),
     description: input.description?.trim() || null,
     priority,
-    account_id: input.accountId || null,
-    contact_id: input.contactId || null,
-    sla_due_at: new Date(Date.now() + res * 3600000).toISOString(),
+    account_id: link.accountId,
+    contact_id: link.contactId,
+    sla_due_at: slaDueAt,
   };
   const extended = {
     ...base,
@@ -56,11 +109,22 @@ export async function createTicketCore(
     channel: input.channel ?? "manual",
     category: input.category?.trim() || null,
     customer_email: input.customerEmail?.trim() || null,
-    first_response_due_at: new Date(Date.now() + frt * 3600000).toISOString(),
+    lead_id: link.leadId,
+    ...(input.externalMessageId
+      ? { external_message_id: input.externalMessageId } : {}),
+    first_response_due_at: firstResponseDueAt,
   };
   let { data, error } = await client.from("cases").insert(extended)
     .select("id, subject, priority, owner_id, status, contact_id").single()
     .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+  if (error) {
+    const { lead_id: _leadId, external_message_id: _ext, ...withoutLead } =
+      extended as typeof extended & { external_message_id?: string };
+    const retry = await client.from("cases").insert(withoutLead)
+      .select("id, subject, priority, owner_id, status, contact_id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+    data = retry.data; error = retry.error;
+  }
   if (error) {
     const retry = await client.from("cases").insert(base)
       .select("id, subject, priority, owner_id, status, contact_id").single();

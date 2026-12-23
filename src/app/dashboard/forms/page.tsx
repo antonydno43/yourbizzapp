@@ -45,6 +45,16 @@ export default async function FormsPage({
     query.sort === "name" ? "asc" : "desc",
   );
   const subs = submissions ?? [];
+  // Funnel completions = ALL submissions per form (exact head counts),
+  // not just the latest 20 rows shown in Recent submissions.
+  const completionCounts = new Map<string, number>();
+  await Promise.all(list.map(async (f) => {
+    const { count } = await supabase.from("form_submissions")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", org.orgId).eq("form_id", f.id)
+      .then((r) => r, () => ({ count: null }));
+    completionCounts.set(f.id, count ?? 0);
+  }));
   const limit = planById(org.effectivePlan).forms;
   const manager = canManage(org.role);
   const appUrl = await appBaseUrl();
@@ -242,13 +252,13 @@ export default async function FormsPage({
             {list.map((f) => {
               const views = (f as { view_count?: number }).view_count ?? 0;
               const starts = (f as { start_count?: number }).start_count ?? 0;
-              const count = subs.filter((x) => x.form_id === f.id).length;
+              const count = completionCounts.get(f.id) ?? 0;
               const funnel = formAnalytics({ views, starts, completions: count });
               return (
                 <li key={f.id} className="flex flex-wrap justify-between gap-2 py-2.5">
                   <span className="font-medium text-slate-800">{f.name}</span>
                   <span className="text-slate-500">
-                    {views} views · {starts} starts · {count} recent submissions
+                    {views} views · {starts} starts · {count} submissions
                     {funnel.conversionRate !== null && <> · <b className="text-indigo-700">{funnel.conversionRate}% view→submit</b></>}
                     {funnel.completionRate !== null && <> · {funnel.completionRate}% start→submit</>}
                   </span>

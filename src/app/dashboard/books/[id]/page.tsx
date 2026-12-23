@@ -8,6 +8,7 @@ import { recordInvoicePayment } from "../../phase2-actions";
 import { voidInvoice } from "../../suite-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { inr, fmtDate } from "@/lib/utils";
+import { resolvePlaceOfSupply, splitGst, GST_STATE_NAMES } from "@/lib/gst";
 import { PrintButton } from "./print-button";
 
 /**
@@ -53,8 +54,16 @@ export default async function InvoicePage({
   }[];
   const paidPaise = (payments ?? []).reduce((sum, pay) => sum + pay.amount_paise, 0);
   const balancePaise = Math.max(0, invoice.total_paise - paidPaise);
-  const cgst = Math.round(invoice.tax_paise / 2);
-  const sgst = invoice.tax_paise - cgst;
+  // Place of supply decides the tax heads (MASTER_AUDIT §2.3):
+  // inter-state (buyer state != seller GSTIN state) is IGST for the
+  // whole tax; intra-state splits CGST/SGST. Unknown states keep the
+  // CGST/SGST display — never claim IGST on a guess.
+  const pos = resolvePlaceOfSupply({
+    sellerGstin: orgRow?.gstin,
+    buyerGstin: (invoice as { customer_gstin?: string | null }).customer_gstin,
+    buyerState: (invoice as { customer_state?: string | null }).customer_state,
+  });
+  const gst = splitGst(invoice.tax_paise, pos.interState);
 
   return (
     <div className="mx-auto max-w-3xl space-y-4">
@@ -154,12 +163,26 @@ export default async function InvoicePage({
           <p className="flex justify-between text-slate-600">
             <span>{L.subtotal}</span><span>{inr(invoice.subtotal_paise)}</span>
           </p>
-          <p className="flex justify-between text-slate-600">
-            <span>CGST ({invoice.tax_percent / 2}%)</span><span>{inr(cgst)}</span>
-          </p>
-          <p className="flex justify-between text-slate-600">
-            <span>SGST ({invoice.tax_percent / 2}%)</span><span>{inr(sgst)}</span>
-          </p>
+          {pos.interState ? (
+            <p className="flex justify-between text-slate-600">
+              <span>IGST ({invoice.tax_percent}%)</span><span>{inr(gst.igstPaise)}</span>
+            </p>
+          ) : (
+            <>
+              <p className="flex justify-between text-slate-600">
+                <span>CGST ({invoice.tax_percent / 2}%)</span><span>{inr(gst.cgstPaise)}</span>
+              </p>
+              <p className="flex justify-between text-slate-600">
+                <span>SGST ({invoice.tax_percent / 2}%)</span><span>{inr(gst.sgstPaise)}</span>
+              </p>
+            </>
+          )}
+          {pos.placeOfSupplyCode && (
+            <p className="flex justify-between text-xs text-slate-400">
+              <span>Place of supply</span>
+              <span>{GST_STATE_NAMES[pos.placeOfSupplyCode]} ({pos.placeOfSupplyCode})</span>
+            </p>
+          )}
           <p className="flex justify-between border-t border-slate-200 pt-2 text-base font-extrabold text-slate-900">
             <span>{L.total}</span><span>{inr(invoice.total_paise)}</span>
           </p>

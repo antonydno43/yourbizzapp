@@ -38,7 +38,8 @@ export default async function CalendarPage({
   const first = new Date(y, m - 1, 1);
   const last = new Date(y, m, 0);
   const supabase = await createClient();
-  const [{ data: tasks }, { data: activities }, { data: appointments }] = await Promise.all([
+  const [{ data: tasks }, { data: activities }, { data: appointments },
+    { data: holidays }, { data: leaves }, { data: members }, { data: contacts }] = await Promise.all([
     supabase.from("tasks").select("id, title, status, due_at")
       .eq("org_id", org.orgId)
       .gte("due_at", first.toISOString())
@@ -49,14 +50,59 @@ export default async function CalendarPage({
       .gte("created_at", first.toISOString())
       .lte("created_at", new Date(last.getTime() + 86400000).toISOString())
       .limit(500),
+    // Rich columns arrive with 20261223243000; fall back to the
+    // core shape so the calendar never blanks pre-migration.
     supabase.from("appointments")
-      .select("id, customer_name, phone, email, service, starts_at, status")
+      .select("id, customer_name, phone, email, service, starts_at, ends_at, duration_minutes, assignee_id, recurrence, status")
       .eq("org_id", org.orgId)
       .gte("starts_at", first.toISOString())
       .lt("starts_at", new Date(y, m, 1).toISOString())
       .order("starts_at").limit(200)
+      .then(async (r) => {
+        if (!r.error) return r;
+        return supabase.from("appointments")
+          .select("id, customer_name, phone, email, service, starts_at, status")
+          .eq("org_id", org.orgId)
+          .gte("starts_at", first.toISOString())
+          .lt("starts_at", new Date(y, m, 1).toISOString())
+          .order("starts_at").limit(200)
+          .then((x) => x, () => ({ data: null }));
+      }, () => ({ data: null })),
+    supabase.from("holidays").select("holiday_date, name")
+      .eq("org_id", org.orgId)
+      .gte("holiday_date", first.toISOString().slice(0, 10))
+      .lt("holiday_date", new Date(y, m, 1).toISOString().slice(0, 10))
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("leave_requests")
+      .select("start_date, end_date, employees(full_name)")
+      .eq("org_id", org.orgId).eq("status", "approved")
+      .lte("start_date", new Date(y, m, 0).toISOString().slice(0, 10))
+      .gte("end_date", first.toISOString().slice(0, 10)).limit(100)
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("organization_members")
+      .select("profile_id, profiles(full_name, email)")
+      .eq("org_id", org.orgId)
+      .then((r) => r, () => ({ data: null })),
+    supabase.from("contacts").select("id, first_name, last_name")
+      .eq("org_id", org.orgId).order("first_name").limit(200)
       .then((r) => r, () => ({ data: null })),
   ]);
+  const memberName = new Map((members ?? []).map((mm) => {
+    const profile = mm.profiles as unknown as
+      { full_name?: string | null; email?: string | null } | null;
+    return [mm.profile_id, profile?.full_name || profile?.email || "Team member"];
+  }));
+  const holidayByDay = new Map((holidays ?? []).map(
+    (h) => [Number(String(h.holiday_date).slice(8, 10)), h.name]));
+  const leaveByDay = new Map<number, string[]>();
+  for (const l of leaves ?? []) {
+    const emp = (l.employees as unknown as { full_name?: string } | null)?.full_name ?? "Staff";
+    const from = Math.max(1, Number(String(l.start_date).slice(8, 10)));
+    const to = String(l.end_date).slice(0, 7) === String(l.start_date).slice(0, 7)
+      ? Number(String(l.end_date).slice(8, 10)) : last.getDate();
+    for (let d = from; d <= Math.min(to, last.getDate()); d++)
+      leaveByDay.set(d, [...(leaveByDay.get(d) ?? []), emp]);
+  }
 
   const byDay = new Map<number, { tasks: number; activities: number; appointments: number }>();
   for (const t of tasks ?? []) {
@@ -127,6 +173,12 @@ export default async function CalendarPage({
                     {entry && entry.appointments > 0 && (
                       <p className="mt-1"><Badge tone="green">{entry.appointments} appt{entry.appointments > 1 ? "s" : ""}</Badge></p>
                     )}
+                    {holidayByDay.get(day) && (
+                      <p className="mt-1"><Badge tone="cyan">🎉 {holidayByDay.get(day)}</Badge></p>
+                    )}
+                    {(leaveByDay.get(day) ?? []).length > 0 && (
+                      <p className="mt-1"><Badge tone="amber">🌴 {leaveByDay.get(day)!.join(", ")}</Badge></p>
+                    )}
                     {entry && entry.activities > 0 && (
                       <p className="mt-1"><Badge tone="indigo">{entry.activities} activit{entry.activities > 1 ? "ies" : "y"}</Badge></p>
                     )}
@@ -137,7 +189,9 @@ export default async function CalendarPage({
           })}
         </div>
         <p className="mt-4 text-xs text-slate-500">
-          Tip: connect Google Calendar from your Google account settings to see these alongside personal events — tasks stay the single source here.
+          Appointments, tasks due, team activity, approved leave and workspace
+          holidays in one month view. External calendar sync is not connected —
+          this calendar is the single source here.
         </p>
       </Card>
 
@@ -147,7 +201,43 @@ export default async function CalendarPage({
           <Field label="Customer"><input name="customer_name" required className={inputCls} /></Field>
           <Field label="Phone"><input name="phone" className={inputCls} /></Field>
           <Field label="Service"><input name="service" placeholder="Haircut / Consultation / Demo" className={inputCls} /></Field>
+          <Field label="Email"><input name="email" type="email" placeholder="customer@example.com" className={inputCls} /></Field>
           <Field label="When"><input name="starts_at" type="datetime-local" required className={inputCls} /></Field>
+          <Field label="Duration">
+            <select name="duration_minutes" className={inputCls} defaultValue="30">
+              {[15, 30, 45, 60, 90, 120, 180, 240].map((d) => (
+                <option key={d} value={d}>{d} minutes</option>))}
+            </select>
+          </Field>
+          <Field label="Assigned to">
+            <select name="assignee_id" className={inputCls} defaultValue="">
+              <option value="">Shared calendar (anyone)</option>
+              {[...memberName.entries()].map(([id, name]) => (
+                <option key={id} value={id}>{name}</option>))}
+            </select>
+          </Field>
+          <Field label="Contact (CRM link)">
+            <select name="contact_id" className={inputCls} defaultValue="">
+              <option value="">Match by phone/email</option>
+              {(contacts ?? []).map((c) => (
+                <option key={c.id} value={c.id}>{c.first_name} {c.last_name}</option>))}
+            </select>
+          </Field>
+          <Field label="Repeats">
+            <select name="recurrence" className={inputCls} defaultValue="">
+              <option value="">Does not repeat</option>
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+            </select>
+          </Field>
+          <Field label="Occurrences (if repeating)">
+            <input name="recurrence_count" type="number" min={1} max={52} defaultValue={4} className={inputCls} />
+          </Field>
+          <label className="flex items-center gap-2 text-sm text-slate-600 sm:col-span-2">
+            <input type="checkbox" name="allow_conflict" className="h-4 w-4 rounded" />
+            Book anyway even if it clashes (same assignee / shared calendar)
+          </label>
           <div className="sm:col-span-2">
             <button className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
               Book appointment
@@ -155,7 +245,9 @@ export default async function CalendarPage({
           </div>
         </form>
         <p className="mt-2 text-xs text-slate-400">
-          Reminders go out via WhatsApp/email when those keys are configured.
+          Double-booking the same assignee (or the shared calendar) is blocked
+          unless you tick “book anyway”. Automated reminders are not sent yet —
+          confirm with the customer from CRM/WhatsApp.
         </p>
         <h3 className="mt-5 font-semibold text-slate-900">
           Appointments in {monthName} ({(appointments ?? []).length})
@@ -181,6 +273,12 @@ export default async function CalendarPage({
                   <b className="text-slate-800">{a.customer_name}</b>
                   <span className="text-slate-500">
                     {a.service ? ` · ${a.service}` : ""} · {fmtDateTime(a.starts_at)}
+                    {(a as { duration_minutes?: number | null }).duration_minutes
+                      ? ` · ${(a as { duration_minutes?: number }).duration_minutes} min` : ""}
+                    {(a as { assignee_id?: string | null }).assignee_id
+                      ? ` · ${memberName.get((a as { assignee_id?: string }).assignee_id!) ?? "assigned"}` : ""}
+                    {(a as { recurrence?: string | null }).recurrence
+                      ? ` · repeats ${(a as { recurrence?: string }).recurrence}` : ""}
                     {a.phone ? ` · ${a.phone}` : ""}{a.email ? ` · ${a.email}` : ""}
                   </span>
                 </span>
@@ -199,6 +297,21 @@ export default async function CalendarPage({
                     <select name="status" defaultValue={a.status} aria-label="Status" className={inputCls}>
                       {["booked", "done", "no_show", "cancelled"].map((x) => <option key={x} value={x}>{x.replace("_", " ")}</option>)}
                     </select>
+                    <select name="duration_minutes" aria-label="Duration"
+                      defaultValue={String((a as { duration_minutes?: number | null }).duration_minutes ?? 30)} className={inputCls}>
+                      {[15, 30, 45, 60, 90, 120, 180, 240].map((d) => (
+                        <option key={d} value={d}>{d} minutes</option>))}
+                    </select>
+                    <select name="assignee_id" aria-label="Assigned to"
+                      defaultValue={(a as { assignee_id?: string | null }).assignee_id ?? ""} className={inputCls}>
+                      <option value="">Shared calendar</option>
+                      {[...memberName.entries()].map(([id, name]) => (
+                        <option key={id} value={id}>{name}</option>))}
+                    </select>
+                    <label className="flex items-center gap-2 text-xs text-slate-600">
+                      <input type="checkbox" name="allow_conflict" className="h-4 w-4 rounded" />
+                      Save anyway if it clashes
+                    </label>
                     <button className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700">Save appointment</button>
                   </form>
                   {a.status !== "cancelled" && (

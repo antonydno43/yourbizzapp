@@ -1,14 +1,10 @@
 import { NextResponse } from "next/server";
-import { authenticateApiKey } from "@/lib/api-auth";
-import { rateLimitRequest } from "@/lib/rate-limit";
+import { guardApiRequest } from "@/lib/api-auth";
 
 /** Public API v1 — contacts (read). Auth: Bearer API key from Settings. */
 export async function GET(request: Request) {
-  if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
-  }
-  const auth = await authenticateApiKey(request);
-  if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
+  const { auth, response } = await guardApiRequest(request);
+  if (!auth) return response;
   const { data, error } = await auth.svc
     .from("contacts")
     .select("id, first_name, last_name, email, phone, title, lifecycle_stage, created_at")
@@ -24,11 +20,8 @@ import { emitAndProcess } from "@/lib/integration/events";
 import { createdIdempotencyKey } from "@/lib/integration/events-core";
 
 export async function POST(request: Request) {
-  if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
-  }
-  const auth = await authenticateApiKey(request);
-  if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
+  const { auth, response } = await guardApiRequest(request);
+  if (!auth) return response;
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const name = cleanText(body.name, 120);
   const email = cleanText(body.email, 254) || null;
@@ -44,6 +37,7 @@ export async function POST(request: Request) {
     email,
     phone: cleanText(body.phone, 30) || null,
     title: cleanText(body.title, 80) || null,
+    whatsapp_opt_in: false,
   }).select("id").single();
   if (error) return NextResponse.json({ error: "Could not create contact" }, { status: 500 });
   await emitAndProcess(auth.svc, {

@@ -10,6 +10,7 @@ import { getOrgContext, canDelete, canManage } from "@/lib/org";
 import { rateLimitActor } from "@/lib/rate-limit";
 import { RATE_BUDGETS, RATE_LIMIT_MESSAGE } from "@/lib/hardening";
 import { checkUrbisQuota } from "@/lib/urbis-quota";
+import { checkRecordLimit, checkWorkflowLimit } from "@/lib/plan-limits";
 import { writeFailure } from "@/lib/write-check";
 import { escapeHtml, isValidEmail } from "@/lib/security";
 import { emailShell, isEmailConfigured, sendEmail } from "@/lib/email";
@@ -2779,6 +2780,9 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
             pinned.workflow.actions.length <= 20
           ? pinned.workflow
           : inferWorkflow(prompt, guidedAll);
+        // Plan workflow limit applies to Urbis creates too (P0 §2.11).
+        const workflowGate = await checkWorkflowLimit(supabase, org.orgId, org.effectivePlan);
+        if (!workflowGate.allowed) return fail(workflowGate.message!);
         // Paused draft, like AI forms/modules: an Urbis-created
         // workflow must never go live (fire on real records) before
         // a human reviews it — the column default is active.
@@ -2803,6 +2807,8 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
       const amountPaise = f.amount ? Number(f.amount) * 100 : 0;
       switch (parsed.entity) {
         case "lead": {
+          const recordGate = await checkRecordLimit(supabase, org.orgId, org.effectivePlan);
+          if (!recordGate.allowed) return fail(recordGate.message!);
           const { first, last } = splitName(name);
           const { data, error } = await supabase.from("leads").insert({
             org_id: org.orgId, owner_id: org.userId, first_name: first, last_name: last,
@@ -2813,6 +2819,8 @@ export async function executeUrbis(prompt: string, edited: Record<string, string
           return done(`Lead ${name} created.`, destinationFor("lead", data.id), { type: "delete", table: "leads", id: data.id });
         }
         case "contact": {
+          const recordGate = await checkRecordLimit(supabase, org.orgId, org.effectivePlan);
+          if (!recordGate.allowed) return fail(recordGate.message!);
           const { first, last } = splitName(name);
           const { data, error } = await supabase.from("contacts").insert({
             org_id: org.orgId, owner_id: org.userId, first_name: first, last_name: last,

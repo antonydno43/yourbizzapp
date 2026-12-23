@@ -5,6 +5,7 @@ import { SubmitButton } from "@/components/submit-button";
 import {
   createWarehouse, setWarehouseStock, receivePurchase, autoReorder,
 } from "@/app/dashboard/depth2-actions";
+import { warehouseDivergences } from "@/lib/finance-ops";
 
 /** Inventory depth: warehouses + stock by location, purchase receives,
  *  auto-reorder draft PO, barcode labels. */
@@ -18,7 +19,7 @@ export async function InventoryDepth({ orgId }: { orgId: string }) {
       .then((r) => r, () => ({ data: null })),
     supabase.from("warehouse_stock").select("warehouse_id, product_id, quantity")
       .eq("org_id", orgId).limit(1000).then((r) => r, () => ({ data: null })),
-    supabase.from("products").select("id, name, sku, stock_quantity, reorder_level")
+    supabase.from("products").select("id, name, sku, price_paise, stock_quantity, reorder_level")
       .eq("org_id", orgId).eq("active", true).order("name").limit(300),
     supabase.from("purchase_receives").select("*").eq("org_id", orgId)
       .order("created_at", { ascending: false }).limit(10)
@@ -32,6 +33,7 @@ export async function InventoryDepth({ orgId }: { orgId: string }) {
   const low = (products ?? []).filter((p) => p.stock_quantity <= p.reorder_level);
   const warehouseName = new Map((warehouses ?? []).map((w) => [w.id, w.name]));
   const productName = new Map((products ?? []).map((p) => [p.id, p.name]));
+  const divergences = warehouseDivergences(products ?? [], stock ?? []);
 
   return (
     <>
@@ -59,6 +61,25 @@ export async function InventoryDepth({ orgId }: { orgId: string }) {
           </Link>
         </div>
       </div>
+
+      {divergences.length > 0 && (
+        <Card className="border-amber-300 bg-amber-50 p-5">
+          <h2 className="font-semibold text-amber-900">⚠ Stock total vs warehouse mismatch</h2>
+          <p className="mt-1 text-sm text-amber-800">
+            For items kept in warehouses, the warehouse sum is the truth.
+            These totals disagree — set the warehouse quantity again (or
+            receive/transfer) and the product total is corrected to the
+            warehouse sum automatically:
+          </p>
+          <ul className="mt-2 space-y-1 text-sm text-amber-900">
+            {divergences.slice(0, 10).map((d) => (
+              <li key={d.productId}>
+                <b>{d.name}</b>: product total {d.productTotal} vs warehouses {d.warehouseTotal}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="p-5">
@@ -136,6 +157,9 @@ export async function InventoryDepth({ orgId }: { orgId: string }) {
                   <option key={po.id} value={po.id}>{po.supplier_name} ({po.status})</option>
                 ))}
               </select>
+            </Field>
+            <Field label="Unit cost (₹, for valuation/COGS)">
+              <input name="unit_cost_rupees" type="number" min="0" step="0.01" placeholder="weighted-average cost" className={inputCls} />
             </Field>
             <Field label="Into warehouse">
               <select name="warehouse_id" className={inputCls} defaultValue="">

@@ -1,14 +1,10 @@
 import { NextResponse } from "next/server";
-import { authenticateApiKey } from "@/lib/api-auth";
-import { rateLimitRequest } from "@/lib/rate-limit";
+import { guardApiRequest } from "@/lib/api-auth";
 
 /** Public API v1 — deals (read). Auth: Bearer API key from Settings. */
 export async function GET(request: Request) {
-  if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
-  }
-  const auth = await authenticateApiKey(request);
-  if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
+  const { auth, response } = await guardApiRequest(request);
+  if (!auth) return response;
   const { data, error } = await auth.svc
     .from("deals")
     .select("id, title, stage, amount_paise, probability, expected_close_date, created_at")
@@ -24,11 +20,8 @@ import { emitAndProcess } from "@/lib/integration/events";
 import { createdIdempotencyKey } from "@/lib/integration/events-core";
 
 export async function POST(request: Request) {
-  if (!(await rateLimitRequest("api-v1", 120, 60 * 1000))) {
-    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429, headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Window": "60s", "Retry-After": "60" } });
-  }
-  const auth = await authenticateApiKey(request);
-  if (!auth) return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
+  const { auth, response } = await guardApiRequest(request);
+  if (!auth) return response;
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const title = cleanText(body.title, 160);
   if (!title) return NextResponse.json({ error: "title is required" }, { status: 400 });

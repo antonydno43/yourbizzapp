@@ -14,6 +14,14 @@
  */
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
+import {
+  appendOutcomeSummary, createVersion, listVersions,
+  loadContinuationContext, recordPageVersion,
+} from "@/lib/studio/projects";
+import {
+  draftFingerprint, pageVersionSnapshot, pickUndoVersion,
+  requirementsFromContext,
+} from "@/lib/studio/continuation";
 
 export interface PageChatTurn {
   clientId: string;
@@ -31,7 +39,12 @@ async function ctx(pageId: string) {
     .select("*").eq("id", pageId).eq("org_id", org.orgId).maybeSingle();
   if (!page || (page as Record<string, unknown>).deleted_at) return null;
   return { org, supabase, page: page as {
-    id: string; title: string; views?: number | null; is_published?: boolean;
+    id: string; title: string; slug?: string; theme?: string;
+    views?: number | null; is_published?: boolean;
+    blocks?: unknown[]; draft_blocks?: unknown[] | null;
+    design?: Record<string, unknown> | null;
+    draft_design?: Record<string, unknown> | null;
+    draft_version?: number | null;
   } };
 }
 
@@ -67,21 +80,30 @@ async function threadFor(c: Ctx, projectId: string, create: boolean): Promise<st
 }
 
 export async function loadPageChat(pageId: string):
-  Promise<{ ok: boolean; turns: PageChatTurn[] }> {
+  Promise<{ ok: boolean; turns: PageChatTurn[];
+    requirements?: string[]; summary?: string | null }> {
   const c = await ctx(pageId);
   if (!c) return { ok: false, turns: [] };
   const projectId = await projectFor(c, false);
   if (projectId === null) return { ok: false, turns: [] };
-  if (!projectId) return { ok: true, turns: [] };
+  if (!projectId) return { ok: true, turns: [], requirements: [] };
+  // Phase 6: the editor chat reads the SAME continuation context as
+  // Studio (brief/plan/summary/recent turns) — retained requirements
+  // ride back so follow-ups resolve against earlier asks.
+  const contextResult = await loadContinuationContext(
+    c.supabase, c.org.orgId, projectId);
+  const context = contextResult.ok ? contextResult.data : null;
+  const requirements = requirementsFromContext(context);
   const threadId = await threadFor(c, projectId, false);
   if (threadId === null) return { ok: false, turns: [] };
-  if (!threadId) return { ok: true, turns: [] };
+  if (!threadId)
+    return { ok: true, turns: [], requirements, summary: context?.summary ?? null };
   const { data, error } = await c.supabase.from("builder_messages")
     .select("role, content, payload, created_at")
     .eq("org_id", c.org.orgId).eq("thread_id", threadId)
     .in("role", ["user", "assistant"])
     .order("sequence", { ascending: true }).limit(200);
-  if (error) return { ok: false, turns: [] };
+  if (error) return { ok: false, turns: [], requirements };
   const turns = ((data ?? []) as Record<string, unknown>[]).map((r) => {
     const payload = (r.payload ?? {}) as Record<string, unknown>;
     return {
@@ -93,7 +115,7 @@ export async function loadPageChat(pageId: string):
       createdAt: String(r.created_at ?? ""),
     };
   }).filter((t) => t.content);
-  return { ok: true, turns };
+  return { ok: true, turns, requirements, summary: context?.summary ?? null };
 }
 
 export async function appendPageChat(pageId: string, turns: PageChatTurn[]):
@@ -126,7 +148,16 @@ export async function appendPageChat(pageId: string, turns: PageChatTurn[]):
       payload: { source: "page-editor", clientId: t.clientId, summary: t.summary ?? [] },
     }));
     const { error } = await c.supabase.from("builder_messages").insert(rows);
-    if (!error) return { ok: true };
+    if (!error) {
+      // Fold user asks + assistant outcomes into the rolling summary
+      // so Studio and editor continuation share retained requirements.
+      const actor = { orgId: c.org.orgId, userId: c.org.userId, role: c.org.role };
+      for (const t of clean)
+        await appendOutcomeSummary(c.supabase, actor, projectId,
+          t.role === "user" ? `Follow-up: ${t.content}`
+            : `Applied: ${t.summary?.join("; ") || t.content}`);
+      return { ok: true };
+    }
     if (!/duplicate|unique/i.test(error.message)) return { ok: false };
   }
   return { ok: false };
@@ -186,4 +217,91 @@ export async function loadPageAnalytics(pageId: string): Promise<{
     viewsAvailable: "views" in (c.page as Record<string, unknown>),
     ordersAvailable: orderSubs !== null,
   };
+}
+
+/** Durable version history for this page (canvas + chat edits). */
+export async function loadPageVersions(pageId: string): Promise<{
+  ok: boolean;
+  versions: { id: string; versionNumber: number; changeSummary: string | null;
+    createdAt: string }[];
+}> {
+  const c = await ctx(pageId);
+  if (!c) return { ok: false, versions: [] };
+  const projectId = await projectFor(c, false);
+  if (!projectId) return { ok: projectId === "", versions: [] };
+  const result = await listVersions(c.supabase, c.org.orgId, projectId);
+  if (!result.ok) return { ok: false, versions: [] };
+  return { ok: true, versions: result.data.map((v) => ({
+    id: v.id, versionNumber: v.version_number,
+    changeSummary: v.change_summary, createdAt: v.created_at })) };
+}
+
+/**
+ * Roll the DRAFT back to a saved version (or, without versionId, undo
+ * to the latest version that differs from the current draft). The
+ * pre-rollback draft is versioned first, so rollback itself is
+ * undoable. Publish gate still applies — live page untouched.
+ */
+export async function rollbackPageVersion(
+  pageId: string, versionId?: string,
+): Promise<{ ok: boolean; message: string }> {
+  const c = await ctx(pageId);
+  if (!c) return { ok: false, message: "Page not found in this workspace." };
+  const actor = { orgId: c.org.orgId, userId: c.org.userId, role: c.org.role };
+  const projectId = await projectFor(c, false);
+  if (!projectId)
+    return { ok: false, message: "No version history yet — edits are versioned as you save." };
+  const versions = await listVersions(c.supabase, c.org.orgId, projectId);
+  if (!versions.ok || !versions.data.length)
+    return { ok: false, message: "No saved versions to roll back to yet." };
+  const currentBlocks = c.page.draft_blocks ?? c.page.blocks ?? [];
+  const currentFp = draftFingerprint(currentBlocks, c.page.title, c.page.theme ?? "");
+  const target = versionId
+    ? versions.data.find((v) => v.id === versionId) ?? null
+    : pickUndoVersion(versions.data, currentFp);
+  const snapPage = ((target?.snapshot as { pages?: Record<string, unknown>[] })
+    ?.pages ?? []).find((p) => String(p.id) === pageId)
+    ?? ((target?.snapshot as { pages?: Record<string, unknown>[] })?.pages ?? [])[0];
+  if (!target || !snapPage?.blocks)
+    return { ok: false, message: "That version has no page snapshot to restore." };
+  // Version the current draft first (rollback is itself undoable).
+  await recordPageVersion(c.supabase, actor, {
+    pageId, pageTitle: c.page.title,
+    snapshot: pageVersionSnapshot({
+      pageId, title: c.page.title, slug: c.page.slug, theme: c.page.theme,
+      design: c.page.draft_design ?? c.page.design ?? null,
+      blocks: currentBlocks, source: "rollback" }),
+    changeSummary: `Before rollback to v${target.version_number}`,
+  });
+  const patch: Record<string, unknown> = {
+    draft_blocks: snapPage.blocks,
+    ...(typeof snapPage.title === "string" && snapPage.title
+      ? { title: snapPage.title.slice(0, 160) } : {}),
+    ...(typeof snapPage.theme === "string" && snapPage.theme
+      ? { theme: snapPage.theme } : {}),
+    ...(snapPage.design ? { draft_design: snapPage.design } : {}),
+    ...(typeof c.page.draft_version === "number"
+      ? { draft_version: c.page.draft_version + 1 } : {}),
+  };
+  let q = c.supabase.from("pages").update(patch)
+    .eq("org_id", c.org.orgId).eq("id", pageId);
+  if (typeof c.page.draft_version === "number")
+    q = q.eq("draft_version", c.page.draft_version);
+  let { data, error } = await q.select("id");
+  if (error && /draft_version/i.test(error.message)) {
+    const { draft_version: _dv, ...rest } = patch;
+    ({ data, error } = await c.supabase.from("pages").update(rest)
+      .eq("org_id", c.org.orgId).eq("id", pageId).select("id"));
+  }
+  if (error) return { ok: false, message: `Rollback failed: ${error.message}` };
+  if (!data?.length)
+    return { ok: false, message: "This draft changed at the same moment — nothing was overwritten. Refresh and try again." };
+  await createVersion(c.supabase, actor, {
+    projectId, snapshot: target.snapshot,
+    changeSummary: `Rolled back to v${target.version_number}`,
+  });
+  await appendOutcomeSummary(c.supabase, actor, projectId,
+    `Rolled back: draft restored from v${target.version_number}`);
+  return { ok: true,
+    message: `Draft restored from version ${target.version_number}. Publish to make it live.` };
 }

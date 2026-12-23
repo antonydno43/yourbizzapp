@@ -1,6 +1,9 @@
 import Link from "next/link";
 import { CustomFieldsCard } from "@/components/custom-fields-card";
 import { Customer360Card } from "@/components/customer-360";
+import { LifecycleTraceCard } from "@/components/lifecycle-trace";
+import { CadenceCard } from "@/components/cadence-card";
+import { RecordTimeline } from "@/components/record-timeline";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getOrgContext } from "@/lib/org";
@@ -27,7 +30,7 @@ export default async function ContactDetailPage({
     .eq("org_id", org.orgId)
     .single();
   if (!contact) notFound();
-  const [{ data: deals }, { data: notes }, { data: activities }, { data: accountOptions }] = await Promise.all([
+  const [{ data: deals }, { data: _notes }, { data: activities }, { data: accountOptions }] = await Promise.all([
     supabase.from("deals").select("id, title, stage, amount_paise").eq("org_id", org.orgId).eq("contact_id", id).order("created_at", { ascending: false }),
     supabase.from("notes").select("*").eq("org_id", org.orgId).eq("related_type", "contact").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
     supabase.from("activities").select("*").eq("org_id", org.orgId).eq("related_type", "contact").eq("related_id", id).order("created_at", { ascending: false }).limit(20),
@@ -96,20 +99,9 @@ export default async function ContactDetailPage({
               </ul>
             )}
           </Card>
+          <RecordTimeline orgId={org.orgId} relatedType="contact" relatedId={contact.id} email={contact.email} />
           <Card className="p-5">
-            <h2 className="font-semibold text-slate-900">Timeline</h2>
-            {(notes ?? []).length === 0 && (activities ?? []).length === 0 ? (
-              <p className="mt-3 text-sm text-slate-500">No activity yet.</p>
-            ) : (
-              <ul className="mt-3 space-y-2">
-                {(notes ?? []).map((n) => (
-                  <li key={n.id} className="rounded-xl bg-amber-50 px-4 py-3 text-sm">📝 {n.body}<span className="block text-xs text-slate-400">{fmtDateTime(n.created_at)}</span></li>
-                ))}
-                {(activities ?? []).map((a) => (
-                  <li key={a.id} className="rounded-xl bg-slate-50 px-4 py-3 text-sm"><Badge tone="slate">{a.kind}</Badge> <span className="ml-1 font-medium">{a.subject}</span><span className="block text-xs text-slate-400">{fmtDateTime(a.created_at)}</span></li>
-                ))}
-              </ul>
-            )}
+            <h2 className="font-semibold text-slate-900">Add a note</h2>
             <form action={addNote} className="mt-4 flex gap-2">
               <input type="hidden" name="related_type" value="contact" />
               <input type="hidden" name="related_id" value={contact.id} />
@@ -174,6 +166,8 @@ export default async function ContactDetailPage({
           </Card>
         </div>
       </div>
+      <LifecycleTraceCard orgId={org.orgId} contactId={contact.id} />
+      <CadenceCard orgId={org.orgId} kind="contact" recordId={contact.id} email={contact.email} name={`${contact.first_name} ${contact.last_name}`.trim()} />
       <Customer360Card org={org} kind="contact" id={contact.id} />
     </div>
   );

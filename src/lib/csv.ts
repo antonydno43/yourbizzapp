@@ -44,8 +44,22 @@ export function parseCsv(text: string): string[][] {
   return rows;
 }
 
-function escapeCell(value: unknown): string {
+/**
+ * Spreadsheet formula-injection guard (OWASP): a text cell starting
+ * with = + - @ (or tab/CR then one of those) executes as a formula
+ * when the export is opened in Excel/Sheets. Prefix such cells with
+ * an apostrophe so they render as text. Genuine numbers (typed, or a
+ * plain numeric string like "-42.5") are left alone.
+ */
+export function neutralizeFormulaCell(value: unknown): string {
   const s = value === null || value === undefined ? "" : String(value);
+  if (typeof value === "number") return s;
+  if (/^-?\d+(\.\d+)?$/.test(s.trim())) return s;
+  return /^[\t\r ]*[=+\-@]/.test(s) ? `'${s}` : s;
+}
+
+function escapeCell(value: unknown): string {
+  const s = neutralizeFormulaCell(value);
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

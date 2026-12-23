@@ -99,6 +99,9 @@ export default async function DeskSettingsPage({
         <p className="mt-1 text-sm text-slate-500">
           First-response and resolution targets per priority. New tickets get these
           clocks automatically; breached tickets escalate to urgent and notify admins daily.
+          With business hours on, clocks only tick inside working hours/days (IST),
+          skipping People holidays. Mail to a department support email becomes a
+          ticket in that department automatically.
         </p>
         <form action={updateSlaPolicies} className="mt-4">
           <div className="overflow-x-auto">
@@ -132,6 +135,32 @@ export default async function DeskSettingsPage({
                 ))}
               </tbody>
             </table>
+          </div>
+          <div className="mt-4 grid gap-3 rounded-xl bg-slate-50 p-4 sm:grid-cols-3">
+            <label className="flex items-center gap-2 text-sm font-medium text-slate-700">
+              <input type="checkbox" name="business_hours_only"
+                defaultChecked={!!(policies ?? [])[0]?.business_hours_only}
+                className="h-4 w-4 rounded" />
+              Business-hours SLA clocks
+            </label>
+            <Field label="Work starts (IST hour)">
+              <input name="work_start_hour" type="number" min={0} max={23}
+                defaultValue={(policies ?? [])[0]?.work_start_hour ?? 9} className={inputCls} />
+            </Field>
+            <Field label="Work ends (IST hour)">
+              <input name="work_end_hour" type="number" min={1} max={24}
+                defaultValue={(policies ?? [])[0]?.work_end_hour ?? 18} className={inputCls} />
+            </Field>
+            <div className="flex flex-wrap items-center gap-3 sm:col-span-3">
+              <span className="text-xs font-bold uppercase tracking-wide text-slate-400">Working days</span>
+              {[["1","Mon"],["2","Tue"],["3","Wed"],["4","Thu"],["5","Fri"],["6","Sat"],["0","Sun"]].map(([d, label]) => (
+                <label key={d} className="flex items-center gap-1.5 text-sm text-slate-700">
+                  <input type="checkbox" name="work_day" value={d}
+                    defaultChecked={String((policies ?? [])[0]?.work_days ?? "1,2,3,4,5,6").split(",").includes(d)}
+                    className="h-4 w-4 rounded" /> {label}
+                </label>
+              ))}
+            </div>
           </div>
           {manager && (
             <SubmitButton pendingText="Saving…"

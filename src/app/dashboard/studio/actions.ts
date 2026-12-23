@@ -15,11 +15,12 @@ import {
   deleteProject,
   getOrCreateThread,
   getProject,
+  loadContinuationContext,
   recordRun,
   updateProject,
   type StudioActor,
 } from "@/lib/studio/projects";
-import { applyEditIntent } from "@/lib/urbis/edit-intents";
+import { applyContinuationEdit, requirementsFromContext } from "@/lib/studio/continuation";
 import { applyFormEditIntent } from "@/lib/forms/edit-intents";
 import { draftFieldsOf, formIdFromArtifact, loadForm } from "@/lib/forms/publish";
 import { applyAppEditIntent, planFromProject } from "@/lib/custom-apps/plan";
@@ -177,34 +178,80 @@ export async function sendStudioMessage(formData: FormData) {
       redirect(`/dashboard/studio/${projectId}?done=${encodeURIComponent("Already built — draft is ready")}`);
     }
   }
-  // Follow-up edits act on THIS project's linked page draft: parse the edit
-  // intent against current blocks and store a preview proposal. Nothing is
-  // written to the page until the user taps Apply.
+  // Phase 6 continuation: load the full context package (brief, plan,
+  // rolling summary, recent turns, current draft + draft_version) so
+  // follow-ups resolve against retained requirements, and run the ONE
+  // unified edit path the editor chat uses — multi-clause split,
+  // pageTitle rename, real phone/email, custom modules, page slugs.
+  // Nothing is written to the page until the user taps Apply; the
+  // proposal carries its base fingerprint/version for the apply-time
+  // concurrency guard.
+  const contextResult = await loadContinuationContext(supabase, actor.orgId, projectId);
+  const context = contextResult.ok ? contextResult.data : null;
+  const requirements = requirementsFromContext(context, content);
   let proposalMade = false;
+  let pageEditFailure: string | null = null;
   if (project.page_id) {
-    const { data: page } = await supabase.from("pages")
-      .select("id, draft_blocks, blocks, theme").eq("org_id", actor.orgId)
-      .eq("id", project.page_id).maybeSingle();
-    const blocks = ((page?.draft_blocks ?? page?.blocks ?? []) as PageBlock[]);
-    if (page && blocks.length) {
-      const result = applyEditIntent(blocks, content);
-      if (result.needsClarification) {
+    const blocks = ((context?.pageBlocks ?? []) as PageBlock[]);
+    if (blocks.length) {
+      const [{ data: modules }, { data: siblings }, { data: orgRow }] =
+        await Promise.all([
+          supabase.from("custom_modules").select("name, slug, status")
+            .eq("org_id", actor.orgId).order("name").limit(100)
+            .then((r) => r, () => ({ data: null })),
+          supabase.from("pages").select("slug").eq("org_id", actor.orgId)
+            .limit(100).then((r) => r, () => ({ data: null })),
+          supabase.from("organizations").select("settings")
+            .eq("id", actor.orgId).maybeSingle()
+            .then((r) => r, () => ({ data: null })),
+        ]);
+      const settings = ((orgRow as { settings?: Record<string, unknown> } | null)
+        ?.settings ?? {}) as Record<string, unknown>;
+      const setting = (k: string) =>
+        typeof settings[k] === "string" && settings[k] ? String(settings[k]) : undefined;
+      const result = applyContinuationEdit(blocks, content, {
+        context, requirements,
+        baseDraftVersion: context?.pageDraftVersion ?? null,
+        theme: context?.pageTheme ?? undefined,
+        options: {
+          pageTitle: context?.pageTitle ?? undefined,
+          phone: setting("phone") ?? setting("whatsapp") ?? setting("contact_phone"),
+          email: setting("email") ?? setting("contact_email"),
+          customModules: ((modules ?? []) as Record<string, unknown>[])
+            .filter((m) => m.status == null || m.status === "published")
+            .map((m) => ({ name: String(m.name), slug: String(m.slug) }))
+            .filter((m) => m.name && m.slug),
+          pageSlugs: ((siblings ?? []) as { slug: string }[]).map((r) => r.slug),
+        },
+      });
+      if (result.clarification) {
         await appendMessage(supabase, actor, {
           projectId, threadId: threadResult.data.id, role: "assistant",
-          content: result.needsClarification,
-          payload: { kind: "clarification", prompt: content },
+          content: result.clarification,
+          payload: { kind: "clarification", prompt: content,
+            choices: result.choices ?? [], requirements },
         });
         proposalMade = true;
-      } else if (result.summary.length) {
+      } else if (result.applied && result.proposal) {
         await appendMessage(supabase, actor, {
           projectId, threadId: threadResult.data.id, role: "assistant",
-          content: `Proposed change: ${result.summary.join("; ")}. Apply it to the draft, or discard.`,
-          payload: { kind: "edit_proposal", state: "pending", pageId: page.id,
-            blocks: result.blocks, summary: result.summary,
-            theme: result.theme ?? null, design: result.design ?? null, prompt: content },
+          content: `Proposed change:\n${result.proposal.lines.join("\n")}\nApply it to the draft, or discard.`,
+          payload: { kind: "edit_proposal", state: "pending",
+            pageId: project.page_id, blocks: result.blocks,
+            summary: result.summary, proposal: result.proposal,
+            pageTitle: result.pageTitle ?? null,
+            baseFingerprint: result.proposal.baseFingerprint,
+            baseDraftVersion: result.proposal.baseDraftVersion,
+            requirements,
+            theme: result.theme ?? null, design: result.design ?? null,
+            prompt: content },
         });
         await recordRun(supabase, actor, { projectId, kind: "edit", status: "succeeded", provider: "urbis-local" });
         proposalMade = true;
+      } else {
+        // Honest failure: fall through to form/app, else say plainly
+        // that nothing changed (with retained requirements).
+        pageEditFailure = result.reason ?? null;
       }
     }
   }
@@ -269,7 +316,7 @@ export async function sendStudioMessage(formData: FormData) {
           : project.type === "form"
             ? "Saved to this project's history. Generate the form draft above, then follow-up edits will apply to it."
             : "Saved to this project's history. Generate the plan and build the draft above, then follow-up edits will apply to it.",
-      payload: { kind: "continuation_ack", intent: intent.kind, artifact: intent.artifact },
+      payload: { kind: "continuation_ack", intent: intent.kind, artifact: intent.artifact, requirements },
     });
   }
   revalidatePath(`/dashboard/studio/${projectId}`);

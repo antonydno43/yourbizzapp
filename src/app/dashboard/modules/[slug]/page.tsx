@@ -5,11 +5,11 @@ import { createClient } from "@/lib/supabase/server";
 import { getOrgContext, canManage } from "@/lib/org";
 import { writeFailure } from "@/lib/write-check";
 import { PageHeader, Card, inputCls } from "@/components/ui";
+import { publishCustomModule } from "../../crm-actions";
 import {
-  createCustomRecord, publishCustomModule,
-} from "../../crm-actions";
-import {
-  deleteCustomRecordFromModule, saveModulePermissionsAction,
+  createCustomRecordFromModule, decideCustomApprovalAction,
+  deleteCustomRecordFromModule, requestSchemaApprovalAction,
+  rollbackSchemaVersionAction, saveModulePermissionsAction,
   updateCustomRecord,
 } from "../actions";
 import { CustomAppEditor, CustomRecordForm } from "@/components/custom-app-editor";
@@ -17,10 +17,14 @@ import { fmtDate } from "@/lib/utils";
 import { appAccess } from "@/lib/integration/permissions";
 import { canModuleAccess } from "@/lib/custom-apps/plan";
 import {
-  logicalSlug, moduleAccessConfig, modulePermissions, moduleRecordScope,
-  moduleStatus, scopeAllowsOwner, scopeOwnerIds, stripHiddenFieldValues,
-  visibleFieldsForRole, type ModuleRow,
+  listCustomApprovals, listSchemaVersions, logicalSlug,
+  moduleAccessConfig, modulePermissions, moduleRecordScope,
+  moduleStatus, scopeAllowsOwner, scopeOwnerIds, signedCustomFileUrl,
+  stripHiddenFieldValues, visibleFieldsForRole, type ModuleRow,
 } from "@/lib/custom-apps/service";
+import {
+  buildReport, customFileName, defaultReports,
+} from "@/lib/custom-apps/phase7";
 import {
   canOpenModule, computeWidgets, dashboardWidgets, detailScreenFields,
   environmentRecords, filterRecords, filterableFields, formScreenFields,
@@ -148,7 +152,8 @@ export default async function ModuleRecordsPage({
   const modulesByLogical = new Map(modules.map((m) => [logicalSlug(m), m]));
   const lookupOptions: Record<string, { id: string; title: string }[]> = {};
   const recordTitleById = new Map<string, string>();
-  for (const f of displayFields.filter((x) => screenFieldType(x) === "lookup" && x.lookupEntity)) {
+  for (const f of displayFields.filter((x) =>
+      ["lookup", "many-to-many"].includes(screenFieldType(x)) && x.lookupEntity)) {
     const target = modulesByLogical.get(f.lookupEntity!);
     // Titles of a module this role cannot open (or records outside
     // its scope) never leak through lookup options/detail labels.
@@ -177,6 +182,30 @@ export default async function ModuleRecordsPage({
     redirect(`${screenHref(slug, { kind: "list" }, { testMode })}${testMode ? "&" : "?"}error=` +
       encodeURIComponent("That record is not in this list (it may be a test record — toggle test mode)."));
   const currentRow = current as unknown as Record<string, unknown> | null;
+  const recordApprovals = screen.kind === "detail" && current
+    ? await listCustomApprovals(supabase, org.orgId, mod.id, String(current.id))
+    : [];
+  const schemaApprovals = screen.kind === "design" && manager
+    ? (await listCustomApprovals(supabase, org.orgId, mod.id))
+        .filter((a) => a.kind === "schema")
+    : [];
+  const schemaVersions = screen.kind === "design" && manager
+    ? await listSchemaVersions(supabase, org.orgId, mod.id) : [];
+  const reportSpecs = (config as { reports?: never[] }).reports?.length
+    ? (config as { reports: Parameters<typeof buildReport>[0][] }).reports
+    : defaultReports(mod.name, displayFields as never);
+  const reports = screen.kind === "dashboard"
+    ? reportSpecs.map((spec) => buildReport(spec, visible as never)) : [];
+  const signedFiles = new Map<string, string>();
+  if (screen.kind === "detail" && currentRow) {
+    const vals = (currentRow.values ?? {}) as Record<string, unknown>;
+    for (const f of displayFields)
+      if (screenFieldType(f) === "file" && typeof vals[f.key] === "string") {
+        const url = await signedCustomFileUrl(
+          supabase, org.orgId, String(vals[f.key]));
+        if (url) signedFiles.set(f.key, url);
+      }
+  }
 
   let related: ReturnType<typeof relatedRecords> = [];
   if (screen.kind === "detail" && current) {
@@ -208,6 +237,9 @@ export default async function ModuleRecordsPage({
     screenHref(slug, s, { testMode });
   const valueText = (f: ScreenField, v: unknown): string =>
     v === true ? "✓ Yes" : v === false ? "—"
+    : screenFieldType(f) === "file" ? `📎 ${customFileName(String(v))}`
+    : screenFieldType(f) === "many-to-many" && Array.isArray(v)
+      ? v.map((id) => recordTitleById.get(String(id)) ?? "Linked record").join(", ")
     : Array.isArray(v) ? v.map(String).join(", ")
     : screenFieldType(f) === "lookup"
       ? recordTitleById.get(String(v)) ?? "Linked record"
@@ -482,6 +514,81 @@ export default async function ModuleRecordsPage({
             </Card>
           );
         })()}
+        {manager && (
+          <Card className="p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-semibold text-slate-900">
+                Schema versions &amp; approval
+              </h2>
+              <form action={requestSchemaApprovalAction.bind(null, slug)}>
+                <button className="rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-50">
+                  Request schema approval
+                </button>
+              </form>
+            </div>
+            <p className="mt-1 text-sm text-slate-500">
+              Every publish snapshots the schema. Rolling back restores a
+              version into the draft — publishing still goes through the
+              explicit publish gate, and destructive changes still need
+              the approval tick.
+            </p>
+            {schemaVersions.length ? (
+              <ul className="mt-3 divide-y divide-slate-100">
+                {schemaVersions.map((v) => (
+                  <li key={v.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                    <span>
+                      <b>v{v.version}</b>{" "}
+                      <span className="text-slate-400">
+                        {fmtDate(v.created_at)} · {v.schema_hash.slice(0, 8)}
+                        {v.note ? ` · ${v.note}` : ""}
+                      </span>
+                    </span>
+                    <form action={rollbackSchemaVersionAction.bind(null, slug)}>
+                      <input type="hidden" name="version_id" value={v.id} />
+                      <button className="font-semibold text-indigo-700 hover:underline">
+                        Restore to draft
+                      </button>
+                    </form>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-3 text-sm text-slate-400">
+                No snapshots yet — they appear after the next publish
+                (Phase 7 migration must be applied).
+              </p>
+            )}
+            {schemaApprovals.length > 0 && (
+              <ul className="mt-4 space-y-2">
+                {schemaApprovals.map((a) => (
+                  <li key={a.id} className="rounded-xl bg-slate-50 p-3 text-sm ring-1 ring-slate-200">
+                    <span className="font-medium text-slate-800">{a.title}</span>{" "}
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-800">
+                      {a.status}
+                    </span>
+                    {a.detail && (
+                      <pre className="mt-1 whitespace-pre-wrap text-xs text-slate-500">{a.detail}</pre>
+                    )}
+                    {a.status === "pending" && (
+                      <form action={decideCustomApprovalAction.bind(null, slug)}
+                        className="mt-2 flex gap-2">
+                        <input type="hidden" name="approval_id" value={a.id} />
+                        <button name="decision" value="approved"
+                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white">
+                          Approve schema
+                        </button>
+                        <button name="decision" value="rejected"
+                          className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white">
+                          Reject
+                        </button>
+                      </form>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+        )}
         </div>
       ) : screen.kind === "dashboard" ? (
         <div className="space-y-4">
@@ -523,6 +630,41 @@ export default async function ModuleRecordsPage({
                     {w.value.toLocaleString("en-IN")}
                   </p>
                 )}
+              </Card>
+            ))}
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {reports.map((report) => (
+              <Card key={report.spec.id} className="p-4">
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                  {report.spec.title}
+                </p>
+                {report.spec.chart === "number" || !report.series.length ? (
+                  <p className="mt-1 text-3xl font-bold text-slate-900">
+                    {report.value.toLocaleString("en-IN")}
+                  </p>
+                ) : (
+                  <ul className="mt-2 space-y-1.5 text-sm text-slate-700">
+                    {report.series.slice(0, 12).map((point) => (
+                      <li key={point.key}>
+                        <span className="flex justify-between gap-2">
+                          <span className="truncate">{point.key}</span>
+                          <b>{point.value.toLocaleString("en-IN")}
+                            {report.spec.chart === "pie"
+                              ? ` (${Math.round(point.share * 100)}%)` : ""}</b>
+                        </span>
+                        <span aria-hidden className="mt-0.5 block h-2 rounded-full bg-slate-100">
+                          <span className="block h-full rounded-full bg-emerald-500"
+                            style={{ width: `${Math.max(2, Math.round(point.share * 100))}%` }} />
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p className="mt-2 text-xs text-slate-400">
+                  {report.total} live record(s) · {report.spec.kind.replace("_", " ")}
+                  {testMode ? " · test records excluded from reports" : ""}
+                </p>
               </Card>
             ))}
           </div>
@@ -624,7 +766,13 @@ export default async function ModuleRecordsPage({
                               {f.label}{isComputedField(f) ? " · calculated" : ""}
                             </dt>
                             <dd className="mt-0.5 text-slate-800">
-                              {link?.href ? (
+                              {screenFieldType(f) === "file" && signedFiles.get(f.key) ? (
+                                <a href={signedFiles.get(f.key)} target="_blank"
+                                  rel="noreferrer"
+                                  className="font-semibold text-indigo-700 hover:underline">
+                                  {valueText(f, values[f.key])} — open file ↗
+                                </a>
+                              ) : link?.href ? (
                                 <Link href={link.href}
                                   className="font-semibold text-indigo-700 hover:underline">
                                   {valueText(f, values[f.key])} →
@@ -644,6 +792,43 @@ export default async function ModuleRecordsPage({
               );
             })()}
           </Card>
+          {recordApprovals.length > 0 && (
+            <Card className="p-5">
+              <h3 className="font-semibold text-slate-900">Approvals</h3>
+              <ul className="mt-3 space-y-3">
+                {recordApprovals.map((a) => (
+                  <li key={a.id} className="rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200">
+                    <p className="text-sm font-medium text-slate-800">
+                      {a.title}{" "}
+                      <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${a.status === "approved" ? "bg-emerald-100 text-emerald-800" : a.status === "rejected" ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-800"}`}>
+                        {a.status}
+                      </span>
+                    </p>
+                    {a.decision_note && (
+                      <p className="mt-1 text-sm text-slate-500">{a.decision_note}</p>
+                    )}
+                    {a.status === "pending" && (
+                      <form action={decideCustomApprovalAction.bind(null, slug)}
+                        className="mt-2 flex flex-wrap items-center gap-2">
+                        <input type="hidden" name="approval_id" value={a.id} />
+                        <input type="hidden" name="record_id" value={String(currentRow.id)} />
+                        <input name="decision_note" placeholder="Decision note (optional)"
+                          className={`${inputCls} w-auto flex-1`} />
+                        <button name="decision" value="approved"
+                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700">
+                          Approve
+                        </button>
+                        <button name="decision" value="rejected"
+                          className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700">
+                          Reject
+                        </button>
+                      </form>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
           {related.map((group) => (
             <Card key={group.module.id + group.field.key} className="p-5">
               <h3 className="font-semibold text-slate-900">
@@ -699,7 +884,7 @@ export default async function ModuleRecordsPage({
                   fields={withComputed}
                   action={screen.kind === "edit"
                     ? updateCustomRecord.bind(null, slug)
-                    : createCustomRecord.bind(null, slug)}
+                    : createCustomRecordFromModule.bind(null, slug)}
                   submitLabel={screen.kind === "edit" ? "Save changes"
                     : `Add ${testMode ? "test " : ""}record`}
                   cancelHref={screen.kind === "edit" && currentRow

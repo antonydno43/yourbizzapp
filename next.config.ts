@@ -38,6 +38,13 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  experimental: {
+    // Public-form file uploads (4 MB cap enforced in
+    // src/lib/engagement.ts) and record attachments ride server
+    // actions; the 1 MB default would reject them before our own
+    // validation ever runs.
+    serverActions: { bodySizeLimit: "11mb" },
+  },
   reactStrictMode: true,
   turbopack: {
     rules: {

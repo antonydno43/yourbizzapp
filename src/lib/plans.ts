@@ -147,3 +147,142 @@ export function trialDaysLeft(
 export function annualPricePaise(plan: Plan): number {
   return plan.pricePaise * 10;
 }
+
+/* ---------------- GST on subscriptions (P0 §2.11) ----------------
+ * Prices above are ex-GST and advertised "+ GST", so the amount
+ * actually charged is price + 18% GST. Checkout, Razorpay
+ * subscriptions and activation validation all use these helpers —
+ * charging the bare price while advertising "+GST" was the defect. */
+export const SUBSCRIPTION_GST_PERCENT = 18;
+
+export function gstOnPaise(exGstPaise: number): number {
+  return Math.round((exGstPaise * SUBSCRIPTION_GST_PERCENT) / 100);
+}
+
+/** What Razorpay charges for one month: price + GST. */
+export function monthlyChargePaise(plan: Plan): number {
+  return plan.pricePaise + gstOnPaise(plan.pricePaise);
+}
+
+/** What Razorpay charges for a year (10 months ex-GST) + GST. */
+export function annualChargePaise(plan: Plan): number {
+  const base = annualPricePaise(plan);
+  return base + gstOnPaise(base);
+}
+
+/**
+ * GST breakup of a GST-inclusive charge, for the tax invoice.
+ * Returns null when the amount is not a GST-inclusive plan charge
+ * (e.g. a legacy pre-GST payment) so the invoice can say so honestly
+ * instead of inventing a tax split.
+ */
+export function subscriptionGstBreakup(
+  planId: string | null | undefined,
+  chargedPaise: number
+): { basePaise: number; gstPaise: number; totalPaise: number; interval: "monthly" | "annual" } | null {
+  const plan = planById(planId);
+  if (plan.id === "free") return null;
+  if (chargedPaise === monthlyChargePaise(plan)) {
+    return {
+      basePaise: plan.pricePaise,
+      gstPaise: gstOnPaise(plan.pricePaise),
+      totalPaise: chargedPaise,
+      interval: "monthly",
+    };
+  }
+  if (chargedPaise === annualChargePaise(plan)) {
+    const base = annualPricePaise(plan);
+    return {
+      basePaise: base,
+      gstPaise: gstOnPaise(base),
+      totalPaise: chargedPaise,
+      interval: "annual",
+    };
+  }
+  return null;
+}
+
+/* ---------------- Per-plan app gating (P0 §2.11) ----------------
+ * Only apps the plan features above explicitly advertise as a higher
+ * tier are gated — no invented pricing for unadvertised apps:
+ *   Starter+: Books, Projects, People, Campaigns
+ *   Growth+:  WhatsApp, Automation, Inventory
+ * Everything else (CRM, Quotes, Forms, Desk, Pages, Urbis, reports…)
+ * is on every plan, matching "Desk tickets & basic reports" on Free.
+ * Trial workspaces use their effective (Growth) plan, so nothing is
+ * locked during the trial. Enforced in proxy.ts (route level) and
+ * reflected in the sidebar nav. */
+export const PLAN_APP_MIN_PLAN: Record<string, PlanId> = {
+  books: "starter",
+  projects: "starter",
+  people: "starter",
+  campaigns: "starter",
+  whatsapp: "growth",
+  automation: "growth",
+  inventory: "growth",
+};
+
+const PLAN_RANK: Record<PlanId, number> = {
+  free: 0, starter: 1, growth: 2, scale: 3,
+};
+
+export function planAllowsApp(plan: PlanId, appId: string): boolean {
+  const min = PLAN_APP_MIN_PLAN[appId];
+  if (!min) return true;
+  return PLAN_RANK[plan] >= PLAN_RANK[min];
+}
+
+/** Dashboard path → gated app id, or null when not gated. */
+export function gatedAppForPath(pathname: string): string | null {
+  const m = /^\/dashboard\/([a-z-]+)(?:\/|$)/.exec(pathname);
+  if (!m) return null;
+  return m[1] in PLAN_APP_MIN_PLAN ? m[1] : null;
+}
+
+export function planAllowsPath(plan: PlanId, pathname: string): boolean {
+  const app = gatedAppForPath(pathname);
+  return app === null || planAllowsApp(plan, app);
+}
+
+/* ---------------- Limit decisions (pure, test-pinned) ---------------- */
+
+export interface LimitDecision {
+  allowed: boolean;
+  limit: number;
+  used: number;
+  /** User-facing reason when blocked; null when allowed. */
+  message: string | null;
+}
+
+export function workflowLimitDecision(
+  plan: PlanId,
+  currentWorkflows: number
+): LimitDecision {
+  const p = planById(plan);
+  const allowed = currentWorkflows < p.workflows;
+  return {
+    allowed,
+    limit: p.workflows,
+    used: currentWorkflows,
+    message: allowed
+      ? null
+      : `Your ${p.name} plan includes ${p.workflows} workflow${p.workflows === 1 ? "" : "s"} and ${currentWorkflows} already exist. Delete a workflow or upgrade in Billing — nothing was created.`,
+  };
+}
+
+export function recordLimitDecision(
+  plan: PlanId,
+  currentRecords: number,
+  adding = 1
+): LimitDecision {
+  const p = planById(plan);
+  const allowed = currentRecords + adding <= p.records;
+  return {
+    allowed,
+    limit: p.records,
+    used: currentRecords,
+    message: allowed
+      ? null
+      : `Your ${p.name} plan includes ${p.records.toLocaleString("en-IN")} records (leads + contacts) and ${currentRecords.toLocaleString("en-IN")} already exist. Upgrade in Billing to add more — nothing was created.`,
+  };
+}

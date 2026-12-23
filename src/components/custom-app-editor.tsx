@@ -38,7 +38,8 @@ const TYPE_LABELS: Record<string, string> = {
   select: "Dropdown", "multi-select": "Multi-select",
   checkbox: "Yes / No", email: "Email", phone: "Phone",
   lookup: "Lookup (link record)", computed: "Computed (formula)",
-  user: "Team member",
+  user: "Team member", file: "File upload",
+  "many-to-many": "Many-to-many (link many)",
 };
 const RULE_OPS: { op: VisibilityOp; label: string }[] = [
   { op: "eq", label: "is" }, { op: "ne", label: "is not" },
@@ -67,6 +68,10 @@ interface EditField {
   unique: boolean;
   visibleRoles?: string[];
   validation?: unknown;
+  editableRoles?: string[];
+  requiredIf?: unknown;
+  fileAccept?: string[];
+  fileMaxMb?: number;
 }
 
 let uidSeq = 1;
@@ -90,6 +95,10 @@ const toEditField = (f: ScreenField): EditField => ({
   unique: !!f.unique,
   visibleRoles: f.visibleRoles ?? f.visible_roles,
   validation: f.validation,
+  editableRoles: f.editableRoles,
+  requiredIf: f.requiredIf,
+  fileAccept: f.fileAccept,
+  fileMaxMb: f.fileMaxMb,
 });
 
 const blankField = (type = "text", label?: string): EditField => ({
@@ -120,6 +129,11 @@ function buildPayload(
       ...(f.unique ? { unique: true } : {}),
       ...(f.visibleRoles?.length ? { visibleRoles: f.visibleRoles } : {}),
       ...(f.validation ? { validation: f.validation } : {}),
+      ...(f.editableRoles ? { editableRoles: f.editableRoles } : {}),
+      ...(f.requiredIf ? { requiredIf: f.requiredIf } : {}),
+      ...(f.type === "file" && f.fileAccept?.length
+        ? { fileAccept: f.fileAccept } : {}),
+      ...(f.type === "file" && f.fileMaxMb ? { fileMaxMb: f.fileMaxMb } : {}),
     })) as ScreenField[],
     views: { listColumns, detailFields },
     form: { fields: formFields },
@@ -226,7 +240,7 @@ export function CustomAppEditor(props: CustomAppEditorProps) {
             <h3 className="mr-1 font-semibold text-slate-900">
               Fields of {props.moduleName}
             </h3>
-            {["text", "number", "currency", "select", "date", "computed", "lookup"]
+            {["text", "number", "currency", "select", "date", "computed", "lookup", "file", "many-to-many"]
               .map((t) => (
                 <button key={t} type="button" onClick={() => add(t)}
                   className="rounded-full border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50">
@@ -340,9 +354,11 @@ export function CustomAppEditor(props: CustomAppEditorProps) {
                       })} />
                   </div>
                 )}
-                {f.type === "lookup" && (
+                {["lookup", "many-to-many"].includes(f.type) && (
                   <div>
-                    <label className={labelCls} htmlFor={`lk-${f.uid}`}>Points at</label>
+                    <label className={labelCls} htmlFor={`lk-${f.uid}`}>
+                      {f.type === "many-to-many" ? "Links many" : "Points at"}
+                    </label>
                     <select id={`lk-${f.uid}`} className={smallCls}
                       value={f.lookupEntity}
                       onChange={(e) => patch(f.uid, { lookupEntity: e.target.value })}>
@@ -357,10 +373,40 @@ export function CustomAppEditor(props: CustomAppEditorProps) {
                     </select>
                   </div>
                 )}
+                {f.type === "file" && (
+                  <div className="grid gap-3 sm:col-span-2 sm:grid-cols-2">
+                    <div>
+                      <label className={labelCls} htmlFor={`fa-${f.uid}`}>
+                        Allowed types (comma list, blank = common types)
+                      </label>
+                      <input id={`fa-${f.uid}`} className={smallCls}
+                        value={(f.fileAccept ?? []).join(", ")}
+                        placeholder="pdf, png, jpg"
+                        onChange={(e) => patch(f.uid, {
+                          fileAccept: e.target.value.split(",")
+                            .map((x) => x.trim().toLowerCase()).filter(Boolean),
+                        })} />
+                    </div>
+                    <div>
+                      <label className={labelCls} htmlFor={`fm-${f.uid}`}>
+                        Max size (MB, up to 25)
+                      </label>
+                      <input id={`fm-${f.uid}`} type="number" min={1} max={25}
+                        className={smallCls} value={f.fileMaxMb ?? 10}
+                        onChange={(e) => patch(f.uid, {
+                          fileMaxMb: Number(e.target.value) || 10,
+                        })} />
+                    </div>
+                    <p className="text-xs text-slate-400 sm:col-span-2">
+                      Files are stored in your private workspace storage and
+                      opened through short-lived signed links.
+                    </p>
+                  </div>
+                )}
                 {f.type === "computed" && (
                   <div className="sm:col-span-2">
                     <label className={labelCls} htmlFor={`fx-${f.uid}`}>
-                      Formula — field keys, numbers, + − * / ( )
+                      Formula — IF, DAYS_BETWEEN, CONCAT, LOOKUP, SUM_RELATED…
                     </label>
                     <input id={`fx-${f.uid}`} className={`${smallCls} font-mono`}
                       value={f.formula} placeholder="quantity * unit_price"
@@ -727,7 +773,7 @@ export function CustomRecordForm(props: CustomRecordFormProps) {
     for (const f of props.fields) {
       const raw = stored[f.key] ?? (props.recordId ? undefined : fieldDefault(f));
       if (screenFieldType(f) === "checkbox") init[f.key] = raw === true;
-      else if (screenFieldType(f) === "multi-select")
+      else if (["multi-select", "many-to-many"].includes(screenFieldType(f)))
         init[f.key] = Array.isArray(raw) ? raw.map(String)
           : typeof raw === "string" && raw ? raw.split(",").map((s) => s.trim()) : [];
       else init[f.key] = raw == null ? "" : String(raw);
@@ -801,6 +847,49 @@ export function CustomRecordForm(props: CustomRecordFormProps) {
                   })}
                 </div>
               </>
+            ) : type === "file" ? (
+              <div>
+                <input id={`f-${f.key}`} name={`f_${f.key}`} type="file"
+                  className={inputCls}
+                  accept={(f.fileAccept ?? []).map((x) => `.${x}`).join(",") || undefined} />
+                {typeof value === "string" && value && (
+                  <>
+                    <input type="hidden" name={`f_${f.key}_existing`} value={value} />
+                    <p className="mt-1 text-xs text-slate-500">
+                      Current file: {value.split("/").pop()?.replace(/^[0-9a-f-]{36}-/i, "")}
+                      {" "}— choose a new file to replace it, or leave blank to keep it.
+                    </p>
+                  </>
+                )}
+                <p className="mt-1 text-xs text-slate-400">
+                  Private workspace storage · max {f.fileMaxMb ?? 10} MB
+                  {f.fileAccept?.length ? ` · ${f.fileAccept.join(", ")}` : ""}
+                </p>
+              </div>
+            ) : type === "many-to-many" ? (
+              <div className="flex flex-wrap gap-2">
+                {(props.lookupOptions?.[f.key] ?? []).map((o) => {
+                  const selected = (value as string[]).includes(o.id);
+                  return (
+                    <label key={o.id}
+                      className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-semibold ${selected
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-300 bg-white text-slate-700"}`}>
+                      <input type="checkbox" name={`f_${f.key}`} value={o.id}
+                        className="sr-only" checked={selected}
+                        onChange={(e) => set(f.key, e.target.checked
+                          ? [...(value as string[]), o.id]
+                          : (value as string[]).filter((x) => x !== o.id))} />
+                      {selected ? "✓ " : ""}{o.title}
+                    </label>
+                  );
+                })}
+                {!(props.lookupOptions?.[f.key] ?? []).length && (
+                  <p className="text-sm text-slate-400">
+                    No {f.lookupEntity ?? "linked"} records yet to link.
+                  </p>
+                )}
+              </div>
             ) : type === "lookup" ? (
               <select id={`f-${f.key}`} name={`f_${f.key}`} className={inputCls}
                 value={String(value ?? "")}

@@ -12,6 +12,7 @@ import { sendEmail, emailShell, isEmailConfigured } from "@/lib/email";
 import { loadSenderIdentity } from "@/lib/email-identity";
 import { emitSafe } from "@/lib/integration/emit";
 import { writeFailure } from "@/lib/write-check";
+import { ticketRefTag } from "@/lib/service-work";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -63,15 +64,35 @@ export async function updateSlaPolicies(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
+  const businessHoursOnly = formData.get("business_hours_only") === "on";
+  const workStart = Math.min(23, Math.max(0, Number(formData.get("work_start_hour")) || 9));
+  const workEnd = Math.min(24, Math.max(workStart + 1, Number(formData.get("work_end_hour")) || 18));
+  const workDays = formData.getAll("work_day")
+    .map((d) => Number(d)).filter((d) => d >= 0 && d <= 6);
   for (const priority of ["urgent", "high", "medium", "low"]) {
     const frt = Number(formData.get(`frt_${priority}`));
     const res = Number(formData.get(`res_${priority}`));
     if (!Number.isFinite(frt) || frt <= 0 || !Number.isFinite(res) || res <= 0) continue;
-    const result = await supabase.from("sla_policies").upsert({
+    const basePolicy = {
       org_id: org.orgId, priority,
       first_response_hours: Math.min(frt, 8760),
       resolution_hours: Math.min(res, 8760),
-    }, { onConflict: "org_id,priority" }).select("id");
+    };
+    let result = await supabase.from("sla_policies").upsert({
+      ...basePolicy,
+      business_hours_only: businessHoursOnly,
+      work_start_hour: workStart, work_end_hour: workEnd,
+      work_days: (workDays.length ? workDays : [1, 2, 3, 4, 5, 6]).join(","),
+    }, { onConflict: "org_id,priority" }).select("id")
+      .then((r) => r, () => ({ data: null, error: { message: "pre-migration" } }));
+    if (result.error && /business_hours|work_|column|schema cache|pre-migration/i.test(result.error.message)) {
+      // Pre-20261223243000: hours still save; business-hours waits.
+      result = await supabase.from("sla_policies")
+        .upsert(basePolicy, { onConflict: "org_id,priority" }).select("id");
+      if (!writeFailure(result, "sla") && businessHoursOnly)
+        redirect(`${SETTINGS}?done=` + encodeURIComponent(
+          "SLA hours saved. Business-hours clocks need migration 20261223243000_phase3_service_work.sql — run it, then save again."));
+    }
     if (writeFailure(result, "sla"))
       redirect(`${SETTINGS}?error=` + encodeURIComponent(
         result.error ? MIGRATION_HINT
@@ -160,7 +181,7 @@ export async function applyMacro(caseId: string, formData: FormData) {
   const failure = writeFailure(result, "Macro changes not saved");
   if (failure) redirect(`/dashboard/cases/${caseId}?error=` + encodeURIComponent(
     `${failure} The reply above may already be posted; the ticket fields were NOT changed.`));
-  await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, macro.body);
+  await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, macro.body, caseId);
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");
   redirect(`/dashboard/cases/${caseId}?done=` +
@@ -207,7 +228,7 @@ export async function deleteCaseView(formData: FormData) {
 
 async function emailCustomer(
   orgId: string, to: string | null | undefined,
-  subject: string, body: string,
+  subject: string, body: string, caseId?: string,
 ) {
   if (!body || !to || !isValidEmail(to) || !isEmailConfigured()) return;
   try {
@@ -215,7 +236,7 @@ async function emailCustomer(
     const sender = await loadSenderIdentity(supabase, orgId);
     await sendEmail({
       to,
-      subject: `Re: ${subject}`,
+      subject: `Re: ${subject}${caseId ? ` ${ticketRefTag(caseId)}` : ""}`,
       html: emailShell(`Update from ${sender.businessName}`,
         `<p>${escapeHtml(body).replace(/\n/g, "<br/>")}</p>`, sender),
       sender,
@@ -259,7 +280,7 @@ export async function replyToCase(caseId: string, formData: FormData) {
       statusNote = " The ticket status could not be updated — change it above.";
   }
   if (kind === "public") {
-    await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, body);
+    await emailCustomer(org.orgId, ticket.customer_email, ticket.subject, body, caseId);
   }
   revalidatePath(`/dashboard/cases/${caseId}`);
   revalidatePath("/dashboard/cases");

@@ -15,7 +15,13 @@ import { getOrgContext, canManage, canDelete } from "@/lib/org";
 import { cleanText, isValidEmail } from "@/lib/security";
 import { istToday } from "@/lib/utils";
 import { writeFailure } from "@/lib/write-check";
+import { mirrorApproval } from "@/lib/approvals-core";
 import { cookies } from "next/headers";
+import { findDuplicateGroups, lockedFields } from "@/lib/crm-depth";
+import { mergeCrmRecords } from "@/lib/crm-merge";
+import {
+  isOrgMember, loadFieldAccess, loadScoringWeights, refreshLeadScore,
+} from "@/lib/crm-permissions";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -30,76 +36,115 @@ function rupeesToPaise(v: FormDataEntryValue | null): number {
 
 /* ---------- Phase 2: bulk lead actions + duplicate merge ---------- */
 
+const LEAD_SOURCES = ["website", "referral", "social", "advertisement", "event", "cold_call", "other"];
+
 export async function bulkLeadAction(formData: FormData) {
   const org = await ctx();
   const action = cleanText(formData.get("bulk_action"), 30);
   const ids = [...new Set(formData.getAll("lead_ids").map(String).filter(Boolean))].slice(0, 200);
-  if (ids.length === 0) redirect("/dashboard/leads?error=" + encodeURIComponent("Select at least one lead."));
+  if (ids.length === 0) redirect("/dashboard/leads?error=" + encodeURIComponent("Select at least one lead. Nothing was changed."));
   const supabase = await createClient();
   if (org.role === "viewer")
     redirect("/dashboard/leads?error=" + encodeURIComponent("Viewers cannot change leads. Nothing was changed."));
+  const locked = lockedFields(await loadFieldAccess(supabase, org.orgId, "leads", org.role));
+  const lockedError = (field: string, label: string) => {
+    if (locked.has(field))
+      redirect("/dashboard/leads?error=" + encodeURIComponent(
+        `${label} is locked for your role (field permissions). Nothing was changed.`));
+  };
   let result: { error: { message: string } | null; data?: unknown[] | null };
   if (action === "delete") {
-    if (!canDelete(org.role)) throw new Error("Your role cannot delete leads.");
+    if (!canDelete(org.role))
+      redirect("/dashboard/leads?error=" + encodeURIComponent("Your role cannot delete leads. Nothing was deleted."));
     result = await supabase.from("leads").delete().eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (["new", "contacted", "qualified", "unqualified"].includes(action)) {
+    lockedError("status", "Lead status");
     result = await supabase.from("leads").update({ status: action }).eq("org_id", org.orgId).in("id", ids).select("id");
-  } else if (action === "assign_me") {
-    result = await supabase.from("leads").update({ owner_id: org.userId }).eq("org_id", org.orgId).in("id", ids).select("id");
+  } else if (action === "assign_me" || action === "assign_to") {
+    const assignee = action === "assign_me"
+      ? org.userId
+      : cleanText(formData.get("assignee_id"), 60);
+    if (!(await isOrgMember(supabase, org.orgId, assignee)))
+      redirect("/dashboard/leads?error=" + encodeURIComponent("That teammate is not in this workspace. Nothing was changed."));
+    result = await supabase.from("leads").update({ owner_id: assignee }).eq("org_id", org.orgId).in("id", ids).select("id");
   } else if (action === "set_territory") {
+    lockedError("territory", "Territory");
     const territory = cleanText(formData.get("bulk_value"), 80);
-    if (!territory) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a territory name first."));
+    if (!territory) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a territory name first. Nothing was changed."));
     result = await supabase.from("leads").update({ territory })
       .eq("org_id", org.orgId).in("id", ids).select("id");
     if (result.error) redirect("/dashboard/leads?error=" + encodeURIComponent(
-      "Run migration 20261216170000_crm_depth.sql first for territories."));
+      "Run migration 20261216170000_crm_depth.sql first for territories. Nothing was changed."));
   } else if (action === "set_source") {
-    const source = cleanText(formData.get("bulk_value"), 60);
-    if (!source) redirect("/dashboard/leads?error=" + encodeURIComponent("Type a source first."));
+    lockedError("source", "Lead source");
+    const source = cleanText(formData.get("bulk_value"), 60).toLowerCase();
+    if (!LEAD_SOURCES.includes(source))
+      redirect("/dashboard/leads?error=" + encodeURIComponent(
+        `Source must be one of: ${LEAD_SOURCES.join(", ")}. Nothing was changed.`));
     result = await supabase.from("leads").update({ source }).eq("org_id", org.orgId).in("id", ids).select("id");
   } else {
-    throw new Error("Unknown bulk action.");
+    redirect("/dashboard/leads?error=" + encodeURIComponent("Unknown bulk action. Nothing was changed."));
   }
   const failure = writeFailure(result!, "Bulk action failed", { expected: ids.length, noun: "leads" });
-  if (failure) redirect("/dashboard/leads?error=" + encodeURIComponent(failure));
-  revalidatePath("/dashboard/leads");
-  redirect("/dashboard/leads?done=" + encodeURIComponent(`${ids.length} leads updated.`));
-}
-
-/** Merge duplicate leads (same email): keep earliest, delete the rest. */
-export async function mergeDuplicateLeads() {
-  const org = await ctx();
-  if (!canDelete(org.role)) throw new Error("Your role cannot merge leads.");
-  const supabase = await createClient();
-  const { data: leads } = await supabase
-    .from("leads")
-    .select("id, email, created_at")
-    .eq("org_id", org.orgId)
-    .not("email", "is", null)
-    .order("created_at", { ascending: true })
-    .limit(5000);
-  const seen = new Set<string>();
-  const dupes: string[] = [];
-  for (const lead of leads ?? []) {
-    const email = (lead.email ?? "").trim().toLowerCase();
-    if (!email) continue;
-    if (seen.has(email)) dupes.push(lead.id);
-    else seen.add(email);
-  }
-  let removed = 0;
-  if (dupes.length > 0) {
-    const result = await supabase.from("leads").delete()
-      .eq("org_id", org.orgId).in("id", dupes).select("id");
-    const failure = writeFailure(result, "Could not merge duplicate leads",
-      { expected: dupes.length, noun: "duplicate leads" });
-    if (failure)
-      redirect("/dashboard/leads?error=" + encodeURIComponent(
-        `${failure} Duplicates were NOT fully merged.`));
-    removed = dupes.length;
+  if (failure) redirect("/dashboard/leads?error=" + encodeURIComponent(`${failure} The leads were NOT all changed.`));
+  // Status/source feed the score — keep the stored score honest.
+  if (["new", "contacted", "qualified", "unqualified", "set_source"].includes(action)) {
+    const weights = await loadScoringWeights(supabase, org.orgId);
+    const { data: changed } = await supabase.from("leads")
+      .select("id, source, status, email, phone, company, created_at, score, rating")
+      .eq("org_id", org.orgId).in("id", ids);
+    for (const lead of changed ?? []) {
+      await refreshLeadScore(supabase, org.orgId, lead, weights);
+    }
   }
   revalidatePath("/dashboard/leads");
   redirect("/dashboard/leads?done=" + encodeURIComponent(
-    removed ? `Merged ${removed} duplicate leads (kept the earliest of each).` : "No duplicate leads found."));
+    `${ids.length} leads ${action === "delete" ? "deleted" : "updated"}.`));
+}
+
+/**
+ * Merge ALL duplicate lead groups (same email, phone, or
+ * name+company): keep the earliest of each group and REPOINT its
+ * history — the old version deleted dupes and lost their notes,
+ * activities and enrollments (audit R8).
+ */
+export async function mergeDuplicateLeads() {
+  const org = await ctx();
+  if (!canDelete(org.role))
+    redirect("/dashboard/leads?error=" + encodeURIComponent("Your role cannot merge leads. Nothing was merged."));
+  const supabase = await createClient();
+  const { data: leads, error } = await supabase
+    .from("leads")
+    .select("id, first_name, last_name, email, phone, company, created_at")
+    .eq("org_id", org.orgId)
+    .order("created_at", { ascending: true })
+    .limit(2000);
+  if (error)
+    redirect("/dashboard/leads?error=" + encodeURIComponent(`Could not scan for duplicates: ${error.message} Nothing was merged.`));
+  const groups = findDuplicateGroups(
+    (leads ?? []).map((l) => ({
+      ...l,
+      name: `${l.first_name} ${l.last_name}`.trim(),
+    }))
+  );
+  let merged = 0;
+  let repointed = 0;
+  for (const group of groups) {
+    const [survivor, ...dupes] = group.records;
+    const { summary, error: mergeError } = await mergeCrmRecords(
+      supabase, org.orgId, "leads", survivor.id, dupes.map((d) => d.id)
+    );
+    if (mergeError)
+      redirect("/dashboard/leads?error=" + encodeURIComponent(
+        `${mergeError}${merged ? ` (${merged} duplicates from earlier groups were already merged.)` : ""}`));
+    merged += summary!.merged;
+    repointed += summary!.repointed;
+  }
+  revalidatePath("/dashboard/leads");
+  redirect("/dashboard/leads?done=" + encodeURIComponent(
+    merged
+      ? `Merged ${merged} duplicate leads into the earliest of each group — ${repointed} linked records moved, no history deleted.`
+      : "No duplicate leads found."));
 }
 
 /* ---------- Phase 2: Books recurring invoices + credit notes ---------- */
@@ -352,13 +397,24 @@ export async function logTime(formData: FormData) {
   const minutes = Math.round((Number.isFinite(hours) ? hours : 0) * 60);
   if (minutes < 1 || minutes > 1440) throw new Error("Enter hours between 0.1 and 24.");
   const supabase = await createClient();
-  const { error } = await supabase.from("time_entries").insert({
+  const note = cleanText(formData.get("note"), 200) || null;
+  const { data: entry, error } = await supabase.from("time_entries").insert({
     org_id: org.orgId, project_id: projectId, profile_id: org.userId,
-    minutes, note: cleanText(formData.get("note"), 200) || null,
+    minutes, note,
+  }).select("id").single();
+  if (error || !entry) throw new Error(error?.message ?? "Could not log time.");
+  const { data: project } = await supabase.from("projects").select("name")
+    .eq("id", projectId).eq("org_id", org.orgId).maybeSingle()
+    .then((r) => r, () => ({ data: null }));
+  await mirrorApproval(supabase, {
+    orgId: org.orgId, sourceType: "time_entry", sourceId: entry.id,
+    title: `Timesheet: ${(minutes / 60).toFixed(1)}h on ${project?.name ?? "project"}`,
+    detail: note, requestedBy: org.userId,
   });
-  if (error) throw new Error(error.message);
   revalidatePath("/dashboard/projects");
-  redirect("/dashboard/projects");
+  revalidatePath("/dashboard/approvals");
+  redirect("/dashboard/projects?done=" + encodeURIComponent(
+    "Time logged — pending approval in Approvals."));
 }
 
 /* ---------- Phase 4: API keys + outbound webhooks ---------- */
@@ -367,15 +423,46 @@ export async function createApiKey(formData: FormData) {
   const org = await ctx();
   if (!["owner", "admin"].includes(org.role)) throw new Error("Only owners and admins can create API keys.");
   const name = cleanText(formData.get("name"), 60) || "API key";
+  // Scope is chosen at creation: read-only keys can GET /api/v1 but
+  // every write is refused by the shared authenticateApiKey.
+  const scope = cleanText(formData.get("scope"), 10) === "read" ? "read" : "write";
   const plain = `yb_${crypto.randomBytes(24).toString("hex")}`;
   const hash = crypto.createHash("sha256").update(plain).digest("hex");
   const supabase = await createClient();
-  const { error } = await supabase.from("api_keys").insert({
-    org_id: org.orgId, name, key_hash: hash, prefix: plain.slice(0, 10),
+  let scopeWarning = "";
+  let { error } = await supabase.from("api_keys").insert({
+    org_id: org.orgId, name, key_hash: hash, prefix: plain.slice(0, 10), scope,
   });
-  if (error) throw new Error(error.message);
+  if (error) {
+    // Pre-scope-column database: retry without it (key is write,
+    // the column default) rather than failing creation outright.
+    ({ error } = await supabase.from("api_keys").insert({
+      org_id: org.orgId, name, key_hash: hash, prefix: plain.slice(0, 10),
+    }));
+    if (error) throw new Error(error.message);
+    if (scope === "read")
+      scopeWarning = "API key created, but read-only scope could not be saved (database update pending) — treat this key as full-access or revoke it.";
+  }
+  // Show-once flash: the plaintext travels in a short-lived httpOnly
+  // cookie scoped to the settings page — never in the redirect URL,
+  // where it would leak into browser history and server logs. The
+  // settings page clears it as soon as it has rendered.
+  (await cookies()).set("yourbizz_new_api_key", plain, {
+    httpOnly: true, sameSite: "lax", path: "/dashboard/settings",
+    maxAge: 300, secure: process.env.NODE_ENV === "production",
+  });
   revalidatePath("/dashboard/settings");
-  redirect(`/dashboard/settings?api_key=${encodeURIComponent(plain)}`);
+  redirect(scopeWarning
+    ? "/dashboard/settings?error=" + encodeURIComponent(scopeWarning)
+    : "/dashboard/settings");
+}
+
+/** Clear the show-once API-key flash cookie after it has rendered. */
+export async function clearNewApiKeyFlash() {
+  (await cookies()).set("yourbizz_new_api_key", "", {
+    httpOnly: true, sameSite: "lax", path: "/dashboard/settings",
+    maxAge: 0, secure: process.env.NODE_ENV === "production",
+  });
 }
 
 export async function revokeApiKey(id: string) {
@@ -399,7 +486,7 @@ export async function createOutboundWebhook(formData: FormData) {
   const url = cleanText(formData.get("url"), 500);
   const event = cleanText(formData.get("event"), 40) || "lead.created";
   if (!url.startsWith("https://")) throw new Error("Webhook URL must start with https://");
-  if (!["lead.created", "deal.won", "invoice.paid", "form.submitted"].includes(event)) {
+  if (!["lead.created", "deal.won", "invoice.paid", "form.submitted", "custom_record.created", "custom_record.updated", "custom_record.deleted"].includes(event)) {
     throw new Error("Invalid event.");
   }
   const supabase = await createClient();

@@ -259,8 +259,32 @@ export const ACTION_CATALOG: ActionDef[] = [
   },
   {
     type: "delay", label: "Wait (delay)", icon: "⏳", group: "Flow control", engine: "live",
-    blurb: "Pause, then run the remaining steps later.",
-    fields: [{ key: "hours", label: "Hours to wait", kind: "number", required: true }],
+    blurb: "Pause, then run the remaining steps later. Minutes, hours, or until a time of day (IST).",
+    fields: [
+      { key: "minutes", label: "Minutes to wait (optional)", kind: "number" },
+      { key: "hours", label: "Hours to wait (optional)", kind: "number" },
+      { key: "until_time", label: "…or wait until time (HH:MM, IST)", kind: "text", placeholder: "09:00" },
+    ],
+  },
+  {
+    type: "branch", label: "If / else branch", icon: "🔀", group: "Flow control", engine: "live",
+    blurb: "Steps after this run only when the condition matches; steps after an Else step run when it does not. End the branch with End branch.",
+    fields: [
+      { key: "field", label: "Record field", kind: "text", required: true, placeholder: "status" },
+      { key: "operator", label: "Operator", kind: "select", required: true,
+        options: OPERATORS.map((o) => ({ value: o.value, label: o.label })) },
+      { key: "value", label: "Value", kind: "text" },
+    ],
+  },
+  {
+    type: "else", label: "Else", icon: "↩️", group: "Flow control", engine: "live",
+    blurb: "Steps after this run when the branch condition did not match.",
+    fields: [],
+  },
+  {
+    type: "end_branch", label: "End branch", icon: "⏹️", group: "Flow control", engine: "live",
+    blurb: "Steps after this always run, whichever side of the branch ran.",
+    fields: [],
   },
 ];
 
@@ -289,7 +313,7 @@ export function blankStep(type: string): WorkflowStep {
  */
 export function normalizeStep(step: WorkflowStep): WorkflowStep {
   const out: WorkflowStep = { ...step };
-  for (const key of ["due_days", "hours", "amount"]) {
+  for (const key of ["due_days", "hours", "minutes", "days", "amount"]) {
     if (out[key] !== undefined && out[key] !== "") out[key] = Number(out[key]);
     else if (out[key] === "") delete out[key];
   }
@@ -500,10 +524,12 @@ export function checkFlow(input: {
         err(`Step ${n} (POST webhook): URL must start with https:// on a public host.`, n);
     }
     if (step.type === "delay") {
-      const hours = Number(step.hours);
-      if (!Number.isFinite(hours) || hours <= 0)
-        err(`Step ${n} (Wait): enter how many hours to wait.`, n);
-      else if (hours > 24 * 30)
+      const totalMinutes = (Number(step.minutes) || 0) +
+        (Number(step.hours) || 0) * 60 + (Number(step.days) || 0) * 1440;
+      if (!totalMinutes && !String(step.until_time ?? "").trim() &&
+          !String(step.until ?? "").trim())
+        err(`Step ${n} (Wait): enter minutes/hours to wait, or an until time.`, n);
+      else if (totalMinutes > 30 * 1440)
         warn(`Step ${n} (Wait): delays are capped at 30 days by the engine.`, n);
       if (i === input.steps.length - 1)
         warn(`Step ${n} (Wait): nothing runs after this delay — add a step after it.`, n);
@@ -519,6 +545,20 @@ export function checkFlow(input: {
       warn(`Step ${n} (${def.label}): merge tag(s) ${unknownTags.map((t) => `{{${t}}}`).join(", ")} ` +
         `aren't known fields for ${input.trigger} — they render empty if the record has no such field.`, n);
   });
+
+  let branchDepth = 0;
+  input.steps.forEach((step, i) => {
+    if (step.type === "branch") branchDepth++;
+    else if (step.type === "else" && branchDepth === 0)
+      err(`Step ${i + 1} (Else): no If branch above it.`, i + 1);
+    else if (step.type === "end_branch") {
+      if (branchDepth === 0)
+        err(`Step ${i + 1} (End branch): no If branch above it.`, i + 1);
+      else branchDepth--;
+    }
+  });
+  if (branchDepth > 0)
+    warn("A branch is not closed with End branch — it runs to the end of the flow.");
 
   return issues;
 }
@@ -601,7 +641,16 @@ export function simulateFlow(input: {
         return { n, label, status: "would_run" as const, detail: `Would POST minimal record facts to ${step.url}.` };
       case "delay":
         return { n, label, status: "paused" as const, detail:
-          `Would wait ${step.hours} hour(s), then run the remaining ${input.steps.length - n} step(s).` };
+          `Would wait ${step.until_time ? `until ${step.until_time} IST` : `${step.minutes ?? 0} minute(s) + ${step.hours ?? 0} hour(s)`}, then run the remaining ${input.steps.length - n} step(s).` };
+      case "branch": {
+        const actual = input.record[String(step.field ?? "")];
+        return { n, label, status: "would_run" as const, detail:
+          `If ${step.field} ${step.operator ?? "eq"} “${step.value ?? ""}” (sample: “${String(actual ?? "—")}”) — then-steps run on match, else-steps otherwise.` };
+      }
+      case "else":
+        return { n, label, status: "would_run" as const, detail: "Else side starts." };
+      case "end_branch":
+        return { n, label, status: "would_run" as const, detail: "Branch ends; following steps always run." };
       default:
         return { n, label, status: "would_run" as const, detail: `Would run ${label}.${pending}` };
     }

@@ -11,6 +11,7 @@ import { cleanText } from "@/lib/security";
 import { dryRunWorkflow, runWorkflowActions } from "@/lib/workflows";
 import { emitSafe } from "@/lib/integration/emit";
 import { writeFailure } from "@/lib/write-check";
+import { resolveCustomerLink } from "@/lib/crm-lifecycle";
 import { processOutbox } from "@/lib/integration/events";
 import { WORKFLOW_TRIGGERS } from "@/lib/integration/events-core";
 import {
@@ -18,6 +19,8 @@ import {
   serializeConditions, type WorkflowStep,
 } from "./automation/flow";
 import { recipeByKey } from "./automation/recipes";
+import { checkWorkflowLimit } from "@/lib/plan-limits";
+import { posTax } from "@/lib/finance-ops";
 
 async function ctx() {
   const org = await getOrgContext();
@@ -80,11 +83,38 @@ export async function runPayroll(formData: FormData) {
     if (row.status === "absent") absentBy.set(row.employee_id, (absentBy.get(row.employee_id) ?? 0) + 1);
     if (row.status === "half_day") absentBy.set(row.employee_id, (absentBy.get(row.employee_id) ?? 0) + 0.5);
   }
-  const { data: run, error } = await supabase.from("payroll_runs").upsert({
-    org_id: org.orgId, month, status: "draft",
-  }, { onConflict: "org_id,month" }).select("id").single()
+  // Finalized payroll is locked (MASTER_AUDIT §2.5): re-running the
+  // month must never overwrite finalized payslips or reset the run
+  // to draft. Check first, then claim conditionally on still-draft
+  // so a finalize racing this run also wins.
+  const { data: existingRun, error: existingError } = await supabase
+    .from("payroll_runs").select("id, status")
+    .eq("org_id", org.orgId).eq("month", month).maybeSingle()
     .then((r) => r, () => ({ data: null, error: { message: "x" } }));
-  if (error || !run) redirect("/dashboard/people?error=" + encodeURIComponent(HINT));
+  if (existingError) redirect("/dashboard/people?error=" + encodeURIComponent(HINT));
+  if (existingRun?.status === "finalized")
+    redirect("/dashboard/people?error=" + encodeURIComponent(
+      `Payroll for ${month} is finalized and locked — payslips were NOT changed. Run a different month, or correct via a new adjustment outside payroll.`));
+  let run: { id: string } | null = null;
+  if (existingRun) {
+    const claimed = await supabase.from("payroll_runs")
+      .update({ status: "draft" })
+      .eq("id", existingRun.id).eq("org_id", org.orgId).eq("status", "draft")
+      .select("id");
+    if (!claimed.data?.length)
+      redirect("/dashboard/people?error=" + encodeURIComponent(
+        `Payroll for ${month} was just finalized and is locked — payslips were NOT changed.`));
+    run = { id: existingRun.id };
+  } else {
+    const inserted = await supabase.from("payroll_runs")
+      .insert({ org_id: org.orgId, month, status: "draft" })
+      .select("id").single()
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (inserted.error || !inserted.data)
+      redirect("/dashboard/people?error=" + encodeURIComponent(
+        "Payroll could not be started (the month may have just been created by someone else) — reload People and check before re-running. " + HINT));
+    run = inserted.data;
+  }
   let totalNet = 0;
   const slips = employees.map((emp) => {
     const gross = emp.salary_paise ?? 0;
@@ -130,14 +160,18 @@ export async function finalizePayroll(formData: FormData) {
   const org = await ctx();
   if (!canManage(org.role)) throw new Error("No permission.");
   const supabase = await createClient();
+  // Only a draft can be finalized; an already-finalized run stays
+  // locked exactly as it was (no silent re-finalize).
   const { data: updated, error } = await supabase.from("payroll_runs")
     .update({ status: "finalized" })
     .eq("id", cleanText(formData.get("run_id"), 60)).eq("org_id", org.orgId)
+    .eq("status", "draft")
     .select("id");
   if (error) redirect("/dashboard/people?error=" + encodeURIComponent(
     `Payroll not finalized: ${error.message}`));
   if (!updated || updated.length === 0) {
-    redirect("/dashboard/people?error=" + encodeURIComponent("Payroll run not found — nothing was finalized."));
+    redirect("/dashboard/people?error=" + encodeURIComponent(
+      "Payroll run not found, or already finalized and locked — nothing was changed."));
   }
   revalidatePath("/dashboard/people");
   redirect("/dashboard/people?done=" + encodeURIComponent("Payroll finalized — payslips locked."));
@@ -231,6 +265,9 @@ export async function createWorkflowFromBuilder(formData: FormData) {
   const gate = flowGate(input, { enabling: input.intent === "enable" });
   if (gate) redirect("/dashboard/automation?error=" + encodeURIComponent(gate));
   const supabase = await createClient();
+  const workflowGate = await checkWorkflowLimit(supabase, org.orgId, org.effectivePlan);
+  if (!workflowGate.allowed)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(workflowGate.message!));
   const { data: created, error } = await supabase.from("workflows").insert({
     org_id: org.orgId, name: input.name, trigger_event: input.trigger,
     conditions: serializeConditions(input.conditions), actions: input.steps,
@@ -332,6 +369,9 @@ export async function cloneWorkflow(workflowId: string) {
     .eq("id", workflowId).eq("org_id", org.orgId).maybeSingle();
   if (!source) redirect("/dashboard/automation?error=" + encodeURIComponent(
     "Workflow not found in this workspace — nothing was cloned."));
+  const workflowGate = await checkWorkflowLimit(supabase, org.orgId, org.effectivePlan);
+  if (!workflowGate.allowed)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(workflowGate.message!));
   const { data: created, error } = await supabase.from("workflows").insert({
     org_id: org.orgId, name: `${source.name} (copy)`.slice(0, 120),
     trigger_event: source.trigger_event, conditions: source.conditions,
@@ -360,6 +400,9 @@ export async function installWorkflowRecipe(formData: FormData) {
   if (existing)
     redirect(`/dashboard/automation/${existing.id}?done=` + encodeURIComponent(
       `“${recipe.name}” is already installed — opened it instead of creating a duplicate.`));
+  const workflowGate = await checkWorkflowLimit(supabase, org.orgId, org.effectivePlan);
+  if (!workflowGate.allowed)
+    redirect("/dashboard/automation?error=" + encodeURIComponent(workflowGate.message!));
   const { data: created, error } = await supabase.from("workflows").insert({
     org_id: org.orgId, name: recipe.name, trigger_event: recipe.trigger,
     conditions: serializeConditions(recipe.conditions),
@@ -638,10 +681,36 @@ export async function createPosOrder(formData: FormData) {
       redirect("/dashboard/pos?error=" + encodeURIComponent(
         "The table could not be marked occupied — no order was started. Refresh and retry."));
   }
-  const { data: order, error } = await supabase.from("pos_orders").insert({
+  const customerEmail = cleanText(formData.get("customer_email"), 254) || null;
+  const customerPhone = cleanText(formData.get("customer_phone"), 20) || null;
+  const orderLink = await resolveCustomerLink(supabase, org.orgId, {
+    email: customerEmail, phone: customerPhone,
+    contactId: cleanText(formData.get("contact_id"), 60) || null,
+    accountId: cleanText(formData.get("account_id"), 60) || null,
+    leadId: cleanText(formData.get("lead_id"), 60) || null,
+  });
+  const orderRow = {
     org_id: org.orgId, table_id: tableId, table_name: tableName,
     customer_name: cleanText(formData.get("customer_name"), 80) || null,
+  };
+  let orderResult = await supabase.from("pos_orders").insert({
+    ...orderRow,
+    contact_id: orderLink.contactId, account_id: orderLink.accountId,
+    lead_id: orderLink.leadId,
+    customer_email: customerEmail, customer_phone: customerPhone,
   }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  if (orderResult.error) {
+    // Pre-migration shapes: contact/email/phone (page-flows), then core.
+    orderResult = await supabase.from("pos_orders").insert({
+      ...orderRow, contact_id: orderLink.contactId,
+      customer_email: customerEmail, customer_phone: customerPhone,
+    }).select("id").single().then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    if (orderResult.error) {
+      orderResult = await supabase.from("pos_orders").insert(orderRow)
+        .select("id").single().then((r) => r, () => ({ data: null, error: { message: "x" } }));
+    }
+  }
+  const { data: order, error } = orderResult;
   if (error || !order) redirect("/dashboard/pos?error=" + encodeURIComponent(HINT));
   revalidatePath("/dashboard/pos");
   redirect(`/dashboard/pos?order=${order.id}`);
@@ -653,26 +722,38 @@ export async function addPosItem(formData: FormData) {
   const productId = cleanText(formData.get("product_id"), 60);
   const qty = Math.min(1000, Math.max(1, Math.trunc(Number(formData.get("qty")) || 1)));
   const supabase = await createClient();
-  const [{ data: order }, { data: product }] = await Promise.all([
+  const [{ data: order }, { data: productLookup }] = await Promise.all([
     supabase.from("pos_orders").select("items, discount_paise, status")
       .eq("id", orderId).eq("org_id", org.orgId).maybeSingle()
       .then((r) => r, () => ({ data: null })),
-    supabase.from("products").select("id, name, price_paise")
-      .eq("id", productId).eq("org_id", org.orgId).maybeSingle(),
+    supabase.from("products").select("id, name, price_paise, gst_rate")
+      .eq("id", productId).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null })),
   ]);
-  if (!order || !product)
+  let productRow = productLookup as { id: string; name: string; price_paise: number; gst_rate?: number | null } | null;
+  if (order && !productRow) {
+    // gst_rate may pre-date its migration; retry without it.
+    const retry = await supabase.from("products").select("id, name, price_paise")
+      .eq("id", productId).eq("org_id", org.orgId).maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+    productRow = retry.data;
+  }
+  if (!order || !productRow)
     redirect("/dashboard/pos?error=" + encodeURIComponent("Order or item not found — nothing was added."));
+  const product = productRow!;
   if (order.status === "paid")
     redirect(`/dashboard/pos?order=${orderId}&error=` + encodeURIComponent("That bill is already settled — items cannot be added."));
   const items = (Array.isArray(order.items) ? order.items : []) as
-    { name: string; qty: number; price_paise: number; product_id?: string }[];
+    { name: string; qty: number; price_paise: number; product_id?: string; gst_rate?: number | null }[];
   // Keep the catalogue link so settling can deduct the right stock;
   // legacy lines without one are matched by exact name at settle.
   const existing = items.find((i) => i.product_id === product.id || i.name === product.name);
   if (existing) { existing.qty += qty; existing.product_id = product.id; }
-  else items.push({ name: product.name, qty, price_paise: product.price_paise, product_id: product.id });
-  const subtotal = items.reduce((s, i) => s + i.qty * i.price_paise, 0);
-  const tax = Math.round((subtotal - (order.discount_paise ?? 0)) * 0.05);
+  else items.push({ name: product.name, qty, price_paise: product.price_paise, product_id: product.id, gst_rate: product.gst_rate ?? null });
+  // Per-item GST from the product (Phase 3-A), same rule as quick sale.
+  const calc = posTax(items, order.discount_paise ?? 0);
+  const subtotal = calc.subtotalPaise;
+  const tax = calc.taxPaise;
   const result = await supabase.from("pos_orders").update({
     items, subtotal_paise: subtotal, tax_paise: tax,
     total_paise: subtotal - (order.discount_paise ?? 0) + tax,
@@ -723,6 +804,8 @@ async function posStockAndBooks(
     items: PosLine[]; subtotalPaise: number; taxPaise: number;
     totalPaise: number; taxPercent: number; paymentMode: string;
     discountPaise?: number;
+    customerEmail?: string | null; contactId?: string | null;
+    accountId?: string | null; leadId?: string | null;
   }
 ): Promise<string[]> {
   const notes: string[] = [];
@@ -791,8 +874,11 @@ async function posStockAndBooks(
     return notes;
   }
   const paid = input.paymentMode !== "khata";
-  const { data: invoice, error: invError } = await supabase.from("invoices").insert({
+  const invoiceRow = {
     org_id: org.orgId, owner_id: org.userId,
+    contact_id: input.contactId ?? null,
+    account_id: input.accountId ?? null,
+    customer_email: input.customerEmail ?? null,
     number: `POS-${input.sourceId.replace(/-/g, "").slice(0, 12).toUpperCase()}`,
     customer_name: input.customerName || "Walk-in",
     status: paid ? "paid" : "sent",
@@ -803,8 +889,17 @@ async function posStockAndBooks(
     due_date: paid ? null
       : new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
     notes: marker,
-  }).select("id, number").single()
+  };
+  let invoiceResult = await supabase.from("invoices")
+    .insert({ ...invoiceRow, lead_id: input.leadId ?? null })
+    .select("id, number").single()
     .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  if (invoiceResult.error) {
+    invoiceResult = await supabase.from("invoices").insert(invoiceRow)
+      .select("id, number").single()
+      .then((r) => r, () => ({ data: null, error: { message: "x" } }));
+  }
+  const { data: invoice, error: invError } = invoiceResult;
   if (invError || !invoice) {
     notes.push("Books invoice could not be posted — add it in Books");
     return notes;
@@ -856,8 +951,12 @@ export async function settlePosOrder(formData: FormData) {
   const discount = Math.min(
     Math.max(0, rawDiscount),
     Math.max(0, Math.round(Number(order.subtotal_paise) || 0)));
-  const tax = Math.round(Math.max(0, order.subtotal_paise - discount) * 0.05);
-  const total = Math.max(0, order.subtotal_paise - discount) + tax;
+  const settleCalc = posTax(
+    (Array.isArray(order.items) ? order.items : []) as
+      { name: string; qty: number; price_paise: number; gst_rate?: number | null }[],
+    discount);
+  const tax = settleCalc.taxPaise;
+  const total = settleCalc.totalPaise;
   const { data: settled, error: settleError } = await supabase.from("pos_orders").update({
     status: "paid", payment_mode: mode, split_count: split,
     discount_paise: discount, tax_paise: tax, total_paise: total,
@@ -870,12 +969,26 @@ export async function settlePosOrder(formData: FormData) {
   }
   // Mirror into pos_sales so existing POS reports keep working. If the
   // mirror fails, reopen the order rather than losing the sale silently.
-  const { error: mirrorError } = await supabase.from("pos_sales").insert({
+  const mirrorRow = {
     org_id: org.orgId, customer_name: order.customer_name,
     items_json: order.items, total_paise: total, payment_mode: mode,
     table_name: order.table_name, discount_paise: discount, tax_paise: tax,
     bill_number: `BILL-${Date.now().toString().slice(-6)}`,
+  };
+  const orderRow = order as Record<string, unknown>;
+  let mirrorResult = await supabase.from("pos_sales").insert({
+    ...mirrorRow,
+    contact_id: orderRow.contact_id ?? null,
+    account_id: orderRow.account_id ?? null,
+    lead_id: orderRow.lead_id ?? null,
+    customer_email: orderRow.customer_email ?? null,
+    customer_phone: orderRow.customer_phone ?? null,
   }).then((r) => r, () => ({ error: { message: "x" } }));
+  if (mirrorResult.error) {
+    mirrorResult = await supabase.from("pos_sales").insert(mirrorRow)
+      .then((r) => r, () => ({ error: { message: "x" } }));
+  }
+  const { error: mirrorError } = mirrorResult;
   if (mirrorError) {
     const rolledBack = await supabase.from("pos_orders")
       .update({ status: order.status })
@@ -898,8 +1011,12 @@ export async function settlePosOrder(formData: FormData) {
     customerName: order.customer_name,
     items: (Array.isArray(order.items) ? order.items : []) as PosLine[],
     subtotalPaise: Math.max(0, order.subtotal_paise - discount),
-    taxPaise: tax, totalPaise: total, taxPercent: 5,
+    taxPaise: tax, totalPaise: total, taxPercent: settleCalc.blendedRatePercent,
     paymentMode: mode, discountPaise: discount,
+    customerEmail: (orderRow.customer_email as string) ?? null,
+    contactId: (orderRow.contact_id as string) ?? null,
+    accountId: (orderRow.account_id as string) ?? null,
+    leadId: (orderRow.lead_id as string) ?? null,
   });
   if (order.table_id) {
     const tableResult = await supabase.from("pos_tables")

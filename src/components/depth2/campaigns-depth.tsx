@@ -15,7 +15,7 @@ export async function CampaignsDepth({ orgId }: { orgId: string }) {
   const stats = new Map<string, { sent: number; opened: number; clicked: number }>();
   for (const m of members ?? []) {
     const row = stats.get(m.campaign_id) ?? { sent: 0, opened: 0, clicked: 0 };
-    if (m.status !== "bounced") row.sent++;
+    if (!["bounced", "complained"].includes(m.status)) row.sent++;
     if (m.status === "opened" || m.status === "clicked") row.opened++;
     if (m.status === "clicked") row.clicked++;
     stats.set(m.campaign_id, row);

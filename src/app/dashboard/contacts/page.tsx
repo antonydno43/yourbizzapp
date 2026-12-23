@@ -9,6 +9,9 @@ import { SavedViewsBar } from "@/components/saved-views-bar";
 import { bulkContactAction } from "../batch-actions";
 import { SubmitButton } from "@/components/submit-button";
 import { NoResults } from "@/components/list-toolbar";
+import { CrmDedupePanel } from "@/components/crm-dedupe-panel";
+import { hiddenFields, visibleColumns } from "@/lib/crm-depth";
+import { loadFieldAccess, loadMembers } from "@/lib/crm-permissions";
 
 export default async function ContactsPage({
   searchParams,
@@ -20,10 +23,16 @@ export default async function ContactsPage({
   const params = await searchParams;
   const supabase = await createClient();
   const paging = pageParams(params.page);
+  const hidden = hiddenFields(await loadFieldAccess(supabase, org.orgId, "contacts", org.role));
+  const members = await loadMembers(supabase, org.orgId);
   const sortCol = params.sort === "name" ? "first_name" : "created_at";
+  const contactColumns = visibleColumns(
+    ["id", "first_name", "last_name", "email", "phone", "title", "lifecycle_stage", "created_at"],
+    hidden
+  ).join(", ") + (hidden.has("account_id") ? "" : ", accounts(name)");
   let query = supabase
     .from("contacts")
-    .select("id, first_name, last_name, email, phone, title, lifecycle_stage, created_at, accounts(name)", { count: "exact" })
+    .select(contactColumns, { count: "exact" })
     .eq("org_id", org.orgId)
     .order(sortCol, { ascending: params.sort === "name" })
     .range(paging.from, paging.to);
@@ -32,7 +41,14 @@ export default async function ContactsPage({
     const q = params.q.replace(/[%_,()]/g, " ").trim();
     if (q) query = query.or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,email.ilike.%${q}%`);
   }
-  const { data: contacts, count: total } = await query;
+  type ContactRow = {
+    id: string; first_name: string; last_name: string;
+    email: string | null; phone: string | null; title: string | null;
+    lifecycle_stage: string; created_at: string;
+    accounts: { name: string } | null;
+  };
+  const { data: contacts, count: total } =
+    (await query) as unknown as { data: ContactRow[] | null; count: number | null };
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
@@ -55,6 +71,7 @@ export default async function ContactsPage({
       </form>
       <p role="status" className="text-xs text-slate-500">{total ?? 0} contact{(total ?? 0) === 1 ? "" : "s"}{params.q || params.stage ? " matching your filters" : ""}</p>
       <SavedViewsBar orgId={org.orgId} userId={org.userId} entity="contacts" currentQuery={[params.q && `q=${encodeURIComponent(params.q)}`, params.stage && `stage=${encodeURIComponent(params.stage)}`, params.sort && `sort=${encodeURIComponent(params.sort)}`].filter(Boolean).join("&")} />
+      <CrmDedupePanel orgId={org.orgId} role={org.role} entity="contacts" hidden={hidden} />
       {(contacts ?? []).length === 0 && (params.q || params.stage) ? (
         <NoResults noun="contacts" clearHref="/dashboard/contacts" />
       ) : (contacts ?? []).length === 0 ? (
@@ -65,10 +82,18 @@ export default async function ContactsPage({
           <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Bulk</span>
           <select name="bulk_action" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium" defaultValue="customer">
             <option value="customer">Mark customer</option>
+            <option value="sql">Mark SQL</option>
+            <option value="mql">Mark MQL</option>
             <option value="lead">Mark lead</option>
             <option value="churned">Mark churned</option>
+            <option value="assign_me">Assign to me</option>
+            <option value="assign_to">Assign to teammate…</option>
             <option value="whatsapp_opt_out">WhatsApp opt-out</option>
             <option value="delete">Delete selected</option>
+          </select>
+          <select name="assignee_id" aria-label="Assign to teammate"
+            className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium">
+            {members.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
           <SubmitButton pendingText="Applying…" className="rounded-full bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
             Apply to selected
@@ -95,11 +120,11 @@ export default async function ContactsPage({
                     </td>
                     <td className="px-4 py-3">
                       <Link href={`/dashboard/contacts/${c.id}`} className="font-medium text-slate-900 hover:text-indigo-700">{c.first_name} {c.last_name}</Link>
-                      <span className="block text-xs text-slate-500">{c.email ?? c.phone ?? "—"}</span>
+                      <span className="block text-xs text-slate-500">{hidden.has("email") && hidden.has("phone") ? "Hidden for your role" : (c.email ?? c.phone ?? "—")}</span>
                     </td>
                     <td className="px-4 py-3 text-slate-600">{(c.accounts as unknown as { name: string } | null)?.name ?? "—"}</td>
-                    <td className="px-4 py-3 text-slate-600">{c.title ?? "—"}</td>
-                    <td className="px-4 py-3"><Badge tone={c.lifecycle_stage === "customer" ? "green" : c.lifecycle_stage === "sql" ? "indigo" : "slate"}>{c.lifecycle_stage}</Badge></td>
+                    <td className="px-4 py-3 text-slate-600">{hidden.has("title") ? "Hidden" : (c.title ?? "—")}</td>
+                    <td className="px-4 py-3">{hidden.has("lifecycle_stage") ? <span className="text-xs text-slate-400">Hidden</span> : <Badge tone={c.lifecycle_stage === "customer" ? "green" : c.lifecycle_stage === "sql" ? "indigo" : "slate"}>{c.lifecycle_stage}</Badge>}</td>
                     <td className="px-4 py-3 text-slate-500">{fmtDate(c.created_at)}</td>
                   </tr>
                 ))}
